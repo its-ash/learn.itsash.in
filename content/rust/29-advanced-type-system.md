@@ -1,4 +1,30 @@
+---
+title: "29 — Advanced Type System"
+description: "Associated types, operators, const generics, `PhantomData`, `?Sized`, `dyn` rules."
+section: "Advanced"
+tags: ["advanced", "type", "system"]
+---
+
 # 29 — Advanced Type System
+
+**Practice goal** · Enforce units with separate wrapper types.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+type UserId = u64;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Accepts an order ID with the same underlying type. Wrap it in a tuple struct for separation.
+
+</details>
 
 This chapter collects the type-system tools you'll meet in real libraries: associated types, operator overloading, const generics, marker types, blanket impls, `?Sized`, and the rules for `dyn Trait`.
 

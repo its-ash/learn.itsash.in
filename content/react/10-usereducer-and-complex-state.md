@@ -1,9 +1,30 @@
 ---
-title: "10 — useReducer & Complex State"
-description: "useReducer mechanics, action dispatch, reducer composition, when to choose useReducer over useState, and production patterns for multi-field forms and state machines. Code-first reference for mid-to-senior React engineers."
+title: "10 — `useReducer` & Complex State"
+description: "Action-based state transitions."
+section: "Intermediate"
+tags: ["usereducer", "complex", "state"]
 ---
 
 # 10 — `useReducer` & Complex State
+
+**Practice goal** · Log the committed state after a reset.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+dispatch({ type: 'reset' }); console.log(state)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Logs the current render snapshot. Read the result during the next render.
+
+</details>
 
 ## useState vs useReducer: The Decision
 
@@ -270,12 +291,14 @@ Each case returns a **new object** with only one field — `return { theme: acti
 
 **Fix**: spread the previous state and override only the changed field:
 
+::code-wrapper{language="javascript"}
 ```javascript
 case 'setTheme':
   return { ...state, theme: action.theme }
 case 'setFontSize':
   return { ...state, fontSize: action.fontSize }
 ```
+::
 
 The spread preserves all other fields while updating only the target. This is the same pattern as `useState` with object state (Chapter 4) — always create a new object with the previous fields merged in.
 

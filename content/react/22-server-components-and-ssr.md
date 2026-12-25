@@ -1,9 +1,30 @@
 ---
 title: "22 — Server Components and SSR"
-description: "RSC vs SSR vs CSR, Next.js App Router, server/client component boundary, 'use client' directive, data fetching in server components, streaming with Suspense, hydration, metadata, and zero-bundle-size components. Code-first reference for mid-to-senior React engineers."
+description: "RSC, streaming, hydration."
+section: "Advanced"
+tags: ["server", "components", "ssr"]
 ---
 
 # 22 — Server Components and SSR
+
+**Practice goal** · Hydrate the same timestamp in two time zones.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<time>{new Date().toLocaleString()}</time>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can differ between server and browser. Render a shared timestamp in a fixed zone before localizing.
+
+</details>
 
 ## CSR vs SSR vs RSC — Three Rendering Models
 
@@ -667,6 +688,7 @@ The entire page is marked `'use client'` at the top, even though the only genuin
 
 **Fix**: extract `QuantityInput` into its own `'use client'` file and leave `ProductDetailPage` (and `ProductSpecsTable`) as server components:
 
+::code-wrapper{language="javascript"}
 ```javascript
 // ProductDetailPage.js — Server Component (no directive)
 import { formatCurrency } from './utils/formatCurrency'
@@ -694,6 +716,7 @@ export default function QuantityInput() {
   return <input type="number" value={quantity} onChange={e => setQuantity(Number(e.target.value))} />
 }
 ```
+::
 
 Now only `QuantityInput`'s code and its dependencies ship to the browser instead of the entire page.
 

@@ -1,9 +1,30 @@
 ---
 title: "Dart — Exceptions, Error Hierarchy & Async Error Propagation"
-description: "Deep-dive into Dart's exception vs error semantics, custom exception design, rethrow vs throw stack trace preservation, async error zones, and anti-patterns in catch blocks. Code-first engineering reference."
+description: "`Exception` vs `Error`, `rethrow` stack preservation, `runZonedGuarded`, swallow traps."
+section: "Intermediate"
+tags: ["error", "handling"]
 ---
 
 # Dart — Exceptions, Error Hierarchy & Async Error Propagation
+
+**Practice goal** · Report invalid decimals without turning them into zero.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print(int.tryParse('3.5') ?? 0);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 0. A default loses the distinction between invalid input and a valid zero.
+
+</details>
 
 ## `Exception` vs `Error` — Semantic Boundary
 
@@ -262,7 +283,11 @@ Future<void> asyncCatch() async {
     print('Network error: $e');
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Unawaited Future errors are "uncaught in the zone." ──
 // If a Future errors and no one awaits or catches it, the error
 // propagates to the zone's uncaught error handler.
@@ -280,7 +305,11 @@ void good() {
     Future.error('boom').catchError((e) => print('Handled: $e')),
   );
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── runZonedGuarded: top-level boundary for uncaught async errors. ──
 void main() {
   runZonedGuarded(() async {
@@ -291,7 +320,11 @@ void main() {
     logger.fatal('Uncaught async error: $error', stack);
   });
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Future.catchError vs try/catch ──
 // Prefer try/catch with await (clearer, type-safe). catchError is for .then() chains:
 fetchData()
@@ -400,6 +433,7 @@ The bug is invisible in production. The 500 response tells the developer nothing
 
 The fix — catch specific recoverable exceptions, let bugs propagate (or catch broadly ONLY with logging + rethrow):
 
+::code-wrapper{language="dart"}
 ```dart
 Future<Response> handle(Request req) async {
   try {
@@ -427,5 +461,6 @@ Future<Response> withLogging(Request req) async {
   }
 }
 ```
+::
 
 </details>

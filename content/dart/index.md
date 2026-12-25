@@ -1,4 +1,8 @@
 ---
+name: Dart
+category: Languages
+icon: "ph:paper-plane-tilt"
+order: 12
 title: "Dart — Engineering Reference"
 description: "A deep-dive, code-first Dart engineering reference. 19 chapters covering the compilation pipeline, type system, pattern matching, async internals, isolate concurrency, sealed hierarchies, reified generics, server architecture, Flutter lifecycle, and production tooling. For mid-level developers moving to senior roles."
 ---

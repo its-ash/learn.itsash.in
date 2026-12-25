@@ -1,9 +1,30 @@
 ---
 title: "20 — Browser Compatibility: Prefixes, @supports & Progressive Enhancement"
-description: "Autoprefixer with browserslist, @supports feature detection, property fallback ordering, the Safari -webkit- laggard trap, and caniuse as the reference. Code-first reference for cross-engine production CSS."
+description: "Autoprefixer/browserslist, `@supports` feature detection, the Safari `-webkit-` laggard trap."
+section: "Advanced"
+tags: ["browser", "compatibility"]
 ---
 
 # 20 — Browser Compatibility: Prefixes, @supports & Progressive Enhancement
+
+**Practice goal** · Disable grid and check the reading order.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+@supports (display: grid) { .list { display: grid; } }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Checks declaration support. Supply a usable default layout outside the condition.
+
+</details>
 
 Vendor prefixes are mostly obsolete. The production approach: Autoprefixer (driven by `browserslist`) adds the few remaining prefixes; `@supports` for feature detection; fallbacks before new properties. Safari (WebKit) is the laggard — test it specifically.
 

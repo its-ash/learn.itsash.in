@@ -1,9 +1,30 @@
 ---
 title: "24 — Testing"
-description: "React Testing Library patterns — queries, userEvent, async testing, hook testing, mocking, and why snapshot testing should be avoided. Code-first reference for mid-to-senior React engineers."
+description: "React Testing Library, mocking, interaction tests."
+section: "Advanced"
+tags: ["testing"]
 ---
 
 # 24 — Testing
+
+**Practice goal** · Wait for an alert to disappear after retry.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+await screen.findByRole('alert')
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Waits for appearance. Use queryByRole for immediate absence and waitForElementToBeRemoved for disappearance.
+
+</details>
 
 ## Setup: Vitest + React Testing Library
 
@@ -246,6 +267,7 @@ The modal uses a portal (`createPortal`) to render into `document.body`. Why doe
 
 **Fix**: use `screen.getByText` on the full `document.body`, or configure the base element:
 
+::code-wrapper{language="javascript"}
 ```javascript
 import { render, screen } from '@testing-library/react'
 
@@ -254,6 +276,7 @@ it('shows modal content', () => {
   expect(screen.getByText('Delete this item?')).toBeInTheDocument()
 })
 ```
+::
 
 Or query the body directly: `expect(screen.getByText('Delete this item?')).toBeInTheDocument()` — `screen` actually queries `document.body` by default in modern versions of Testing Library. If it still fails, check whether `isOpen` is actually `true` at render time (state may not have updated yet).
 

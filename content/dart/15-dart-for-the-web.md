@@ -1,9 +1,30 @@
 ---
 title: "Dart — Web Compilation, JS Interop & Cross-Platform Patterns"
-description: "Deep-dive into Dart's web compilation pipeline (dart2js/DDC/Wasm), JS interop with extension types, conditional imports for platform abstraction, and web platform limitations (int precision, no isolates, no mirrors). Code-first engineering reference."
+description: "dart2js/DDC/Wasm, extension types, conditional imports, web limitations."
+section: "Advanced"
+tags: ["dart", "for", "the", "web"]
 ---
 
 # Dart — Web Compilation, JS Interop & Cross-Platform Patterns
+
+**Practice goal** · Round-trip a 17-digit account identifier as text.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print(9007199254740992 + 1 == 9007199254740992);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can print true when compiled to JavaScript. Keep large external identifiers as strings.
+
+</details>
 
 ## Compilation Targets — dart2js, DDC, Wasm
 
@@ -51,7 +72,11 @@ void main() {
   log('Hello from Dart');  // calls JS console.log
   print(random());  // calls JS Math.random()
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Wrapping JS objects with extension types (Dart 3.3+) ──
 // Extension types provide a typed Dart interface over a JS object.
 // Zero runtime overhead — the type is erased, the JS object is used directly.
@@ -67,7 +92,11 @@ extension type JSArray<T>._(JSObject _) implements JSObject {
   external int get length;
   external void push(T value);
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Calling a JS library (e.g., a charting library) ──
 @JS('Chart')
 extension type JSChart._(JSObject _) implements JSObject {
@@ -162,7 +191,11 @@ class Storage {
     window.localStorage[_key] = data;
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Both implementations must export the SAME public API ──
 // (Same class names, method signatures, return types.)
 // The compiler picks the right one at compile time — zero runtime cost.
@@ -205,7 +238,11 @@ print(9007199254740993);  // 9007199254740992 (rounded — can't represent 2^53+
 // Fix: use BigInt for large integers on web.
 final big = BigInt.parse('9007199254740993');
 print(big);  // exact on all platforms
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── 2. No `dart:io` on web ──
 // File, HttpClient (server), Platform.exit, Process — all native-only.
 // import 'dart:io';  // ✗ compile error on web
@@ -215,7 +252,11 @@ print(big);  // exact on all platforms
 // Dart on web is single-threaded. Isolate.run throws or runs on main thread.
 // For CPU-heavy work on web, use Web Workers (via JS interop).
 // await Isolate.run(() => heavy());  // ✗ may throw on web
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── 4. No `dart:mirrors` on web/AOT ──
 // Runtime reflection is unsupported in dart2js and AOT.
 // import 'dart:mirrors';  // ✗ compile error on web
@@ -314,6 +355,7 @@ How to make this cross-platform?
 
 The fix — use conditional imports to provide a web-specific implementation:
 
+::code-wrapper{language="dart"}
 ```dart
 // storage.dart (public API — conditional export)
 export 'storage_io.dart'
@@ -343,6 +385,7 @@ class FileStorage {
   }
 }
 ```
+::
 
 The conditional import `if (dart.library.html) 'storage_web.dart'` chooses the web implementation when `dart:html` is available, else the native (`dart:io`) implementation. Both export the same `FileStorage` class with the same API. The compiler includes only the matching file — zero runtime cost.
 

@@ -1,4 +1,30 @@
+---
+title: "29 — Common Pitfalls & Idiomatic Fixes"
+description: "40+ traps and their fixes."
+section: "Advanced"
+tags: ["common", "pitfalls"]
+---
+
 # 29 — Common Pitfalls & Idiomatic Fixes
+
+**Practice goal** · Distinguish an empty report from a genuine zero total.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT sum(v) FROM (SELECT 1 AS v WHERE false) t;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns null on empty input. Use COALESCE when zero is the correct reporting default.
+
+</details>
 
 40+ traps that catch SQL developers, organized by category. Each trap shows the **wrong code**, explains the mechanism, and gives the **idiomatic fix**.
 
@@ -841,6 +867,14 @@ SELECT * FROM x WHERE customer_id = 42;
 -- The planner inlines → pushes WHERE into the CTE → uses index on customer_id
 ```
 ::
+
+## 💡 Tips & Tricks
+
+**Workflow** · Reduce an unexpected join to two rows on each side and count the matches by hand.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · Filtering the nullable side of an outer join in WHERE can discard unmatched rows. Move match conditions into ON.
 
 ## 🧠 Spot the Bug (Comprehensive)
 

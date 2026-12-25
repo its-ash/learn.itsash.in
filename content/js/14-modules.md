@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 14 — Module Systems: ESM Internals, CommonJS & Dynamic Import"
-description: "Deep-dive into JavaScript module systems: ES Module loading phases (construction, instantiation, evaluation), live bindings vs CommonJS copies, dynamic import and code splitting, circular dependency handling, and package.json exports. Code-first reference for senior engineers."
+title: "14 — Module Systems: ESM Internals, CommonJS & Dynamic Import"
+description: "ESM 3 phases, live bindings, CommonJS, dynamic import, circular deps — organize code at scale"
+section: "Intermediate"
+tags: ["modules"]
 ---
 
 # 14 — Module Systems: ESM Internals, CommonJS & Dynamic Import
+
+**Practice goal** · Resolve a sibling asset from a module on a nested route.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(this === undefined)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true at the top level of an ES module. Use globalThis for an explicit global reference.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const icon = new URL('./icon.svg', import.meta.url)
+```
+::
+
+Deploy the module under a different directory and confirm the URL still points to its sibling.
+
+</details>
 
 ## ES Modules: Loading Phases and Live Bindings
 
@@ -19,7 +53,11 @@ description: "Deep-dive into JavaScript module systems: ES Module loading phases
 // 3. EVALUATION: execute module top-level code in dependency order
 //    - Run the module body (top-level code, not functions)
 //    - Side effects happen here (console.log, assignments, etc.)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ESM exports (named and default) ──
 // math.js:
 export const PI = 3.14159;          // named export (live binding)
@@ -36,7 +74,11 @@ console.log(multiply(2, 3));  // 6 (default export)
 console.log(PI);              // 3.14159 (named export)
 console.log(add(1, 2));       // 3 (named export)
 console.log(math.PI);         // 3.14159 (namespace)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Live bindings: imports reflect the exporter's current value ──
 // counter.js:
 export let count = 0;       // mutable export binding
@@ -66,7 +108,11 @@ const { count, increment } = require("./counter.js");
 console.log(count);  // 0
 increment();          // increments the module's internal count, NOT the imported copy
 console.log(count);  // 0 — STALE! CJS copies the value at require() time.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Key differences ──
 // | Feature        | ESM                           | CommonJS                      |
 // |---------------|-------------------------------|-------------------------------|
@@ -78,7 +124,11 @@ console.log(count);  // 0 — STALE! CJS copies the value at require() time.
 // | Strict mode   | Always strict                  | Sloppy (unless "use strict")   |
 // | File ext      | .mjs or package.json type:module | .cjs or .js (default)        |
 // | Cycles        | Live (can work, complex)       | Copies (partial module object) |
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ESM `this` is undefined (not module.exports) ──
 // ESM module:
 console.log(this);  // undefined (ESM top-level `this` is always undefined)
@@ -111,7 +161,11 @@ button.addEventListener("click", async () => {
     const { default: Chart } = await import("./chart-lib.js");
     new Chart(canvas, { type: "line", data: chartData });
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Conditional loading based on environment ──
 async function getStorage() {
     if (typeof window !== "undefined") {
@@ -120,7 +174,11 @@ async function getStorage() {
         return await import("./node-storage.js");       // Node (fs)
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Loading multiple modules in parallel ──
 const [users, posts] = await Promise.all([
     import("./api/users.js"),
@@ -156,7 +214,11 @@ console.log(a);    // 1 (a is fully evaluated)
 console.log(useB());  // 2 (b is available — the function runs after both modules are evaluated)
 // ⚠️ If b.js tried to use `a` at the top level (not in a function), it might get undefined
 // during the cycle (a isn't evaluated yet when b.js runs).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── CommonJS circular dependency: partial exports ──
 // cjs/a.js:
 const { b } = require("./b.js");  // at this point, b.js hasn't finished executing
@@ -167,7 +229,11 @@ const { a } = require("./a.js");  // a is undefined! (a.js hasn't set module.exp
 module.exports.b = a + 1;         // NaN (undefined + 1)
 // CJS: require() returns the PARTIAL module.exports object (what's been set so far).
 // To avoid: defer access to functions (not top-level).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Best practice: avoid circular dependencies (refactor shared code to a third module) ──
 // If A and B both need each other, extract the shared logic to C:
 // a.js → imports from c.js
@@ -187,14 +253,22 @@ export { add, subtract } from "./math.js";      // named re-export
 export * as math from "./math.js";               // namespace re-export
 export { default as MathUtils } from "./math.js"; // rename default to named
 export { default } from "./default-thing.js";    // re-export default as default
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Import from the barrel (single import point) ──
 // app.js:
 import { add, math, MathUtils } from "./utils/index.js";
 
 // ┚ Barrel files simplify imports but can prevent tree-shaking (bundler loads all re-exports)
 // For tree-shaking: import directly from the source module, not the barrel.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── package.json exports (modern package entry points) ──
 // package.json:
 // {
@@ -229,7 +303,11 @@ async function loadDashboard() {
         return renderDashboard;
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Progressive loading: load critical path first, then lazy-load ──
 async function bootstrap() {
     // Critical path: load immediately (static imports at top of file)
@@ -288,7 +366,11 @@ import unused from "./module.js";   // default import — bundler can't tree-sha
 // ── Default import name is arbitrary (named import must match) ──
 // import foo from "./math.js";  // `foo` is whatever the default export is (name is arbitrary)
 // import { add } from "./math.js";  // `add` must match the exported name (or use `as`)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ESM file extension is required in the browser (not auto-resolved) ──
 // Browser: import "./foo.js"  ✓ (extension required)
 // Node: import "./foo" works (resolves .js, .mjs, /index.js) if package.json has type:module
@@ -297,7 +379,11 @@ import unused from "./module.js";   // default import — bundler can't tree-sha
 // ── Circular dependencies can cause undefined access ──
 // If B runs before A (due to a cycle), B's import of A may be undefined at top level.
 // Fix: defer access to functions (the cycle resolves by evaluation time).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `module.exports` vs `export default` in CJS/ESM interop ──
 // CJS: module.exports = function() {}  → ESM import: import foo from "cjs-module"
 // CJS: module.exports = { fn: ... }     → ESM import: import { fn } from "cjs-module" (interop may vary)
@@ -306,7 +392,11 @@ import unused from "./module.js";   // default import — bundler can't tree-sha
 // ── Top-level await blocks dependent modules ──
 // If module A uses top-level await, all modules that import A wait for it to resolve.
 // This can slow down the entire module graph — use sparingly.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `import()` can't be used with variables in the specifier (for security) ──
 // const path = "./module.js";
 // import(path);  // ✓ dynamic import allows variables (but it's a dynamic spec)
@@ -343,6 +433,7 @@ With ES Modules, `count` would be a **live binding** — the import would reflec
 
 **Fix (CommonJS)**: export a getter or an object:
 
+::code-wrapper{language="javascript"}
 ```javascript
 // counter.cjs:
 module.exports = {
@@ -350,6 +441,7 @@ module.exports = {
     increment,
 };
 ```
+::
 
 **The lesson**: CommonJS exports are copies (values at import time). ESM exports are live bindings (references that reflect the exporter's current value). This is the fundamental difference between the two module systems.
 

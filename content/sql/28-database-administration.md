@@ -1,4 +1,30 @@
+---
+title: "28 — Database Administration"
+description: "Backups, `VACUUM`, replication, connection pooling."
+section: "Advanced"
+tags: ["database", "administration"]
+---
+
 # 28 — Database Administration
+
+**Practice goal** · Compare table data size with total index-inclusive size.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT pg_size_pretty(pg_database_size(current_database()));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Measures the whole database. Compare with pg_total_relation_size for individual tables and indexes.
+
+</details>
 
 ## Backups — Logical
 
@@ -94,7 +120,11 @@ BACKUP_DIR=/backup/postgres
 RETENTION_DAYS=7
 DB_NAME=production
 DATE=$(date +%Y%m%d_%H%M%S)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ─── 1. Dump global objects (roles, tablespaces) ───
 # Without this, a restore has no roles and all GRANTs fail
 pg_dumpall --globals-only -f "$BACKUP_DIR/globals_$DATE.sql"
@@ -103,14 +133,22 @@ pg_dumpall --globals-only -f "$BACKUP_DIR/globals_$DATE.sql"
 # -Fc: custom compressed format (supports parallel + selective restore)
 # -j 4: 4 parallel jobs for faster dump
 pg_dump -Fc -j 4 -d "$DB_NAME" -f "$BACKUP_DIR/${DB_NAME}_$DATE.dump"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ─── 3. Verify the backup (critical — an untested backup is no backup) ───
 # Use pg_restore --list to verify the archive is readable
 if ! pg_restore --list "$BACKUP_DIR/${DB_NAME}_$DATE.dump" > /dev/null 2>&1; then
   echo "ERROR: Backup verification failed for ${DB_NAME}_$DATE.dump" >&2
   exit 1
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ─── 4. Rotate: delete backups older than RETENTION_DAYS ───
 find "$BACKUP_DIR" -name "*.dump" -mtime +$RETENTION_DAYS -delete
 find "$BACKUP_DIR" -name "globals_*.sql" -mtime +$RETENTION_DAYS -delete
@@ -129,7 +167,11 @@ DATA_DIR=/var/lib/postgresql/data
 BASE_BACKUP=/backup/base/latest.tar
 WAL_DIR=/backup/wal
 TARGET_TIME="2024-06-15 14:30:00+00"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ─── 1. Stop PostgreSQL ───
 pg_ctl -D "$DATA_DIR" stop -m fast
 
@@ -137,7 +179,11 @@ pg_ctl -D "$DATA_DIR" stop -m fast
 rm -rf "$DATA_DIR"
 mkdir -p "$DATA_DIR"
 tar xzf "$BASE_BACKUP" -C "$DATA_DIR"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ─── 3. Create recovery.signal (tells PG to enter recovery mode) ───
 touch "$DATA_DIR/recovery.signal"
 
@@ -147,7 +193,11 @@ restore_command = 'cp $WAL_DIR/%f %p'
 recovery_target_time = '$TARGET_TIME'
 recovery_target_action = 'promote'
 EOF
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ─── 5. Start PostgreSQL — replays WAL to target time, then promotes ───
 pg_ctl -D "$DATA_DIR" start
 # PG logs: "recovery stopping before commit of transaction N at (time)"

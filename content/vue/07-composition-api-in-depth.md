@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Composition API In Depth
-description: setup() function form vs script setup, composable patterns with explicit return, lifecycle registration order, shared state via module-scoped refs, effect scope cleanup, and dependency injection in composables.
+title: "07 — Composition API In Depth"
+description: "`setup()` vs `<script setup>`, composable patterns, module-scoped singletons, `effectScope` cleanup, async setup."
+section: "Intermediate"
+tags: ["composition", "api", "in", "depth"]
 ---
 
 # 07 — Composition API In Depth
+
+**Practice goal** · Copy a ref value without linking future updates.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const a = ref(1); const b = ref(a); b.value++; console.log(a.value)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 2. Ref returns an existing ref unchanged. Copy its value for independent state.
+
+</details>
 
 ## setup() vs script setup — Compilation Difference
 
@@ -40,6 +61,7 @@ export default {
   <button @click="increment">{{ count }} ({{ doubled }})</button>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="ScriptSetup.vue"}
 ```vue
@@ -193,6 +215,7 @@ export function useEventListener(
 // const { x, y } = useMouse()  // internally calls useEventListener
 // Component unmounts → scope disposes → event listeners removed automatically.
 ```
+::
 
 ::code-wrapper{language="typescript" filename="useMouse.ts"}
 ```typescript
@@ -252,6 +275,7 @@ data.value = await res.json()
   <div>{{ data }}</div>
 </template>
 ```
+::
 
 ::code-wrapper{language="typescript" filename="async-caveat.ts"}
 ```typescript

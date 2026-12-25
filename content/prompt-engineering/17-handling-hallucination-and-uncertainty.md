@@ -1,9 +1,26 @@
 ---
 title: "17 — Handling Hallucination & Uncertainty"
-description: "The mechanism of hallucination, calibrated uncertainty prompting, grounding with citations, explicit I-don't-know permission, self-review for risky claims, and domain-specific risk patterns. Code-first reference for mid-to-senior engineers."
+description: "Calibrated uncertainty, grounding with citations, explicit I-don't-know permission, and domain-specific risk patterns."
+section: "Advanced"
+tags: ["handling", "hallucination", "uncertainty"]
 ---
 
 # 17 — Handling Hallucination & Uncertainty
+
+**Practice goal** · Separate an unknown actor from an unknown action.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Who approved the request? Record only says “approved”.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Report the approver as unknown. Status does not establish identity.
+
+</details>
 
 ## What Hallucination Mechanistically Is
 

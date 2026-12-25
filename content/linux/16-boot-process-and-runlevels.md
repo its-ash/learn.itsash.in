@@ -1,4 +1,30 @@
+---
+title: "16 — Boot Process & Runlevels"
+description: "GRUB, initramfs, systemd boot, targets, rescue mode, password reset."
+section: "Advanced"
+tags: ["boot", "process", "runlevels"]
+---
+
 # 16 — Boot Process & Runlevels
+
+**Practice goal** · Compare the default target with active targets.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+systemctl get-default
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Reports the configured boot target. Manual changes to active units do not rewrite it.
+
+</details>
 
 Understanding the Linux boot process is essential for troubleshooting boot failures, configuring services, and recovering a broken system. This chapter covers the full path from power-on to login prompt: firmware (BIOS/UEFI), bootloader (GRUB), kernel, initramfs, systemd, and targets.
 

@@ -1,4 +1,30 @@
+---
+title: "23 — Async/Await"
+description: "Lazy futures, `join!`, `spawn`, timeouts, `spawn_blocking`, `Send`."
+section: "Advanced"
+tags: ["async", "await"]
+---
+
 # 23 — Async/Await
+
+**Practice goal** · Show when an async block actually starts.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let work = async { println!("sent") };
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints nothing until polled. Await work inside an async context.
+
+</details>
 
 `async` lets one thread juggle many tasks that spend most of their time **waiting** (network, disk, timers). While one task waits, another runs.
 

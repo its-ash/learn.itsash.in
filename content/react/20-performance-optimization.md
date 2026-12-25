@@ -1,9 +1,30 @@
 ---
 title: "20 — Performance Optimization"
-description: "React DevTools Profiler, React.memo + useMemo + useCallback, code splitting with React.lazy + Suspense, virtualization with react-window, list optimization, bundle analysis, and a re-render elimination checklist. Code-first reference for mid-to-senior React engineers."
+description: "Profiling, `memo`, virtualization."
+section: "Advanced"
+tags: ["performance", "optimization"]
 ---
 
 # 20 — Performance Optimization
+
+**Practice goal** · Keep untouched row props stable during an edit.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<Row onSave={() => save(id)} />
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Passes a fresh callback every render. A memoized row can receive stable save and id separately.
+
+</details>
 
 ## Measure First — The DevTools Profiler
 
@@ -788,11 +809,13 @@ function ProductList({ products }) {
 
 **Fix**: wrap `handleFavorite` in `useCallback`:
 
+::code-wrapper{language="javascript"}
 ```javascript
 const handleFavorite = useCallback((id) => {
   setFavorites(prev => new Set(prev).add(id))
 }, [])  // setFavorites is guaranteed stable; empty deps = stable forever
 ```
+::
 
 Now `handleFavorite` has the same reference across renders -> `React.memo` sees `onFavorite` as unchanged -> rows skip re-rendering when only `product` is unchanged.
 

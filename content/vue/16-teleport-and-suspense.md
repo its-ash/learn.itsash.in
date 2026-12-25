@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Teleport & Suspense
-description: Teleport target mounting, disabled prop for conditional teleporting, Suspense async orchestration with nested boundaries, error handling patterns, and SSR-safe teleport rendering.
+title: "16 — Teleport & Suspense"
+description: "Teleport stacking context escape, `disabled` prop, nested Suspense boundaries, async error handling, SSR-safe teleport."
+section: "Advanced"
+tags: ["teleport", "suspense"]
 ---
 
 # 16 — Teleport & Suspense
+
+**Practice goal** · Check injection inside a teleported dialog.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="vue"}
+```vue
+<Teleport to="body"><Dialog /></Teleport>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Moves DOM placement while keeping component ancestry. Injection still follows the original tree.
+
+</details>
 
 ## Teleport — Render Outside the Component Tree
 
@@ -43,6 +64,7 @@ const isOpen = computed({
   </Teleport>
 </template>
 ```
+::
 
 ### Why Teleport Exists — Stacking Context Problem
 
@@ -160,6 +182,7 @@ function retry() {
   </Suspense>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="UserProfileChild.vue"}
 ```vue

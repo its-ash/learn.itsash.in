@@ -1,4 +1,30 @@
+---
+title: "14 — Collections"
+description: "`Vec`, `String`, `HashMap`, and friends."
+section: "Intermediate"
+tags: ["collections"]
+---
+
 # 14 — Collections
+
+**Practice goal** · Reserve room for ten records without creating any.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let mut v = Vec::<u8>::with_capacity(8); v.push(1); println!("{}", v.len());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 1. Reservation does not initialize elements.
+
+</details>
 
 The standard library's growable containers live on the heap:
 

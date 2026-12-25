@@ -1,9 +1,26 @@
 ---
 title: "06 — Role & Persona Prompting"
-description: "Personas as probability-distribution conditioning — system-prompt identity design, sycophancy mitigation, anti-caving instructions, and the persona-drift problem in long conversations. Code-first reference for mid-to-senior engineers."
+description: "Conditioning signals, sycophancy mitigation, anti-caving instructions, and persona drift."
+section: "Intermediate"
+tags: ["role", "persona", "prompting"]
 ---
 
 # 06 — Role & Persona Prompting
+
+**Practice goal** · Separate editorial judgment from factual evidence.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> As an editor, flag claims unsupported by “Trial included 12 people.”
+
+<details>
+<summary>Check your reasoning</summary>
+
+The role supplies a perspective. It supplies no evidence of effectiveness.
+
+</details>
 
 ## What a Persona Mechanistically Does
 

@@ -1,9 +1,30 @@
 ---
-title: Scala — Value Semantics, Type Hierarchy & Memory Model
-description: Deep-dive into val/var/lazy val initialization, primitive boxing, AnyVal/AnyRef hierarchy, specialization, and zero-cost value classes in Scala 3.
+title: "02 — Value Semantics, Type Hierarchy & Memory Model"
+description: "`val`/`var`/`lazy val` init semantics, primitive boxing, opaque types, `AnyVal`/`AnyRef`, IEEE 754 gotchas."
+section: "Foundations"
+tags: ["variables", "data", "types"]
 ---
 
 # 02 — Value Semantics, Type Hierarchy & Memory Model
+
+**Practice goal** · Make a collection immutable as well as its binding.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+val xs = scala.collection.mutable.ArrayBuffer(1); xs += 2
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Changes the buffer. A val prevents rebinding while leaving mutable contents writable.
+
+</details>
 
 ## `val` / `var` / `lazy val` — Initialization Semantics
 
@@ -144,6 +165,7 @@ approxEq(0.1 + 0.2, 0.3)                  // → true
     Null  ←─ extends all AnyRef types (can be assigned to any reference)
     Nothing ←─ extends ALL types (bottom type — function never returns)
 ```
+::
 
 ::code-wrapper{language="scala"}
 ```scala

@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 19 — DOM Internals: Selection, Mutation & Live Collections"
-description: "Deep-dive into the DOM API: selection methods (querySelector vs getElementById), node types, live vs static collections, DocumentFragment for batch insertion, mutation observation, and Shadow DOM encapsulation. Code-first reference for senior engineers."
+title: "19 — DOM Internals: Selection, Mutation & Live Collections"
+description: "Selection, live collections, DocumentFragment, MutationObserver, Shadow DOM — manipulate the page efficiently"
+section: "Advanced"
+tags: ["the", "dom"]
 ---
 
 # 19 — DOM Internals: Selection, Mutation & Live Collections
+
+**Practice goal** · Compare a field after user input with its original HTML attribute.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(document.createElement('input').getAttribute('value'))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints null. The missing attribute differs from the live value property, which starts empty.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const field = document.createElement('input'); field.value = 'edited'; console.log(field.defaultValue, field.value)
+```
+::
+
+The default remains empty while the current value is edited.
+
+</details>
 
 ## DOM Selection Methods
 
@@ -30,7 +64,11 @@ const liveItems = document.getElementsByClassName("item");  // HTMLCollection (L
 const allDivs = document.getElementsByTagName("div");     // HTMLCollection (LIVE)
 // ⚠️ LIVE collection: if you add/remove elements, the collection updates automatically.
 // This can cause bugs in loops (adding elements extends the loop → infinite loop).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Live collection loop trap ──
 const divs = document.getElementsByTagName("div");
 // ❌ NAIVE — modifying the DOM while iterating a live collection
@@ -122,7 +160,11 @@ el.firstElementChild;   // first ELEMENT child (skips text/comment nodes)
 el.lastElementChild;    // last element child
 el.nextElementSibling;  // next sibling element
 el.previousElementSibling;  // previous sibling element
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── closest: traverse UP the tree (find nearest ancestor matching selector) ──
 const button = document.querySelector("button");
 const row = button.closest("tr");  // nearest ancestor <tr> (or null)
@@ -131,7 +173,11 @@ const form = button.closest("form");
 // ── matches: check if element matches a CSS selector ──
 if (el.matches(".active")) { ... }
 if (el.matches("[data-action='delete']")) { ... }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── contains: check if an element is a descendant ──
 if (parentEl.contains(childEl)) { ... }  // true if childEl is inside parentEl (or is parentEl)
 // Useful for click-outside detection:
@@ -176,7 +222,11 @@ observer.observe(document.body, {
 
 // Stop observing (when done — prevents memory leaks)
 // observer.disconnect();
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Use case: infinite scroll (observe last element visibility) ──
 const sentinel = document.querySelector(".scroll-sentinel");
 const scrollObserver = new IntersectionObserver((entries) => {
@@ -205,7 +255,11 @@ el.classList.toggle("active");              // toggle (add if absent, remove if 
 el.classList.toggle("active", condition);  // toggle based on condition
 el.classList.replace("old", "new");         // replace
 el.classList.contains("active");            // check
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Create and configure elements in one step ──
 function createElement(tag, props = {}, ...children) {
     const el = document.createElement(tag);
@@ -223,7 +277,11 @@ function createElement(tag, props = {}, ...children) {
     return el;
 }
 const div = createElement("div", { class: "card", onClick: handler }, "Hello");
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Avoid layout thrashing with getBoundingClientRect ──
 const rect = el.getBoundingClientRect();  // READ (1 reflow)
 // Now you have: rect.top, rect.left, rect.width, rect.height, rect.bottom, rect.right
@@ -250,7 +308,11 @@ for (let i = 0; i < divs.length; i++) {
     document.body.appendChild(document.createElement("div"));  // divs.length grows → infinite loop
 }
 // Fix: cache length, or use a static copy ([...divs] or querySelectorAll).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── querySelectorAll returns a STATIC NodeList (not live) ──
 const items = document.querySelectorAll(".item");
 document.body.appendChild(document.createElement("div")).className = "item";
@@ -260,7 +322,11 @@ items.length;  // unchanged (static snapshot — doesn't reflect new .item)
 // <div>\n  <span>text</span>\n</div>
 // div.firstChild is a text node (the "\n  " whitespace), NOT the span
 // Use firstElementChild for elements only.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── innerHTML is XSS-prone with user data ──
 // ❌ el.innerHTML = `<div>${userInput}</div>`;  // XSS if userInput has <script>
 // ✅ el.textContent = userInput;  // safe (escaped automatically)
@@ -269,7 +335,11 @@ items.length;  // unchanged (static snapshot — doesn't reflect new .item)
 // ── offsetWidth/offsetHeight force reflow (layout calculation) ──
 // Reading offsetWidth after a style change forces the browser to recalculate layout.
 // Batch reads: const w = el.offsetWidth (read once, use multiple times).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── textContent vs innerHTML ──
 el.textContent = "<b>not bold</b>";  // displays literally (escaped)
 el.innerHTML = "<b>bold</b>";        // parses HTML (renders as bold)
@@ -303,6 +373,7 @@ for (let i = 0; i < items.length; i++) {
 
 **Fix**: iterate backwards (removing from the end doesn't shift indices):
 
+::code-wrapper{language="javascript"}
 ```javascript
 const items = document.getElementsByClassName("item");
 for (let i = items.length - 1; i >= 0; i--) {
@@ -311,13 +382,16 @@ for (let i = items.length - 1; i >= 0; i--) {
     }
 }
 ```
+::
 
 Or use a static copy:
 
+::code-wrapper{language="javascript"}
 ```javascript
 const items = [...document.getElementsByClassName("item")];  // static array
 items.forEach(item => { if (item.dataset.active === "true") item.remove(); });
 ```
+::
 
 **The lesson**: live collections (`getElementsBy*`) update in real-time. Removing elements during forward iteration causes index shifting and skipped elements. Iterate backwards or use a static copy.
 

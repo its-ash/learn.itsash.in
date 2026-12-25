@@ -1,4 +1,30 @@
+---
+title: "15 — Properties & Descriptors"
+description: "`@property`, the descriptor protocol, `__slots__`."
+section: "Intermediate"
+tags: ["properties", "descriptors"]
+---
+
 # 15 — Properties & Descriptors
+
+**Practice goal** · Inspect a property without executing its getter.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(hasattr(type("A", (), {"x": property(lambda s: 0)})(), "x"))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints True and runs the getter. Use inspect.getattr_static for passive inspection.
+
+</details>
 
 ## Why Properties Exist: The Getter/Setter Problem
 

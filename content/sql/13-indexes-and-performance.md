@@ -1,4 +1,30 @@
+---
+title: "13 — Indexes & Performance"
+description: "B-tree, partial, expression, composite, when indexes hurt."
+section: "Intermediate"
+tags: ["indexes", "performance"]
+---
+
 # 13 — Indexes & Performance
+
+**Practice goal** · Compare plans for raw and normalized email lookup.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+EXPLAIN SELECT * FROM users WHERE lower(email) = 'a@example.org';
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+A plain email index may not help the expression. Compare a matching expression index.
+
+</details>
 
 Indexes are the single most important performance tool in a database. The difference between a 10-second query and a 1-millisecond query is almost always an index. This chapter is a code-first reference for B-tree, composite, covering, partial, expression, GIN/GiST/BRIN indexes, and the `EXPLAIN` skills to verify they're actually used.
 

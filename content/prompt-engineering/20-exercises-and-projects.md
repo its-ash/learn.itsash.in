@@ -1,9 +1,26 @@
 ---
 title: "20 — Exercises & Project Ideas"
-description: "Capstone exercises and end-to-end projects — from beginner drills to production-grade red-team bounties. Each calibrated to isolate or combine specific techniques from the curriculum. Code-first reference for mid-to-senior engineers."
+description: "From beginner drills to a self-hosted red-team bounty — where the curriculum turns into judgment."
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # 20 — Exercises & Project Ideas
+
+**Practice goal** · Create an acceptance test for contradictory dates.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Build a support summary from two contradictory delivery dates.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Keep both dates and their sources. Route the conflict to review instead of choosing silently.
+
+</details>
 
 ## How to Use This Chapter
 
@@ -512,3 +529,11 @@ Welcome to being a prompt engineer.
 """
 ```
 ::
+
+## 💡 Tips & Tricks
+
+**Workflow** · Keep a small set of unseen cases for the final evaluation.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · Repeatedly tuning against the same examples can hide failures on new inputs. Evaluate the frozen prompt separately.

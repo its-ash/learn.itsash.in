@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Computed & Watchers
-description: Computed caching internals, dirty flag mechanism, watch vs watchEffect flush timing, deep watcher cost analysis, scheduler control, and multi-source watcher patterns for production apps.
+title: "04 — Computed & Watchers"
+description: "Computed dirty flag caching, watch vs watchEffect, flush timing, deep watch cost, race condition cleanup."
+section: "Foundations"
+tags: ["computed", "watchers"]
 ---
 
 # 04 — Computed & Watchers
+
+**Practice goal** · Update a clock without leaving a timer after unmount.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const now = computed(() => Date.now())
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can stay frozen because the clock is not reactive. Update a ref from a timer with cleanup.
+
+</details>
 
 ## Computed — Caching and the Dirty Flag
 

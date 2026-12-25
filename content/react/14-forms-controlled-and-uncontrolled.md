@@ -1,9 +1,30 @@
 ---
 title: "14 — Forms: Controlled & Uncontrolled"
-description: "Controlled vs uncontrolled inputs, the controlled input loop, file inputs, defaultValues, FormData submission, validation patterns, multi-field forms with useReducer, uncontrolled with useRef. Code-first reference for mid-to-senior React engineers."
+description: "Input state, validation, refs vs. state."
+section: "Intermediate"
+tags: ["forms", "controlled", "uncontrolled"]
 ---
 
 # 14 — Forms: Controlled & Uncontrolled
+
+**Practice goal** · Clear a controlled field when a record disappears.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<input value={user.name ?? ''} onChange={edit} />
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Stays controlled while data loads. Passing undefined first can switch modes later.
+
+</details>
 
 ## The Core Distinction
 
@@ -827,6 +848,7 @@ Clearing the input produces an empty string, and `parseInt('', 10)` returns `NaN
 
 **Fix**: store the raw string, display it directly, and parse only when the value is actually needed:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function QuantityInput({ onChange }) {
   const [rawValue, setRawValue] = useState('1')
@@ -841,6 +863,7 @@ function QuantityInput({ onChange }) {
   return <input type="number" value={rawValue} onChange={handleChange} />
 }
 ```
+::
 
 By storing the raw string, the input can display `''` (empty) while the user types — no `|| 0` fallback fighting the user. The numeric parse happens only for the `onChange` callback, guarded by `isNaN`.
 

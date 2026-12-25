@@ -1,9 +1,30 @@
 ---
 title: "12 — Interfaces"
-description: "Interface internals (type, value pair), the nil interface trap, implicit satisfaction, consumer-side interface definition, and the accept-interfaces-return-structs idiom."
+description: "Interface internals `(type, value)`, the nil interface trap, consumer-side definition, accept-interfaces-return-structs."
+section: "Intermediate"
+tags: ["interfaces"]
 ---
 
 # 12 — Interfaces
+
+**Practice goal** · Return a genuinely nil error from a success path.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+var p *int; var x any = p; fmt.Println(x == nil)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. The interface retains a concrete pointer type despite the nil value.
+
+</details>
 
 ## Interface Internals — The (Type, Value) Pair
 
@@ -35,6 +56,7 @@ func internals() {
 	fmt.Println(s.Speak())  // dispatches via itable → Dog.Speak
 }
 ```
+::
 
 ## Implicit Satisfaction — No `implements` Keyword
 
@@ -62,12 +84,17 @@ func (c Celsius) String() string { return fmt.Sprintf("%.1f°C", c) }
 // You can even define an interface for a type in the STD LIBRARY:
 //   type ReadCloser interface { io.Reader; io.Close() }
 //   — satisfied by *os.File, *bufio.Reader (if it has Close), etc.
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Compile-time check (the idiom) ───
 var _ Stringer = Celsius(0)  // compile error if Celsius doesn't satisfy Stringer
 // This asserts satisfaction at compile time — catches breakage when a
 // method is removed or the interface changes. Common in library code.
 ```
+::
 
 ## The Nil Interface Trap — The #1 Go Gotcha
 
@@ -114,6 +141,7 @@ func fixedDemo() {
 // │ Calling a method │ panics (nil pointer dereference)                  │
 // └──────────────────────────────────────────────────────────────────────┘
 ```
+::
 
 ## Consumer-Side Interface Definition
 
@@ -169,6 +197,7 @@ func (c *Cache) GetOrSet(ctx context.Context, key string, load func() (string, e
 // Now ANY storage backend (Redis, Memcached, Postgres, in-memory) that
 // has Get and Set works with Cache — even types defined AFTER Cache.
 ```
+::
 
 ## Accept Interfaces, Return Structs
 
@@ -200,6 +229,7 @@ func processBad2(f *os.File) *Result {  // only accepts *os.File
 	// Unit testing requires a real file — painful.
 }
 ```
+::
 
 ## Interface Composition
 
@@ -225,6 +255,7 @@ type ReadWriteCloser interface {
 // Small interfaces compose into larger ones. This is how Go avoids
 // giant interfaces — compose the minimal pieces.
 ```
+::
 
 ## The Empty Interface `any` (Go 1.18+)
 
@@ -260,6 +291,7 @@ func anyDemo() {
 //   - reflect package      — runtime type inspection
 //   - Generic containers that truly hold anything (rare)
 ```
+::
 
 ## Production Pattern — Interface for Testability
 
@@ -317,6 +349,7 @@ func TestGetProfile(t *testing.T) {
 	if u.Name != "Alice" { t.Errorf("expected Alice, got %s", u.Name) }
 }
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -358,15 +391,18 @@ func main() {
 	fmt.Println(err == nil)
 }
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 false
 ```
+::
 
 `doSomething(true)` returns `err` where `err` is a nil `*MyErr`. But the return type is `error` (an interface). Returning a nil `*MyErr` into an `error` interface creates a non-nil interface with type `*MyErr` and value `nil`. So `err == nil` is `false`.
 
@@ -374,6 +410,7 @@ This is the nil-interface trap applied to error returns. Calling `err.Error()` w
 
 The fix — return `nil` directly:
 
+::code-wrapper{language="go"}
 ```go
 func doSomething(fail bool) error {
 	if fail {
@@ -383,6 +420,7 @@ func doSomething(fail bool) error {
 	return nil
 }
 ```
+::
 
 If you need to return a nil error explicitly, return `nil` (not a nil pointer of a concrete error type).
 

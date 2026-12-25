@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 10 — Class Internals: Prototypal Inheritance, Private Fields & Mixins"
-description: "Deep-dive into JavaScript class mechanics: ES6 class syntax as syntactic sugar over prototypes, the constructor and super chain, private fields (#), static blocks, property descriptors on class members, and mixin composition patterns. Code-first reference for senior engineers."
+title: "10 — Class Internals: Prototypal Inheritance, Private Fields & Mixins"
+description: "Prototypal inheritance, `#private`, static blocks, mixins — OOP in JS done right"
+section: "Intermediate"
+tags: ["classes", "prototypes"]
 ---
 
 # 10 — Class Internals: Prototypal Inheritance, Private Fields & Mixins
+
+**Practice goal** · Compare instance fields with one shared static field.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+class Cart { items = [] }; console.log(new Cart().items === new Cart().items)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. Each construction evaluates the field initializer again.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+class Cart { static tax = 0.1; items = [] }
+```
+::
+
+Access the shared rate through Cart.tax. Each instance owns its items.
+
+</details>
 
 ## Classes Are Syntactic Sugar Over Prototypes
 
@@ -23,7 +57,11 @@ class Animal {
         return new Animal(name);
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── What this desugars to (ES5 equivalent) ──
 function AnimalES5(name) {
     this.name = name;
@@ -82,7 +120,11 @@ console.log(rex instanceof Animal);  // true (prototype chain: Dog → Animal �
 // Dog.prototype.__proto__ → Animal.prototype
 // Animal.prototype.__proto__ → Object.prototype
 // Object.prototype.__proto__ → null
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Anti-pattern: using `this` before `super()` ──
 class Broken extends Animal {
     constructor(name) {
@@ -134,7 +176,11 @@ console.log(account.balance);  // 1500 (via public getter)
 // account.#balance;   // ✗ SyntaxError: Private field '#balance' must be declared in an enclosing class
 // account.balance;    // undefined (no public `balance` field — only the getter)
 // account.#validateAmount(10);  // ✗ can't access private method
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Private fields are per-instance (not on the prototype) ──
 const a1 = new BankAccount(100);
 const a2 = new BankAccount(200);
@@ -186,7 +232,11 @@ console.log(AppConfig.version);  // "1.0.0" (access static via class)
 console.log(AppConfig.isProduction);  // false (set by static block)
 new AppConfig(); new AppConfig();
 console.log(AppConfig.instances);  // 2
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Static methods are NOT inherited by instances ──
 const instance = new AppConfig();
 // instance.getInfo();  // ✗ TypeError: instance.getInfo is not a function
@@ -270,7 +320,11 @@ class Temperature {
 const temp = new Temperature();
 temp.celsius = 25;
 console.log(temp.fahrenheit);  // 77 (computed from celsius)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Class as namespace (static-only class) ──
 class MathUtils {
     static square(n) { return n * n; }
@@ -281,7 +335,11 @@ class MathUtils {
     // #constructor() {}  // ES2024: private constructor
 }
 MathUtils.square(5);  // 25 (static-only class as a namespace)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Object equality by value (valueOf) ──
 class Money {
     constructor(cents) { this.cents = cents; }
@@ -311,7 +369,11 @@ class Foo {}
 // An array from an iframe is NOT instanceof Array in the parent:
 // iframe.contentWindow.Array !== window.Array
 // Use Array.isArray() for arrays (works cross-realm).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Prototype pollution via __proto__ ──
 const obj = JSON.parse('{"__proto__": {"polluted": true}}');
 // ⚠️ In some engines, this can modify Object.prototype (prototype pollution attack)
@@ -322,14 +384,22 @@ class C { static method() {} }
 const inst = new C();
 // inst.method();  // TypeError: inst.method is not a function
 // C.method();     // ✓ (static is on the class, not instances)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `super` in static methods references the parent CLASS (not parent prototype) ──
 class Parent { static greet() { return "parent"; } }
 class Child extends Parent {
     static greet() { return super.greet() + " → child"; }
 }
 console.log(Child.greet());  // "parent → child"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Class fields are per-instance, not on the prototype ──
 class Counter { count = 0; increment() { return ++this.count; } }
 // `count` is set on each instance (this.count = 0 in constructor)
@@ -364,11 +434,13 @@ console.log(b.constructor === B);
 <details>
 <summary>Answer</summary>
 
+::code-wrapper{language="javascript"}
 ```javascript
 "B/B"    // super.getType() calls A.prototype.getType(), which returns this.type = "B" (instance property set by B)
 true     // b.__proto__ → B.prototype → B.prototype.__proto__ → A.prototype → b is instanceof A
 true     // b.constructor points to B (the constructor that created b)
 ```
+::
 
 When `b.getType()` is called:
 1. `B.prototype.getType()` runs — `super.getType()` calls `A.prototype.getType()`

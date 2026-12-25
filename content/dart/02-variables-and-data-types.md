@@ -1,9 +1,30 @@
 ---
 title: "Dart — Variables, Type System & Memory Semantics"
-description: "Deep-dive into Dart's static type system, const/final/late memory semantics, canonicalization, platform-dependent int precision, and nullable type algebra. Code-first engineering reference."
+description: "`const` canonicalization, `late` lazy init, platform-dependent `int`, records."
+section: "Foundations"
+tags: ["variables", "data", "types"]
 ---
 
 # Dart — Variables, Type System & Memory Semantics
+
+**Practice goal** · Represent three prices in cents and sum them exactly.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print(0.1 + 0.2 == 0.3);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. Binary doubles round these fractions. Store fixed-scale amounts as integer units.
+
+</details>
 
 ## `var` / `final` / `const` / `late` — Allocation & Canonicalization
 
@@ -191,7 +212,11 @@ Object obj = 'hello';
 if (obj is String) {
   obj.toUpperCase();  // ✓ type promotion: obj is String in this block
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── dynamic: disables ALL static type checking ──
 // Any method call compiles — checked at RUNTIME (NoSuchMethodError if missing).
 dynamic dyn = 'hello';
@@ -199,7 +224,11 @@ dyn.toUpperCase();  // ✓ compiles, works at runtime
 dyn = 42;
 dyn.toUpperCase();  // ✓ compiles, throws NoSuchMethodError at runtime (int has no toUpperCase)
 dyn.nonExistent();  // ✓ compiles, throws at runtime
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Object?: nullable supertype of ALL types (including Null) ──
 Object? maybe = null;  // ✓
 maybe = 'hello';       // ✓
@@ -323,6 +352,7 @@ What's wrong and how to fix it?
 
 The fix — use `Map.unmodifiable` (runtime) or `const` (compile-time):
 
+::code-wrapper{language="dart"}
 ```dart
 class Config {
   // Runtime immutable — throws on any mutation attempt.
@@ -340,6 +370,7 @@ class Config {
   static const Map<String, String> settings = {'env': 'prod', 'debug': 'false'};
 }
 ```
+::
 
 `final` = single-assignment reference. `const` = deeply immutable + canonicalized. `List/Map.unmodifiable` = runtime immutable view. Choose based on whether the value is known at compile time (`const`), constructed at runtime (`unmodifiable`), or genuinely mutable (`final` + mutable collection).
 

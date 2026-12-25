@@ -1,4 +1,30 @@
+---
+title: "20 — Modules & Crates"
+description: "Visibility, paths, `use`, workspaces."
+section: "Intermediate"
+tags: ["modules", "crates"]
+---
+
 # 20 — Modules & Crates
+
+**Practice goal** · Expose a helper to sibling modules only.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+pub(crate) fn reset() {}
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Allows sibling modules in the crate to call through a visible path. External crates cannot import it.
+
+</details>
 
 - A **crate** is one compiled unit: a binary (`src/main.rs`) or a library (`src/lib.rs`).
 - A **module** (`mod`) groups code inside a crate and controls what is visible.

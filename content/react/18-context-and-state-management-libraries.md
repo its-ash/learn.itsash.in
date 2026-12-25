@@ -1,9 +1,30 @@
 ---
 title: "18 — Context & State Management Libraries"
-description: "When Context is enough and when it strains, comparison of Zustand/Redux Toolkit/Jotai, server state vs client state, concrete migration from Context to Zustand, Redux Toolkit basic example, Jotai atomic state, and choosing the right tool. Code-first reference for mid-to-senior React engineers."
+description: "Redux, Zustand, when Context isn't enough."
+section: "Advanced"
+tags: ["context", "state", "management", "libraries"]
 ---
 
 # 18 — Context & State Management Libraries
+
+**Practice goal** · Compare consumer renders with a stable provider value.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<ThemeContext.Provider value={{ theme }}>{children}</ThemeContext.Provider>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Creates a new object each render. Pass a primitive or memoize when profiling shows avoidable updates.
+
+</details>
 
 ## Where Context Alone Starts to Hurt
 
@@ -828,6 +849,7 @@ function ThemeToggle() {
 
 **Fix**: split the fast-changing `searchResults` into a separate Context (or move it to Zustand/React Query), and `useMemo` the `theme` Context's value:
 
+::code-wrapper{language="javascript"}
 ```javascript
 const ThemeContext = createContext(null)
 const SearchContext = createContext(null)
@@ -864,6 +886,7 @@ function ThemeToggle() {
   )
 }
 ```
+::
 
 The lesson: state that changes at very different frequencies (a slow-changing `theme` and a fast-polling `searchResults`) should never share one Context value — split them so components that only care about the slow-changing field don't re-render on every fast-changing update.
 

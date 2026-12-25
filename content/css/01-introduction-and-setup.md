@@ -1,9 +1,32 @@
 ---
 title: "01 — CSS Engine Internals & Production Setup"
-description: "How the browser parses, cascades, and renders CSS — box tree construction, the cascade algorithm, and a production-grade stylesheet architecture from line one. Code-first reference for mid-to-senior engineers."
+description: "Parse → box tree → cascade → layout → paint → composite. `@layer` architecture from line one."
+section: "Foundations"
+tags: ["introduction", "setup"]
 ---
 
 # 01 — CSS Engine Internals & Production Setup
+
+A CSS rule selects elements and assigns values to properties. Open a page with a paragraph, add `p { color: navy; }` in the browser inspector, then uncheck the declaration. Watch which earlier rule takes over.
+
+**Practice goal** · Override a reset without increasing selector weight.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+@layer base { p { color: red } } p { color: navy }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Uses navy. Normal unlayered declarations outrank layered ones. Reverse their source order to check.
+
+</details>
 
 No hand-holding. CSS is a declarative render-tree DSL: the browser parses stylesheets into a rule list, matches selectors against the DOM to build a box tree, resolves the cascade, then walks layout → paint → composite. Every "gotcha" in CSS is a consequence of one of those stages. This chapter engineers the foundation: how the engine sees your CSS, and the architecture you should ship on day one.
 

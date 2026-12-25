@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 17 — async/await Internals: Generator Semantics, Error Handling & Concurrency"
-description: "Deep-dive into async/await: how await desugars to Promise.then, the suspension/resumption model, sequential vs concurrent execution, error handling patterns, and top-level await. Code-first reference for senior engineers."
+title: "17 — async/await Internals: Generator Semantics, Error Handling & Concurrency"
+description: "Desugaring to Promises, sequential vs concurrent, top-level await — write clean async code"
+section: "Intermediate"
+tags: ["async", "await"]
 ---
 
 # 17 — async/await Internals: Generator Semantics, Error Handling & Concurrency
+
+**Practice goal** · Preserve successful records when one async conversion fails.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(await [1, 2].map(async n => n * 2))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Logs an array of promises. Await sees an ordinary array. Wrap the mapped result in Promise.all.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const rows = await Promise.allSettled(['1', 'bad'].map(async s => JSON.parse(s)))
+```
+::
+
+The first record is fulfilled and the second rejected. Check status before reading value.
+
+</details>
 
 ## How `async/await` Desugars to Promises
 
@@ -18,7 +52,11 @@ foo();  // Promise { <fulfilled>: 42 } (returns a Promise, not 42 directly)
 
 async function bar() { throw new Error("boom"); }
 bar();  // Promise { <rejected>: Error: boom } (throws → rejected Promise)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `await` suspends the function until the Promise settles ──
 // await is syntactic sugar over .then — it pauses the async function, yielding to the event loop.
 
@@ -35,7 +73,11 @@ function loadDataDesugared() {
         .then(response => response.json())
         .then(data => data);
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── await unwraps the Promise value (or throws if rejected) ──
 async function example() {
     try {
@@ -47,7 +89,11 @@ async function example() {
         console.log("caught:", e.message);  // "caught: fail"
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── await on a non-Promise value ──
 const result = await 42;  // wraps 42 in Promise.resolve(42) → unwraps to 42
 const result2 = await null;  // wraps null → null
@@ -78,7 +124,11 @@ async function concurrent() {
     return [a, b, c];
 }
 // Total: max(2, 2, 2) = 2s (concurrent — all start at the same time)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Mixed: some sequential, some concurrent ──
 async function mixed() {
     // Sequential: need the user ID before we can fetch posts
@@ -90,14 +140,22 @@ async function mixed() {
     ]);
     return { user, posts, friends };
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Start a Promise without awaiting (fire and forget) ──
 async function fireAndForget() {
     const promise = fetch("/api/log");  // start but don't await (don't block)
     doOtherWork();  // runs immediately (doesn't wait for fetch)
     await promise;  // await later (if you need the result)
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `await` yields to the event loop (microtask boundary) ──
 async function yields() {
     console.log("A");
@@ -132,7 +190,11 @@ async function fetchData() {
         throw error;  // re-throw for the caller to handle (or return a default)
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Multiple awaits in one try (all share one catch) ──
 async function pipeline() {
     try {
@@ -145,7 +207,11 @@ async function pipeline() {
         throw error;
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Catch per await (different handling for each) ──
 async function resilient() {
     let user;
@@ -164,7 +230,11 @@ async function resilient() {
 
     return { user, posts };
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── finally with async/await ──
 async function withCleanup() {
     const resource = await acquireResource();
@@ -238,14 +308,22 @@ async function fetchInBatches(urls, batchSize = 5) {
 // If another module imports config.js, it waits for the fetch to complete.
 // This can slow down the entire module graph.
 // Use sparingly — prefer dynamic import for lazy loading.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Workaround for non-ESM (IIFE wrapper) ──
 // In CJS or browser scripts (no top-level await):
 (async () => {
     const config = await fetch("/config.json").then(r => r.json());
     initApp(config);
 })();  // async IIFE — runs immediately, doesn't block
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Common top-level await pattern: initialize before export ──
 // db.js:
 let db;
@@ -278,7 +356,11 @@ async function* paginate(url) {
 for await (const item of paginate("/api/items")) {
     console.log(item);  // process each item as it arrives
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Async generator for a stream ──
 async function* readLines(stream) {
     const reader = stream.getReader();
@@ -314,14 +396,22 @@ const value = await 42;  // Promise.resolve(42) → 42 (effectively synchronous 
 const results = await Promise.all(items.map(async item => {
     return await processItem(item);  // all items processed concurrently
 }));
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `Promise.allSettled` for "try all, report failures" ──
 const results = await Promise.allSettled(items.map(item => processItem(item)));
 results.forEach((r, i) => {
     if (r.status === "fulfilled") console.log(`item ${i}: ok`);
     else console.log(`item ${i}: failed -`, r.reason.message);
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── AbortController for cancellable async ──
 const controller = new AbortController();
 setTimeout(() => controller.abort(), 5000);  // 5s timeout
@@ -330,7 +420,11 @@ try {
 } catch (err) {
     if (err.name === "AbortError") console.log("cancelled");
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `await` in any expression (not just statements) ──
 const result = (await getData()).filter(x => x.active).map(x => x.name);
 // ⚠️ await has lower precedence than .filter/.map — it waits for getData() first,
@@ -356,14 +450,22 @@ for (const url of urls) {
 urls.map(url => await fetch(url));  // ✗ SyntaxError: await in non-async function
 urls.map(async url => await fetch(url));  // ✓ async callback — but returns an array of Promises!
 // Must await Promise.all: await Promise.all(urls.map(async url => await fetch(url)));
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `forEach` doesn't await (it's not async-aware) ──
 items.forEach(async item => {
     await process(item);  // forEach doesn't wait — all items start at once (fire and forget)
 });
 console.log("done");  // logs before any process() completes (forEach doesn't await)
 // Fix: use for...of (sequential) or Promise.all (concurrent)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Unhandled rejection in async function ──
 async function f() { throw new Error("oops"); }
 f();  // UnhandledPromiseRejection (no .catch, no try/catch in caller)
@@ -372,7 +474,11 @@ f();  // UnhandledPromiseRejection (no .catch, no try/catch in caller)
 // ── Top-level await is ESM-only ──
 // In CommonJS or non-module scripts, top-level await is a SyntaxError.
 // Use async IIFE: (async () => { await ... })();
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `return await` vs `return Promise` (minor performance difference) ──
 async function f1() { return Promise.resolve(42); }  // returns the Promise directly (no await overhead)
 async function f2() { return await Promise.resolve(42); }  // awaits first, then wraps in Promise.resolve
@@ -401,12 +507,14 @@ console.log("D");
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 B
 A
 D
 C
 ```
+::
 
 1. `B` — `console.log("B")` runs first (synchronous, before `test()` is called)
 2. `A` — `test()` is called: `console.log("A")` runs synchronously inside `test`

@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 11 — `this` Binding Rules: Call Site, Arrow Lexical & Explicit Binding"
-description: "Deep-dive into JavaScript `this` binding: the four binding rules (default, implicit, explicit, new), arrow function lexical binding, call/apply/bind internals, and the call-site determination model. Code-first reference for senior engineers."
+title: "11 — `this` Binding Rules: Call Site, Arrow Lexical & Explicit Binding"
+description: "Four binding rules, arrow lexical, call/apply/bind internals — the most misunderstood keyword"
+section: "Intermediate"
+tags: ["this", "keyword"]
 ---
 
 # 11 — `this` Binding Rules: Call Site, Arrow Lexical & Explicit Binding
+
+**Practice goal** · Pass a method to a timer without losing its receiver.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+const user = { id: 7, read() { return this?.id } }; console.log((0, user.read)())
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns undefined in a module. The comma expression detaches the receiver. Call user.read() directly.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+setTimeout(user.read.bind(user), 0)
+```
+::
+
+The bound function retains the receiver. To observe the return value, log it in a timer callback.
+
+</details>
 
 ## The Four Binding Rules
 
@@ -15,7 +49,11 @@ description: "Deep-dive into JavaScript `this` binding: the four binding rules (
 // 2. Explicit binding: call/apply/bind — this = the first argument
 // 3. Implicit binding: obj.method() — this = obj (the receiver before the dot)
 // 4. Default binding: this = global (or undefined in strict mode)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rule 4: Default binding (standalone function call) ──
 function showThis() { console.log(this); }
 showThis();  // global object (window/globalThis) in sloppy mode; undefined in strict mode
@@ -28,7 +66,11 @@ const obj = {
 };
 obj.greet();  // "Hello, Alice" — `this` is obj (the receiver before the dot)
 // The call site is `obj.greet()` — `obj` is the implicit `this`
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ⚠️ Implicit binding is LOST when the method is detached ──
 const greet = obj.greet;  // assign the method to a variable (detached from obj)
 greet();  // "Hello, undefined" — `this` is the global/undefined (default binding!)
@@ -42,7 +84,11 @@ greet2.call(user, "Hi");     // "Hi, Bob" — call: this=user, args passed indiv
 greet2.apply(user, ["Hi"]);  // "Hi, Bob" — apply: this=user, args as array
 const bound = greet2.bind(user);  // bind: creates a NEW function with this permanently set
 bound("Hello");  // "Hello, Bob" — this is always user (can't be changed)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rule 1: `new` binding (constructor call) ──
 function Person(name) {
     this.name = name;  // `this` is the newly created object
@@ -75,7 +121,11 @@ const obj = {
 
 obj.regularGreet();  // "Hello, Alice" — this = obj (implicit binding)
 obj.arrowGreet();    // "Hello, undefined" — this = enclosing scope (lexical, NOT obj)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Where arrows ARE useful: callbacks inside methods ──
 const counter = {
     count: 0,
@@ -89,7 +139,11 @@ const counter = {
 };
 counter.increment();
 console.log(counter.count);  // 3
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Arrow `this` can't be overridden by call/apply/bind ──
 const arrow = () => console.log(this);
 arrow.call({ name: "forced" });  // `this` is STILL the lexical scope (ignored call's first arg)
@@ -162,7 +216,11 @@ introduce.call({ name: "Alice" }, "Hello", "!");  // "Hello, I'm Alice!"
 
 // ── apply: invoke with this and args as array ──
 introduce.apply({ name: "Bob" }, ["Hi", "?"]);  // "Hi, I'm Bob?"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── bind: create a new function with permanent this (and optional pre-filled args) ──
 const aliceIntroduce = introduce.bind({ name: "Charlie" }, "Hey");
 aliceIntroduce(".");  // "Hey, I'm Charlie." (greeting pre-filled, punctuation passed at call)
@@ -172,7 +230,11 @@ aliceIntroduce(".");  // "Hey, I'm Charlie." (greeting pre-filled, punctuation p
 function add(a, b, c) { return a + b + c; }
 const add5 = add.bind(null, 5);  // first arg = 5 (null for this — don't care)
 add5(10, 20);  // 35 (5 + 10 + 20)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Borrowing methods (use another object's method on your object) ──
 const arrayLike = { 0: "a", 1: "b", length: 2 };
 // arrayLike doesn't have .join, but Array.prototype does:
@@ -222,7 +284,11 @@ class ButtonController {
         this.button.textContent = `Clicked ${this.clickCount} times`;
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── When you DO need `this` to be the element (e.g., accessing dataset) ──
 document.querySelectorAll(".item").forEach(function(el) {
     // Regular function in forEach: `this` is undefined/global (NOT el)
@@ -254,14 +320,22 @@ const detached = c.increment;
 // detached();  // ✗ TypeError: this is undefined (lost the receiver)
 const detachedArrow = c.incrementArrow;
 detachedArrow();  // ✓ works (arrow has permanent this = c)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `this.constructor` for accessing the class from an instance ──
 class Animal {
     reproduce() { return new this.constructor(); }  // creates same type as the instance
 }
 class Dog extends Animal {}
 const puppy = new Dog().reproduce();  // puppy is a Dog (this.constructor = Dog)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `new.target` for detecting constructor calls ──
 function Base() {
     if (!new.target) throw new Error("must call with new");
@@ -270,7 +344,11 @@ function Base() {
 }
 // Base();  // throws
 new Base();  // works
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Avoid `this` entirely with arrow functions and closures ──
 const createCounter = () => {
     let count = 0;  // private state (closure)
@@ -293,7 +371,11 @@ test();  // window/globalThis (sloppy), undefined (strict)
 // ── `this` in an arrow function is the ENCLOSING scope's `this` ──
 const obj = { method: () => this };
 obj.method();  // `this` is the module scope (NOT obj — arrows don't get implicit binding)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `this` in a class constructor is the new instance ──
 class C { constructor() { console.log(this); } }
 new C();  // C {} (the new instance)
@@ -303,7 +385,11 @@ class D {
     static method() { console.log(this); }
 }
 D.method();  // class D (this = the class, not an instance)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Implicit binding is lost when detached (passed as callback) ──
 const obj = { greet() { console.log(this); } };
 setTimeout(obj.greet, 0);  // `this` is global/undefined (detached — no receiver)
@@ -311,7 +397,11 @@ setTimeout(obj.greet, 0);  // `this` is global/undefined (detached — no receiv
 // ── `bind` is permanent (can't be overridden) ──
 const bound = obj.greet.bind({ name: "bound" });
 bound.call({ name: "override" });  // `this` is STILL { name: "bound" }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Arrow function `this` can't be changed ──
 const arrow = () => console.log(this);
 arrow.call({ forced: true });  // `this` is still the lexical scope (call ignored)
@@ -350,11 +440,13 @@ console.log(obj.bound());
 <details>
 <summary>Answer</summary>
 
+::code-wrapper{language="javascript"}
 ```javascript
 "Alice"   // regular(): implicit binding — this = obj (obj.regular())
 "undefined" // arrow(): lexical `this` — the module/global scope (NOT obj)
 "Bob"     // bound(): the function was bound to { name: "Bob" } at definition time
 ```
+::
 
 - `obj.regular()`: called as `obj.regular()` — implicit binding, `this` is `obj`, returns `"Alice"`.
 - `obj.arrow()`: arrow function — `this` is lexical (the enclosing scope's `this`). `obj` is an object literal, not a function scope, so the arrow inherits the **module scope's** `this` (undefined in strict mode, global in sloppy). `this.name` is `undefined`.

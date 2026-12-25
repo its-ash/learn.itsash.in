@@ -1,9 +1,30 @@
 ---
 title: "22 — I/O, Files & the io Package"
-description: "Reader/Writer composition, io.Copy mechanics, bufio streaming, file handling patterns, and zero-copy transfer with io.CopyN/LimitReader."
+description: "`io.Reader`/`Writer` composition, `io.Copy`, `bufio.Scanner`, file durability (`Sync`/`Close`), `io.Pipe`."
+section: "Advanced"
+tags: ["io", "files"]
 ---
 
 # 22 — I/O, Files & the io Package
+
+**Practice goal** · Preserve the final bytes from a short read.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+n, err := r.Read(buf)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can return positive n alongside EOF. Consume the bytes before checking the error.
+
+</details>
 
 Go's I/O is built around two small interfaces — `io.Reader` and `io.Writer` — that compose into pipelines for files, networks, compression, and encoding.
 
@@ -28,7 +49,11 @@ Go's I/O is built around two small interfaces — `io.Reader` and `io.Writer` �
 
 // Implementations: *os.File, *bytes.Buffer, *strings.Builder, net.Conn,
 //   *gzip.Reader/Writer, *http.Response.Body, *json.Encoder, etc.
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Custom Reader (a rate-limited reader) ───
 type rateLimitReader struct {
 	r       io.Reader
@@ -44,6 +69,7 @@ func (r *rateLimitReader) Read(p []byte) (int, error) {
 	return r.r.Read(p[:max])
 }
 ```
+::
 
 ## `io.Copy` — The Zero-Copy Transfer
 
@@ -76,7 +102,11 @@ func copyFile(src, dst string) (int64, error) {
 	}
 	return n, nil
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── io.CopyN — copy exactly N bytes ───
 n, err := io.CopyN(dst, src, 1024)  // copies exactly 1024 bytes (or fewer if EOF)
 
@@ -84,6 +114,7 @@ n, err := io.CopyN(dst, src, 1024)  // copies exactly 1024 bytes (or fewer if EO
 limited := io.LimitReader(src, 1024)  // reads at most 1024 bytes from src
 io.Copy(dst, limited)  // copies at most 1024 bytes
 ```
+::
 
 ## `bufio` — Buffered Scanning
 
@@ -104,7 +135,11 @@ func readLines(path string) error {
 	// ⚠️ Always check scanner.Err() after the loop:
 	return scanner.Err()  // returns io.EOF normally, or an error
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Scanner buffer size — the 64KB limit trap ───
 func readLongLines(path string) error {
 	f, _ := os.Open(path)
@@ -120,7 +155,11 @@ func readLongLines(path string) error {
 	}
 	return scanner.Err()
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── bufio.Reader — lower-level, more control ───
 func readWithReader(path string) error {
 	f, _ := os.Open(path)
@@ -140,6 +179,7 @@ func readWithReader(path string) error {
 	return nil
 }
 ```
+::
 
 ## File Operations
 
@@ -177,7 +217,11 @@ func fileOps() {
 	// os.O_EXCL     fail if file exists (with O_CREATE)
 	// os.O_SYNC     synchronous I/O (no buffering, for durability)
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── The defer-close error trap ───
 func writeFile(path string, data []byte) error {
 	f, err := os.Create(path)
@@ -199,6 +243,7 @@ func writeFile(path string, data []byte) error {
 	return nil
 }
 ```
+::
 
 ## Streaming Pipeline — Composing Readers and Writers
 
@@ -215,7 +260,11 @@ func decompressResponse(resp *http.Response) ([]byte, error) {
 
 	return io.ReadAll(gz)  // decompressed bytes
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── gzip-compressed file writer ───
 func writeGzipped(path string, data []byte) error {
 	f, err := os.Create(path)
@@ -228,7 +277,11 @@ func writeGzipped(path string, data []byte) error {
 	_, err = gz.Write(data)
 	return err
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Base64-encoded gzip stream ───
 // Read: file → base64 decoder → gzip decoder → JSON decoder → struct
 func decodeNested(r io.Reader) (*Config, error) {
@@ -244,6 +297,7 @@ func decodeNested(r io.Reader) (*Config, error) {
 	return &cfg, nil
 }
 ```
+::
 
 ## `io.Pipe` — In-Memory Stream Between Goroutines
 
@@ -274,6 +328,7 @@ func pipeDemo() {
 // in memory. The HTTP body reader writes to the pipe; S3 upload reads
 // from it concurrently.
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -308,6 +363,7 @@ func readConfig(path string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 ```
+::
 
 What's the issue if the file is 10GB?
 ::
@@ -318,6 +374,7 @@ What's the issue if the file is 10GB?
 
 The fix — stream with `io.Copy` or `bufio.Scanner`:
 
+::code-wrapper{language="go"}
 ```go
 // Stream to another writer (no full buffering):
 func streamConfig(path string, w io.Writer) error {
@@ -341,6 +398,7 @@ func readConfigLines(path string) error {
 	return scanner.Err()
 }
 ```
+::
 
 `io.ReadAll` is fine for small files (configs, JSON responses). For large files, always stream.
 

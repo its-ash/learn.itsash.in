@@ -1,9 +1,30 @@
 ---
 title: "09 — Responsive Design: Media Queries, Container Queries & Fluid CSS"
-description: "Mobile-first media queries, container queries for component-level responsiveness, clamp/auto-fit fluid patterns, and responsive images with srcset. Code-first reference with viewport-meta and prefers-* media features."
+description: "Mobile-first, fluid `clamp`/`auto-fit`, container queries, `prefers-*` media features."
+section: "Intermediate"
+tags: ["responsive", "design"]
 ---
 
 # 09 — Responsive Design: Media Queries, Container Queries & Fluid CSS
+
+**Practice goal** · Test one pixel below the breakpoint and exactly at it.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+@media (width >= 48rem) { nav { display: flex; } }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Includes exactly 768px with a 16px initial font. Changing the root CSS font size does not move this breakpoint.
+
+</details>
 
 Responsive design has three layers: **fluid CSS** (no breakpoints — `clamp`, `auto-fit`, `flex-wrap`), **viewport media queries** (`@media (min-width: …)` — page-level changes), and **container queries** (`@container` — component-level changes). Use them in that order of preference: reach for a media query only when the layout *fundamentally* changes.
 

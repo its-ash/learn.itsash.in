@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 21 — Storage Architecture: localStorage, IndexedDB & Fetch API Internals"
-description: "Deep-dive into browser storage: localStorage/sessionStorage serialization, IndexedDB transactions and async stores, Fetch API streaming, and the Cache API for offline-first patterns. Code-first reference for senior engineers."
+title: "21 — Storage Architecture: localStorage, IndexedDB & Fetch API Internals"
+description: "localStorage, IndexedDB, Fetch streaming, Cache API — persist data and communicate with servers"
+section: "Advanced"
+tags: ["web", "storage", "apis"]
 ---
 
 # 21 — Storage Architecture: localStorage, IndexedDB & Fetch API Internals
+
+**Practice goal** · Round-trip a literal plus and a space through one URL.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(new URLSearchParams('q=a+b').get('q'))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints a b. Construct parameters from an object to preserve literal plus signs.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const params = new URLSearchParams({ q: 'a+b c' }); console.log(new URLSearchParams(params.toString()).get('q'))
+```
+::
+
+The plus and space survive the round trip. The encoded form is q=a%2Bb+c.
+
+</details>
 
 ## localStorage / sessionStorage: Synchronous Key-Value
 
@@ -19,7 +53,11 @@ localStorage.removeItem("key");          // delete one
 localStorage.clear();                     // delete all
 localStorage.length;                      // number of items
 localStorage.key(0);                     // key at index (iteration)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Storing objects (must serialize — only strings) ──
 const config = { host: "localhost", port: 3000 };
 localStorage.setItem("config", JSON.stringify(config));  // serialize
@@ -34,7 +72,11 @@ try {
         console.log("storage full");  // ~5-10MB limit
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Storage event (cross-tab synchronization) ──
 window.addEventListener("storage", (e) => {
     // Fires in OTHER tabs when localStorage changes (not the tab that made the change)
@@ -67,7 +109,11 @@ request.onsuccess = (e) => {
     const db = e.target.result;
     // Use the database...
 };
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Promisified IndexedDB wrapper ──
 function idbGetAll(db, storeName) {
     return new Promise((resolve, reject) => {
@@ -78,7 +124,11 @@ function idbGetAll(db, storeName) {
         req.onerror = () => reject(req.error);
     });
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Full promisified wrapper (modern approach) ──
 const openDB = (name, version, onUpgrade) =>
     new Promise((resolve, reject) => {
@@ -126,21 +176,33 @@ const response = await fetch("/api/data", {
 });
 if (!response.ok) throw new Error(`HTTP ${response.status}`);
 const data = await response.json();  // parse JSON (returns a Promise)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Response properties ──
 response.ok;           // true if status is 200-299
 response.status;       // HTTP status code (200, 404, 500, etc.)
 response.headers.get("Content-Type");  // read response headers
 response.redirected;   // true if redirected
 response.type;         // "basic", "cors", "opaque", "error"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Body consumption methods (each can only be called ONCE — body is a stream) ──
 await response.json();     // parse as JSON
 await response.text();     // read as text
 await response.blob();     // read as Blob (binary data)
 await response.arrayBuffer(); // read as ArrayBuffer (raw bytes)
 await response.formData(); // parse as FormData
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Streaming response (for large data — process chunks) ──
 const response = await fetch("/api/stream");
 const reader = response.body.getReader();
@@ -150,7 +212,11 @@ while (true) {
     if (done) break;
     console.log(decoder.decode(value, { stream: true }));  // process each chunk
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── AbortController for cancellation ──
 const controller = new AbortController();
 const timer = setTimeout(() => controller.abort(), 5000);
@@ -221,7 +287,11 @@ const storage = {
     },
     remove(key) { localStorage.removeItem(key); },
 };
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Debounced localStorage writes (avoid excessive writes on input) ──
 const debouncedSave = debounce((key, value) => storage.set(key, value), 500);
 input.addEventListener("input", () => debouncedSave("draft", input.value));
@@ -243,7 +313,11 @@ async function fetchWithRetry(url, { retries = 3, timeout = 5000 } = {}) {
         }
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Cookie-based auth (not localStorage for security) ──
 // Store auth tokens in httpOnly cookies (not accessible via JS — XSS-resistant)
 // fetch includes cookies by default in same-origin requests
@@ -264,14 +338,22 @@ fetch("/api/user", { credentials: "include" });
 localStorage.setItem("count", 42);  // stored as "42" (string)
 const count = localStorage.getItem("count");  // "42" (string — must parse)
 // Use JSON.stringify/parse for non-string values.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── localStorage quota (~5-10MB) — throws on overflow ──
 try { localStorage.setItem("big", "x".repeat(20_000_000)); }
 catch (e) { /* QuotaExceededError */ }
 
 // ── localStorage is per-origin (protocol + domain + port) ──
 // http://example.com and https://example.com have DIFFERENT localStorage
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── fetch body can only be consumed ONCE ──
 const response = await fetch("/api");
 await response.text();   // consume body
@@ -283,7 +365,11 @@ const response = await fetch("/api/404");
 // response.ok === false, but the Promise is RESOLVED (not rejected)
 // Must check response.ok manually:
 if (!response.ok) throw new Error(`HTTP ${response.status}`);
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── IndexedDB transactions auto-commit if no operations are pending ──
 // Don't mix async (await) between transaction creation and operation — the transaction
 // may auto-commit before the operation runs.
@@ -310,19 +396,23 @@ The `response.body` is a **stream** — it can only be consumed **once**. After 
 
 **Fix**: clone the response before consuming (each clone has its own body stream):
 
+::code-wrapper{language="javascript"}
 ```javascript
 const response = await fetch("/api/data");
 const clone = response.clone();  // create a copy with an independent body stream
 const text = await response.text();
 const blob = await clone.blob();  // ✓ works (clone has its own body)
 ```
+::
 
 Or, decide which format you need and consume it once:
 
+::code-wrapper{language="javascript"}
 ```javascript
 const response = await fetch("/api/data");
 const json = await response.json();  // consume once as JSON
 ```
+::
 
 **The lesson**: a `Response` body is a one-time stream. Reading it with `.text()`, `.json()`, `.blob()`, or `.arrayBuffer()` consumes it permanently. Use `.clone()` if you need to read the body in multiple formats.
 

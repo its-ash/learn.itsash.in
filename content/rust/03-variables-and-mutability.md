@@ -1,4 +1,30 @@
+---
+title: "03 — Variables & Mutability"
+description: "Immutability, shadowing, `const`, `static`."
+section: "Foundations"
+tags: ["variables", "mutability"]
+---
+
 # 03 — Variables & Mutability
+
+**Practice goal** · Shadow a string with its parsed length.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let n = "42"; let n = n.len();
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Changes the binding type by shadowing. Mutation alone cannot change a type.
+
+</details>
 
 ## Immutable by Default
 

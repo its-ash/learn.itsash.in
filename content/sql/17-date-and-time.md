@@ -1,4 +1,30 @@
+---
+title: "17 — Date & Time Handling"
+description: "`DATE`/`TIMESTAMP`/`INTERVAL`, time zones, DST traps."
+section: "Intermediate"
+tags: ["date", "time"]
+---
+
 # 17 — Date & Time Handling
+
+**Practice goal** · Add one calendar month to January 31 in two years.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT DATE '2024-01-31' + INTERVAL '1 month';
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Lands on February 29. Calendar months differ from fixed day counts.
+
+</details>
 
 Date and time in SQL is a field littered with traps: time zones, daylight saving time, ambiguous local times, variable-length intervals, and the critical distinction between "a moment in time" and "a wall-clock reading." This chapter covers the types, the operations, and the production patterns that avoid the traps.
 

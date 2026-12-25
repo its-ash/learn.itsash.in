@@ -1,4 +1,30 @@
+---
+title: "08 — Dictionaries & Sets"
+description: "Insertion order, hashing, `defaultdict`, `Counter`, set algebra."
+section: "Intermediate"
+tags: ["dictionaries", "sets"]
+---
+
 # 08 — Dictionaries & Sets
+
+**Practice goal** · Separate boolean flags from integer keys.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(len({True, 1, 1.0}))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 1. These equal numeric keys share a hash.
+
+</details>
 
 ## Dictionary Basics
 

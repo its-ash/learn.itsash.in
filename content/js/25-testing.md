@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 25 — Testing Architecture: Vitest, Mocking & TDD Patterns"
-description: "Deep-dive into JavaScript testing: test types (unit/integration/e2e), Vitest setup and assertions, mocking with vi.mock and vi.fn, dependency injection for testability, snapshot testing, and the TDD red-green-refactor cycle. Code-first reference for senior engineers."
+title: "25 — Testing Architecture: Vitest, Mocking & TDD Patterns"
+description: "Vitest, vi.mock/vi.fn, DI for testability, TDD, snapshot testing — ensure correctness and prevent regressions"
+section: "Advanced"
+tags: ["testing"]
 ---
 
 # 25 — Testing Architecture: Vitest, Mocking & TDD Patterns
+
+**Practice goal** · Test NaN, negative zero and positive zero separately.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(Object.is(-0, 0), Object.is(NaN, NaN))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false then true. Choose an equality assertion that matches your numerical contract.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(Number.isNaN(NaN), Object.is(-0, 0), -0 === 0)
+```
+::
+
+The answers are true, false and true. Distinguish signed zeros when direction matters.
+
+</details>
 
 ## Test Types and Their Boundaries
 
@@ -20,7 +54,11 @@ description: "Deep-dive into JavaScript testing: test types (unit/integration/e2
 // ── Unit test: test one function in isolation (dependencies mocked) ──
 // ── Integration test: test multiple units together (real dependencies) ──
 // ── E2E test: test the full user flow (browser, server, database) ──
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Vitest test structure ──
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { calculateTotal, applyDiscount } from "./math.js";
@@ -38,7 +76,11 @@ describe("calculateTotal", () => {  // group related tests
         expect(calculateTotal([-10, 20])).toBe(10);
     });
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Vitest assertions ──
 expect(value).toBe(expected);        // strict equality (===)
 expect(value).toEqual(expected);    // deep equality (object/array content)
@@ -71,7 +113,11 @@ expect(mockCallback).toHaveBeenLastCalledWith("arg1", "arg2");
 // Control the return value:
 const mockFetch = vi.fn().mockResolvedValue({ ok: true, json: () => ({ data: "test" }) });
 await mockFetch("/api/data");  // returns the mocked resolved value
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── vi.mock: replace a module's exports with mocks ──
 vi.mock("./api.js", () => ({
     fetchData: vi.fn().mockResolvedValue({ id: 1, name: "test" }),
@@ -80,7 +126,11 @@ vi.mock("./api.js", () => ({
 
 import { fetchData, deleteUser } from "./api.js";
 // fetchData is now a mock — returns { id: 1, name: "test" } without hitting the real API
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── vi.spyOn: spy on an existing method (track calls, optionally override) ──
 const obj = { method: (x) => x * 2 };
 const spy = vi.spyOn(obj, "method");
@@ -90,7 +140,11 @@ expect(spy).toHaveReturnedWith(10);
 // spy tracks calls but calls the REAL method (unless you mock the return):
 spy.mockReturnValue(999);
 obj.method(5);  // returns 999 (mocked, real method not called)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── beforeEach / afterEach: setup and teardown ──
 beforeEach(() => {
     vi.clearAllMocks();  // reset call counts and return values
@@ -187,7 +241,11 @@ test("getUser fetches from the API", async () => {
     expect(mockFetch).toHaveBeenCalledWith("/api/users/1");
     expect(user).toEqual({ id: 1, name: "Alice" });
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Factory function with injected dependencies ──
 const createUserService = ({ fetch: fetchImpl = fetch, log = console.log } = {}) => ({
     async getUser(id) {
@@ -232,7 +290,11 @@ function formatCurrency(amount) {
 
 // Step 3: REFACTOR — improve the code without changing behavior (tests still pass)
 // e.g., add error handling, optimize, extract constants — tests ensure correctness.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Snapshot testing (for stable output like rendered HTML) ──
 it("matches the snapshot", () => {
     const html = renderComponent({ title: "Hello" });
@@ -257,7 +319,11 @@ const createUser = (overrides = {}) => ({
     ...overrides,  // allow partial overrides
 });
 createUser({ name: "Alice" });  // { id: ..., name: "Alice", email: ..., active: true }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Test async code ──
 it("fetches user data", async () => {
     const user = await getUser(1);
@@ -268,7 +334,11 @@ it("fetches user data", async () => {
 it("rejects on invalid ID", async () => {
     await expect(getUser(-1)).rejects.toThrow("invalid ID");
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── beforeEach for common setup ──
 beforeEach(() => {
     localStorage.clear();  // reset state before each test
@@ -300,7 +370,11 @@ it("debounces calls", () => {
 // ── `toEqual` does deep equality; `toBe` does strict equality ──
 expect({ a: 1 }).toEqual({ a: 1 });  // ✓ (deep — same content)
 expect({ a: 1 }).toBe({ a: 1 });    // ✗ (different object references)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `toBeNaN` (not `toBe(NaN)`) ──
 expect(NaN).toBeNaN();  // ✓ (NaN !== NaN, so toBe(NaN) would fail)
 
@@ -311,7 +385,11 @@ beforeEach(() => vi.clearAllMocks());  // reset call counts
 // vi.mock("./api.js", () => ({ fetchData: vi.fn() }));
 // This is hoisted to the top — even imports below are mocked.
 // Can't use variables defined later in the mock factory (hoisting breaks references).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Snapshot tests can hide bugs (update too easily) ──
 // If the output changes, the test fails, but `--update-snapshot` silently passes.
 // Review snapshot changes carefully — don't blindly update.
@@ -346,6 +424,7 @@ The test depends on the **implementation detail** of which user object was creat
 
 **Fix**: test the observable behavior (the sorted order of names), not the implementation detail (which object ID is first):
 
+::code-wrapper{language="javascript"}
 ```javascript
 it("sorts users by name", () => {
     const users = [createUser({ name: "Zara" }), createUser({ name: "Alice" })];
@@ -353,6 +432,7 @@ it("sorts users by name", () => {
     expect(sorted.map(u => u.name)).toEqual(["Alice", "Zara"]);  // test behavior
 });
 ```
+::
 
 **The lesson**: test what the user observes (the sorted names), not implementation details (object IDs, internal order). Behavior tests survive refactoring; implementation tests break when internals change.
 

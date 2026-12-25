@@ -1,9 +1,30 @@
 ---
 title: "02 — Package Anatomy & the go Command"
-description: "Package layout, import resolution, init() ordering, the compilation pipeline, and production go-command flags — beyond hello world."
+description: "Compilation pipeline, `init()` ordering, `go` subcommands, test cache, `os.Args`/`flag`/`cobra`."
+section: "Foundations"
+tags: ["hello", "world", "go", "command"]
 ---
 
 # 02 — Package Anatomy & the go Command
+
+**Practice goal** · Move a helper to a sibling file and build the package.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+go run .
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Includes all selected package files. Running only main.go can omit a helper in another file.
+
+</details>
 
 This chapter goes into package mechanics, the compiler/linker pipeline, `init()` execution order, and the `go` subcommands you use daily in production.
 
@@ -455,12 +476,14 @@ What's the output order?
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 D
 C
 B
 A
 ```
+::
 
 Deferred functions run in **LIFO order** (last deferred runs first). `D` prints immediately, then defers unwind: `C`, `B`, `A`. This is critical for resource cleanup — if you `defer f.Close()` then `defer g.Close()`, `g` closes before `f` (reverse order). For nested resources, open in order, defer in the same order, and they close in reverse (innermost first) — which is what you want.
 

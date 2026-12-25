@@ -1,9 +1,30 @@
 ---
 title: "13 — Lists, Keys & Reconciliation"
-description: "Reconciliation algorithm internals, key prop mechanics, why index keys corrupt state on reorder, virtual DOM diffing strategy, production patterns for dynamic lists. Code-first reference for mid-to-senior React engineers."
+description: "Diffing algorithm, key stability."
+section: "Intermediate"
+tags: ["lists", "keys", "reconciliation"]
 ---
 
 # 13 — Lists, Keys & Reconciliation
+
+**Practice goal** · Reorder rows while retaining each input draft.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<Row key={index} item={item} />
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can transfer draft text to a different row after sorting. Use a stable record ID.
+
+</details>
 
 ## The Reconciliation Algorithm
 
@@ -638,9 +659,11 @@ function ProductCard({ product, onRemove }) {
 
 **Fix**: key by `product.id` so each `ProductCard` instance's state follows the product, not the position:
 
+::code-wrapper{language="javascript"}
 ```javascript
 <ProductCard key={product.id} product={product} onRemove={() => onRemove(product.id)} />
 ```
+::
 
 With stable keys, React matches by product identity — the instance with `removing: true` is correctly removed when its timeout fires, and no other product's state is affected.
 

@@ -1,4 +1,30 @@
+---
+title: "06 — Processes & Jobs"
+description: "fork/exec/wait, signals, D-state, zombies, `nice`/`ionice`."
+section: "Intermediate"
+tags: ["processes", "jobs"]
+---
+
 # 06 — Processes & Jobs
+
+**Practice goal** · Compare the process ID in a command substitution with the caller.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+ps -p $$ -o pid,ppid,stat
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Shows the shell. In a Bash subshell compare BASHPID because double dollar can retain the parent PID.
+
+</details>
 
 A **process** is a running instance of a program. Linux is a multitasking, multi-user system — dozens to thousands of processes run concurrently, sharing the CPU(s). This chapter covers process lifecycle, signals, scheduling, and the `/proc` interface — through the lens of production diagnostics and edge-case behavior.
 

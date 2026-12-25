@@ -1,4 +1,30 @@
+---
+title: "24 — Macros"
+description: "`macro_rules!`, repetition, hygiene, double-evaluation trap."
+section: "Advanced"
+tags: ["macros"]
+---
+
 # 24 — Macros
+
+**Practice goal** · Compare cloning a vector element with cloning a shared pointer.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let v = vec![String::new(); 3];
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Creates three independent strings using cloning. Repeating a shared pointer would share the target.
+
+</details>
 
 A **macro** writes code for you at compile time. You already use many: `println!`, `vec!`, `format!`, `assert_eq!`, `#[derive(Debug)]`.
 

@@ -1,4 +1,30 @@
+---
+title: "10 — Functional Programming"
+description: "`lambda`, `map`/`filter`/`reduce`, `functools` (`partial`, `lru_cache`, `wraps`)."
+section: "Intermediate"
+tags: ["functional", "programming"]
+---
+
 # 10 — Functional Programming
+
+**Practice goal** · Remove absent readings while keeping zero.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(list(filter(None, [0, False, None, 2])))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Keeps only 2. Filter with an explicit identity check to remove only None.
+
+</details>
 
 ## Functions Are Values
 

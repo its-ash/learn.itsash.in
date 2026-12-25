@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 16 — Promise Internals: States, Chaining, Composition & Error Propagation"
-description: "Deep-dive into JavaScript Promises: the three-state machine, then/catch/finally chaining, microtask scheduling, Promise composition (all/race/allSettled/any), and error propagation semantics. Code-first reference for senior engineers."
+title: "16 — Promise Internals: States, Chaining, Composition & Error Propagation"
+description: "State machine, chaining, all/race/allSettled/any, error propagation — modern async foundation"
+section: "Intermediate"
+tags: ["promises"]
 ---
 
 # 16 — Promise Internals: States, Chaining, Composition & Error Propagation
+
+**Practice goal** · Handle an empty Promise.any input without an unhandled rejection.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(await Promise.any([Promise.reject('late'), 0]))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 0. The first fulfillment wins even when another input rejects first.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const result = await Promise.any([]).catch(error => error.errors)
+```
+::
+
+An empty input rejects with AggregateError. Its list of causes is empty.
+
+</details>
 
 ## The Promise State Machine
 
@@ -20,7 +54,11 @@ description: "Deep-dive into JavaScript Promises: the three-state machine, then/
 //
 // Transitions are ONE-WAY: once settled (fulfilled or rejected), a Promise can't change state.
 // The value (or reason) is immutable after settlement.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Creating a Promise ──
 const pending = new Promise((resolve, reject) => {
     // The executor function runs SYNCHRONOUSLY when the Promise is created.
@@ -28,7 +66,11 @@ const pending = new Promise((resolve, reject) => {
     // If neither is called, the Promise stays pending forever.
     setTimeout(() => resolve("done"), 1000);
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── A Promise that's already settled (immediate) ──
 const fulfilled = Promise.resolve(42);  // already fulfilled with 42
 const rejected = Promise.reject(new Error("fail"));  // already rejected
@@ -53,7 +95,11 @@ Promise.resolve(1)
     .then(v => v + 1)        // returns 2 → next Promise is fulfilled with 2
     .then(v => v * 3)        // returns 6
     .then(v => console.log(v));  // logs 6
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Returning a Promise from .then (unwraps automatically) ──
 Promise.resolve(1)
     .then(v => fetch(`/api/${v}`))  // returns a Promise → unwrapped (waits for it)
@@ -63,7 +109,11 @@ Promise.resolve(1)
 // ── .catch(onRejected) — shorthand for .then(null, onRejected) ──
 Promise.reject(new Error("fail"))
     .catch(err => console.log("caught:", err.message));  // "caught: fail"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── .finally(onSettled) — runs on both fulfill and reject (no value change) ──
 Promise.resolve("data")
     .finally(() => console.log("cleanup"))  // runs regardless (returns undefined → doesn't change value)
@@ -75,7 +125,11 @@ Promise.resolve()
     .then(() => console.log("skipped"))        // SKIPPED (previous rejected)
     .catch(err => console.log("caught:", err.message))  // "caught: boom"
     .then(() => console.log("after catch"));   // "after catch" (catch handled it → fulfilled)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── .then with onRejected (less readable than .catch) ──
 Promise.reject("error")
     .then(
@@ -135,7 +189,11 @@ const [user, posts] = await Promise.all([
     fetch("/api/posts").then(r => r.json()),
 ]);
 // If ANY rejects, the whole Promise.all rejects immediately (others keep running but ignored).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Promise.race: first to settle (fulfill or reject) wins ──
 const fastest = await Promise.race([
     fetch("/api/fast"),
@@ -143,7 +201,11 @@ const fastest = await Promise.race([
     new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000)),
 ]);
 // The first Promise to settle (fulfill or reject) determines the result.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Promise.allSettled: wait for ALL, never rejects (returns status for each) ──
 const results = await Promise.allSettled([
     fetch("/api/a").then(r => r.json()),
@@ -159,7 +221,11 @@ for (const r of results) {
     if (r.status === "fulfilled") console.log("ok:", r.value);
     else console.log("error:", r.reason);
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Promise.any: first to FULFILL wins (ignores rejections) ──
 const firstSuccess = await Promise.any([
     fetch("/api/primary").then(r => r.json()),     // might fail
@@ -167,7 +233,11 @@ const firstSuccess = await Promise.any([
     fetch("/api/fallback2").then(r => r.json()),    // succeeds → this wins
 ]);
 // If ALL reject, Promise.any rejects with AggregateError (all errors).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Comparison table ──
 // | Method       | Waits for   | Rejects if          | Returns                     |
 // |-------------|-------------|---------------------|-----------------------------|
@@ -189,7 +259,11 @@ Promise.resolve()
     .then(() => console.log("C"))            // SKIPPED
     .catch(e => { console.log("caught:", e.message); return "recovered"; })  // catches → fulfills with "recovered"
     .then(v => console.log("D:", v));        // "D: recovered" (catch fulfilled the chain)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── A .catch that throws re-rejects (propagates further) ──
 Promise.reject(new Error("original"))
     .catch(e => { console.log("caught:", e.message); throw new Error("re-thrown"); })
@@ -200,7 +274,11 @@ Promise.reject(new Error("original"))
 // In Node: "UnhandledPromiseRejection" warning (or process exit with --unhandled-rejections=strict)
 // In browser: "unhandledrejection" event fires
 // Always add .catch (or use try/catch with async/await) to handle errors!
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Recovery with fallback ──
 async function fetchWithFallback(url, fallbackUrl) {
     try {
@@ -210,7 +288,11 @@ async function fetchWithFallback(url, fallbackUrl) {
         return await fetch(fallbackUrl).then(r => r.json());
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Graceful degradation with allSettled ──
 async function loadWithOptionalEndpoints(critical, optional) {
     const [criticalResult, optionalResult] = await Promise.allSettled([
@@ -252,7 +334,11 @@ const urls = Array.from({ length: 100 }, (_, i) => `https://api.example.com/${i}
 const responses = await mapLimit(urls, 5, url =>
     fetch(url).then(r => r.json())
 );
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Batch with retry and timeout ──
 async function fetchWithRetry(url, { retries = 3, timeout = 5000 } = {}) {
     for (let attempt = 0; attempt < retries; attempt++) {
@@ -290,7 +376,11 @@ const [a2, b2, c2] = await Promise.all([
     fetch("/api/c"),
 ]);
 // Total time: max(a, b, c) (the slowest one)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `Promise.resolve` to wrap a non-Promise value ──
 const p = Promise.resolve(42);  // fulfilled with 42
 // .then unwraps: p.then(v => console.log(v))  // 42
@@ -299,7 +389,11 @@ const p = Promise.resolve(42);  // fulfilled with 42
 const results = await Promise.allSettled(urls.map(url => fetch(url).then(r => r.json())));
 const successes = results.filter(r => r.status === "fulfilled").map(r => r.value);
 const failures = results.filter(r => r.status === "rejected").map(r => r.reason);
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `Promise.race` for timeout ──
 function withTimeout(promise, ms) {
     return Promise.race([
@@ -308,7 +402,11 @@ function withTimeout(promise, ms) {
     ]);
 }
 const data = await withTimeout(fetch(url), 5000);  // rejects after 5s if fetch hasn't completed
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Defer a Promise resolve (manual control) ──
 let resolveLater;
 const deferred = new Promise(resolve => { resolveLater = resolve; });
@@ -331,7 +429,11 @@ Promise.resolve()
         (e) => console.log("in onRejected:", e)  // NOT called! (this catches rejections from the PREVIOUS Promise, not errors in onFulfilled)
     )
     .catch(e => console.log("caught:", e.message));  // "caught: in onFulfilled" (caught here, not in onRejected)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── .finally doesn't receive the value (and doesn't change it) ──
 Promise.resolve("data")
     .finally(() => console.log("finally"))  // no argument — finally doesn't get the value
@@ -340,7 +442,11 @@ Promise.resolve("data")
 Promise.resolve("data")
     .finally(() => "overridden")  // returns a value → but the original value is preserved (finally ignores return)
     .then(v => console.log(v));  // "data" (finally's return is ignored for non-throwing)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Promise.all rejects on FIRST rejection (others keep running) ──
 // Promise.all doesn't cancel the other Promises — they keep running (just ignored).
 // Use AbortController to actually cancel ongoing fetches.
@@ -349,7 +455,11 @@ Promise.resolve("data")
 Promise.resolve(1)
     .then(v => v + 1)  // returns 2 (a number) → Promise.resolve(2) → next .then gets 2
     .then(v => { console.log(v) });  // 2
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Throwing in a .then rejects the returned Promise ──
 Promise.resolve()
     .then(() => { throw new Error("boom"); })  // returns a rejected Promise
@@ -375,12 +485,14 @@ Promise.resolve("A")
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 A
 B
 E: C
 F
 ```
+::
 
 1. `"A"` — first .then: logs `"A"`, returns `"B"` → fulfills with `"B"`
 2. `"B"` — second .then: logs `"B"`, throws `"C"` → rejects with `"C"`

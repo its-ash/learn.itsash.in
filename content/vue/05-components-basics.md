@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Components Basics
-description: SFC compilation pipeline, defineProps/defineEmits/defineExpose macros, prop validation, single-root vs fragment attr fallthrough, async component registration, and component v-model contracts.
+title: "05 — Components Basics"
+description: "`defineProps`/`defineEmits`/`defineExpose` macros, prop validation, attr fallthrough, async components, `defineModel`."
+section: "Foundations"
+tags: ["components", "basics"]
 ---
 
 # 05 — Components Basics
+
+**Practice goal** · Distinguish an omitted flag from explicit false.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const props = defineProps({ enabled: Boolean })
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+An absent Boolean prop defaults to false. Declare a default of undefined for a third state.
+
+</details>
 
 ## SFC Compilation — script setup Macros
 
@@ -119,6 +140,7 @@ const props = defineProps({
   <!-- Result: <input class="base-input big" data-test="email" placeholder="Email" /> -->
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="FragmentFallthrough.vue"}
 ```vue
@@ -140,6 +162,7 @@ const attrs = useAttrs()  // access $attrs in script (equivalent to $attrs in te
   <!-- Useful when you want full control over where attrs go -->
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="NoInherit.vue"}
 ```vue
@@ -224,6 +247,7 @@ function onInput(e) {
   <input :value="modelValue" @input="onInput" />
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="MultiVModel.vue"}
 ```vue

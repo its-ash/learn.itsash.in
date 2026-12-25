@@ -1,28 +1,7 @@
 import tailwindcssVite from "@tailwindcss/vite";
-import { readdirSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import catalog from "./generated/catalog.json";
 
-const contentDir = resolve("content");
-const contentRoutes: string[] = [];
-
-for (const entry of readdirSync(contentDir)) {
-  const entryPath = join(contentDir, entry);
-  if (!statSync(entryPath).isDirectory()) {
-    if (entry.endsWith(".md") && entry !== "index.md") {
-      contentRoutes.push("/" + entry.replace(/\.md$/, ""));
-    }
-    continue;
-  }
-  for (const file of readdirSync(entryPath)) {
-    if (!file.endsWith(".md")) continue;
-    const slug = file.replace(/\.md$/, "");
-    if (slug === "index") {
-      contentRoutes.push("/" + entry);
-    } else {
-      contentRoutes.push("/" + entry + "/" + slug);
-    }
-  }
-}
+import contentRoutes from "./generated/routes.json";
 
 export default defineNuxtConfig({
   modules: [
@@ -107,9 +86,8 @@ export default defineNuxtConfig({
   },
   googleFonts: {
     families: {
-      "Playfair Display": [400, 500, 700, 900],
-      "Source Serif 4": [400, 500, 600],
-      "JetBrains Mono": [400, 500],
+      "Source Serif 4": [400, 500, 600, 700, 900],
+      "Fira Code": [400, 500],
     },
     display: "swap",
     preconnect: true,
@@ -118,6 +96,7 @@ export default defineNuxtConfig({
     serverBundle: "local",
     clientBundle: {
       scan: true,
+      icons: catalog.map(track => track.icon),
     },
   },
 });

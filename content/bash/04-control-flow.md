@@ -1,9 +1,30 @@
 ---
-title: "Bash 04 — Control Flow Internals, Loop Patterns & Exit Status Mechanics"
-description: "Deep-dive into Bash control flow: if/elif/else with command exit status, loop variants (for/while/until/C-style), while read -r line-by-line internals, case glob dispatch, and select menu mechanics. Code-first reference with production patterns."
+title: "04 — Control Flow Internals, Loop Patterns & Exit Status Mechanics"
+description: "Exit status as control flow, `while IFS= read -r` internals, pipe-into-while subshell trap, `case` glob dispatch, `;;&`/`;&` fall-through, retry-with-backoff pattern."
+section: "Foundations"
+tags: ["control", "flow"]
 ---
 
 # 04 — Control Flow Internals, Loop Patterns & Exit Status Mechanics
+
+**Practice goal** · Return a failure status for a skipped upload.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+if false; then echo sent; fi; echo "$?"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 0. An if with no selected branch succeeds. Add an explicit failure branch when delivery matters.
+
+</details>
 
 ## `if`: It's All About Exit Status
 
@@ -27,7 +48,11 @@ fi
 if command -v docker &>/dev/null; then      # command -v: exit 0 if command exists
     echo "docker available"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── elif chains ──
 if [[ $status -eq 200 ]]; then
     echo "OK"
@@ -38,7 +63,11 @@ elif [[ $status -ge 500 ]]; then
 else
     echo "unknown: $status"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Negating a condition ──
 if ! grep -q "ok" file.txt; then            # ! negates the exit status
     echo "no ok found"
@@ -58,7 +87,11 @@ fi
 
 # ── Chaining (all must succeed) ──
 mkdir -p "$dir" && cd "$dir" && touch marker.txt && echo "setup complete"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Guard pattern: check then act ──
 [[ -n "$API_KEY" ]] || { echo "API_KEY required" >&2; exit 1; }
 
@@ -73,7 +106,11 @@ if ((x > 0 && y > 0)); then
 else
     echo "at least one non-positive"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── The || { ... } guard is a production idiom ──
 cd "$BUILD_DIR" || { echo "can't cd to $BUILD_DIR" >&2; exit 1; }
 # If cd fails, the || block runs: print error, exit. If cd succeeds, skip.
@@ -100,7 +137,11 @@ for file in *.txt; do
     [[ -e $file ]] || continue   # skip if no match (glob passed literally)
     echo "processing $file"
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── for over array (ALWAYS quote [@]) ──
 files=("my file.txt" "other file.txt" "third.txt")
 for file in "${files[@]}"; do    # [@] quoted: each element is a separate word
@@ -111,7 +152,11 @@ done
 for arg in "$@"; do    # "$@" quoted: each positional arg is a separate word
     echo "arg: $arg"
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── C-style for (arithmetic) ──
 for ((i = 0; i < 5; i++)); do
     echo "i=$i"
@@ -121,7 +166,11 @@ done
 for ((i = 0, j = 10; i < 5; i++, j--)); do
     printf '%d %d\n' "$i" "$j"
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── C-style with step ──
 for ((i = 0; i < 100; i += 10)); do
     echo "i=$i"   # 0 10 20 30 40 50 60 70 80 90
@@ -145,7 +194,11 @@ while ((count < 5)); do
     echo "count=$count"
     ((count++))
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── until: loop while condition is false (exit non-zero) ──
 # (until is just while with inverted condition)
 until ping -c 1 "$host" &>/dev/null; do
@@ -153,14 +206,22 @@ until ping -c 1 "$host" &>/dev/null; do
     sleep 1
 done
 echo "$host is up"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── while with command condition (poll until success) ──
 while ! curl -s "$health_url" &>/dev/null; do
     echo "waiting for health check..."
     sleep 2
 done
 echo "healthy"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── while with command condition (read until EOF) ──
 while read -r line; do    # read returns non-zero at EOF → loop exits
     echo "$line"
@@ -181,7 +242,11 @@ done < file.txt
 while IFS= read -r line; do
     printf '%s\n' "$line"
 done < file.txt
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Why IFS= matters ──
 # Input: "  hello world  "
 # With IFS= (empty): line="  hello world  " (preserved)
@@ -191,7 +256,11 @@ done < file.txt
 # Input: "path\to\file"
 # With -r: line="path\to\file" (literal backslashes)
 # Without -r: line="pathtofile" (backslashes stripped, \t → tab)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Reading multiple fields per line ──
 while IFS=, read -r name age city; do
     # IFS=, sets the delimiter for THIS read only (not global)
@@ -199,7 +268,11 @@ while IFS=, read -r name age city; do
 done < data.csv
 # CSV: "Alice,30,NYC" → name=Alice age=30 city=NYC
 # Last var gets the rest of the line (including any commas): "Alice,30,NYC,USA" → city="NYC,USA"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Reading from a command (process substitution — avoids subshell trap) ──
 while IFS= read -r line; do
     echo "$line"    # runs in MAIN shell — variables persist
@@ -211,7 +284,11 @@ while IFS= read -r -d '' file; do
     # This is the ONLY safe way to handle filenames with spaces, newlines, or special chars
     echo "found: $file"
 done < <(find . -name '*.py' -print0)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Reading from a heredoc ──
 while IFS= read -r line; do
     echo "processing: $line"
@@ -220,7 +297,11 @@ first line
 second line
 third line
 EOF
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Skipping blank lines and comments ──
 while IFS= read -r line; do
     [[ -z "$line" ]] && continue          # skip blank lines
@@ -279,7 +360,11 @@ while read -r num; do
     total=$((total + num))
 done <<< "$(echo -e '1\n2\n3')"
 echo "total=$total"          # total=6 — correct
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Why the pipe creates a subshell ──
 # In `cmd1 | cmd2`, cmd2 runs in a subshell (a fork of the main shell).
 # Any variable assignments in cmd2 (the while loop) are lost when the subshell exits.
@@ -311,14 +396,22 @@ case "$1" in
         exit 1
         ;;
 esac
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Patterns are GLOBS, not regex ──
 case "$file" in
     *.jpg|*.png|*.gif)   echo "image: $file" ;;   # glob: * matches any chars
     [A-Z]*)            echo "uppercase start" ;;  # [A-Z] char class
     *)                 echo "other" ;;
 esac
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Capturing subpatterns: case doesn't support capture groups ──
 # Use [[ =~ ]] with BASH_REMATCH for capture groups:
 if [[ $1 =~ ^--([^=]+)=(.*)$ ]]; then
@@ -326,7 +419,11 @@ if [[ $1 =~ ^--([^=]+)=(.*)$ ]]; then
     value="${BASH_REMATCH[2]}" # e.g. "file.txt"
     echo "key=$key value=$value"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Fall-through: ;;& (test next pattern) vs ;& (run next body) ──
 # Bash 4+ has ;;& and ;& for fall-through:
 case "$x" in
@@ -348,7 +445,11 @@ case "$x" in
         ;;
 esac
 # If x="file.txt": prints "text file" then "gzipped" (fell through without matching *.gz)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Subcommand dispatch pattern ──
 case "${1:-help}" in
     build)   shift; cmd_build "$@" ;;
@@ -370,14 +471,22 @@ for i in {1..10}; do
     echo "$i"
 done
 # prints: 1 2 3 4
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── continue: skip to next iteration ──
 for i in {1..10}; do
     ((i % 2 == 0)) && continue   # skip even numbers
     echo "$i"
 done
 # prints: 1 3 5 7 9
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── break N: break out of N nested loops ──
 for i in {1..3}; do
     for j in {1..3}; do
@@ -386,7 +495,11 @@ for i in {1..3}; do
     done
 done
 # prints: 1 1 (breaks on j=2, exits both loops)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── continue N: continue the Nth outer loop ──
 for i in {1..3}; do
     for j in {1..3}; do
@@ -417,7 +530,11 @@ select fruit in apple banana cherry "quit"; do
             ;;
     esac
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── select with an array ──
 options=("Build" "Test" "Deploy" "Quit")
 PS3="> "
@@ -428,7 +545,11 @@ select opt in "${options[@]}"; do
         *) echo "invalid choice" ;;
     esac
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── select reads from stdin — redirect for non-interactive use ──
 select opt in build test deploy; do
     echo "$opt"
@@ -454,7 +575,11 @@ elif ((status == 1)); then
 elif ((status == 2)); then
     echo "grep error"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Exit codes convention ──
 # 0     success
 # 1     general failure
@@ -466,7 +591,11 @@ fi
 #   130 = 128+2  (SIGINT, Ctrl-C)
 #   137 = 128+9  (SIGKILL)
 #   143 = 128+15 (SIGTERM)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `exit` wraps to 0-255 ──
 exit 300   # actual exit code: 44 (300 % 256 = 44)
 exit -1    # actual exit code: 255 (-1 % 256 = 255)
@@ -478,7 +607,11 @@ check_file() {
     # return 0 = success, return 1-255 = failure
     # return without a value uses the last command's exit status
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Command lists propagate exit status ──
 # The exit status of a command list is the LAST command's status:
 false; true    # exit 0 (true is last)
@@ -528,7 +661,11 @@ while true; do
     [[ "$response" == *"ready"* ]] && break
     sleep 5
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Process all files with null-delimited find (handles ALL filenames) ──
 while IFS= read -r -d '' file; do
     process "$file"
@@ -539,7 +676,11 @@ arr=("a" "b" "c")
 for ((i = 0; i < ${#arr[@]}; i++)); do
     printf '%d: %s\n' "$i" "${arr[i]}"
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Loop with index and value (for in + !array[@]) ──
 for i in "${!arr[@]}"; do    # ${!arr[@]} = indices of array
     printf '%d: %s\n' "$i" "${arr[i]}"
@@ -569,21 +710,33 @@ done
 # while condition  → loop while TRUE
 # until condition  → loop while FALSE (i.e., until it becomes true)
 until [[ -f /tmp/ready ]]; do sleep 1; done  # wait until file appears
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `exit` in a subshell doesn't exit the script ──
 echo "before"
 (echo "in subshell"; exit 1)   # subshell exits 1, but...
 echo "after"                    # prints! The main script continues.
 # To propagate: check the subshell's status:
 ( exit 1 ) || { echo "subshell failed" >&2; exit 1; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `$?` is volatile — save it immediately ──
 cmd
 status=$?    # ← save NOW
 echo "status: $status"
 other_cmd
 echo "$?"     # this is other_cmd's status, NOT cmd's!
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `while read` without IFS= and -r (silent data corruption) ──
 # ❌ for line in $(cat file) — word splits, breaks on spaces
 # ❌ while read line        — trims whitespace (IFS=default), interprets backslashes (no -r)

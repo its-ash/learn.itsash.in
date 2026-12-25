@@ -1,9 +1,30 @@
 ---
 title: "03 — The Box Model: Formatting Contexts & Margin Collapse"
-description: "Box-sizing, the formatting context model, margin collapsing rules, and the min-width:auto trap that breaks flex/grid layouts. Code-first reference with production reset and negative-margin patterns."
+description: "`box-sizing`, BFC, margin-collapse rules, the `min-width: auto` flex/grid killer."
+section: "Foundations"
+tags: ["box", "model"]
 ---
 
 # 03 — The Box Model: Formatting Contexts & Margin Collapse
+
+**Practice goal** · Keep a padded field within a 280px container.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.panel { width: 100%; padding: 1rem; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Overflows under content-box sizing. Use border-box to include padding in the declared width.
+
+</details>
 
 Every element is a box: content → padding → border → margin. The engine computes these per element, then lays them out according to a *formatting context* (block, flex, grid, table). The two bugs that waste the most engineering hours — "my width:100% overflows" and "my margins collapsed" — are both box-model mechanics, not mysteries.
 

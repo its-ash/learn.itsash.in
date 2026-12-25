@@ -1,9 +1,30 @@
 ---
 title: "06 — Control Flow"
-description: "if-init scoping, for-range internals, switch dispatch mechanics, labeled breaks, Go 1.22 loop scoping, and select as a concurrent control-flow primitive."
+description: "`if`-init scoping, `range` internals, switch dispatch, labeled breaks, Go 1.22 loop scoping fix."
+section: "Intermediate"
+tags: ["control", "flow"]
 ---
 
 # 06 — Control Flow
+
+**Practice goal** · Capture the loop index in a deferred call.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+for i := 0; i < 3; i++ { defer fmt.Print(i) }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 210 on function exit. Arguments are evaluated immediately but calls run last in first out.
+
+</details>
 
 Go has five control-flow constructs: `if`, `for`, `switch`, `select`, and `goto`. No `while`, no `do-while`, no `match`. This chapter covers the production patterns and the compiler-level mechanics.
 
@@ -36,6 +57,7 @@ func ifInit() {
 	// neither user nor err is accessible here
 }
 ```
+::
 
 ### Brace rules — mandatory and same-line
 
@@ -60,6 +82,7 @@ if x > 0 {
 // ✅ if x > 0 { return }    — compiles
 // ❌ if x > 0 return         — syntax error (no braces)
 ```
+::
 
 ## `for` — One Construct, Four Forms
 
@@ -92,6 +115,7 @@ for i, r := range "café" { } // string: byte_offset + rune
 for v := range ch { }        // channel: value (until closed)
 for i := range 10 { }        // Go 1.22+: integer (0..9)
 ```
+::
 
 ### `range` internals — how it works
 
@@ -142,6 +166,7 @@ func rangeInternals() {
 	}
 }
 ```
+::
 
 ### Go 1.22 loop variable scoping — the fix
 
@@ -182,6 +207,7 @@ func loopScoping() {
 	}
 }
 ```
+::
 
 ## `switch` — Dispatch Mechanics
 
@@ -243,6 +269,7 @@ func initSwitch() {
 	}
 }
 ```
+::
 
 ### Type switch — the interface dispatch pattern
 
@@ -275,6 +302,7 @@ func multiTypeSwitch(v any) {
 	}
 }
 ```
+::
 
 ## Labeled `break`/`continue` — Nested Loop Control
 
@@ -312,6 +340,7 @@ loop:
 	}
 }
 ```
+::
 
 ## `goto` — The One Legitimate Use
 
@@ -353,6 +382,7 @@ errOpen:
 //   - Can't jump out of a function
 // These restrictions prevent spaghetti code — goto is deliberately limited.
 ```
+::
 
 ## `select` — Concurrent Control Flow
 
@@ -397,6 +427,7 @@ func eventLoop(events <-chan Event, done <-chan struct{}) {
 // almost always a bug. Don't use default in for-select unless you
 // genuinely want non-blocking polling with a sleep.
 ```
+::
 
 ## Production Pattern — State Machine with `switch`
 
@@ -471,6 +502,7 @@ func transition(s State, e Event) (State, error) {
 	}
 }
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -506,18 +538,21 @@ for i, v := range s {
 }
 fmt.Println(s)
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 i=0 v=1 len=4
 i=1 v=2 len=5
 i=2 v=3 len=6
 [1 2 3 10 20 30]
 ```
+::
 
 `range` evaluates `s` once at loop start, capturing `len(s) = 3`. The loop runs exactly 3 times (i=0,1,2) with the original values (1,2,3). The `append` inside the loop grows `s`, but `range` doesn't see the new length — it uses the snapshot from loop start.
 

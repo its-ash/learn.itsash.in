@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Lifecycle Hooks
-description: Full lifecycle sequence, setup-time vs mounted-time hooks, onUnmounted cleanup patterns, KeepAlive activation/deactivation, error capture boundaries, and hook execution order guarantees.
+title: "08 — Lifecycle Hooks"
+description: "Full lifecycle sequence, `onMounted` DOM init, `onUnmounted` cleanup, KeepAlive activation, `onErrorCaptured` boundaries."
+section: "Intermediate"
+tags: ["lifecycle", "hooks"]
 ---
 
 # 08 — Lifecycle Hooks
+
+**Practice goal** · Read a browser-only value safely in a server-rendered component.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+onMounted(() => console.log(window.innerWidth))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Runs in the browser after mount. Server rendering has no viewport.
+
+</details>
 
 ## The Complete Lifecycle — Execution Order
 
@@ -204,6 +225,7 @@ onUnmounted(() => {
 })
 </script>
 ```
+::
 
 ::code-wrapper{language="vue" filename="KeepAliveConfig.vue"}
 ```vue

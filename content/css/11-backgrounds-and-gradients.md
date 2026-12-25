@@ -1,9 +1,30 @@
 ---
 title: "11 — Backgrounds & Gradients: Layering, Sizing & the Shorthand Reset Trap"
-description: "Multiple background layers, background-size in the shorthand (the / syntax), background-clip:text for gradient text, and gradient color-stop math. Code-first reference with conic-gradient pie charts and hard-stop stripes."
+description: "Multiple layers, `background-size` `/` syntax, `background-clip: text`, conic-gradient pie charts."
+section: "Intermediate"
+tags: ["backgrounds", "gradients"]
 ---
 
 # 11 — Backgrounds & Gradients: Layering, Sizing & the Shorthand Reset Trap
+
+**Practice goal** · Move the color split to one third without a blurred seam.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.banner { background: linear-gradient(to right, red 50%, blue 50%); }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Creates a hard edge. Both stops occupy the same position.
+
+</details>
 
 The `background` shorthand is a footgun: it resets *every* background sub-property to its default. `background: url(x)` wipes `background-size`, `background-repeat`, and everything else. The fix: set longhands, or include size in the shorthand via the `/` syntax.
 

@@ -1,4 +1,30 @@
+---
+title: "10 — Data Types & NULL Handling"
+description: "Three-valued logic, `COALESCE`, `NULLIF`, type coercion."
+section: "Intermediate"
+tags: ["data", "types", "null"]
+---
+
 # 10 — Data Types & NULL Handling
+
+**Practice goal** · Treat only blank labels as missing.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT COALESCE('', 'guest');
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns an empty string. Apply NULLIF to treat blank input as missing.
+
+</details>
 
 SQL has rich types and a strict — but surprising — treatment of NULL. NULL is the single biggest source of bugs in SQL. This chapter covers the type system and the three-valued logic that NULL introduces.
 

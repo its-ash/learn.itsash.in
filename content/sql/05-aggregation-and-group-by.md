@@ -1,4 +1,30 @@
+---
+title: "05 — Aggregation & GROUP BY"
+description: "`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `HAVING`, grouping quirks."
+section: "Foundations"
+tags: ["aggregation", "group", "by"]
+---
+
 # 05 — Aggregation & GROUP BY
+
+**Practice goal** · Compare a missing group with a group containing only nulls.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT count(*), count(v) FROM (VALUES (0), (NULL)) t(v);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 2 and 1. Column counts exclude nulls.
+
+</details>
 
 Aggregation collapses multiple rows into summary values — counts, sums, averages, minima, maxima. It's how you answer "how many," "how much," "what's the average per group."
 

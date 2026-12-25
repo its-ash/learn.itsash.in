@@ -1,4 +1,8 @@
 ---
+name: Go
+category: Languages
+icon: "ph:lightning"
+order: 7
 title: "Learn Go — From Zero to Principal"
 description: "A deep-dive, code-first Go engineering reference. 28 chapters covering toolchain internals, memory models, concurrency, profiling, and production patterns — built for mid-level developers moving to senior roles."
 ---

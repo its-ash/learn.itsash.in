@@ -1,9 +1,30 @@
 ---
-title: Lua 06 — Strings, Patterns & Byte Processing
-description: Deep-dive into Lua's immutable interned strings, the pattern matching engine (captures, anchors, character classes, frontier), gsub with replacement functions, UTF-8 handling, and production patterns for log parsing, CSV, config files, and binary protocols.
+title: "06 — Strings, Patterns & Byte Processing"
+description: "Immutable interned strings, Lua pattern engine (not regex), captures, frontier `%f`, UTF-8, `string.byte`/`char` for binary protocols."
+section: "Intermediate"
+tags: ["string", "manipulation"]
 ---
 
 # 06 — Strings, Patterns & Byte Processing
+
+**Practice goal** · Count UTF-8 code points in a currency label.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+print(#"€")
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 3 in UTF-8. Use utf8.len to count code points.
+
+</details>
 
 Lua strings are **immutable, interned byte sequences**. There is no separate "character" type — a character is a 1-byte string. Pattern matching uses Lua's own **pattern engine** (not regex): simpler syntax, no alternation (`|`) or lookahead, but with captures, anchors, and a frontier pattern. The `string` library operates on bytes; `utf8` (5.3+) operates on code points. For complex parsing, use **LPeg** (Parsing Expression Grammars).
 
@@ -40,6 +61,7 @@ s:sub(-1)      -- "o" (last byte — negative = from end)
 s:sub(-2)      -- "lo" (last 2 bytes)
 s:sub(2, -2)   -- "ell" (from byte 2 to byte -2)
 ```
+::
 
 ## Pattern Engine — Not Regex
 
@@ -78,6 +100,7 @@ Lua patterns look like regex but are a different engine. No `|`, no `(?:)`, no l
 -- NO backreferences in the MATCH pattern (only in gsub replacement)
 -- % is the escape, not \  (use %. for literal dot, %% for literal %)
 ```
+::
 
 ## `string.match`, `string.gmatch`, `string.find`, `string.gsub`
 
@@ -114,6 +137,7 @@ local result4 = ("hello"):gsub("l", function(c) return nil end)  -- "heo" (nil �
 local result5 = ("hello"):gsub("%w", {h = "H", e = "E", l = "L", o = "O"})  -- "HELL0"
 -- table replacement: matched string → key → replacement value (nil = delete)
 ```
+::
 
 ### Anti-pattern: gsub with magic characters in replacement
 
@@ -153,6 +177,7 @@ end
 local entry = parse_log('192.168.1.1 - - [10/Jan/2024:13:55:36 +0000] "GET /api HTTP/1.1" 200 1234')
 print(entry.ip, entry.method, entry.path, entry.status)  -- 192.168.1.1 GET /api 200
 ```
+::
 
 ## Production Pattern: CSV Parser (handles quoted fields)
 
@@ -187,6 +212,7 @@ end
 
 print(parse_csv('a,b,"c,d",e')[3])  -- "c,d" (quoted field with comma preserved)
 ```
+::
 
 ## Production Pattern: INI Config Parser
 
@@ -223,6 +249,7 @@ debug = true
 ]])
 print(ini.server.host, ini.server.port, ini.server.debug)  -- localhost 8080 true
 ```
+::
 
 ## Frontier Pattern `%f[set]` — Boundary Detection
 
@@ -245,6 +272,7 @@ end
 -- %f[set] at position 1: "previous char" is treated as \0 (not in any set)
 -- So %f[%a] at start of string matches (transition from \0 to alpha)
 ```
+::
 
 ## UTF-8 Handling (Lua 5.3+)
 
@@ -274,6 +302,7 @@ utf8.len("\xFF")    -- nil, 1 (invalid byte at position 1)
 -- utf8.offset(s, n, i?) → byte position of the n-th character
 utf8.offset("héllo", 3)  -- 4 (3rd char "l" starts at byte 4 — é took 2 bytes)
 ```
+::
 
 ### Production: UTF-8 safe string operations
 
@@ -302,6 +331,7 @@ print(utf8_reverse("héllo"))  -- "olléh" (correct character reversal)
 -- s:reverse() would give "olléh" too for this case, but breaks on multi-byte
 -- sequences where byte order matters (e.g., combining marks)
 ```
+::
 
 ## Binary Protocol Parsing with `string.byte`/`string.char`
 
@@ -353,6 +383,7 @@ end
 local msg = write_uint16_be(0x1234) .. write_uint32_le(50000)
 print(#msg)  -- 6 (2 + 4 bytes)
 ```
+::
 
 ## `string.format` — C `printf` Compatible
 
@@ -386,6 +417,7 @@ local function format_int(n)
 end
 print(format_int(1234567))  -- "1,234,567"
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -501,6 +533,7 @@ local s = "a.b.c"
 local result = s:gsub(".", "X")
 print(result)
 ```
+::
 
 <details>
 <summary>Answer</summary>
@@ -509,9 +542,11 @@ Prints `XXXXX` (5 X's), not `aXbXc`.
 
 In Lua patterns, `.` means "any character", not a literal dot. So `gsub(".", "X")` replaces EVERY character with `X`. To match a literal dot, escape it: `%.`:
 
+::code-wrapper{language="lua"}
 ```lua
 local result = s:gsub("%.", "X")  -- "aXbXc" (correct)
 ```
+::
 
 The trap: regex users expect `\.` but Lua uses `%.`. The escape character is `%`, not `\`.
 

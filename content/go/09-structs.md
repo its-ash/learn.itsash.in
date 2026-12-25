@@ -1,9 +1,30 @@
 ---
 title: "09 — Structs"
-description: "Field layout and alignment, embedding as composition, struct tags for serialization, the zero-value-is-useful idiom, and the empty struct set pattern."
+description: "Field alignment/padding, embedding composition, struct tags, zero-value-is-useful idiom, `struct{}` sets."
+section: "Intermediate"
+tags: ["structs"]
 ---
 
 # 09 — Structs
+
+**Practice goal** · Design a comparable key for a record with tags.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+type Record struct{ Tags []string }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Cannot be a map key because a slice field makes the entire struct incomparable.
+
+</details>
 
 ## Field Layout and Memory Alignment
 
@@ -42,6 +63,7 @@ type Good struct {
 // go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@latest
 // fieldalignment -fix ./...
 ```
+::
 
 ## Struct Literals — Named vs Positional
 
@@ -71,6 +93,7 @@ u2 := User{Name: "Bob"}  // ID=0, Email="", IsActive=false
 // ✅ Zero value — all fields zero:
 var u3 User  // User{ID:0, Name:"", Email:"", IsActive:false}
 ```
+::
 
 ## Embedding — Composition, Not Inheritance
 
@@ -114,6 +137,7 @@ func newUserService(db *sql.DB, cache redis.Cache) *UserService {
 	}
 }
 ```
+::
 
 ### Embedding an interface — the decorator pattern
 
@@ -144,6 +168,7 @@ svc := &LoggingService{
 	inner:  realService{},
 }
 ```
+::
 
 ### The embedding ambiguity trap
 
@@ -164,6 +189,7 @@ type C struct {
 // This is the "diamond" problem — Go handles it by requiring explicit
 // disambiguation. There's no virtual inheritance to resolve it automatically.
 ```
+::
 
 ## Struct Tags — Serialization Metadata
 
@@ -183,7 +209,11 @@ type User struct {
 	// DB tags:
 	CreatedAt time.Time `json:"created_at" db:"created_at"`
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── JSON tag options ───
 //   json:"name"            — field name in JSON
 //   json:"name,omitempty"  — omit if zero value (0, "", false, nil)
@@ -191,7 +221,11 @@ type User struct {
 //   json:"-,omitempty"      — field literally named "-" (edge case)
 //   json:"name,string"      — serialize as a JSON string ("42" not 42)
 //   json:"name,omitempty,omitempty"  — last wins (just omitempty)
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Validation tags (go-playground/validator) ───
 //   validate:"required"        — must be non-zero
 //   validate:"min=1,max=100"  — numeric range
@@ -202,6 +236,7 @@ type User struct {
 //   go vet ./...
 //   // "struct field tag X not compatible with reflect.StructTag.Get"
 ```
+::
 
 ## The Zero-Value-Is-Useful Idiom
 
@@ -248,6 +283,7 @@ func NewConfig(dsn string) *Config {
 	return &Config{dsn: dsn, timeout: 30 * time.Second}
 }
 ```
+::
 
 ## Empty Struct — The Zero-Byte Type
 
@@ -280,7 +316,11 @@ func (s *Set[T]) Remove(v T) {
 func (s *Set[T]) Len() int {
 	return len(s.m)
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Signal channel (chan struct{} carries no data, zero-size) ───
 done := make(chan struct{})
 go func() {
@@ -299,6 +339,7 @@ go func() {
 // │  efficient than map[T]bool (bool is 1 byte). │
 // └───────────────────────────────────────────────┘
 ```
+::
 
 ## Struct Comparison and `reflect.DeepEqual`
 
@@ -335,6 +376,7 @@ func (w WithSlice) Equals(other WithSlice) bool {
 // Comparable structs can be MAP KEYS:
 m := map[Point]string{{0, 0}: "origin", {1, 1}: "diagonal"}
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -376,15 +418,18 @@ type T struct {
 }
 fmt.Println(unsafe.Sizeof(S{}), unsafe.Sizeof(T{}))
 ```
+::
 
 What's printed (on a 64-bit system)?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 32 24
 ```
+::
 
 **`S`** (poorly ordered): A(8) + B(1) + 7 padding + C(8) + D(1) + 7 padding = 32 bytes
 

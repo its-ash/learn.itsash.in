@@ -1,9 +1,30 @@
 ---
 title: "27 — Profiling & Performance"
-description: "pprof CPU/heap/goroutine profiling, escape analysis, allocation reduction, strings.Builder, sync.Pool, and benchmark-driven optimization."
+description: "`pprof` CPU/heap/goroutine, escape analysis, allocation reduction, `strings.Builder`, `sync.Pool`, inlining."
+section: "Advanced"
+tags: ["profiling", "performance"]
 ---
 
 # 27 — Profiling & Performance
+
+**Practice goal** · Compare two buffer capacities on identical input.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+go test -run '^$' -bench . -benchmem
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Reports allocation costs separately from elapsed time. Compare identical workloads.
+
+</details>
 
 ## The Optimization Workflow
 
@@ -20,6 +41,7 @@ Key principle: ALLOCATIONS are the #1 performance problem in Go.
   - Stack allocations are free (no GC, no allocation overhead).
   - Reducing allocs/op often improves performance more than micro-optimizing CPU.
 ```
+::
 
 ## `pprof` — CPU and Heap Profiling
 
@@ -43,6 +65,7 @@ go tool pprof mem.out
 go tool pprof -http=:8080 cpu.out
 # Opens a browser with flame graphs, source view, and call graph.
 ```
+::
 
 ### `pprof` in a Running Server
 
@@ -62,6 +85,7 @@ go func() {
 // go tool pprof http://localhost:6060/debug/pprof/block                # blocking (needs runtime.SetBlockProfileRate)
 // go tool pprof http://localhost:6060/debug/pprof/mutex                # mutex contention
 ```
+::
 
 ## Escape Analysis — The Allocation Decision
 
@@ -77,7 +101,11 @@ func noEscape() int {
 	x := 42       // does not escape — stays on stack, free
 	return x
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Heap-allocated (escapes — address returned) ───
 func escapes() *int {
 	x := 42       // escapes to heap — &x leaves the function
@@ -90,7 +118,11 @@ func interfaceEscape() {
 	var i any = x  // x escapes — interface stores (type, *x)
 	fmt.Println(i)
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── The fmt.Println escape (common in hot paths) ───
 func fmtEscape() {
 	for i := 0; i < 1000000; i++ {
@@ -104,6 +136,7 @@ func noFmtEscape() {
 	}
 }
 ```
+::
 
 ## Allocation Reduction — The Top Patterns
 
@@ -130,6 +163,7 @@ func goodConcat(words []string) string {
 	return b.String()  // single allocation for the final string
 }
 ```
+::
 
 ### 2. Pre-allocate slices and maps
 
@@ -156,6 +190,7 @@ func goodCollect(items []int) []int {
 // Same for maps:
 m := make(map[string]int, 1000)  // pre-allocate buckets — avoids incremental rehashing
 ```
+::
 
 ### 3. `sync.Pool` for reusable objects
 
@@ -176,6 +211,7 @@ func process(data []byte) string {
 }
 // Reduces allocations in hot paths — buffers are reused instead of allocated.
 ```
+::
 
 ### 4. Avoid `[]byte` ↔ `string` conversions
 
@@ -196,6 +232,7 @@ func goodContains(s string, sub string) bool {
 // b := unsafe.Slice(unsafe.StringData(s), len(s))  // []byte sharing s's memory
 // ⚠️ Never modify b — corrupts the read-only string table.
 ```
+::
 
 ### 5. Pass large structs by pointer
 
@@ -216,6 +253,7 @@ func processBigGood(b *BigStruct) error {  // 8 bytes (pointer)
 // ⚠️ For small structs (≤ 64 bytes), the value copy is cheaper than
 // the pointer indirection. Benchmark to decide.
 ```
+::
 
 ## Benchmarking Allocation Reduction
 
@@ -251,6 +289,7 @@ func BenchmarkGoodConcat(b *testing.B) {
 }
 // Result: 1 alloc/op, ~32 B/op — 5x fewer allocations
 ```
+::
 
 ## Inlining — When the Compiler Optimizes
 
@@ -288,6 +327,7 @@ func complex(n int) int {
 //go:inline
 func hotPath(x int) int { return x * 2 }
 ```
+::
 
 ## Memory Leaks — Detection
 
@@ -316,6 +356,7 @@ type Cache struct {
 }
 // Fix: add TTL-based eviction or a max size with LRU.
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -352,6 +393,7 @@ func B() string {
 	return b.String()
 }
 ```
+::
 
 Does `b` in `B()` escape to the heap?
 ::
@@ -363,11 +405,13 @@ Does `b` in `B()` escape to the heap?
 `A(&b)` passes `&b` to another function. The compiler can't prove that `A` doesn't store the pointer somewhere (in a global, a channel, a struct that outlives `B`). To be safe, escape analysis moves `b` to the heap.
 
 Verify:
+::code-wrapper{language="bash"}
 ```bash
 go build -gcflags='-m' main.go
 # ./main.go:5:6: moved to heap: b
 # ./main.go:6:7: &b escapes to heap
 ```
+::
 
 If `A` were inlined (small enough), the compiler might see that `&b` doesn't escape and keep `b` on the stack. But `bytes.Buffer.WriteString` is a method call that the compiler may not inline, so the escape analysis is conservative.
 

@@ -1,9 +1,32 @@
 ---
 title: "Dart — Architecture, Compilation Pipeline & Toolchain"
-description: "Deep-dive into Dart's compilation strategies (AOT/JIT/kernel), VM internals, pub workspace configuration, and production toolchain setup. Code-first engineering reference."
+description: "AOT/JIT/kernel pipeline, platform conditionals, `pubspec.yaml`, native compilation."
+section: "Foundations"
+tags: ["introduction", "setup"]
 ---
 
 # Dart — Architecture, Compilation Pipeline & Toolchain
+
+Run `void main() { print(2 + 3); }` in a Dart file. Execution starts in `main`. Replace the numbers with quoted strings to see how the operand types change the meaning of addition.
+
+**Practice goal** · Compare identical and equality for two runtime lists.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print(identical(const [1], const [1]));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true. Equal constant objects are canonicalized. Compare two ordinary lists.
+
+</details>
 
 ## Compilation Pipeline Internals
 
@@ -267,6 +290,7 @@ In AOT (release), `assert` is completely stripped — the expression `_sendNotif
 
 The fix — use an explicit check, not `assert`:
 
+::code-wrapper{language="dart"}
 ```dart
 void processOrder(Order order) {
   if (!_sendNotification(order)) {
@@ -275,6 +299,7 @@ void processOrder(Order order) {
   _commitOrder(order);
 }
 ```
+::
 
 `assert` is for development-time invariants (conditions that should never fail if the code is correct). Runtime validation (especially side effects) must use `if`/`throw`. The `assert` body is dead code in release.
 

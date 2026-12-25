@@ -1,4 +1,30 @@
+---
+title: "05 — Functions"
+description: "Statements vs expressions, divergence, `impl`."
+section: "Foundations"
+tags: ["functions"]
+---
+
 # 05 — Functions
+
+**Practice goal** · Return a calculation as a tail expression.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+fn total() -> i32 { 5 }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 5. Adding a semicolon turns the tail into a statement and leaves unit.
+
+</details>
 
 ## Defining Functions
 

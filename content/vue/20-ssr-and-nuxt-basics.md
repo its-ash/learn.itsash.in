@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — SSR & Nuxt Basics
-description: Server-side rendering hydration, onServerPrefetch data loading, state serialization, hydration mismatch causes, Nuxt universal rendering, and SSR-safe composables.
+title: "20 — SSR & Nuxt Basics"
+description: "Hydration lifecycle, `onServerPrefetch`, state serialization, hydration mismatch causes, Nuxt `useFetch`, SSR-safe composables."
+section: "Advanced"
+tags: ["ssr", "nuxt", "basics"]
 ---
 
 # 20 — SSR & Nuxt Basics
+
+**Practice goal** · Keep a generated identifier stable through hydration.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const id = useState('id', () => Math.random())
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Nuxt transfers the initialized value to hydration. Independent random calls can disagree.
+
+</details>
 
 ## SSR Lifecycle — Server vs Client
 

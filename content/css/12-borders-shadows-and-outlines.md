@@ -1,9 +1,30 @@
 ---
 title: "12 — Borders, Shadows, Outlines & Focus States"
-description: "Border-radius elliptical math, layered box-shadow elevation (Material Design), outline vs border for focus, :focus-visible, and the overflow-clips-shadow trap. Code-first reference with accessible focus-ring systems."
+description: "Layered elevation, `outline` vs `border` (layout shift), `:focus-visible`, the overflow-clips-shadow trap."
+section: "Intermediate"
+tags: ["borders", "shadows", "outlines"]
 ---
 
 # 12 — Borders, Shadows, Outlines & Focus States
+
+**Practice goal** · Keep focus visible inside a clipped toolbar.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+button:focus-visible { outline: 3px solid currentColor; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Adds no layout width. Leave space so an ancestor with clipping cannot hide it.
+
+</details>
 
 Borders and shadows are visual styling; outlines are for focus states. The key distinction: `border` affects layout (takes space); `outline` and `box-shadow` don't. That's why focus rings use `outline` — no layout shift when focus appears.
 

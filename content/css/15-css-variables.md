@@ -1,9 +1,30 @@
 ---
 title: "15 — CSS Variables: Custom Properties as the Theming Engine"
-description: "Custom property cascade and inheritance, var() fallback vs invalid-value semantics, runtime theming via data-theme + prefers-color-scheme, JS setProperty bridge, and redefinition in @media. Code-first reference for production design-token systems."
+description: "Cascade/inheritance, invalid-value semantics, runtime theming, JS `setProperty` bridge."
+section: "Advanced"
+tags: ["css", "variables"]
 ---
 
 # 15 — CSS Variables: Custom Properties as the Theming Engine
+
+**Practice goal** · Handle both a missing token and an invalid length token.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+p { --ink: 12px; color: var(--ink, red); }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Inherits color. The variable exists so the fallback is skipped even though the substituted color is invalid.
+
+</details>
 
 CSS custom properties (`--name`) are real properties that cascade, inherit, and are readable/writable from JS at runtime. They are *not* preprocessor text substitution. This is what makes them the theming engine: change a variable on `:root`, and every consumer re-paints in one frame.
 

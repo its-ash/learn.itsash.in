@@ -1,4 +1,30 @@
+---
+title: "34 — Common Pitfalls"
+description: "26 short traps with fixes, in one page."
+section: "Advanced"
+tags: ["common", "pitfalls"]
+---
+
 # 34 — Common Pitfalls
+
+**Practice goal** · Wrap a negative offset into a valid index.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{}", -5i32 % 3);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints -2. Use rem_euclid for a nonnegative cyclic index.
+
+</details>
 
 A one-page collection of the traps from this course. Each one: the surprising code, why it happens, and the fix. All outputs were checked with Rust 1.97 (edition 2024).
 

@@ -1,9 +1,30 @@
 ---
 title: "26 — Concurrency Patterns"
-description: "Worker pool, pipeline, fan-out/fan-in, generator, errgroup bounded concurrency, semaphore, and graceful shutdown patterns."
+description: "Worker pool, pipeline, fan-out/fan-in, `errgroup`, semaphore, generator, graceful shutdown."
+section: "Advanced"
+tags: ["concurrency", "patterns"]
 ---
 
 # 26 — Concurrency Patterns
+
+**Practice goal** · Stop the producer when a consumer exits early.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+jobs := make(chan int, 1); jobs <- 1; close(jobs); fmt.Println(<-jobs)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 1. Closing preserves queued jobs until consumers drain them.
+
+</details>
 
 ## Worker Pool — Bounded Concurrency
 
@@ -75,6 +96,7 @@ func runWorkerPool(ctx context.Context, jobs []Job, numWorkers int) []Result {
 	return results
 }
 ```
+::
 
 ## Pipeline — Stage-by-Stage Processing
 
@@ -144,6 +166,7 @@ func main() {
 	}
 }
 ```
+::
 
 ## Fan-Out, Fan-In — Parallel Processing
 
@@ -190,6 +213,7 @@ func fanOutFanIn(ctx context.Context, input <-chan int, numWorkers int) <-chan i
 	return merged
 }
 ```
+::
 
 ## `errgroup.Group` — Bounded Concurrent with Error Handling
 
@@ -222,6 +246,7 @@ func fetchAll(ctx context.Context, urls []string) ([][]byte, error) {
 	return results, nil
 }
 ```
+::
 
 ## Semaphore — Bounded Concurrency Without a Worker Pool
 
@@ -258,6 +283,7 @@ func processWithLimit(ctx context.Context, items []int, maxConcurrent int) error
 //   - You don't want to pre-allocate a channel buffer
 //   - Each goroutine needs to do setup/teardown around the work
 ```
+::
 
 ## Generator — Lazy Stream
 
@@ -298,6 +324,7 @@ func main() {
 // the goroutine leaks if the consumer stops reading before the generator
 // is done. The `for n := range` exits when ctx is canceled → out is closed.
 ```
+::
 
 ## Graceful Shutdown — Production Pattern
 
@@ -333,6 +360,7 @@ func main() {
 	log.Println("server stopped")
 }
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -382,6 +410,7 @@ func main() {
 	}
 }
 ```
+::
 
 Does this program terminate? What's printed (order may vary)?
 ::
@@ -390,13 +419,15 @@ Does this program terminate? What's printed (order may vary)?
 
 Yes, it terminates. Printed (in some order):
 
-```
+::code-wrapper{language="text"}
+```text
 1
 4
 9
 16
 25
 ```
+::
 
 The program works because:
 1. 3 workers start, reading from the shared `jobs` channel.

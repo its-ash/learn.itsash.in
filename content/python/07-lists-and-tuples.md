@@ -1,4 +1,30 @@
+---
+title: "07 — Lists & Tuples"
+description: "Mutability, slicing, comprehensions, packing/unpacking, `copy`/`deepcopy`."
+section: "Intermediate"
+tags: ["lists", "tuples"]
+---
+
 # 07 — Lists & Tuples
+
+**Practice goal** · Build three independent inventory rows.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+rows = [[]] * 2; rows[0].append(1); print(rows)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Shows two populated rows. Repetition copies references. Use a comprehension.
+
+</details>
 
 ## Lists — Ordered, Mutable, Mixed Types
 

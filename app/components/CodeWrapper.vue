@@ -77,15 +77,15 @@ async function downloadAsImage() {
 
 <template>
     <div class="code-wrapper-parent p-4" ref="wrapperRef">
-        <div  class="code-wrapper">
+        <div class="code-wrapper">
             <div v-if="filename || language" class="code-header">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-1">
                     <span class="code-dot" />
                     <span class="code-dot" />
                     <span class="code-dot" />
                 </div>
-                <div class="flex items-center gap-3">
-                    <span v-if="filename" class="code-filename">{{ filename }}</span>
+                <div class="flex min-w-0 items-center gap-2">
+                    <span v-if="filename" class="code-filename truncate" :title="filename">{{ filename }}</span>
                     <span v-else-if="language" class="code-lang">{{ resolvedLang }}</span>
                     <button data-html2canvas-ignore="true" type="button" class="code-download" :disabled="isDownloading"
                         :title="isDownloading ? 'Generating...' : 'Download as image'" @click="downloadAsImage">
@@ -111,7 +111,7 @@ async function downloadAsImage() {
     border-radius: 0.5rem;
 }
 .code-wrapper {
-    border: 1px solid var(--c-fg);
+    box-shadow: var(--surface-shadow);
     overflow: hidden;
 }
 
@@ -119,17 +119,16 @@ async function downloadAsImage() {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.5rem 1rem;
-    border-bottom: 1px solid var(--c-fg);
-    background: var(--c-bg);
+    padding-inline: .75rem 0;
+    gap: .75rem;
+    background: var(--tint);
 }
 
-
-
 .code-dot {
-    width: 0.625rem;
-    height: 0.625rem;
-    border: 1.5px solid var(--c-fg);
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: var(--accent);
 }
 
 .code-filename,
@@ -137,8 +136,7 @@ async function downloadAsImage() {
     font-family: var(--font-mono);
     font-size: 0.75rem;
     font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
+    letter-spacing: .02em;
     color: var(--c-muted-fg);
 }
 
@@ -146,14 +144,14 @@ async function downloadAsImage() {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 1.5rem;
-    height: 1.5rem;
+    flex: 0 0 44px;
+    height: 44px;
     padding: 0;
     border: none;
     background: none;
     color: var(--c-fg);
     cursor: pointer;
-    opacity: 0.6;
+    opacity: 0.85;
     transition: opacity 0.1s;
 }
 
@@ -187,7 +185,7 @@ async function downloadAsImage() {
 }
 
 .code-wrapper :deep(.hljs) {
-    background: var(--c-bg);
+    background: var(--paper);
     color: var(--c-fg);
 }
 </style>

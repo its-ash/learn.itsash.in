@@ -1,9 +1,30 @@
 ---
-title: Scala — Pattern Matching, Exhaustiveness & Branch Elimination
-description: Production-grade pattern matching, sealed exhaustiveness, refutable vs irrefutable patterns, match type desugaring, and control-flow-as-expression semantics in Scala 3.
+title: "04 — Pattern Matching, Exhaustiveness & Branch Elimination"
+description: "Sealed exhaustiveness, type erasure traps, custom extractors, match types, `Either`/`Try`/`Option` as error values."
+section: "Foundations"
+tags: ["control", "flow"]
 ---
 
 # 04 — Pattern Matching, Exhaustiveness & Branch Elimination
+
+**Practice goal** · Include the final page in a range.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+println(for i <- 1 until 3 yield i)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Includes 1 and 2. Use to for an inclusive upper bound.
+
+</details>
 
 ## `if` / `else` — Expression, Not Statement
 

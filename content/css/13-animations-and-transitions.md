@@ -1,9 +1,30 @@
 ---
 title: "13 — Animations & Transitions: The Compositor Pipeline"
-description: "Which properties animate on the GPU (transform/opacity) vs which trigger layout, cubic-bezier overshoot curves, the height:auto trap, grid-template-rows 0fr to 1fr, will-change memory cost, and prefers-reduced-motion. Code-first reference for 60fps animation."
+description: "GPU vs layout-triggering properties, `cubic-bezier` overshoot, the `height: auto` trap, `grid-template-rows`."
+section: "Intermediate"
+tags: ["animations", "transitions"]
 ---
 
 # 13 — Animations & Transitions: The Compositor Pipeline
+
+**Practice goal** · Start three loaders at different points in the same cycle.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.badge { animation-delay: -1s; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Starts halfway through a two-second animation. Negative delay advances its timeline.
+
+</details>
 
 The render pipeline is: style → layout → paint → composite. Animating `transform` and `opacity` skips layout and paint — they're compositor-only (GPU). Animating `width`/`height`/`top`/`left` triggers layout *every frame* → janky. This is the single most important performance rule in CSS.
 

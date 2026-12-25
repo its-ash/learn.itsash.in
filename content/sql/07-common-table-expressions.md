@@ -1,4 +1,30 @@
+---
+title: "07 — Common Table Expressions (CTEs)"
+description: "`WITH`, readability, chaining, materialization hints."
+section: "Intermediate"
+tags: ["common", "table", "expressions"]
+---
+
 # 07 — Common Table Expressions (CTEs)
+
+**Practice goal** · Use one filtered result twice without repeating its definition.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+WITH x AS (SELECT 1 AS n) SELECT a.n + b.n FROM x a CROSS JOIN x b;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 2. Both references belong to this statement. A later statement cannot reuse x.
+
+</details>
 
 A Common Table Expression (CTE) is a named temporary result set defined with `WITH`, usable within a single `SELECT`/`INSERT`/`UPDATE`/`DELETE`. CTEs make complex queries readable by breaking them into named stages — and enable recursion (chapter 19).
 

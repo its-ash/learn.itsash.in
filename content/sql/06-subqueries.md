@@ -1,4 +1,30 @@
+---
+title: "06 — Subqueries"
+description: "Scalar, correlated, `EXISTS`/`IN`, semi/anti-joins."
+section: "Intermediate"
+tags: ["subqueries"]
+---
+
 # 06 — Subqueries
+
+**Practice goal** · Exclude matched IDs when the lookup contains null.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT 1 WHERE 1 NOT IN (2, NULL);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns no row. A null makes the unmatched comparison unknown. Use a correlated NOT EXISTS.
+
+</details>
 
 A subquery is a query nested inside another query. Subqueries appear in `WHERE`, `SELECT`, `FROM`, `HAVING`, and join clauses. They compose queries before reaching for CTEs (chapter 07) or joins.
 

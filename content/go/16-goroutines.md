@@ -1,9 +1,30 @@
 ---
 title: "16 — Goroutines"
-description: "Goroutine scheduling model (G-M-P), stack growth, GOMAXPROCS, leak prevention, and the preemptive scheduler — the concurrency engine."
+description: "G-M-P scheduling model, stack growth, GOMAXPROCS, leak prevention, unbounded fan-out, preemption."
+section: "Intermediate"
+tags: ["goroutines"]
 ---
 
 # 16 — Goroutines
+
+**Practice goal** · Make main wait for two independent workers.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+go fmt.Print("done")
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+May print nothing if main exits immediately. Wait for completion explicitly.
+
+</details>
 
 ## The G-M-P Scheduling Model
 
@@ -38,6 +59,7 @@ func schedulingModel() {
 	// block on I/O, yielding the thread).
 }
 ```
+::
 
 ## Starting Goroutines
 
@@ -70,6 +92,7 @@ func main() {
 // ⚠️ The main goroutine can exit before others finish — all goroutines
 // are killed when main returns. ALWAYS synchronize (WaitGroup, channel).
 ```
+::
 
 ## The Main Exit Problem
 
@@ -104,6 +127,7 @@ func channelMain() {
 	<-done  // block until done is closed
 }
 ```
+::
 
 ## Goroutine Leaks — Detection and Prevention
 
@@ -163,6 +187,7 @@ func safeProducer(ctx context.Context) <-chan int {
 	return ch
 }
 ```
+::
 
 ## Detecting Leaks with `pprof`
 
@@ -189,6 +214,7 @@ func safeProducer(ctx context.Context) <-chan int {
 //     goleak.VerifyTestMain(m)  // fails if goroutines leak after tests
 // }
 ```
+::
 
 ## Unbounded Fan-Out — The Resource Exhaustion Trap
 
@@ -240,6 +266,7 @@ func fetchAllGood(urls []string, maxWorkers int) {
 	}
 }
 ```
+::
 
 ## The Closure Capture Trap (Pre-1.22)
 
@@ -275,6 +302,7 @@ func captureShadow() {
 // Go 1.22+: the original code is safe — each iteration has its own i.
 // The `go func(i int) { ... }(i)` pattern is still correct on 1.22+.
 ```
+::
 
 ## Panic in Goroutines — Program Crash
 
@@ -304,6 +332,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 ```
+::
 
 ## GOMAXPROCS — When to Change It
 
@@ -335,6 +364,7 @@ func gomaxprocs() {
 	fmt.Println("Ps:", n)
 }
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -372,6 +402,7 @@ func main() {
 	time.Sleep(time.Second)
 }
 ```
+::
 
 On Go 1.22+, what's printed? (Order may vary.)
 ::
@@ -379,9 +410,11 @@ On Go 1.22+, what's printed? (Order may vary.)
 <summary>Answer</summary>
 
 Go 1.22+:
-```
+::code-wrapper{language="text"}
+```text
 0 1 2
 ```
+::
 (order may vary because goroutines run concurrently)
 
 Go 1.22 makes each iteration's loop variable distinct. Each goroutine captures its own `i`, so they print 0, 1, 2 (in some order).

@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Dynamic & Async Components
-description: component :is switching, defineAsyncComponent loading/error/timeout, KeepAlive LRU caching with include/exclude, Suspense orchestration, and shallowRef for component references.
+title: "14 — Dynamic & Async Components"
+description: "`component :is`, `defineAsyncComponent` states, KeepAlive LRU caching, `shallowRef` for component refs, Suspense."
+section: "Intermediate"
+tags: ["dynamic", "async", "components"]
 ---
 
 # 14 — Dynamic & Async Components
+
+**Practice goal** · Switch panels while preserving a draft for each ID.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="vue"}
+```vue
+<component :is="panel" :key="recordId" />
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Remounts when the key changes. Keep the key stable to preserve local edits.
+
+</details>
 
 ## component :is — Runtime Component Switching
 
@@ -144,6 +165,7 @@ const route = useRoute()
   </KeepAlive>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="KeepAliveTab.vue"}
 ```vue
@@ -220,6 +242,7 @@ onErrorCaptured((err) => {
   </Suspense>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="AsyncChild.vue"}
 ```vue

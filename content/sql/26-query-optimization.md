@@ -1,4 +1,30 @@
+---
+title: "26 — Query Optimization & EXPLAIN"
+description: "`EXPLAIN ANALYZE`, seq vs index scans, join strategies."
+section: "Advanced"
+tags: ["query", "optimization"]
+---
+
 # 26 — Query Optimization & EXPLAIN
+
+**Practice goal** · Compare startup and total cost for a small result.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+EXPLAIN SELECT * FROM orders LIMIT 1;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can favor a sequential scan because startup cost matters. Compare the plan without LIMIT.
+
+</details>
 
 ## EXPLAIN Variants — What Each Shows
 

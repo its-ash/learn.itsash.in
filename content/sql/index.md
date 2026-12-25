@@ -1,4 +1,8 @@
 ---
+name: SQL
+category: Languages
+icon: "ph:database"
+order: 8
 title: Learn SQL — From Zero to Pro
 description: A comprehensive, edge-case-covering, idiomatic SQL curriculum. 30 chapters covering SELECT, joins, aggregations, window functions, CTEs, transactions, indexing, normalization, JSON columns, recursive queries, performance tuning, and more. Go from beginner to pro SQL developer.
 ---

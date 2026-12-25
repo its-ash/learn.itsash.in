@@ -1,9 +1,30 @@
 ---
-title: Lua 11 — Coroutines, Cooperative Multitasking & Generators
-description: Deep-dive into Lua coroutines: coroutine.create/resume/yield mechanics, the yield-resume value passing protocol, generators via coroutine.wrap, cooperative task scheduling, producer-consumer pipelines, and async-like patterns without external libraries. Production patterns for iterators, cooperative scheduling, and backpressure.
+title: "11 — Coroutines, Cooperative Multitasking & Generators"
+description: "`create`/`resume`/`yield` protocol, stackful yielding, generators as iterators, producer-consumer pipelines, cooperative scheduler."
+section: "Advanced"
+tags: ["coroutines"]
 ---
 
 # 11 — Coroutines, Cooperative Multitasking & Generators
+
+**Practice goal** · Handle a second resume of a completed task.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+local co=coroutine.create(function() return 7 end); print(coroutine.resume(co))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true then 7. A second resume fails because the coroutine finished.
+
+</details>
 
 Coroutines are Lua's **cooperative multitasking** primitive. A coroutine is a function with its own stack that can suspend (`coroutine.yield`) and resume (`coroutine.resume`). Unlike threads (preemptive), coroutines yield control explicitly. This makes them perfect for **generators**, **lazy iterators**, **producer-consumer pipelines**, and **async-style code** without callbacks. Lua's coroutines are **symmetric** (one resume ↔ one yield) and **stackful** (can yield from nested calls).
 
@@ -41,6 +62,7 @@ print(coroutine.status(co))            -- "dead" (function completed)
 local ok4, err = coroutine.resume(co)  -- cannot resume a dead coroutine
 print(ok4, err)                         -- false  "cannot resume dead coroutine"
 ```
+::
 
 ## The Resume-Yield Value Protocol
 
@@ -67,6 +89,7 @@ print(r2)                                    -- true  200 (c*d, the return value
 -- Key: the FIRST resume's args go to the function parameters.
 -- Subsequent resume's args go to the yield() expressions.
 ```
+::
 
 ## `coroutine.wrap` — Generator Function
 
@@ -107,6 +130,7 @@ for i = 1, 10 do
   io.write(fib(), " ")  -- 1 1 2 3 5 8 13 21 34 55
 end
 ```
+::
 
 ## Generators as `for` Loop Iterators
 
@@ -139,6 +163,7 @@ end
 local sq = squares()
 for i = 1, 5 do print(sq()) end  -- 1 4 9 16 25 (only 5 computed, not infinite)
 ```
+::
 
 ## Tree Traversal with Coroutines
 
@@ -195,6 +220,7 @@ print()
 -- Python generators can't yield from nested calls without "yield from".
 -- Lua coroutines yield transparently through any call depth.
 ```
+::
 
 ## Producer-Consumer Pipeline
 
@@ -251,6 +277,7 @@ local result = drain(doubled)
 print(table.concat(result, ", "))  -- 20, 40, 60, 80
 -- Lazy: each value flows through the pipeline only when drain pulls it
 ```
+::
 
 ## Cooperative Task Scheduler
 
@@ -305,6 +332,7 @@ end, "B")
 sched:run()
 -- Output (interleaved): A:1, B:1, A:2, B:2, A:3, B:3
 ```
+::
 
 ## Async-like Pattern (No Callbacks)
 
@@ -354,6 +382,7 @@ end)
 event_loop.run()
 -- This pattern scales to thousands of concurrent "async" tasks on one OS thread
 ```
+::
 
 ## Error Handling in Coroutines
 
@@ -395,6 +424,7 @@ print(gen())  -- 2
 local val, err = gen()
 print(val, err)  -- nil  "mid-generation failure" (error caught, no propagation)
 ```
+::
 
 ## `coroutine.yield` from Deep Nesting (Stackful)
 
@@ -424,6 +454,7 @@ print(gen())  -- "from middle"
 print(gen())  -- "from outer"
 print(gen())  -- nil (dead)
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -515,6 +546,7 @@ for v in count do  -- use the generator as an iterator
 end
 print(table.concat(values, ","))
 ```
+::
 
 <details>
 <summary>Answer</summary>

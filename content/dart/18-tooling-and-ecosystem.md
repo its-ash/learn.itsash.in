@@ -1,9 +1,30 @@
 ---
 title: "Dart — Tooling, Code Generation & CI/CD Pipeline"
-description: "Deep-dive into Dart's analyzer configuration, build_runner code generation, freezed/json_serializable patterns, CI pipeline setup, and strict analysis rules. Code-first engineering reference."
+description: "Strict analysis, `build_runner`, `freezed`/`json_serializable`, CI pipeline."
+section: "Advanced"
+tags: ["tooling", "ecosystem"]
 ---
 
 # Dart — Tooling, Code Generation & CI/CD Pipeline
+
+**Practice goal** · Check formatting without touching the working tree.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+dart format --output=none --set-exit-if-changed .
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns a failure status for formatting changes without editing files. Use it in CI.
+
+</details>
 
 ## `analysis_options.yaml` — Strict Analysis Configuration
 
@@ -111,7 +132,11 @@ class User {
 final user = User(id: 1, name: 'Alice', createdAt: DateTime.now());
 final json = user.toJson();  // {'id': 1, 'name': 'Alice', 'created_at': '...'}
 final parsed = User.fromJson(json);  // type-safe, validated at runtime
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Custom converters (for non-standard types) ──
 class DateTimeMillisConverter implements JsonConverter<DateTime, int> {
   const DateTimeMillisConverter();
@@ -144,7 +169,11 @@ import 'package:freezed_annotation/freezed_annotation.dart';
 
 part 'result.freezed.dart';
 part 'result.g.dart';  // for JSON (if using @Freezed(toJson: true))
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Sealed union (like a sealed class with data) ──
 @freezed
 sealed class Result<T> with _$Result<T> {
@@ -162,7 +191,11 @@ String describe<T>(Result<T> r) => switch (r) {
   Failure(:final error) => 'ERR: $error',
   Loading() => 'Loading...',
 };
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Immutable data class with copyWith ──
 @freezed
 class User with _$User {
@@ -226,6 +259,7 @@ jobs:
         with:
           file: coverage/lcov.info
 ```
+::
 
 ## The Formatter — `dart format`
 
@@ -364,6 +398,7 @@ The developer changes `json['id'] as int` to `json['id'] as int? ?? 0`, but afte
 
 The fix — change the source (`user.dart`), not the generated file:
 
+::code-wrapper{language="dart"}
 ```dart
 // user.dart
 @JsonSerializable()
@@ -377,6 +412,7 @@ class User {
   Map<String, dynamic> toJson() => _$UserToJson(this);
 }
 ```
+::
 
 Then run `dart run build_runner build` — the regenerated `user.g.dart` will handle `id` as nullable or with a default (from the annotation).
 

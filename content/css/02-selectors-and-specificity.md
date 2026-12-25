@@ -1,9 +1,30 @@
 ---
 title: "02 — Selectors, Specificity & the Cascade Algorithm"
-description: "Selector matching is right-to-left, specificity is a 4-tuple compared column-wise, and the cascade is origin→layer→specificity→order→inheritance. Code-first reference with cascade-layer architecture and the specificity arms-race anti-pattern."
+description: "Right-to-left matching, the 4-tuple specificity, cascade layers as the precedence primitive."
+section: "Foundations"
+tags: ["selectors", "specificity"]
 ---
 
 # 02 — Selectors, Specificity & the Cascade Algorithm
+
+**Practice goal** · Make a component easy to override inside an ID selector.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+:where(#app) a { color: red } a { color: blue }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Uses blue. The selector inside where contributes zero specificity.
+
+</details>
 
 The cascade is an algorithm, not a vibe. When N rules match an element, the engine computes a winner in this order: **origin/importance → cascade layer → specificity → source order → inheritance → initial value**. Misunderstanding any tier produces "why isn't my style applying?" Every selector you write is a specificity budget — spend it flat.
 

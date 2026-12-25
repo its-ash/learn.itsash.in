@@ -1,4 +1,32 @@
+---
+title: "01 — Introduction & Setup"
+description: "Relational model, PostgreSQL/SQLite install, `psql`/`sqlite3`."
+section: "Foundations"
+tags: ["introduction", "setup"]
+---
+
 # 01 — Introduction & Setup
+
+Run `SELECT 2 + 3 AS total;` in a PostgreSQL query window. You get one row with a column named total. A calculation needs no table, which makes it a useful way to check a formula before applying it to thousands of records.
+
+**Practice goal** · Keep a fraction when dividing two counts.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT 1 / 2;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 0 in PostgreSQL. Integer division truncates. Use 1.0 for a fractional ratio.
+
+</details>
 
 ## What Is SQL?
 

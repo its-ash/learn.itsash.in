@@ -1,4 +1,30 @@
+---
+title: "10 — Lifetimes"
+description: "`'a`, elision rules, `'static`, `T: 'static`."
+section: "Intermediate"
+tags: ["lifetimes"]
+---
+
 # 10 — Lifetimes
+
+**Practice goal** · Allow a temporary second argument without shortening the result lifetime.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+fn first<'a>(x: &'a str, _: &str) -> &'a str { x }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Ties the result only to x. Giving both inputs the same lifetime unnecessarily limits the caller.
+
+</details>
 
 A **lifetime** is the stretch of code where a reference is valid. The compiler checks that no reference outlives the data it points to. Lifetimes are compile-time only — they cost nothing at run time.
 

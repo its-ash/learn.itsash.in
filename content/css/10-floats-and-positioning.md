@@ -1,9 +1,30 @@
 ---
 title: "10 — Floats, z-index & the Stacking Context Model"
-description: "Stacking-context creation rules, the ancestor-z-index trap, isolation:isolate, clip-path vs overflow, and the transform-creates-a-context surprise. Code-first reference with z-index token scales."
+description: "Stacking-context creation rules, the ancestor-z-index trap, `isolation: isolate`, `clip-path`."
+section: "Intermediate"
+tags: ["floats", "positioning"]
 ---
 
 # 10 — Floats, z-index & the Stacking Context Model
+
+**Practice goal** · Contain a float without clipping a dropdown.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.article { display: flow-root; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Contains floated children even without regular text. The new formatting context includes their height.
+
+</details>
 
 `z-index` doesn't work the way most developers think. It's not a global number — it's local to a *stacking context*. A `z-index: 9999` inside a `z-index: 1` parent loses to a `z-index: 2` sibling of that parent. The stacking context is the cage. This chapter engineers the model so z-index becomes predictable.
 

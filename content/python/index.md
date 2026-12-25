@@ -1,4 +1,8 @@
 ---
+name: Python
+category: Languages
+icon: "ph:file-py"
+order: 2
 title: Learn Python — From Zero to Pro
 description: A comprehensive, edge-case-covering, idiomatic Python curriculum. 28 chapters covering syntax, data structures, OOP, decorators, async, typing, testing, packaging, performance, and security. Go from beginner to pro Python developer.
 ---

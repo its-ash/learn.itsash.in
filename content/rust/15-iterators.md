@@ -1,4 +1,30 @@
+---
+title: "15 — Iterators"
+description: "Zero-cost iteration, `collect`, custom `Iterator`."
+section: "Intermediate"
+tags: ["iterators"]
+---
+
 # 15 — Iterators
+
+**Practice goal** · Stop an iterator at its third successful match.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{}", (0..5).take(2).last().unwrap_or(99));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 1. A half-open range begins at zero and take limits consumption.
+
+</details>
 
 An **iterator** produces items one at a time through `next()`, which returns `Some(item)` until it returns `None`. Adapters like `map` and `filter` build a pipeline; nothing runs until something **consumes** it.
 

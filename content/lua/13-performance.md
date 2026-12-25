@@ -1,9 +1,30 @@
 ---
-title: Lua 13 — Performance, Memory & LuaJIT
-description: Deep-dive into Lua performance: global vs local access cost, table pre-allocation and rehash avoidance, string interning and concatenation strategies, closure upvalue overhead, memory profiling via collectgarbage, and LuaJIT-specific optimizations (trace compilation, FFI, struct unpacking).
+title: "13 — Performance, Memory & LuaJIT"
+description: "Global vs local cost, table rehash avoidance, `table.concat` vs `..`, closure allocation, `collectgarbage` profiling, LuaJIT FFI."
+section: "Advanced"
+tags: ["performance"]
 ---
 
 # 13 — Performance, Memory & LuaJIT
+
+**Practice goal** · Join a row ending with an empty field.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+print(table.concat({"a","","b"}, ","))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints a,,b. Empty fields survive concatenation. Filter them only if the format permits.
+
+</details>
 
 Lua is fast for a scripting language, and LuaJIT is among the fastest dynamic language runtimes in existence. Performance in Lua comes from: (1) **localizing** hot-path globals, (2) avoiding **table rehashing** in tight loops, (3) using **table.concat** instead of `..` in loops, (4) minimizing **closure allocation** in hot paths, and (5) **profiling** before optimizing. This chapter covers the mechanics and the LuaJIT escape hatches (FFI, trace compilation).
 
@@ -56,6 +77,7 @@ local function fast_format(values)
   return out
 end
 ```
+::
 
 ## Table Pre-allocation & Rehash Avoidance
 
@@ -94,6 +116,7 @@ for _, key in ipairs(known_keys) do
 end
 -- Then real inserts don't trigger rehashes
 ```
+::
 
 ## String Concatenation: `table.concat` vs `..`
 
@@ -131,6 +154,7 @@ local function build_best(items)
   return table.concat(parts, ",")
 end
 ```
+::
 
 ## Closure Allocation in Hot Loops
 
@@ -172,6 +196,7 @@ end
 -- process_good: ~100ms (closure allocated once)
 -- process_best: ~50ms  (no closure, no call overhead)
 ```
+::
 
 ## Memory Profiling with `collectgarbage`
 
@@ -208,6 +233,7 @@ print(string.format("allocated: %.1f KB, current: %.1f KB", delta, total))
 -- For batch processing: collectgarbage("setpause", 500)  — less frequent GC
 -- For interactive/real-time: collectgarbage("setpause", 100)  — more frequent, smaller pauses
 ```
+::
 
 ## Benchmarking Methodology
 
@@ -250,6 +276,7 @@ end)
 -- Result: t[i]= is fastest (no function call, no # evaluation), t[#t+1]= second,
 -- table.insert slowest (function call overhead + length check)
 ```
+::
 
 ## `ipairs` vs `pairs` vs `for i = 1, #t`
 
@@ -288,6 +315,7 @@ end
 -- medium_iter: ~15ms  (ipairs iterator call per element)
 -- slow_iter:   ~25ms  (pairs + next() + type check)
 ```
+::
 
 ## LuaJIT — Trace Compilation & FFI
 
@@ -335,6 +363,7 @@ end
 -- FFI type declarations can be in a file loaded once:
 -- ffi.cdef is idempotent for the same declaration (but errors on re-declaration)
 ```
+::
 
 ### LuaJIT Performance Pitfalls
 
@@ -356,6 +385,7 @@ end
 -- 5. JIT compilation is disabled inside pcall/xpcall (trace can't cross pcall)
 --    For hot loops: don't wrap in pcall (or accept interpreter speed)
 ```
+::
 
 ## Object Pool for Hot Paths
 
@@ -395,6 +425,7 @@ local function serialize_batch(items)
   return result
 end
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -438,6 +469,7 @@ end
 -- build_string: 5 seconds
 -- build_string_fast: 5 milliseconds
 ```
+::
 
 <details>
 <summary>Answer</summary>

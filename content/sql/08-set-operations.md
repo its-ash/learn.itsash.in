@@ -1,4 +1,30 @@
+---
+title: "08 — Set Operations"
+description: "`UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`, column matching."
+section: "Intermediate"
+tags: ["set", "operations"]
+---
+
 # 08 — Set Operations
+
+**Practice goal** · Preserve duplicates from two imports.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT NULL UNION SELECT NULL;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns one row. Set deduplication treats nulls as duplicates. UNION ALL keeps both.
+
+</details>
 
 Set operations combine the **rows** of two result sets vertically (stacking), as opposed to joins, which combine them horizontally. Both inputs must have compatible column structure.
 

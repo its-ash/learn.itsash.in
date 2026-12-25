@@ -1,9 +1,30 @@
 ---
 title: "14 — Generics"
-description: "Type parameters, type-set constraints, `~T` underlying-type matching, `cmp.Ordered`, the `slices`/`maps` packages, and generic type design patterns."
+description: "Type parameters, `~T` underlying-type matching, `cmp.Ordered`, `slices`/`maps` packages, generic type design."
+section: "Intermediate"
+tags: ["generics"]
 ---
 
 # 14 — Generics
+
+**Practice goal** · Compare a NaN key with itself and test a map lookup.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+func Same[T comparable](a, b T) bool { return a == b }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns false for two NaNs. Comparable permits equality syntax without guaranteeing reflexivity.
+
+</details>
 
 Go 1.18 introduced generics — type parameters on functions and types. They enable type-safe, reusable code without `interface{}` and type assertions.
 
@@ -29,6 +50,7 @@ upper := Map([]string{"a", "b"}, strings.ToUpper)                  // ["A" "B"]
 // Explicit type args (when inference is ambiguous):
 _ = Map[int, string]([]int{1, 2}, func(x int) string { return fmt.Sprintf("%d", x) })
 ```
+::
 
 ## Type Constraints — Type Sets and `~T`
 
@@ -56,7 +78,11 @@ func constraintDemo() {
 	_ = tilde(x)   // ✅ MyInt satisfies `~int` (underlying type is int)
 	_ = x
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── cmp.Ordered (Go 1.21+ standard constraint) ───
 import "cmp"
 
@@ -67,6 +93,7 @@ func Max[T cmp.Ordered](a, b T) T {
 // cmp.Ordered = all types supporting <, <=, >, >=:
 //   ~int | ~int8 | ... | ~uint | ... | ~float32 | ~float64 | ~string
 ```
+::
 
 ## Custom Constraints with Methods
 
@@ -88,7 +115,11 @@ func Join[T Stringer](items []T, sep string) string {
 	}
 	return b.String()
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Constraint combining type set + method ───
 type NumberWithStr interface {
 	~int | ~float64
@@ -110,6 +141,7 @@ func Contains[T comparable](s []T, v T) bool {
 // (they're not comparable with ==). A struct containing a slice
 // is also not comparable, even if all other fields are.
 ```
+::
 
 ## Generic Types
 
@@ -152,6 +184,7 @@ v, _ := intStack.Pop()  // v is int (not any)
 strStack := NewStack[string]()
 strStack.Push("hello")
 ```
+::
 
 ## Generic Type with Multiple Type Parameters
 
@@ -194,6 +227,7 @@ fmt.Println(m.Get("count", 0))      // 42
 fmt.Println(m.Get("missing", -1))   // -1 (default)
 fmt.Println(m.GetOrInit("lazy", func() int { return 100 }))  // 100
 ```
+::
 
 ## The `slices` and `maps` Packages (Go 1.21+)
 
@@ -230,6 +264,7 @@ func stdlibGenerics() {
 
 // Prefer slices/maps over hand-rolled helpers — tested, idiomatic, fast.
 ```
+::
 
 ## Type Inference — When You Need Explicit Args
 
@@ -256,6 +291,7 @@ func Transform[T any, U any](v T, fn func(T) U) U { return fn(v) }
 func Zero[T any]() T { var zero T; return zero }
 _ = Zero[int]()  // must specify T — no value to infer from
 ```
+::
 
 ## When to Use Generics — and When Not
 
@@ -283,6 +319,7 @@ _ = Zero[int]()  // must specify T — no value to infer from
 //   func OnlyInt[T int](v T) T { return v }
 //   If only int works, just use int — generics add no value.
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -318,6 +355,7 @@ func main() {
 	fmt.Println(Add(x, y))
 }
 ```
+::
 
 Does this compile, and what's printed?
 ::
@@ -326,9 +364,11 @@ Does this compile, and what's printed?
 
 Compiles and prints:
 
-```
+::code-wrapper{language="text"}
+```text
 30
 ```
+::
 
 The constraint `~int` matches `MyInt` because `MyInt`'s underlying type is `int`. The `~` tilde prefix means "this type or any named type with this underlying type."
 

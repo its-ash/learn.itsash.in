@@ -1,9 +1,26 @@
 ---
 title: "11 — Self-Consistency & Verification"
-description: "Sampling multiple independent reasoning paths and voting — naive self-verification vs structured verification, self-consistency, external ground-truth checks, and multi-model cross-checking. Code-first reference for mid-to-senior engineers."
+description: "Sampling multiple paths, majority voting, external ground-truth checks, and multi-model cross-checking."
+section: "Intermediate"
+tags: ["self", "consistency", "verification"]
 ---
 
 # 11 — Self-Consistency & Verification
+
+**Practice goal** · Trace three repeated claims to their original source.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Three summaries cite the same unsupported date. Is it verified?
+
+<details>
+<summary>Check your reasoning</summary>
+
+No. Repeated answers can share one error. Check the underlying record.
+
+</details>
 
 ## Why Naive Self-Verification Fails
 

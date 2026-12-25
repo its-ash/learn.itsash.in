@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 05 — Function Internals: Hoisting, Arrow Lexical `this` & Arguments Object"
-description: "Deep-dive into JavaScript function mechanics: declaration vs expression hoisting, arrow function `this`/`arguments` binding, the arguments object vs rest params, default parameter TDZ, and IIFE module patterns. Code-first reference for senior engineers."
+title: "05 — Function Internals: Hoisting, Arrow Lexical `this` & Arguments Object"
+description: "Hoisting, arrow `this`, arguments, IIFE, default param TDZ — the building blocks of all JS code"
+section: "Foundations"
+tags: ["functions", "scope"]
 ---
 
 # 05 — Function Internals: Hoisting, Arrow Lexical `this` & Arguments Object
+
+**Practice goal** · Distinguish an omitted flag from explicit null.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+const fee = (rate = 5) => rate; console.log(fee(null))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints null. Parameter defaults apply to undefined alone. Use a nullish fallback inside if needed.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const classify = (...args) => args.length ? args[0] === null ? 'clear' : 'set' : 'omit'
+```
+::
+
+An explicit undefined still occupies a position. Test it separately if the API treats it as omission.
+
+</details>
 
 ## Function Declarations vs Expressions: Hoisting Internals
 
@@ -15,14 +49,22 @@ console.log(typeof greet);  // "function" — already defined
 greet();                     // "hello" — can call before declaration
 
 function greet() { console.log("hello"); }  // declaration: hoisted entirely
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Function expression: NOT hoisted (only the variable, in TDZ or undefined) ──
 console.log(typeof greet2);  // "undefined" (var) or ReferenceError (let/const TDZ)
 // greet2();  // TypeError: greet2 is not a function (var) or ReferenceError (let/const)
 
 var greet2 = function() { console.log("hello"); };  // expression: only the var is hoisted
 // const greet2 = () => console.log("hello");  // let/const: TDZ until this line
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Why declarations are hoisted but expressions aren't ──
 // Function declarations are processed in the "creation phase" of the execution context:
 //   1. Variable Environment: var declarations → initialized to undefined
@@ -30,7 +72,11 @@ var greet2 = function() { console.log("hello"); };  // expression: only the var 
 //   3. let/const: created but in TDZ (uninitialized)
 // Function expressions: the function object is created at runtime when the line executes,
 // and assigned to the variable (which was hoisted as undefined or TDZ).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Named function expression (the name is only visible inside the function) ──
 const factorial = function fib(n) {
     // `fib` is only visible inside this function (for recursion)
@@ -39,7 +85,11 @@ const factorial = function fib(n) {
 };
 // console.log(typeof fib);  // ReferenceError: fib is not defined (only inside)
 factorial(10);  // works — uses `factorial` from outside or `fib` from inside
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Anti-pattern: conditional function declaration (not reliable) ──
 // ❌ Function declarations inside if-blocks are hoisted in non-strict mode (inconsistent)
 if (true) {
@@ -68,7 +118,11 @@ const fn5 = (a, b) => {             // block body: needs return
     return sum;
 };
 const fn6 = (a, b) => ({ x: a, y: b });  // returning object literal: wrap in parens
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Arrow functions have LEXICAL `this` (inherited from enclosing scope) ──
 // Regular functions: `this` is determined by HOW the function is called
 // Arrow functions: `this` is determined by WHERE the function is defined (lexical)
@@ -88,7 +142,11 @@ function Counter() {
         this.count++;           // ✓ `this` IS the Counter instance (lexical)
     }, 1000);
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Arrow functions have NO `arguments` object ──
 function regular() {
     console.log(arguments);  // [Arguments] { '0': 1, '1': 2 } — array-like
@@ -102,7 +160,11 @@ const arrow = () => {
 // ✅ Use rest params instead (...args):
 const arrow2 = (...args) => console.log(args);  // [1, 2] — a real Array
 arrow2(1, 2);
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Arrow functions have NO `new.target`, NO `prototype`, can't be constructors ──
 const Arrow = () => {};
 // new Arrow();  // TypeError: Arrow is not a constructor
@@ -128,7 +190,11 @@ const obj2 = {
     greet() { console.log(`Hi, ${this.name}`); },  // method shorthand: dynamic `this`
 };
 obj2.greet();  // "Hi, Alice" (this is obj2 when called as obj2.greet())
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Arrow functions ARE correct for callbacks INSIDE methods ──
 const obj3 = {
     name: "Alice",
@@ -142,7 +208,11 @@ const obj3 = {
     },
 };
 obj3.greetFriends();  // "Alice greets Bob" / "Alice greets Charlie"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rules for arrow vs regular function ──
 // Use ARROW when:
 //   - You need lexical `this` (callbacks, closures, array methods inside a class/method)
@@ -173,7 +243,11 @@ function sum() {
     return args.reduce((a, b) => a + b, 0);
 }
 sum(1, 2, 3);  // 6
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rest parameters (...args): a REAL Array — always prefer this ──
 function sumRest(...args) {
     console.log(args.length);           // 3
@@ -181,7 +255,11 @@ function sumRest(...args) {
     return args.reduce((a, b) => a + b, 0);
 }
 sumRest(1, 2, 3);  // 6
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rest params must be LAST; can coexist with named params ──
 function log(first, second, ...rest) {
     console.log(first, second, rest);
@@ -215,7 +293,11 @@ greet(undefined, "Hi");  // "Hi, World!" (undefined triggers default, not null)
 
 // ⚠️ null does NOT trigger default (only undefined does)
 greet(null, "Hi");  // "Hi, null!" (null is kept, not replaced with "World")
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Default params can reference earlier params (left-to-right) ──
 function createRange(start, end = start + 10) {
     return [start, end];
@@ -231,7 +313,11 @@ bad(undefined, 20);  // works: a=undefined→b's default? No, a=undefined → a'
 // Actually: bad(undefined, 20) → a's default is `b`, but b=20 is passed, so a=b=20? No:
 // When a=undefined triggers a's default (b), b is not yet initialized (TDZ) → ReferenceError
 bad(1);  // a=1, b=10 (b's default, no TDZ issue since a has a value)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Default param with function (evaluated at call time, not definition) ──
 function withDate(data, timestamp = Date.now()) {
     return { data, timestamp };
@@ -262,7 +348,11 @@ process({ port: 8080 });  // "localhost:8080"
     var privateVar = "secret";  // not accessible outside the IIFE
     console.log("runs immediately");
 })();
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Arrow IIFE ──
 (() => {
     const privateVar = "secret";
@@ -273,7 +363,11 @@ process({ port: 8080 });  // "localhost:8080"
 (function(name, greeting) {
     console.log(`${greeting}, ${name}!`);
 })("Alice", "Hello");
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Module pattern: IIFE returning an object (revealing module pattern) ──
 const Counter = (function() {
     let count = 0;  // private (closure over the IIFE's scope)
@@ -288,7 +382,11 @@ const Counter = (function() {
 Counter.increment();
 Counter.getCount();  // 1
 // Counter.count;  // undefined — not accessible (private)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Modern: ES modules replace IIFEs for scope isolation ──
 // Each ES module has its own scope — no need for IIFEs for privacy.
 // IIFEs are still useful for:
@@ -309,7 +407,11 @@ const handler = function handleClick(event) {
     console.log("clicked");
 };
 // Unnamed arrow functions show as "(anonymous)" in stack traces — harder to debug.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Currying with arrow functions ──
 const add = a => b => a + b;  // add(1)(2) = 3 (curried)
 const add5 = add(5);          // partial application: add5(10) = 15
@@ -322,7 +424,11 @@ function promisify(fn) {
 }
 // const readFile = promisify(fs.readFile);
 // const content = await readFile("file.txt", "utf8");
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `call` and `apply` for explicit `this` binding ──
 function greet(greeting) { return `${greeting}, ${this.name}`; }
 const user = { name: "Alice" };
@@ -330,7 +436,11 @@ greet.call(user, "Hi");     // "Hi, Alice" — call: args one by one
 greet.apply(user, ["Hi"]);  // "Hi, Alice" — apply: args as array
 const bound = greet.bind(user);  // bind: creates new function with fixed `this`
 bound("Hello");  // "Hello, Alice"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `bind` for partial application ──
 const add = (a, b) => a + b;
 const add10 = add.bind(null, 10);  // first arg fixed to 10
@@ -354,14 +464,22 @@ function hoisted() {}
 
 // notHoisted();  // TypeError: notHoisted is not a function
 var notHoisted = function() {};
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `this` in a regular function depends on the call site ──
 function showThis() { console.log(this); }
 showThis();          // global object (or undefined in strict mode)
 const obj = { showThis };
 obj.showThis();     // obj (method call — `this` is the receiver)
 showThis.call({});  // {} (explicit binding via .call)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Arrow function `this` is locked at definition, not call time ──
 const obj = {
     name: "Alice",
@@ -370,7 +488,11 @@ const obj = {
 };
 obj.arrow();   // global object (or undefined in strict mode) — NOT obj
 obj.regular();  // obj — dynamic `this`
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Default param TDZ: later params can't be referenced by earlier defaults ──
 function f(a = b, b = 2) { return [a, b]; }
 // f();  // ReferenceError: Cannot access 'b' before initialization
@@ -402,10 +524,12 @@ console.log(obj.greet2());
 <details>
 <summary>Answer</summary>
 
+::code-wrapper{language="javascript"}
 ```javascript
 "Hello, undefined"    // greet: arrow function — `this` is lexical (module scope), not obj
 "Hello, Alice"        // greet2: regular method — `this` is obj (method call)
 ```
+::
 
 Arrow functions don't have their own `this` — they inherit it from the enclosing scope (the module/global scope, where `this` is `undefined` in strict mode or the global object in sloppy mode). `this.name` is therefore `undefined.name` → `undefined`.
 

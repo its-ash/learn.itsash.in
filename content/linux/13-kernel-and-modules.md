@@ -1,4 +1,30 @@
+---
+title: "13 — Kernel & Modules"
+description: "`sysctl`, `modprobe`, DKMS, `initramfs`, udev, `/proc`/`/sys`."
+section: "Advanced"
+tags: ["kernel", "modules"]
+---
+
 # 13 — Kernel & Modules
+
+**Practice goal** · Match installed module folders to the running kernel.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+uname -r; ls /lib/modules
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can show multiple module trees. Match the running release before diagnosing a missing module.
+
+</details>
 
 The **kernel** is the core of Linux — it manages the CPU, memory, devices, filesystems, and processes. This chapter covers kernel versions, loadable modules, kernel parameters (`sysctl`), `/proc`/`/sys` interfaces, and kernel upgrades — through the lens of production tuning and troubleshooting.
 

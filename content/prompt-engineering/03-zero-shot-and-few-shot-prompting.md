@@ -1,9 +1,26 @@
 ---
 title: "03 — Zero-Shot & Few-Shot Prompting"
-description: "Zero-shot classification, few-shot via text vs conversation structure, example selection, ordering effects, diminishing returns, and production patterns — code-first reference for mid-to-senior engineers."
+description: "Example selection, ordering effects, diminishing returns, and the accidental-pattern trap."
+section: "Foundations"
+tags: ["zero", "shot", "few", "shot", "prompting"]
 ---
 
 # 03 — Zero-Shot & Few-Shot Prompting
+
+**Practice goal** · Test a double negative outside the example set.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Classify “Not bad” after seeing only “bad → negative”.
+
+<details>
+<summary>Check your reasoning</summary>
+
+A single keyword example misses negation. Add a contrasting positive example and test an unseen phrase.
+
+</details>
 
 No hand-holding. Zero-shot = instructions only, model infers the task from pretraining. Few-shot = demonstrate the task with input/output pairs, model in-fills the pattern. The engineering question is never "which is better" — it's "what does *this* task require, and what will it cost at scale." This chapter shows both, the failure modes that kill production prompts, and the selection/ordering strategy that separates a working few-shot set from a silent misclassifier.
 

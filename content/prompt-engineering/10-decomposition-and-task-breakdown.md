@@ -1,9 +1,26 @@
 ---
 title: "10 — Decomposition & Task Breakdown"
-description: "Splitting complex tasks into pipelines of focused single-purpose prompts — sequential vs parallel decomposition, structured handoffs, conditional branching, and error compounding. Code-first reference for mid-to-senior engineers."
+description: "Pipelines of focused prompts, structured handoffs, parallel vs. sequential, and error compounding."
+section: "Intermediate"
+tags: ["decomposition", "task", "breakdown"]
 ---
 
 # 10 — Decomposition & Task Breakdown
+
+**Practice goal** · List the rows blocking a total and ask only for missing values.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Extract invoice lines before computing totals. One row lacks a price.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Flag the missing price before aggregation. Treating it as zero hides incomplete input.
+
+</details>
 
 ## One Giant Prompt vs. Several Focused Ones
 

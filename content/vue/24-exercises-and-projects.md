@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Exercises & Projects
-description: Capstone projects building production-grade Vue 3 apps — reactive Kanban board, real-time chat with WebSocket, SSR blog with Nuxt, and component library with TypeScript generics.
+title: "24 — Exercises & Projects"
+description: "Capstone projects: Kanban board, real-time WebSocket chat, SSR Nuxt blog, generic TypeScript component library."
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # 24 — Exercises & Projects
+
+**Practice goal** · Cancel a pending search and ignore a late response.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+watch(search, (q, _, cleanup) => { const id = setTimeout(() => load(q), 250); cleanup(() => clearTimeout(id)) })
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Cancels a pending timer when the query changes. Abort in-flight requests separately to prevent stale results.
+
+</details>
 
 ## Project 1 — Reactive Kanban Board
 
@@ -245,6 +266,7 @@ const renderedHtml = computed(() => {
   <div v-else>Post not found</div>
 </template>
 ```
+::
 
 ::code-wrapper{language="typescript" filename="blog/server/api/posts/[slug].get.ts"}
 ```typescript
@@ -335,6 +357,7 @@ onClickOutside(rootRef, close)
   </div>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="library/DataTable.vue"}
 ```vue

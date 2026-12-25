@@ -1,4 +1,30 @@
+---
+title: "07 — Ownership"
+description: "Move semantics, `Drop`, `Copy`."
+section: "Intermediate"
+tags: ["ownership"]
+---
+
 # 07 — Ownership
+
+**Practice goal** · Print a string after lending it to a helper.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let a = String::from("id"); let b = a;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Moves the string. Borrow a instead when both names need access.
+
+</details>
 
 Ownership is how Rust frees memory without a garbage collector. Three rules:
 

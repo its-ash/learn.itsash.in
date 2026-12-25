@@ -1,4 +1,30 @@
+---
+title: "12 — Enums"
+description: "ADTs, `Option`, `Result`, niche optimization."
+section: "Intermediate"
+tags: ["enums"]
+---
+
 # 12 — Enums
+
+**Practice goal** · Distinguish an absent record from a missing field.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{:?}", Some(None::<u8>).flatten());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints None. Flatten loses which layer was missing.
+
+</details>
 
 An **enum** is a type whose value is exactly **one** of several variants. Each variant can carry its own data.
 

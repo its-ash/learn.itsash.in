@@ -1,9 +1,30 @@
 ---
 title: "Dart — Server Architecture, Middleware & Database Patterns"
-description: "Deep-dive into Dart server-side development with shelf middleware pipelines, dart_frog file-based routing, streaming file I/O, parameterized SQL, WebSocket servers, and native AOT deployment. Code-first engineering reference."
+description: "`shelf` pipelines, `dart_frog` routing, streaming I/O, parameterized SQL, AOT deploy."
+section: "Advanced"
+tags: ["server", "side", "dart"]
 ---
 
 # Dart — Server Architecture, Middleware & Database Patterns
+
+**Practice goal** · Read repeated query keys without losing a value.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print(Uri.parse('/items?q=a+b').queryParameters['q']);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints a b. Query decoding treats plus as a space. Encode a literal plus as %2B.
+
+</details>
 
 ## `shelf` — Middleware Pipeline Architecture
 
@@ -16,7 +37,11 @@ import 'package:shelf_router/shelf_router.dart';
 // shelf is the standard Dart server framework — composable middleware pipeline.
 // Each middleware wraps the handler: Request → Handler → Response.
 // Middleware can modify the request (before), response (after), or short-circuit.
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Middleware: a function (Handler) → Handler ──
 Middleware corsMiddleware() {
   return (Handler innerHandler) {
@@ -33,7 +58,11 @@ Middleware corsMiddleware() {
     };
   };
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Auth middleware: short-circuit on invalid token ──
 Middleware authMiddleware(String secret) {
   return (Handler innerHandler) {
@@ -51,7 +80,11 @@ Middleware authMiddleware(String secret) {
     };
   };
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Rate limiting middleware ──
 Middleware rateLimiter({int maxPerMinute = 60}) {
   final counts = <String, List<DateTime>>{};
@@ -68,7 +101,11 @@ Middleware rateLimiter({int maxPerMinute = 60}) {
     };
   };
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Composing the pipeline ──
 void main() async {
   final router = Router()
@@ -114,7 +151,11 @@ import 'package:dart_frog/dart_frog.dart';
 // routes/users/index.dart   → GET /users
 // routes/users/[id].dart    → GET /users/:id
 // routes/users/[id]/posts.dart → GET /users/:id/posts
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── routes/index.dart ──
 Response onRequest(Request request) {
   return Response(body: 'Hello, Dart Frog!');
@@ -127,7 +168,11 @@ Response onRequest(RequestContext context, String id) {
   final userId = context.read<String>();  // from middleware provider
   return Response.json(body: {'id': id, 'requestedBy': userId});
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── routes/users/index.dart (with method routing) ──
 Future<Response> onRequest(RequestContext context) async {
   return switch (context.request.method) {
@@ -146,7 +191,11 @@ Future<Response> _createUser(RequestContext context) async {
   final user = await db.insertUser(name);
   return Response.json(statusCode: 201, body: user.toJson());
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Middleware via _middleware.dart ──
 // routes/_middleware.dart — runs for all routes in this directory and below.
 Handler middleware(Handler handler) {
@@ -185,7 +234,11 @@ Future<void> readExamples() async {
     if (line.startsWith('ERROR')) print(line);  // filter lines, constant memory
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Write ──
 Future<void> writeExamples() async {
   await File('output.txt').writeAsString('Hello');  // overwrites
@@ -199,7 +252,11 @@ Future<void> writeExamples() async {
   }
   await sink.close();  // ← MUST close to flush remaining buffer
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Directories ──
 Future<void> dirExamples() async {
   final dir = Directory('output');
@@ -243,7 +300,11 @@ Future<List<Map>> goodQuery(PostgreSQLConnection conn, String name) async {
     substitutionValues: {'name': name},  // ← safe: name is never parsed as SQL
   );
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Transactions ──
 Future<void> transferFunds(PostgreSQLConnection conn, int from, int to, int amount) async {
   await conn.transaction((conn) async {
@@ -268,6 +329,7 @@ Future<void> transferFunds(PostgreSQLConnection conn, int from, int to, int amou
   });
 }
 ```
+::
 
 ## SQLite with `sqlite3`
 
@@ -348,7 +410,11 @@ Future<void> startWebSocketServer() async {
     }
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Broadcast pattern (chat room) ──
 class ChatRoom {
   final _clients = <WebSocket>{};
@@ -395,6 +461,7 @@ dart compile exe bin/server.dart -o bin/server
 # PORT env var (common for Cloud Run, Fly.io, Heroku):
 # final port = int.parse(Platform.environment['PORT'] ?? '8080');
 ```
+::
 
 ::code-wrapper{language="dart"}
 ```dart
@@ -465,14 +532,17 @@ What's the vulnerability?
 
 **SQL injection**. The `name` parameter is interpolated directly into the SQL string. If a user passes `name = "'; DROP TABLE users; --"`, the query becomes:
 
+::code-wrapper{language="sql"}
 ```sql
 SELECT * FROM users WHERE name = ''; DROP TABLE users; --'
 ```
+::
 
 This executes `DROP TABLE users` — a catastrophic SQL injection. Even without a DROP, an attacker could read arbitrary data or bypass authentication.
 
 The fix — use parameterized queries:
 
+::code-wrapper{language="dart"}
 ```dart
 final name = request.url.queryParameters['name'] ?? '';
 final results = await conn.query(
@@ -480,6 +550,7 @@ final results = await conn.query(
   substitutionValues: {'name': name},
 );
 ```
+::
 
 The `@name` placeholder is substituted safely by the driver (parameter separation, not string escaping). The `name` value is never parsed as SQL — it's a data parameter. This is the only safe way to build SQL with user input.
 

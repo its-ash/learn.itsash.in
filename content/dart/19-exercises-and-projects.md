@@ -1,9 +1,30 @@
 ---
 title: "Dart — Production Projects & Capstone Architecture"
-description: "Deep-dive into real-world Dart projects — a production CLI parser, a zero-allocation data pipeline, an isolate-based image processor, a full-stack Flutter + dart_frog capstone with shared models, and a production checklist. Code-first engineering reference."
+description: "CLI parser, stream pipeline, isolate image processor, full-stack capstone."
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # Dart — Production Projects & Capstone Architecture
+
+**Practice goal** · Sort a copy while preserving the original item order.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print([3, 1, 2]..sort());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints [1, 2, 3]. A cascade returns the receiver even though sort returns void. Copy shared lists first.
+
+</details>
 
 ## Project 1 — Production CLI Argument Parser
 
@@ -51,7 +72,11 @@ enum Unit {
   double convertTo(double value, Unit target) =>
       target.fromCelsius(toCelsius(value));
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── The parser (top-level, reusable) ──
 ArgParser buildParser() {
   return ArgParser()
@@ -59,7 +84,11 @@ ArgParser buildParser() {
     ..addCommand('info')
     ..addCommand('version');
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Entry point — thin, delegates to handlers ──
 void main(List<String> arguments) {
   try {
@@ -168,7 +197,11 @@ class LogEntry {
     json['message'] as String,
   );
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Stage 1: read lines lazily (streaming — constant memory) ──
 Stream<String> readLines(String path) {
   return File(path)
@@ -176,7 +209,11 @@ Stream<String> readLines(String path) {
       .transform(utf8.decoder)
       .transform(const LineSplitter());
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Stage 2: parse JSON lazily (sync* — pull-based) ──
 Iterable<LogEntry> parseEntries(Iterable<String> lines) sync* {
   for (final line in lines) {
@@ -188,7 +225,11 @@ Iterable<LogEntry> parseEntries(Iterable<String> lines) sync* {
     }
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Stage 3: filter by level (lazy Iterable) ──
 Iterable<LogEntry> filterByLevel(Iterable<LogEntry> entries, String level) {
   return entries.where((e) => e.level == level);
@@ -215,7 +256,11 @@ Stream<MapEntry<DateTime, List<LogEntry>>> groupByHour(
     yield entry;
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Stage 5: aggregate — count errors per hour ──
 Future<Map<DateTime, int>> errorCountPerHour(String logPath) async {
   final lines = readLines(logPath);                    // lazy stream
@@ -231,7 +276,11 @@ Future<Map<DateTime, int>> errorCountPerHour(String logPath) async {
   }
   return result;
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Usage — the pipeline processes a 1GB log file with constant memory ──
 void main() async {
   final counts = await errorCountPerHour('app.log');
@@ -262,7 +311,11 @@ class ImageTask {
 
   const ImageTask(this.id, this.pixels, this.width, this.height, this.operation);
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Worker pool — reusable isolates for parallel processing ──
 class ImageProcessor {
   final int _poolSize;
@@ -507,6 +560,7 @@ Future<Response> _createTask(RequestContext context, TaskDatabase db) async {
 
 String _generateId() => DateTime.now().microsecondsSinceEpoch.toString();
 ```
+::
 
 ::code-wrapper{language="dart"}
 ```dart
@@ -600,6 +654,7 @@ class ApiException implements Exception {
   String toString() => 'ApiException: $statusCode';
 }
 ```
+::
 
 ::code-wrapper{language="dart"}
 ```dart
@@ -751,6 +806,7 @@ The server sends `{"id": "1", "title": "Test", "created_at": "2026-01-01T00:00:0
 
 The fix — use `@JsonKey` to map the JSON key to the Dart field name:
 
+::code-wrapper{language="dart"}
 ```dart
 @freezed
 class Task with _$Task {
@@ -763,16 +819,19 @@ class Task with _$Task {
   factory Task.fromJson(Map<String, dynamic> json) => _$TaskFromJson(json);
 }
 ```
+::
 
 Now `_$TaskFromJson` reads `json['created_at']` and maps it to `createdAt`. The generated code (after `build_runner build`) handles the key mapping.
 
 Or, configure `json_serializable` globally to use snake_case:
 
+::code-wrapper{language="dart"}
 ```dart
 @JsonSerializable(fieldRename: FieldRename.snake)
 // or on freezed:
 @Freezed(fieldRename: FieldRename.snake)
 ```
+::
 
 This maps ALL fields to snake_case in JSON. Use when the entire API uses snake_case (common in Go/Python backends).
 

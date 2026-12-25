@@ -1,9 +1,30 @@
 ---
 title: "17 — Modern CSS (2023+): Nesting, :has(), Layers, Style Queries & color-mix"
-description: "Native nesting with &, :has() the parent selector, cascade layer precedence, container style queries, color-mix() for derived palettes, text-wrap balance/pretty, scroll-driven animations, and view transitions. Code-first reference for post-2023 CSS."
+description: "Native nesting, `:has()`, `@layer`, container style queries, `color-mix`, scroll-driven animations."
+section: "Advanced"
+tags: ["modern", "css", "features"]
 ---
 
 # 17 — Modern CSS (2023+): Nesting, :has(), Layers, Style Queries & color-mix
+
+**Practice goal** · Include linked images while excluding icons inside nested cards.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.card:has(> img) { display: grid; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Skips an image inside a link. Remove the child combinator to include nested images.
+
+</details>
 
 CSS post-2023 replaced JavaScript and preprocessor workarounds with native features. Nesting, `:has()` (the parent selector), cascade layers, container style queries, `color-mix()`, and scroll-driven animations are now shipping in all major browsers. This chapter covers the features that change how you architect CSS.
 
@@ -173,10 +194,12 @@ input[type="checkbox"], input[type="radio"], input[type="range"] {
 
 The `:has()` rule comes *before* the base rule. `.form-section:has(.error)` has specificity (0,2,0) — it beats `.form-section` (0,1,0) by specificity, so it *should* win regardless of order. But the base rule uses the `border` *shorthand*, which resets `border-color` to `#ccc`. If the `:has()` rule only sets `border-color` (not the full shorthand), and the base comes after, the shorthand's `border-color: #ccc` could interfere at equal or higher specificity. The clearer fix: put the base rule first, the `:has()` override after — source order expresses intent even when specificity would win:
 
+::code-wrapper{language="css"}
 ```css
 .form-section { border: 2px solid #ccc; }           /* base first */
 .form-section:has(.error) { border-color: red; }   /* override after */
 ```
+::
 
 Also verify `:has()` browser support (Chrome 105+, Safari 15.4+, Firefox 121+) and that `.error` is actually a descendant of `.form-section`.
 

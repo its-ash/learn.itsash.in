@@ -1,9 +1,30 @@
 ---
 title: "Dart — Flutter Widget Architecture & State Lifecycle"
-description: "Deep-dive into Flutter's widget tree diffing, StatefulWidget lifecycle, const canonicalization for performance, build purity, context-after-await safety, and state management patterns. Code-first engineering reference."
+description: "`const` canonicalization, build purity, `mounted` after await, state management."
+section: "Advanced"
+tags: ["flutter", "essentials"]
 ---
 
 # Dart — Flutter Widget Architecture & State Lifecycle
+
+**Practice goal** · Reorder rows without moving a draft between records.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+const ValueKey<int>(1) == const ValueKey<String>('1')
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Is false. Flutter keys include the value type. Normalize identifiers before rendering.
+
+</details>
 
 ## Widget Tree — `const` Canonicalization & Rebuild Performance
 
@@ -43,7 +64,11 @@ class GoodList extends StatelessWidget {
     );
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── const constructors enable const widgets ──
 // A widget with a const constructor can be instantiated as const
 // if all arguments are const-eligible.
@@ -323,7 +348,11 @@ class GoodListView extends StatelessWidget {
     );
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Keys for state preservation ──
 // When items reorder, Flutter matches by type by default — state can jump
 // to the wrong item. Use ValueKey to preserve state per item identity.
@@ -398,7 +427,11 @@ class CounterScreen extends ConsumerWidget {
     );
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── AsyncValue for async state (loading, data, error) ──
 final userProvider = FutureProvider<User>((ref) async {
   return fetchUser();  // returns AsyncValue<User>
@@ -469,6 +502,7 @@ Two problems — what are they?
 
 The fix — start the fetch in `initState` (runs once), and check `mounted` before `setState`:
 
+::code-wrapper{language="dart"}
 ```dart
 @override
 void initState() {
@@ -488,6 +522,7 @@ Widget build(BuildContext context) {
   return Text(_data ?? 'Loading...');  // pure — reads state, returns tree
 }
 ```
+::
 
 `initState` runs once when the State is created. `if (mounted)` checks the widget is still in the tree before `setState` (avoids the "setState after dispose" error). `build()` is now pure — no side effects.
 

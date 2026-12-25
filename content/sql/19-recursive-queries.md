@@ -1,4 +1,30 @@
+---
+title: "19 — Recursive Queries"
+description: "Recursive CTEs, tree traversal, graph patterns."
+section: "Advanced"
+tags: ["recursive", "queries"]
+---
+
 # 19 — Recursive Queries
+
+**Practice goal** · Stop recursion at an inclusive maximum.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT sum(n) FROM r;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 6. The last generated row is 3. A non-strict bound would include 4.
+
+</details>
 
 Recursive CTEs let a query refer to its own output — enabling tree traversal, graph walking, hierarchical aggregations, and iterative computations that aren't expressible in a single non-recursive query. They are the SQL-native way to express "repeat until done."
 

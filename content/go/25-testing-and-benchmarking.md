@@ -1,9 +1,30 @@
 ---
 title: "25 — Testing & Benchmarking"
-description: "Table-driven tests, subtests with t.Parallel, benchmark allocation analysis, fuzzing, httptest, coverage gating, and testify assertions."
+description: "Table-driven tests, `t.Parallel`, benchmark allocation analysis, fuzzing, `httptest`, coverage gating."
+section: "Advanced"
+tags: ["testing", "benchmarking"]
 ---
 
 # 25 — Testing & Benchmarking
+
+**Practice goal** · Measure allocations for empty and full inputs.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+go test -count=1 ./...
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Reruns tests even after a cached success. A single passing run cannot exclude intermittent failures.
+
+</details>
 
 ## Table-Driven Tests — The Production Pattern
 
@@ -54,6 +75,7 @@ func TestValidate(t *testing.T) {
 // │   4. Test the error MESSAGE, not just "error != nil"                 │
 // └──────────────────────────────────────────────────────────────────────┘
 ```
+::
 
 ## Benchmarking — Allocation Analysis
 
@@ -91,6 +113,7 @@ func BenchmarkValidate(b *testing.B) {
 // ⚠️ allocs/op is the most important — heap allocations trigger GC.
 //   Reducing allocs often improves performance more than micro-optimizing.
 ```
+::
 
 ### Benchmark Comparison — `benchstat`
 
@@ -116,6 +139,7 @@ benchstat old.txt new.txt
 # The p-value < 0.05 means the difference is statistically significant.
 # "vs base -23.89%" means the new version is 23.89% faster.
 ```
+::
 
 ## Fuzzing — Go 1.18+
 
@@ -154,6 +178,7 @@ func FuzzParse(f *testing.F) {
 // Fuzz findings are saved to testdata/fuzz/FuzzParse/<hash> — these
 // become regression tests automatically (run by `go test`).
 ```
+::
 
 ## `httptest` — Testing HTTP Handlers
 
@@ -198,7 +223,11 @@ func TestGetUser(t *testing.T) {
 		t.Errorf("Content-Type = %q, want application/json", ct)
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Testing a full HTTP server ───
 func TestServerIntegration(t *testing.T) {
 	srv := httptest.NewServer(NewHandler())
@@ -210,6 +239,7 @@ func TestServerIntegration(t *testing.T) {
 	// assert on resp
 }
 ```
+::
 
 ## Coverage — Gating CI
 
@@ -235,6 +265,7 @@ if (( $(echo "$TOTAL < 80" | bc -l) )); then
   exit 1
 fi
 ```
+::
 
 ## Test Helpers — `t.Helper`
 
@@ -259,6 +290,7 @@ func TestGetUser(t *testing.T) {
 	assertUserEqual(t, got, want)  // error points HERE, not to assertUserEqual
 }
 ```
+::
 
 ## `testify` — Assertions Library (Optional)
 
@@ -284,6 +316,7 @@ func TestWithTestify(t *testing.T) {
 // testify is popular but optional — stdlib `t.Errorf` is fine.
 // Use testify for readability in large test suites.
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -316,6 +349,7 @@ func BenchmarkBad(b *testing.B) {
 	}
 }
 ```
+::
 
 What's wrong with this benchmark?
 ::
@@ -326,6 +360,7 @@ The compiler may optimize away the `Validate(user)` call because the result is d
 
 The fix — use a package-level sink to prevent the compiler from eliminating the call:
 
+::code-wrapper{language="go"}
 ```go
 var sink error  // package-level
 
@@ -340,6 +375,7 @@ func BenchmarkGood(b *testing.B) {
 	sink = err  // prevent compiler from optimizing away the loop
 }
 ```
+::
 
 `b.ReportAllocs()` and `b.ResetTimer()` are also missing — without them, you don't see allocation counts, and setup time is included in the benchmark.
 

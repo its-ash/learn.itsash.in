@@ -1,9 +1,30 @@
 ---
-title: "09 — useMemo & useCallback"
-description: "Memoization mechanics, referential equality, React.memo integration, when memoization helps vs hurts, and production patterns for optimized lists. Code-first reference for mid-to-senior React engineers."
+title: "09 — `useMemo` & `useCallback`"
+description: "Memoization, referential equality."
+section: "Intermediate"
+tags: ["usememo", "usecallback"]
 ---
 
 # 09 — `useMemo` & `useCallback`
+
+**Practice goal** · Update a memoized list after replacing one row.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+useMemo(() => filter(rows), [rows])
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can reuse stale output after in-place edits. Replace the array when editing rows.
+
+</details>
 
 ## What They Do and Why They Exist
 
@@ -266,6 +287,7 @@ Both `options` and `onSelect` are inline literals — new object/function refere
 
 **Fix**:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function Dashboard({ rawData, theme }) {
   const options = useMemo(() => ({ theme, animated: true }), [theme])
@@ -274,6 +296,7 @@ function Dashboard({ rawData, theme }) {
   return <ExpensiveChart data={rawData} options={options} onSelect={handleSelect} />
 }
 ```
+::
 
 Now `options` only changes when `theme` changes, and `handleSelect` is stable forever — `React.memo` succeeds and the chart only re-renders when `rawData` or `theme` actually changes.
 

@@ -1,9 +1,30 @@
 ---
 title: "16 — Error Boundaries"
-description: "Error boundaries as the one deliberate class-component exception, getDerivedStateFromError vs componentDidCatch, what boundaries catch and don't catch, nesting and granularity, fallback UI patterns, reset strategies, re-throwing, logging to external services, and react-error-boundary. Code-first reference for mid-to-senior React engineers."
+description: "Catching render errors, fallback UI."
+section: "Advanced"
+tags: ["error", "boundaries"]
 ---
 
 # 16 — Error Boundaries
+
+**Practice goal** · Display an asynchronous save error beside the submit button.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<button onClick={() => { throw new Error('save') }}>Save</button>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Throws outside a render boundary. Handle action failures in the handler.
+
+</details>
 
 ## Why Error Boundaries Must Be Class Components
 
@@ -758,6 +779,7 @@ The `throw err` inside the `.catch()` happens **asynchronously**, inside a promi
 
 **Fix**: handle the error at its source by setting local error state that the component reads during its next synchronous render:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function useProduct(id) {
   const [state, setState] = useState({ status: 'loading', data: null, error: null })
@@ -778,6 +800,7 @@ function useProduct(id) {
   return state
 }
 ```
+::
 
 The lesson: error boundaries cannot catch asynchronous errors no matter how they're rethrown — async failures must be caught and handled at their actual source, typically by setting local error state that a component branches on during its next synchronous render.
 

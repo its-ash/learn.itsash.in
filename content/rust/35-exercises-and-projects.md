@@ -1,4 +1,30 @@
+---
+title: "35 — Exercises & Projects"
+description: "Predict-the-output warm-up, exercises with solutions, projects."
+section: "Practice"
+tags: ["exercises", "projects"]
+---
+
 # 35 — Exercises & Projects
+
+**Practice goal** · Report the first invalid input together with its row number.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{:?}", ["1","x","3"].iter().map(|s| s.parse::<u8>()).collect::<Result<Vec<_>,_>>());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns the first error. Filtering successful values would silently drop the invalid row.
+
+</details>
 
 Reading builds understanding; writing code builds skill. Try each exercise before opening the answer.
 

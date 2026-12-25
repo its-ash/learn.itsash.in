@@ -1,4 +1,30 @@
+---
+title: "06 — Strings & Text"
+description: "`str` methods, f-strings, encodings, `bytes` vs `str`, `re`."
+section: "Intermediate"
+tags: ["strings", "text"]
+---
+
 # 06 — Strings & Text
+
+**Practice goal** · Compare identifiers while retaining their display spelling.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print("Straße".casefold() == "STRASSE".casefold())
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints True. Case folding expands sharp s. Keep the original for display.
+
+</details>
 
 ## Strings Are Immutable Sequences of Code Points
 

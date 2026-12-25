@@ -1,9 +1,30 @@
 ---
 title: "Dart — Sound Null Safety, Promotion & Flow Analysis"
-description: "Deep-dive into Dart's sound null safety system, type promotion rules across closures/async/fields, late initialization semantics, nullable collection algebra, and JSON interop patterns. Code-first engineering reference."
+description: "Promotion rules (fields/closures/await), `late` semantics, nullable algebra."
+section: "Intermediate"
+tags: ["null", "safety"]
 ---
 
 # Dart — Sound Null Safety, Promotion & Flow Analysis
+
+**Practice goal** · Distinguish a missing name from a whitespace-only name.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+String? label; print(label?.trim().length);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints null. A null-aware access skips the rest of this chain.
+
+</details>
 
 ## Type Promotion — The Complete Rule Set
 
@@ -19,21 +40,33 @@ if (name != null) {
   print(name.length);
 }
 // Outside the if: name is still String?.
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── 2. `if (x is T)` promotion ──
 Object obj = 'hello';
 if (obj is String) {
   print(obj.length);  // obj promoted: Object → String
 }
 // Outside: obj is still Object.
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── 3. Early return promotion ──
 String process(String? input) {
   if (input == null) return 'default';
   // After the null-return, input is promoted to String for the rest of the function.
   return input.toUpperCase();  // no `!` needed
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── 4. `??` default promotion ──
 String? maybeName = getInput();
 String name = maybeName ?? 'Anonymous';
@@ -74,7 +107,11 @@ class Service {
     }
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── CLOSURES: promotion doesn't cross function boundaries. ──
 void closureExample() {
   String? name = getInput();
@@ -96,7 +133,11 @@ void closureFixed() {
     callback();
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── AWAIT GAP: promotion is invalidated after `await`. ──
 Future<void> awaitExample() async {
   String? name = getInput();
@@ -140,7 +181,11 @@ class Controller {
     return db.query('SELECT * FROM users');
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── late final with initializer — lazy, cached, runs once ──
 class AppConfig {
   // _loadConfig() runs ONLY on first read of `config`, then caches.
@@ -342,6 +387,7 @@ Two problems — what are they?
 
 The fix — snapshot to a final local before the await:
 
+::code-wrapper{language="dart"}
 ```dart
 class Repo {
   String? _cached;
@@ -358,6 +404,7 @@ class Repo {
   Future<void> _fetchUpdate() async { /* ... */ }
 }
 ```
+::
 
 The local `cached` is `final` — it can't be reassigned by anyone, so the promotion holds across the `await` gap. The snapshot captures the value at check time, immune to concurrent mutation of `_cached`.
 

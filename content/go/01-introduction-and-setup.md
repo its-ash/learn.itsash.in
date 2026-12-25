@@ -1,9 +1,32 @@
 ---
 title: "01 — Introduction & Setup"
-description: "Go toolchain internals, module graph mechanics, build tags, cross-compilation, and production project scaffolding — not a hello-world tutorial."
+description: "Toolchain internals, module graph (MVS), build tags, cross-compilation, `embed`, `cgo`, race detector, Docker."
+section: "Foundations"
+tags: ["introduction", "setup"]
 ---
 
 # 01 — Introduction & Setup
+
+Save a Go file with `package main` on its first line and `func main() { println(2 + 3) }` on the next. Run `go run main.go`. The compiler checks the program before it prints 5. Use the fmt package for application output.
+
+**Practice goal** · Compare module lookup inside a project and its parent.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+go env GOMOD
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can print a null-device path outside a module. Check the working directory before adding dependencies.
+
+</details>
 
 Go is a statically typed, garbage-collected, compiled language with first-class concurrency primitives (goroutines/channels) and a runtime that multiplexes millions of goroutines onto a small pool of OS threads. This chapter skips "what is Go" and goes straight into the toolchain, module graph, and project scaffolding you need in production.
 
@@ -150,7 +173,7 @@ go build -mod=vendor                     # forces vendor mode
 ### MVS vs SemVer resolution — the trap
 
 ::code-wrapper{language="text"}
-```
+```text
 // MVS picks the MINIMUM version that satisfies all requirements.
 // Unlike npm/cargo (which pick the LATEST compatible), Go picks the lowest.
 //
@@ -718,12 +741,14 @@ Three problems:
 3. **`docker push` without a tag or digest pin** — `latest` is mutable. Every push overwrites it. Use semantic version tags (`myapp:v1.2.3`) or commit-SHA tags (`myapp:sha-abc123`) for traceability.
 
 **Correct CI build:**
+::code-wrapper{language="bash"}
 ```bash
 go mod download              # use pinned go.mod, no network mutation
 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -mod=readonly -o myapp
 docker build -t myapp:$(git describe --tags) .
 docker push myapp:$(git describe --tags)
 ```
+::
 
 </details>
 

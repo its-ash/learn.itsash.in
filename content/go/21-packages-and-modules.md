@@ -1,9 +1,30 @@
 ---
 title: "21 — Packages & Modules"
-description: "Module versioning semantics, internal/ enforcement, workspaces, replace directives, private modules, and the go.sum supply chain."
+description: "Module versioning (v2+ paths), `internal/` enforcement, workspaces, `replace` directives, private modules, `go.sum`."
+section: "Advanced"
+tags: ["packages", "modules"]
 ---
 
 # 21 — Packages & Modules
+
+**Practice goal** · Locate the module providing a transitive import.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+go list -m all
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Lists selected modules, including indirect ones. Compare with go list ./... for packages.
+
+</details>
 
 ## Package Organization
 
@@ -32,6 +53,7 @@ description: "Module versioning semantics, internal/ enforcement, workspaces, re
 //   └── pkg/
 //       └── ratelimiter/            # package ratelimiter — public, reusable
 ```
+::
 
 ## The `internal/` Enforcement
 
@@ -53,6 +75,7 @@ type Config struct {
 //   ❌ example.com/other-app/main.go  — compile error: "use of internal package not allowed"
 //   ❌ github.com/some/lib/lib.go      — compile error
 ```
+::
 
 ## Module Versioning Semantics
 
@@ -85,6 +108,7 @@ go mod tidy
 # Downgrade:
 go get github.com/lib/pq@v1.9.0
 ```
+::
 
 ## `replace` Directives — Local Development
 
@@ -107,6 +131,7 @@ go get github.com/lib/pq@v1.9.0
 // ✅ Legitimate replace: security fork in an APPLICATION (not library):
 //   replace github.com/vulnerable/dep => github.com/patched/dep v1.2.1
 ```
+::
 
 ## Private Modules
 
@@ -131,6 +156,7 @@ go env -w GOPRIVATE=gitlab.com/yourcompany/*
 # GOINSECURE for self-hosted HTTP (no TLS):
 go env -w GOINSECURE=internal.company.git/*
 ```
+::
 
 ## `go.sum` — Supply Chain Verification
 
@@ -151,6 +177,7 @@ go mod verify
 # ⚠️ go.sum should be COMMITTED to version control.
 # go.mod and go.sum together define the build — both must be in git.
 ```
+::
 
 ## Workspaces (`go work`)
 
@@ -173,6 +200,7 @@ go work init ./myapp ./lib/mylib
 # Sync go.work module versions back to go.mod:
 go work sync
 ```
+::
 
 ## Version Upgrades — Breaking Changes
 
@@ -201,6 +229,7 @@ go test ./...
 # dependency releases a breaking change. Pin versions in go.mod and
 # upgrade deliberately.
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -239,9 +268,11 @@ go test ./...
 
 go.mod now says:
 
-```
+::code-wrapper{language="text"}
+```text
 require github.com/lib/pq v1.10.9
 ```
+::
 
 `go get @latest` updates the require directive to the latest version. `go.sum` is also updated with the v1.10.9 hash.
 

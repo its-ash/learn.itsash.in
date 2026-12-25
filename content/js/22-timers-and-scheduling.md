@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 22 — Timer Internals: setTimeout Drift, requestAnimationFrame & Scheduling Patterns"
-description: "Deep-dive into JavaScript timers: setTimeout/setInterval drift and accuracy, requestAnimationFrame for smooth animation, debounce and throttle implementation, and AbortController for timer cleanup. Code-first reference for senior engineers."
+title: "22 — Timer Internals: setTimeout Drift, requestAnimationFrame & Scheduling Patterns"
+description: "setTimeout drift, rAF, debounce/throttle implementations — control when code runs"
+section: "Advanced"
+tags: ["timers", "scheduling"]
 ---
 
 # 22 — Timer Internals: setTimeout Drift, requestAnimationFrame & Scheduling Patterns
+
+**Practice goal** · Cancel two queued saves and keep only the last edit.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+const id = setTimeout(() => console.log('saved'), 0); clearTimeout(id)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints nothing. Zero delay still schedules a later task that can be canceled.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+let timer; const schedule = edit => { clearTimeout(timer); timer = setTimeout(() => save(edit), 250) }
+```
+::
+
+Call schedule three times in one task with a supplied save function. Only the last value reaches it.
+
+</details>
 
 ## `setTimeout` / `setInterval`: Accuracy and Drift
 
@@ -15,7 +49,11 @@ setTimeout(() => console.log("runs after ~1000ms"), 1000);
 // ── ⚠️ setTimeout is NOT precise — it's a minimum, not exact ──
 // The timer fires AFTER the delay, when the event loop reaches the macrotask queue.
 // If the main thread is busy, the timer fires late.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── setTimeout(fn, 0) doesn't run immediately ──
 setTimeout(() => console.log("C"), 0);
 console.log("A");
@@ -23,7 +61,11 @@ Promise.resolve().then(() => console.log("B"));
 console.log("D");
 // Output: A, D, B, C
 // C runs last — setTimeout is a macrotask (after all microtasks)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── setInterval drift: intervals accumulate error ──
 let expected = Date.now();
 setInterval(() => {
@@ -36,7 +78,11 @@ setInterval(() => {
 // Tick 1: fires at 1000ms, callback takes 200ms → ends at 1200ms
 // Tick 2: fires at 2000ms (not 1200+1000=2200 — setInterval targets the original schedule)
 // BUT: if the main thread is blocked, the next tick is delayed.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Self-correcting timer (no drift) ──
 function accurateInterval(fn, delay) {
     let expected = Date.now() + delay;
@@ -69,14 +115,22 @@ function animate(now) {
     }
 }
 requestAnimationFrame(animate);  // start the animation
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ❌ Don't use setInterval for animations ──
 setInterval(() => {
     element.style.left = parseInt(element.style.left || 0) + 1 + "px";
 }, 16);  // ~60fps, but NOT synced with the display → jank, frame drops
 // setInterval runs on the event loop (macrotask) — not aligned with paint.
 // rAF runs just before paint — the browser can optimize rendering.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Cancel animation ──
 let animationId = requestAnimationFrame(animate);
 cancelAnimationFrame(animationId);  // stop the animation
@@ -119,7 +173,11 @@ function debounce(fn, delay, { leading = false, trailing = true } = {}) {
 const search = debounce(query => fetchData(query), 300);
 input.addEventListener("input", () => search(input.value));
 // Type "hello" quickly: only fires once after 300ms of no typing (with "hello")
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Throttle: limit execution to once per `limit` ms ──
 // Use for: scroll, mousemove, resize (limit the rate of a high-frequency event)
 function throttle(fn, limit, { leading = true, trailing = true } = {}) {
@@ -148,7 +206,11 @@ function throttle(fn, limit, { leading = true, trailing = true } = {}) {
 const onScroll = throttle(() => updateIndicator(), 100);
 window.addEventListener("scroll", onScroll);
 // Scroll fast: fires at most every 100ms (not on every pixel)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Debounced with immediate leading + trailing ──
 const save = debounce(saveData, 1000, { leading: true, trailing: true });
 // First call: runs immediately (leading). Subsequent calls within 1s: last one runs after 1s (trailing).
@@ -185,7 +247,11 @@ function setupCarousel(signal) {
 const controller = new AbortController();
 setupCarousel(controller.signal);
 // Later: controller.abort();  // stops the timer (and any other resources on the same signal)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── clearTimeout for setTimeout (same pattern) ──
 const timeoutId = setTimeout(() => console.log("runs once"), 5000);
 clearTimeout(timeoutId);  // cancel before it runs
@@ -213,7 +279,11 @@ async function poll(url, { maxAttempts = 10, baseDelay = 1000 } = {}) {
     }
     throw new Error("polling failed after " + maxAttempts + " attempts");
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── scheduler.yield (Chrome 129+) — yield to event loop with higher priority than setTimeout ──
 async function yieldToEventLoop() {
     if (typeof scheduler !== "undefined" && scheduler.yield) {
@@ -222,14 +292,22 @@ async function yieldToEventLoop() {
         await delay(0);  // fallback to setTimeout
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── requestAnimationFrame for non-animation work (sync with frame) ──
 function runBeforePaint(fn) {
     return new Promise(resolve => {
         requestAnimationFrame(() => { fn(); resolve(); });
     });
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── setTimeout(fn, 0) vs queueMicrotask(fn) ──
 // setTimeout: macrotask (runs after microtasks, slower)
 // queueMicrotask: microtask (runs before macrotasks, faster)
@@ -252,14 +330,22 @@ obj.greet();  // undefined (this is global, not obj)
 // Fix: arrow function (lexical this) or .bind(this)
 obj.greet = function() { setTimeout(() => console.log(this.name), 0); };
 obj.greet();  // "Alice" (arrow has lexical this)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── setInterval doesn't wait for the callback to finish ──
 setInterval(async () => {
     await longRunningTask();  // takes 3s, interval is 1s
     // ⚠️ intervals pile up! After 3s, 3 pending callbacks queue up.
     // Fix: use self-scheduling setTimeout (recursive) instead of setInterval:
 }, 1000);
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Timer callbacks are macrotasks (run after all microtasks) ──
 setTimeout(() => console.log("timer"), 0);
 Promise.resolve().then(() => console.log("promise"));
@@ -268,7 +354,11 @@ Promise.resolve().then(() => console.log("promise"));
 // ── Timers don't fire when the tab is hidden (throttled to 1/sec) ──
 // In background tabs, setTimeout/setInterval are throttled to ~1/sec (battery saving).
 // Use Web Workers for timers that must run at full speed in background.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── clearInterval doesn't cancel a callback that's already executing ──
 // If the callback is running when you call clearInterval, it finishes.
 // clearInterval only prevents FUTURE invocations.
@@ -304,6 +394,7 @@ So the intervals fire roughly on schedule (1000ms apart), but if the callback ta
 
 **The lesson**: `setInterval` doesn't wait for the previous callback to finish — it targets fixed intervals. If callbacks take longer than the interval, they pile up. Use recursive `setTimeout` instead if you need guaranteed gaps:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function tick() {
     const start = Date.now();
@@ -313,5 +404,6 @@ function tick() {
 }
 setTimeout(tick, 1000);
 ```
+::
 
 </details>

@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 24 — Design Patterns: Module, Observer, Strategy & State Machine"
-description: "Deep-dive into production design patterns in JavaScript: the revealing module pattern, pub-sub with WeakRef cleanup, strategy pattern for interchangeable algorithms, the state machine pattern, and the builder pattern for fluent APIs. Code-first reference for senior engineers."
+title: "24 — Design Patterns: Module, Observer, Strategy & State Machine"
+description: "Module, Observer/Pub-Sub, Strategy, State Machine, Builder — proven solutions to common problems"
+section: "Advanced"
+tags: ["design", "patterns"]
 ---
 
 # 24 — Design Patterns: Module, Observer, Strategy & State Machine
+
+**Practice goal** · Remove a subscriber using the same function identity.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+const bus = new EventTarget(); const save = () => console.log(1); for (const n of [1, 2]) bus.addEventListener('save', save); bus.dispatchEvent(new Event('save'))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Logs once. Duplicate listeners share identity. Fresh arrow wrappers would register twice.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const controller = new AbortController(); bus.addEventListener('save', save, { signal: controller.signal }); controller.abort()
+```
+::
+
+Use a fresh bus for this variation. Aborting removes the registration without requiring another callback reference.
+
+</details>
 
 ## Module Pattern (Revealing Module)
 
@@ -83,14 +117,22 @@ class EventEmitter {
         this.#handlers.clear();
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage ──
 const emitter = new EventEmitter();
 const unsubscribe = emitter.on("data", (data) => console.log("received:", data));
 emitter.emit("data", { id: 1 });  // "received: { id: 1 }"
 unsubscribe();  // remove the listener
 emitter.emit("data", { id: 2 });  // no output (listener removed)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── WeakRef for auto-cleanup (subscriber can be GC'd without unsubscribing) ──
 class WeakEventEmitter {
     #handlers = new Map();
@@ -150,7 +192,11 @@ sorter.setStrategy(strategies.descending);
 console.log(sorter.sort([3, 1, 2]));  // [3, 2, 1]
 sorter.setStrategy(strategies.shuffle);
 console.log(sorter.sort([1, 2, 3, 4, 5]));  // shuffled
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Strategy for payment processing ──
 const paymentStrategies = {
     creditCard: (amount, cardInfo) => {
@@ -209,7 +255,11 @@ class StateMachine {
     on(event, handler) { return this.#emitter.on(event, handler); }
     can(action) { return Boolean(this.#states[this.#state]?.transitions?.[action]); }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Traffic light state machine ──
 const trafficLight = new StateMachine("red", {
     red:    { transitions: { go: "green" }, onEntry: (m) => console.log("STOP") },
@@ -222,7 +272,11 @@ trafficLight.transition("go");    // → green, "GO"
 trafficLight.transition("warn");  // → yellow, "SLOW DOWN"
 trafficLight.transition("stop");  // → red, "STOP"
 // trafficLight.transition("go"); from yellow → Error: invalid transition
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── HTTP request state machine ──
 const requestStates = {
     idle: { transitions: { send: "pending" } },
@@ -285,7 +339,11 @@ function createButton({ text = "Click", onClick = () => {}, disabled = false } =
     button.addEventListener("click", onClick);
     return button;
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Singleton via module (ESM is a singleton by default) ──
 // config.js:
 // const config = { apiUrl: "..." };
@@ -300,7 +358,11 @@ class Database {
         this.connection = connect();
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Decorator pattern (function decorators) ──
 function withLogging(fn) {
     return function(...args) {
@@ -359,11 +421,13 @@ When the emitter calls the handler, `this` inside the regular function is determ
 
 **Fix**: use an arrow function (lexical `this`) or `bind`:
 
+::code-wrapper{language="javascript"}
 ```javascript
 emitter.on("update", () => this.render());  // arrow: `this` is the enclosing scope
 // or:
 emitter.on("update", this.render.bind(this));  // bind: `this` is the component
 ```
+::
 
 **The lesson**: event handler callbacks lose their `this` binding (the emitter's call site determines `this`, not the registration site). Use arrow functions or `.bind(this)` to preserve the correct `this`.
 

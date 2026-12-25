@@ -1,9 +1,30 @@
 ---
-title: Lua 03 — Functions, Closures, Varargs & TCO
-description: Deep-dive into first-class functions, multiple return value semantics, varargs via select/pack/unpack, lexical closures with upvalue cells, proper tail calls for state machines, and functional patterns (memoize, compose, curry) used in production Lua codebases.
+title: "03 — Functions, Closures, Varargs & TCO"
+description: "First-class functions, MRV truncation rules, varargs with `select`/`pack`, proper tail calls, state machines."
+section: "Foundations"
+tags: ["functions"]
 ---
 
 # 03 — Functions, Closures, Varargs & TCO
+
+**Practice goal** · Move a multiple return into the first argument position.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+local function pair() return 1,2 end; print(pair(), pair())
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 1 1 2. Only the final expression expands to multiple results.
+
+</details>
 
 Functions are first-class values — closures with captured upvalues. Lua optimizes **proper tail calls** (PTC), meaning `return f()` doesn't grow the call stack. Multiple return values and varargs (`...`) are core semantics, not afterthoughts. This chapter covers the mechanics that separate "knowing Lua syntax" from building state machines, pipelines, and zero-allocation iterators.
 
@@ -66,6 +87,7 @@ print(minmax({3, 1, 4}), 99)    -- 1  9  99  (all from minmax + 99)
 print(99, minmax({3, 1, 4}))    -- 99  1      (minmax not last → only first value!)
 local t3 = {minmax({3,1,4}), "end"}  -- {1, "end"} — minmax truncated to 1 value
 ```
+::
 
 ### Anti-pattern: MRV truncation in table constructors
 
@@ -530,6 +552,7 @@ for i = 1, 3 do
 end
 print(results[1](100), results[2](100), results[3](100))
 ```
+::
 
 <details>
 <summary>Answer</summary>

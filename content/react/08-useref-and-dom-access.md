@@ -1,9 +1,30 @@
 ---
-title: "08 — useRef & DOM Access"
-description: "useRef as mutable container, DOM node access, focus management, layout measurement with useLayoutEffect, third-party library integration, forwardRef and useImperativeHandle. Code-first reference for mid-to-senior React engineers."
+title: "08 — `useRef` & DOM Access"
+description: "Mutable values, imperative DOM access."
+section: "Intermediate"
+tags: ["useref", "dom", "access"]
 ---
 
 # 08 — `useRef` & DOM Access
+
+**Practice goal** · Track render counts without creating a render loop.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+ref.current += 1
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Changes the stored number without requesting a render. Use state for visible counters.
+
+</details>
 
 ## useRef: Mutable Container That Survives Renders
 
@@ -305,6 +326,7 @@ Wait — the code actually **works correctly** because the effect runs *after* r
 
 The actual bug would be if the assignment happened **during render** instead of in an effect:
 
+::code-wrapper{language="javascript"}
 ```javascript
 // BUG: assigning during render means prevPriceRef.current === price always
 function PriceDisplay({ price }) {
@@ -313,6 +335,7 @@ function PriceDisplay({ price }) {
   return <div>Previous: {prevPriceRef.current} | Current: {price}</div>
 }
 ```
+::
 
 This is why the original code is correct — it uses `useEffect` to update the ref *after* render, so the "previous" value is genuinely the prior render's value during the current render. The ref persists across renders, and the effect schedules the update for the next cycle.
 

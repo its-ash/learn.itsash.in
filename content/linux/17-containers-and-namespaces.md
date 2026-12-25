@@ -1,4 +1,30 @@
+---
+title: "17 — Containers & Namespaces"
+description: "Namespaces, cgroups, Docker/Podman, multi-stage builds, rootless."
+section: "Advanced"
+tags: ["containers", "namespaces"]
+---
+
 # 17 — Containers & Namespaces
+
+**Practice goal** · Compare namespace identifiers for two local processes.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+readlink /proc/self/ns/pid
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Identifies the PID namespace. Two containers can both have PID 1 in different namespaces.
+
+</details>
 
 Containers are a Linux-native technology for isolating processes. They use **namespaces** (isolation) and **cgroups** (resource limits) — both kernel features — to run processes that appear to have their own system, without the overhead of a full virtual machine. This chapter covers the underlying primitives, tools (`podman`, `docker`), images, and security.
 

@@ -1,4 +1,30 @@
+---
+title: "11 — Closures & Decorators"
+description: "`nonlocal`, writing decorators, parameterized decorators."
+section: "Intermediate"
+tags: ["closures", "decorators"]
+---
+
 # 11 — Closures & Decorators
+
+**Practice goal** · Freeze each loop index at callback creation.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print([f() for f in [lambda: i for i in range(3)]])
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints [2, 2, 2]. Each closure reads the final binding. Capture i as a default parameter.
+
+</details>
 
 ## What a Closure Is
 

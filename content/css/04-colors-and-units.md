@@ -1,9 +1,30 @@
 ---
 title: "04 — Color Spaces, Units & the Fluid Math of CSS"
-description: "OKLCH perceptual uniformity, em/rem compounding, viewport units vs dynamic dvh, and calc/min/max/clamp as the responsive math engine. Code-first reference with color-mix and fluid-type production patterns."
+description: "OKLCH perceptual uniformity, em/rem compounding, `calc`/`min`/`max`/`clamp`, `color-mix`."
+section: "Foundations"
+tags: ["colors", "units"]
 ---
 
 # 04 — Color Spaces, Units & the Fluid Math of CSS
+
+**Practice goal** · Double the text size without doubling its outer gap.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.title { font-size: 2em; padding: 1em; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Gives 32px of padding with a 16px parent. Padding uses the resulting font size.
+
+</details>
 
 CSS has a unit system and a color system. Most bugs in both come from not knowing *what the unit is relative to* (rem→root, em→parent, %→parent's same-axis dimension, vw→viewport including scrollbar) and not knowing *that HSL lightness is a lie* (50% lightness varies in perceived brightness across hues). This chapter engineers both.
 

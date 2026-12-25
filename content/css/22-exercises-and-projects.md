@@ -1,9 +1,30 @@
 ---
 title: "22 — Exercises & Projects: Production CSS Systems"
-description: "Seven production-grade projects: a layered reset + token system, responsive navbar with CSS-only mobile menu, grid dashboard, glassmorphism card, no-JS tooltip system, animated loaders, and a capstone landing page. Code-first reference applying chapters 1-21."
+description: "7 projects: layered reset, navbar, grid dashboard, glassmorphism, tooltips, loaders, capstone."
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # 22 — Exercises & Projects: Production CSS Systems
+
+**Practice goal** · Fit a gallery at 192px and again at 1280px without horizontal scrolling.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.gallery { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Fits a 12rem grid container. The inner minimum prevents a 16rem floor from forcing overflow.
+
+</details>
 
 Seven projects progressing from a reusable reset to a full capstone landing page. Each applies the code-first patterns from chapters 1–21: `@layer` architecture, BEM, fluid CSS, container queries, logical properties, `:focus-visible`, `prefers-reduced-motion`, and `transform`/`opacity` animations.
 
@@ -213,3 +234,11 @@ Combines all skills. Requirements: reset + base (Project 1) with `@layer`; hero 
 ## Summary
 
 You've applied the full CSS toolkit — from a layered reset and navbar to a grid dashboard, glassmorphism card, tooltips, loaders, and a capstone landing page. You can structure (`@layer`, BEM), layout (flex/grid, responsive, container queries), theme (variables, dark mode, OKLCH), animate (transform/opacity), optimize (`content-visibility`, fonts), and ensure accessibility and i18n. This is a production-quality CSS foundation.
+
+## 💡 Tips & Tricks
+
+**Workflow** · Check intrinsic layout with one very long label and one missing image.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · A fixed height clips translated copy when the browser zooms. Let the content define the height.

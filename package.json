@@ -6,7 +6,12 @@
     "build": "nuxt build",
     "dev": "nuxt dev",
     "generate": "nuxt generate",
-    "preview": "nuxt preview"
+    "preview": "nuxt preview",
+    "postgenerate": "node scripts/offline.mjs",
+    "catalog": "node scripts/catalog.mjs",
+    "predev": "npm run catalog",
+    "prebuild": "npm run catalog",
+    "pregenerate": "npm run catalog"
   },
   "dependencies": {
     "@nuxt/content": "^3.16.0",
@@ -28,6 +33,7 @@
     "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^26.1.2",
     "postcss": "^8.5.25",
-    "tailwindcss": "^4.3.3"
+    "tailwindcss": "^4.3.3",
+    "yaml": "^2.9.0"
   }
 }

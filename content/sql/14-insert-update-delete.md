@@ -1,4 +1,30 @@
+---
+title: "14 — INSERT, UPDATE, DELETE"
+description: "DML, `RETURNING`, upsert, cascading deletes."
+section: "Intermediate"
+tags: ["insert", "update", "delete"]
+---
+
 # 14 — INSERT, UPDATE, DELETE
+
+**Practice goal** · Restrict an update to one open order and return its ID.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+UPDATE orders SET status = 'paid' WHERE status = 'open' RETURNING id;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns every changed order. Add an ID condition when processing one payment.
+
+</details>
 
 DML (Data Manipulation Language) modifies rows. This chapter is a code-first reference for `INSERT`, upsert (`ON CONFLICT`), `RETURNING`, join-based `UPDATE`/`DELETE`, and the batch patterns that keep large-table modifications from locking your database.
 

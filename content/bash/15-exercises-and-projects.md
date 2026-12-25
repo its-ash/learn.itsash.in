@@ -1,9 +1,30 @@
 ---
-title: "Bash 15 — Production Projects: Backup, Deploy, Monitor & Capstone"
-description: "Seven production-grade Bash projects from backup scripts to a capstone deployment system. Each project demonstrates real-world patterns: strict mode, traps, error handling, parallelism, retries, health checks, and testing. Code-first reference for senior engineers."
+title: "15 — Production Projects: Backup, Deploy, Monitor & Capstone"
+description: "7 production projects: backup with retention, log analyzer, pre-commit hook, process supervisor with backoff, parallel image resizer, dotfile manager, capstone deployment script."
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # 15 — Production Projects: Backup, Deploy, Monitor & Capstone
+
+**Practice goal** · Process a filename containing a tab without splitting it.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+printf '%s\0' 'a b' 'c' | tr -cd '\000' | wc -c
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Counts two delimiters. Test a file inventory with embedded newlines as well as spaces.
+
+</details>
 
 ## Project 1 — Production Backup Script
 
@@ -15,7 +36,11 @@ set -Eeuo pipefail
 
 readonly SCRIPT_NAME=$(basename "${BASH_SOURCE[0]}")
 readonly TS=$(date +%Y%m%d_%H%M%S)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Config ──
 RETENTION=5
 DRY_RUN=false
@@ -41,7 +66,11 @@ EOF
 
 log() { printf '[%s] %s\n' "$(date -Iseconds)" "$*" >&2; }
 die() { log "FATAL: $*"; exit 1; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Parse args ──
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -59,7 +88,11 @@ done
 [[ $# -ge 2 ]] || { usage; exit 1; }
 readonly SRC="$1"
 readonly DST="$2"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Validate ──
 [[ -d "$SRC" ]] || die "source not a directory: $SRC"
 [[ -d "$DST" ]] || mkdir -p "$DST" || die "can't create destination: $DST"
@@ -72,7 +105,11 @@ cleanup() {
     exit "$code"
 }
 trap cleanup EXIT
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Run wrapper (dry-run aware) ──
 run() {
     if $DRY_RUN; then
@@ -82,7 +119,11 @@ run() {
         "$@"
     fi
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Create backup ──
 backup_file="$DST/backup_${TS}.tar.$([[ $COMPRESS == true ]] && echo gz || echo tar)"
 log "backing up '$SRC' to '$backup_file'"
@@ -92,7 +133,11 @@ if $COMPRESS; then
 else
     run tar -cf "$backup_file" -C "$(dirname "$SRC")" "$(basename "$SRC")"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Verify backup (only if not dry-run) ──
 if ! $DRY_RUN; then
     log "verifying backup..."
@@ -103,7 +148,11 @@ if ! $DRY_RUN; then
     fi
     log "verification passed"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Cleanup old backups ──
 log "retention: keeping last $RETENTION backups"
 mapfile -t backups < <(ls -1 "$DST"/backup_*.tar.* 2>/dev/null | sort -r)
@@ -129,14 +178,22 @@ set -euo pipefail
 readonly LOG="${1:-access.log}"
 
 [[ -f "$LOG" ]] || { echo "log not found: $LOG" >&2; exit 1; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Summary report ──
 report() {
     local section=$1; shift
     printf '\n=== %s ===\n' "$section"
     "$@"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Top 10 client IPs ──
 report "Top 10 IPs" bash -c "awk '{print \$1}' \"\$1\" | sort | uniq -c | sort -rn | head -10" _ "$LOG"
 
@@ -145,14 +202,22 @@ report "Top 10 URLs" bash -c "awk '{print \$7}' \"\$1\" | sort | uniq -c | sort 
 
 # ── Status code distribution ──
 report "Status Codes" bash -c "awk '{print \$9}' \"\$1\" | sort | uniq -c | sort -rn" _ "$LOG"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Busiest hour ──
 report "Busiest Hour" bash -c "awk '{print \$4}' \"\$1\" | cut -d: -f2 | sort | uniq -c | sort -rn | head -1" _ "$LOG"
 
 # ── Total requests ──
 printf '\n=== Total Requests ===\n'
 wc -l < "$LOG"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Error rate (4xx + 5xx) ──
 printf '\n=== Error Rate ===\n'
 total=$(wc -l < "$LOG")
@@ -160,7 +225,11 @@ errors=$(awk '$9 >= 400' "$LOG" | wc -l)
 if ((total > 0)); then
     awk -v e="$errors" -v t="$total" 'BEGIN { printf "%.2f%%\n", (e/t)*100 }'
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Top error URLs ──
 report "Top Error URLs (4xx/5xx)" bash -c "awk '\$9 >= 400 {print \$7}' \"\$1\" | sort | uniq -c | sort -rn | head -10" _ "$LOG"
 ```
@@ -185,14 +254,22 @@ if (( ${#staged_sh[@]} > 0 )); then
     printf '%s\n' "${staged_sh[@]}" | xargs shellcheck
     log "ShellCheck passed"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Run bats tests if they exist ──
 if [[ -d test ]] && ls test/*.bats &>/dev/null; then
     log "running bats tests..."
     bats test/
     log "tests passed"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Run ShellCheck on staged .bats files too ──
 mapfile -t staged_bats < <(git diff --cached --name-only --diff-filter=ACM | grep '\.bats$' || true)
 if (( ${#staged_bats[@]} > 0 )); then
@@ -292,7 +369,11 @@ dir="${2:-.}"
 
 command -v convert &>/dev/null || { echo "ImageMagick not found" >&2; exit 1; }
 [[ -d "$dir" ]] || { echo "not a directory: $dir" >&2; exit 1; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Resize function (exported for xargs) ──
 resize_one() {
     local file=$1 size=$2
@@ -303,7 +384,11 @@ resize_one() {
     printf '%s → %s\n' "$file" "$out"
 }
 export -f resize_one
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Find images and resize in parallel (4 at a time) ──
 count=0
 while IFS= read -r -d '' file; do
@@ -341,7 +426,11 @@ EOF
 }
 
 log() { printf '%s\n' "$*"; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Link dotfiles ──
 link() {
     for dot in "${DOTFILES[@]}"; do
@@ -362,7 +451,11 @@ link() {
         log "linked .$dot → $src"
     done
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Unlink dotfiles ──
 unlink() {
     for dot in "${DOTFILES[@]}"; do
@@ -373,7 +466,11 @@ unlink() {
         fi
     done
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Show status ──
 status() {
     for dot in "${DOTFILES[@]}"; do
@@ -394,7 +491,11 @@ status() {
         fi
     done
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Dispatch ──
 case "${1:-}" in
     link)   link ;;
@@ -415,7 +516,11 @@ set -Eeuo pipefail
 
 readonly SCRIPT_NAME=$(basename "${BASH_SOURCE[0]}")
 readonly VERSION="2.0.0"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Config (per-environment) ──
 declare -A ENVS=(
     [staging_host]="staging.example.com"
@@ -455,7 +560,11 @@ Examples:
   $SCRIPT_NAME prod --rollback
 EOF
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Parse args ──
 [[ $# -ge 1 ]] || { usage; exit 1; }
 ENV="$1"; shift
@@ -476,7 +585,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 readonly ENV DRY_RUN ROLLBACK RELEASES_TO_KEEP
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Dependencies ──
 require() { command -v "$1" &>/dev/null || die "missing: $1"; }
 require rsync
@@ -491,7 +604,11 @@ run() {
         "$@"
     fi
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Config lookup ──
 get_config() { echo "${ENVS[${ENV}_$1]:-}"; }
 
@@ -502,7 +619,11 @@ readonly SERVICE=$(get_config service)
 [[ -n "$HOST" ]] || die "no host configured for $ENV"
 [[ -n "$REMOTE_PATH" ]] || die "no path configured for $ENV"
 [[ -n "$SERVICE" ]] || die "no service configured for $ENV"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Pre-deploy checks ──
 pre_check() {
     log "pre-deploy checks for $ENV"
@@ -521,7 +642,11 @@ pre_check() {
 
     log "pre-checks passed"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Build and test ──
 build_and_test() {
     log "building..."
@@ -536,7 +661,11 @@ build_and_test() {
     run npm run build || die "build failed"
     log "build complete"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Deploy ──
 deploy() {
     local ts=$(date +%Y%m%d_%H%M%S)
@@ -565,7 +694,11 @@ deploy() {
     log "deployed: $ts"
     echo "$ts"  # return the release timestamp
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Health check with retries ──
 health_check() {
     local url="https://$HOST/health"
@@ -586,7 +719,11 @@ health_check() {
 
     die "health check failed after $HEALTH_RETRIES attempts"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Rollback ──
 rollback() {
     log "rolling back to previous release..."
@@ -607,7 +744,11 @@ rollback() {
 
     log "rollback complete (now on $previous)"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Cleanup old releases ──
 cleanup_old_releases() {
     log "cleaning up old releases (keeping $RELEASES_TO_KEEP)..."
@@ -622,7 +763,11 @@ cleanup_old_releases() {
         done
     fi
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Main ──
 main() {
     log "=== $SCRIPT_NAME v$VERSION → $ENV ==="

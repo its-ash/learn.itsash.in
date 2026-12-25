@@ -1,9 +1,30 @@
 ---
-title: "Bash 12 — Error Handling Architecture: Strict Mode, Traps & Logging Internals"
-description: "Deep-dive into Bash error handling: set -euo pipefail internals, trap ERR/EXIT mechanics, subshell error propagation, exit code conventions, structured logging, and production error-handling patterns. Code-first reference for senior engineers."
+title: "12 — Error Handling Architecture: Strict Mode, Traps & Logging Internals"
+description: "`set -e` full exception model, `local` masking, `inherit_errexit`, `trap ERR` call-stack logging, exit code conventions (128+N), structured logging, dry-run pattern."
+section: "Advanced"
+tags: ["debugging", "error", "handling"]
 ---
 
 # 12 — Error Handling Architecture: Strict Mode, Traps & Logging Internals
+
+**Practice goal** · Identify which pipeline stage failed when two exit nonzero.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+false | true; echo "$?"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 0 under default settings. Enable pipefail to detect an upstream failure.
+
+</details>
 
 ## `set -e`: Exit on Error — The Full Picture
 
@@ -15,7 +36,11 @@ set -e
 # ── When -e triggers ──
 false           # ← script exits here (false returns 1)
 echo "reached"  # never reached
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── When -e does NOT trigger (tested commands) ──
 if false; then echo "if"; fi   # OK — tested by if
 false && echo "and"            # OK — tested by &&
@@ -23,7 +48,11 @@ false || echo "or"            # OK — tested by ||
 ! false                        # OK — negated
 false; true                    # ✗ exits on false (untested command)
 false || true                  # OK — false is tested by ||
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── The pipeline trap (needs pipefail) ──
 false | true                   # exit 0 (true is last) — -e doesn't catch false!
 set -o pipefail
@@ -34,7 +63,11 @@ maybe_fail() { return 1; }
 maybe_fail           # ✗ exits (simple command)
 maybe_fail || true   # OK — tested by ||
 if maybe_fail; then ...; fi  # OK — tested by if
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `local` masks command failures ──
 set -e
 bad() {
@@ -48,7 +81,11 @@ good() {
     echo "reached"       # never reached — script exits
 }
 good
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Command substitution and -e (Bash 4.4+) ──
 # Bash < 4.4: x=$(false); echo "ok"  → "ok" (substitution failure masked!)
 # Bash 4.4+: x=$(false); echo "ok"  → exits (inherit_errexit makes it propagate)
@@ -154,7 +191,11 @@ on_error() {
 }
 
 trap 'on_error $LINENO' ERR
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Test it ──
 failing_function() {
     false   # triggers ERR trap
@@ -179,7 +220,11 @@ trap 'rm -f "$tmpfile"; rm -rf "$tmpdir"' EXIT
 # - set -e abort (command failure)
 # - signals (INT, TERM) if no specific trap for them
 # It fires in the exiting shell — so $tmpfile is still in scope.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Preserve exit code ──
 cleanup() {
     local exit_code=$?    # capture FIRST — any command overwrites $?
@@ -191,7 +236,11 @@ cleanup() {
     exit "$exit_code"   # preserve the original exit code
 }
 trap cleanup EXIT
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ⚠️ Multiple trap EXIT overwrite — last one wins ──
 trap 'echo first' EXIT
 trap 'echo second' EXIT   # overwrites first — only "second" runs
@@ -220,7 +269,11 @@ exit 128  # invalid exit argument (exit 300 → 44, modulo 256)
 exit 130  # terminated by SIGINT (128 + 2) — Ctrl-C
 exit 137  # killed by SIGKILL (128 + 9) — kill -9
 exit 143  # terminated by SIGTERM (128 + 15) — kill
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Signal exit codes: 128 + N (where N is the signal number) ──
 # SIGINT  = 2  → exit 130
 # SIGKILL = 9  → exit 137
@@ -231,7 +284,11 @@ exit 143  # terminated by SIGTERM (128 + 15) — kill
 exit 300   # actual exit code: 44 (300 % 256)
 exit -1    # actual exit code: 255 (-1 % 256 in bash)
 exit 256   # actual exit code: 0 (256 % 256 = 0 — looks like success!)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Define exit code constants ──
 readonly EXIT_SUCCESS=0
 readonly EXIT_FAILURE=1
@@ -267,14 +324,22 @@ declare -A LOG_COLORS=(
     [FATAL]=$'\e[31m'   # red
 )
 readonly RESET=$'\e[0m'
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Check if stderr is a terminal (for colors) ──
 if [[ -t 2 ]]; then
     USE_COLOR=true
 else
     USE_COLOR=false
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Log function ──
 log() {
     local level=$1; shift
@@ -296,7 +361,11 @@ log() {
         printf '[%s] [%-5s] %s\n' "$timestamp" "$level" "$message" >&2
     fi
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Convenience functions ──
 log_trace() { log TRACE "$@"; }
 log_debug() { log DEBUG "$@"; }
@@ -304,7 +373,11 @@ log_info()  { log INFO "$@"; }
 log_warn()  { log WARN "$@"; }
 log_error() { log ERROR "$@"; }
 log_fatal() { log ERROR "$@"; exit 1; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Usage ──
 log_info "starting deployment"
 log_debug "config loaded: ${#config[@]} entries"
@@ -367,7 +440,11 @@ require() {
         exit 127
     fi
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Check for required files ──
 require_file() {
     local file=$1
@@ -379,7 +456,11 @@ require_env() {
     local var=$1
     [[ -n "${!var:-}" ]] || { echo "ERROR: required env var not set: $var" >&2; exit 2; }
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Check for required dirs ──
 require_dir() {
     local dir=$1
@@ -412,7 +493,11 @@ die() {
 [[ -f "$1" ]] || die "file not found: $1"
 command -v docker &>/dev/null || die "docker not installed"
 cd "$BUILD_DIR" || die "can't cd to $BUILD_DIR"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── die with context (include the failing command) ──
 die_cmd() {
     printf '[%s] FATAL: '%s' failed\n' "$(date -Iseconds)" "$1" >&2
@@ -443,7 +528,11 @@ PS4='+ $LINENO: '
 set -x
 # + 5: echo hello
 set +x
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── PS4 with full context ──
 PS4='+ ${BASH_SOURCE[0]}:${LINENO}: ${FUNCNAME[0]:-main}: '
 set -x
@@ -453,14 +542,22 @@ set +x
 # ── Trace from the command line (no edit needed) ──
 bash -x script.sh        # trace entire script
 bash -x script.sh 2>trace.log  # trace to a file
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Trace only a section ──
 {
     set -x
     # ... section to debug ...
     set +x
 } 2>&1  # capture trace
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── set -v: print input lines as read (before expansion) ──
 set -xv   # -v: raw input lines, -x: expanded commands — shows both
 
@@ -468,7 +565,11 @@ set -xv   # -v: raw input lines, -x: expanded commands — shows both
 declare -p PATH        # print PATH's definition (shows quoting, type)
 declare -p arr          # print array definition (for debugging)
 declare -p config       # print associative array
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Print variables for debugging ──
 debug() {
     printf '[DEBUG] %s\n' "$*" >&2
@@ -491,7 +592,11 @@ while [[ $# -gt 0 ]]; do
         *)         break ;;
     esac
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── run wrapper: execute or echo ──
 run() {
     if $dry_run; then
@@ -500,7 +605,11 @@ run() {
         "$@"
     fi
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Usage ──
 run rm -f "$file"
 run cp "$src" "$dst"
@@ -522,7 +631,11 @@ if grep -q "pattern" file.txt; then ...; fi  # tested — no set -e issue
 # ── `set -e` with `cd` ──
 cd "$dir" || exit 1   # if cd fails, exit explicitly (set -e also catches it)
 # But: cd in a subshell doesn't affect the parent: ( cd dir; cmd )
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `trap` DEBUG for step-by-step tracing ──
 trap 'echo "line $LINENO: $BASH_COMMAND" >&2' DEBUG
 # Fires BEFORE every command — very verbose but powerful for debugging.
@@ -533,7 +646,11 @@ my_func() {
 }
 trap 'echo "my_func returned (status $?)"' RETURN
 my_func  # doing work\nmy_func returned (status 0)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Capture and re-raise in trap ──
 # If you want to do work in the trap but still exit with the original code:
 trap 'cleanup; exit $?' EXIT  # cleanup runs, then exit with the original status
@@ -557,7 +674,11 @@ trap 'echo "error at ${BASH_LINENO[0]} (called from ${FUNCNAME[1]:-main})"' ERR
 # ── `set -u` and arrays ──
 # Bash < 4.4: "${arr[@]}" on an empty array errors. Use "${arr[@]:-}".
 # `[[ -v arr[@] ]]` checks if array has any elements (Bash 4.2+).
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `pipefail` with `grep` ──
 # grep returns 1 if no match. With pipefail: `grep ... | head` fails if no match.
 # Fix: `grep ... | head -1 || true` or use `grep -q ... && ...`.
@@ -565,7 +686,11 @@ trap 'echo "error at ${BASH_LINENO[0]} (called from ${FUNCNAME[1]:-main})"' ERR
 # ── `trap ERR` doesn't fire on syntax errors ──
 # Syntax errors abort before any trap runs.
 # `trap ERR` fires on command failures (with set -e), not parse errors.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `exit` in a subshell doesn't exit the script ──
 (exit 1)   # subshell exits 1, parent continues
 # Check: ( exit 1 ) || die "subshell failed"
@@ -574,7 +699,11 @@ trap 'echo "error at ${BASH_LINENO[0]} (called from ${FUNCNAME[1]:-main})"' ERR
 # EXIT fires on normal exit and set -e abort.
 # For signals (INT, TERM), you need a specific trap: trap 'cleanup' INT TERM
 # Or: trap 'cleanup' EXIT INT TERM (EXIT also fires after a signal trap)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `inherit_errexit` is off by default ──
 # Subshells don't inherit set -e by default (Bash 4.4+).
 # Enable: shopt -s inherit_errexit

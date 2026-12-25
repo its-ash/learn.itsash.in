@@ -1,4 +1,30 @@
+---
+title: "19 — Iterators & Context Managers Deep Dive"
+description: "The iterator protocol, `contextlib`, `itertools` deep dive."
+section: "Advanced"
+tags: ["iterators", "context", "managers"]
+---
+
 # 19 — Iterators & Context Managers Deep Dive
+
+**Practice goal** · Distinguish exhaustion from a final None.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+it = iter([None]); print(next(it, None), next(it, None))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints None twice. Use a unique sentinel to distinguish a real value from exhaustion.
+
+</details>
 
 ## The Iterator Protocol, Precisely
 

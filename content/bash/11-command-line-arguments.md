@@ -1,9 +1,30 @@
 ---
-title: "Bash 11 — Argument Parsing Internals: getopts, Subcommands & CLI Design"
-description: "Deep-dive into Bash argument parsing: positional args, getopts state machine, manual long-option parsing with while/case, subcommand dispatch, stdin detection, and production CLI patterns. Code-first reference for senior engineers."
+title: "11 — Argument Parsing Internals: getopts, Subcommands & CLI Design"
+description: "`getopts` state machine (OPTIND/OPTARG), manual long-option parsing, `--flag=value` extraction, subcommand dispatch, stdin detection (`[[ -t 0 ]]`)."
+section: "Advanced"
+tags: ["command", "line", "arguments"]
 ---
 
 # 11 — Argument Parsing Internals: getopts, Subcommands & CLI Design
+
+**Practice goal** · Preserve an empty option value and a path containing spaces.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+set -- "a b" ""; printf '<%s>\n' "$@"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints two records including the empty one. Quoted at preserves argument boundaries.
+
+</details>
 
 ## Positional Arguments: Internal Mechanics
 
@@ -17,7 +38,11 @@ echo "${10}"       # 10th arg — MUST use braces! ($10 is $1 followed by litera
 echo "$@"          # all args, each separate (USE QUOTED: "$@")
 echo "$*"          # all args joined by IFS into one string
 echo "$#"          # count of args
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── shift: remove args from the front ──
 set -- a b c d e   # set positional args (for demo)
 echo "$@"          # a b c d e
@@ -25,7 +50,11 @@ shift              # remove $1 (a), shift rest left
 echo "$@"          # b c d e
 shift 2            # remove $1 and $2 (b, c)
 echo "$@"          # d e
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Iterating all args ──
 for arg in "$@"; do    # ALWAYS quote "$@" — preserves args with spaces
     echo "arg: $arg"
@@ -50,7 +79,11 @@ process "$@"   # pass the script's args to the function (quoted — safe)
 verbose=false
 output=""
 count=0
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Syntax: getopts "OPTIONS" var ──
 # Options string: each letter is an option. A letter followed by `:` takes an argument.
 # Leading `:` enables silent error reporting (you handle errors with ? and :).
@@ -104,7 +137,11 @@ echo "positional: $@"
 #   - If the flag takes an arg (followed by :), sets $OPTARG to the value
 #   - Increments $OPTIND
 # Returns 0 (success) if an option was found, 1 (failure) at end of options.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── -o value vs -ovalue (both work) ──
 ./script.sh -o output.txt    # OPTARG="output.txt"
 ./script.sh -ooutput.txt     # OPTARG="output.txt" (attached — also works)
@@ -112,7 +149,11 @@ echo "positional: $@"
 # ── Combined short flags ──
 ./script.sh -vo output.txt   # -v and -o output.txt (combined: -v is a flag, -o takes arg)
 # getopts processes: v (flag), then o (with arg "output.txt")
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── -- ends option parsing ──
 ./script.sh -v -- -o output.txt
 # -v is parsed as a flag. -- stops option parsing.
@@ -265,7 +306,11 @@ Examples:
   $SCRIPT_NAME deploy --env prod --dry-run
 EOF
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Global options ──
 verbose=false
 
@@ -279,7 +324,11 @@ while [[ $# -gt 0 ]]; do
         *)           break ;;  # first non-option is the subcommand
     esac
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Subcommand dispatch ──
 subcommand="${1:-}"
 shift || true   # remove subcommand, don't fail if no args
@@ -291,7 +340,11 @@ case "$subcommand" in
     ""|help) usage ;;
     *)      echo "Unknown command: $subcommand" >&2; usage; exit 1 ;;
 esac
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Subcommand implementations ──
 cmd_build() {
     local output="dist/"
@@ -352,7 +405,11 @@ else
     # Or line by line:
     # while IFS= read -r line; do ...; done
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Common pattern: read from file OR stdin ──
 # If a file is given as arg, read from it; otherwise read from stdin.
 if [[ $# -gt 0 ]]; then
@@ -366,7 +423,11 @@ else
         process "$line"
     done
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Check if stdout is a terminal ──
 if [[ -t 1 ]]; then
     # stdout is a terminal — use colors
@@ -417,7 +478,11 @@ parse_options() {
         # ...
     done
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Validate numeric args ──
 validate_int() {
     local var=$1
@@ -425,7 +490,11 @@ validate_int() {
 }
 count="${1:-}"
 validate_int "$count"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Accept multiple values for one flag (--include *.py --include *.sh) ──
 includes=()
 while [[ $# -gt 0 ]]; do
@@ -434,7 +503,11 @@ while [[ $# -gt 0 ]]; do
         *)         break ;;
     esac
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Tab completion helper: output --help in a parseable format ──
 # For bash completion, add this to ~/.bashrc:
 # complete -F _my_script myscript
@@ -455,7 +528,11 @@ done
 
 # ── getopts only does short options ──
 # No --verbose. Use manual parsing or argbash for long options.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `shift` beyond $# errors ──
 # shift with no args left: "shift: shift count out of range"
 # Guard: [[ $# -gt 0 ]] && shift  OR  shift || true
@@ -463,7 +540,11 @@ done
 # ── `$10` is `$1` followed by `0` ──
 echo $10     # "$1" + "0" = "foo0" (if $1 is "foo")
 echo ${10}   # the actual 10th arg
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `$0` isn't always the script name ──
 # If called via symlink: $0 is the symlink path (not the real script)
 # If sourced: $0 is the shell (e.g., "bash")
@@ -472,7 +553,11 @@ echo ${10}   # the actual 10th arg
 # ── `--` stops option parsing ──
 # ./script.sh -v -- -file.txt  →  -v is a flag, -file.txt is positional
 # The -- is consumed by getopts, but in manual parsing you need to handle it.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── OPTIND is global ──
 # If you call getopts in a function after a previous getopts, OPTIND is stale.
 # Reset: OPTIND=1  (or OPTIND=0 in some versions — but 1 is standard)

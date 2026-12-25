@@ -1,4 +1,30 @@
+---
+title: "22 — Concurrency"
+description: "`Send`/`Sync`, threads, channels, atomics."
+section: "Advanced"
+tags: ["concurrency"]
+---
+
 # 22 — Concurrency
+
+**Practice goal** · Propagate a worker failure to its caller.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let h = std::thread::spawn(|| 42); println!("{:?}", h.join());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints Ok(42). Joining exposes a worker panic as an error.
+
+</details>
 
 Rust prevents **data races at compile time**. Two marker traits do the work:
 

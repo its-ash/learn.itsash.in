@@ -1,4 +1,30 @@
+---
+title: "28 — Cargo Features & Build Profiles"
+description: "Features, optional deps, profiles, build scripts."
+section: "Advanced"
+tags: ["cargo", "features"]
+---
+
 # 28 — Cargo Features & Build Profiles
+
+**Practice goal** · Trace which dependency enabled an optional feature.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+cargo tree -e features
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Shows feature activation paths. A dependency can enable a feature another caller left off.
+
+</details>
 
 ## Features: Optional Parts of a Crate
 

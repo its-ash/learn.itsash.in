@@ -1,9 +1,30 @@
 ---
 title: "24 — Time & Dates"
-description: "Monotonic vs wall clock, the reference time format, time zone handling, the == vs Equal trap, and tickers/timers for scheduling."
+description: "Monotonic vs wall clock, reference time format, `==` vs `Equal`, time zones, tickers/timers."
+section: "Advanced"
+tags: ["time", "dates"]
 ---
 
 # 24 — Time & Dates
+
+**Practice goal** · Clamp a leap-day anniversary to February 28.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+fmt.Println(time.Date(2024, 1, 31, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Lands on March 2. February 31 is normalized. Clamp explicitly for month-end billing.
+
+</details>
 
 ## `time.Time` — Wall Clock + Monotonic Clock
 
@@ -37,6 +58,7 @@ func clocks() {
 	// parsed.Sub(t1) uses the wall clock — less reliable for elapsed time
 }
 ```
+::
 
 ## The Reference Time — Format by Example
 
@@ -70,7 +92,11 @@ func formatting() {
 	// time.Kitchen     = "3:04PM"
 	// time.Stamp       = "Jan _2 15:04:05"
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Parsing ───
 func parsing() {
 	t, err := time.Parse(time.RFC3339, "2024-03-15T14:30:45Z")
@@ -81,6 +107,7 @@ func parsing() {
 	// silently produces a wrong result or an error. Always check err.
 }
 ```
+::
 
 ## `==` vs `Equal` — The Comparison Trap
 
@@ -109,6 +136,7 @@ func beforeAfter() {
 	fmt.Println(t2.After(t1))   // true
 }
 ```
+::
 
 ## Time Zones
 
@@ -137,6 +165,7 @@ func timeZones() {
 	loc, _ = time.LoadLocation("America/New_York")  // ✅ handles DST
 }
 ```
+::
 
 ## `Duration` — Arithmetic
 
@@ -167,6 +196,7 @@ func durationArithmetic() {
 	// AddDate(0, 1, 0) on Jan 31 → Feb 28/29 (normalized)
 }
 ```
+::
 
 ## Tickers and Timers
 
@@ -208,6 +238,7 @@ func tickersAndTimers() {
 	time.Sleep(100 * time.Millisecond)  // no cancel, no select — rarely right
 }
 ```
+::
 
 ## Production Pattern — Scheduled Cleanup
 
@@ -242,6 +273,7 @@ func main() {
 	<-ctx.Done()
 }
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -274,34 +306,41 @@ t2, _ := time.Parse(time.RFC3339, "2024-03-15T14:30:00Z")
 fmt.Println(t1 == t2)
 fmt.Println(t1.Equal(t2))
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 true
 true
 ```
+::
 
 Both `==` and `Equal` return `true` here — `t1` and `t2` are parsed from the same string, so they have the same wall clock, same location (UTC), and both lack a monotonic clock (parsed times don't have one).
 
 The difference between `==` and `Equal` appears when the times are in **different locations**:
+::code-wrapper{language="go"}
 ```go
 t1, _ := time.Parse(time.RFC3339, "2024-03-15T14:30:00Z")
 t2, _ := time.Parse(time.RFC3339, "2024-03-15T09:30:00-05:00")
 fmt.Println(t1 == t2)      // false (different locations)
 fmt.Println(t1.Equal(t2)) // true  (same instant)
 ```
+::
 
 Or when comparing `time.Now()` values (which have monotonic clocks):
+::code-wrapper{language="go"}
 ```go
 t1 := time.Now()
 t2 := t1.In(time.UTC)  // same instant, different location
 fmt.Println(t1 == t2)      // false (monotonic clock is stripped by In())
 fmt.Println(t1.Equal(t2)) // true
 ```
+::
 
 </details>
 

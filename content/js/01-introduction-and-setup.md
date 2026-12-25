@@ -1,9 +1,45 @@
 ---
-title: "JavaScript 01 — Engine Architecture, Runtime Model & Execution Pipeline"
-description: "Deep-dive into JavaScript engine internals: V8/SpiderMonkey/JSCore architecture, the call stack and heap, event loop phases, JIT compilation, and the Node.js vs browser runtime model. Code-first reference for mid-to-senior engineers."
+title: "01 — Engine Architecture, Runtime Model & Execution Pipeline"
+description: "Engine architecture, JIT compilation, event loop, memory model — the foundation for understanding all JS behavior"
+section: "Foundations"
+tags: ["introduction", "setup"]
 ---
 
 # 01 — Engine Architecture, Runtime Model & Execution Pipeline
+
+Open a browser console and enter `console.log(2 + 3)`. The expression computes a number and the call prints it. If the console also displays `undefined`, that is the return value of the call. Now compare the order of two calls when one is queued.
+
+**Practice goal** · Add a timer and predict the three log positions.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+queueMicrotask(() => console.log('commit')); console.log('draft')
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Logs draft first. The current stack empties before queued microtasks run.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+setTimeout(() => console.log(3), 0); queueMicrotask(() => console.log(2)); console.log(1)
+```
+::
+
+The output is 1, 2, 3. A zero delay still waits for a later task.
+
+</details>
 
 ## How a JS Engine Executes Your Code
 
@@ -26,14 +62,22 @@ description: "Deep-dive into JavaScript engine internals: V8/SpiderMonkey/JSCore
 //    - Call stack: LIFO stack of execution contexts (frames)
 //    - Heap: memory allocation for objects, closures, references
 //    - GC (Orinoco in V8): generational, mark-and-sweep garbage collector
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Execution context structure (created for each function call) ──
 // Every execution context has:
 //   1. Variable Environment: var declarations, function declarations (hoisted)
 //   2. Lexical Environment: let/const declarations (TDZ), closures
 //   3. ThisBinding: the `this` value for this context
 //   4. Outer: reference to the parent (outer) lexical environment (for scope chain)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Hoisting: what actually happens during context creation ──
 console.log(typeof greet);    // "function" — function declarations are fully hoisted
 console.log(typeof x);        // "undefined" — var is hoisted and initialized to undefined
@@ -42,7 +86,11 @@ console.log(typeof y);        // "ReferenceError" — let/const are hoisted but 
 function greet() { return "hello"; }  // hoisted: declaration + body
 var x = 10;                            // hoisted: declaration only (x = undefined initially)
 let y = 20;                           // hoisted: declaration only, in TDZ until line executes
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── The call stack (LIFO — Last In, First Out) ──
 function a() { b(); console.log("a"); }  // a pushes frame, calls b
 function b() { c(); console.log("b"); }  // b pushes frame, calls c
@@ -52,7 +100,11 @@ a();
 // Call stack during execution:
 // [a] → [a, b] → [a, b, c] → c returns → [a, b] → b returns → [a] → a returns → []
 // Output: "c", "b", "a" (LIFO — last called, first to complete)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Stack overflow: no tail-call optimization in V8 (only Safari/JSCore) ──
 function recurse(n) {
     if (n === 0) return;
@@ -112,7 +164,11 @@ async function chunkedFibonacci(n, chunkSize = 1000) {
 //              TurboFan (optimizing compiler)
 //                    ↓ (assumptions broken)
 //              Deoptimize → back to bytecode
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Type speculation: TurboFan optimizes based on observed types ──
 function add(a, b) { return a + b; }
 
@@ -121,7 +177,11 @@ add(1, 2);       // hot function — optimized machine code (fast path)
 add(1, 2);
 add("x", "y");   // ✗ type changed to string! → DEOPTIMIZE → falls back to bytecode
 // After deopt, V8 may re-optimize with a more general (slower) version.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Hidden classes (Shapes/Maps): V8's object layout optimization ──
 // V8 assigns objects a "hidden class" (internal shape) based on their properties.
 // Same property order → same hidden class → fast property access (inline caches).
@@ -181,7 +241,11 @@ function FastPoint(x, y, z = 0) {
 //   │   │ (one per tick) │ │    (one macrotask per event loop tick)
 //   │   └───────────────┘ │
 //   └─────────────────────┘
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Node.js runtime model ──
 //   Same V8 engine, but different host environment:
 //   - No DOM, no window, no document
@@ -189,7 +253,11 @@ function FastPoint(x, y, z = 0) {
 //   - libuv provides the event loop (cross-platform async I/O)
 //   - Timers: setTimeout/setInterval (from Node, not window)
 //   - Microtasks: process.nextTick (Node-specific, higher priority than Promises)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Node-specific APIs (not available in browser) ──
 const fs = require('fs');          // file system
 const http = require('http');      // HTTP server/client
@@ -199,7 +267,11 @@ const { Worker } = require('worker_threads');  // true parallelism
 // ── Browser-specific APIs (not available in Node) ──
 // window, document, localStorage, fetch (Node 18+ has fetch)
 // DOM manipulation, CSS, Canvas, Web Audio, etc.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Shared: the language is the same, the platform APIs differ ──
 // Pure JS (Array methods, Promises, closures, classes) works identically in both.
 ```
@@ -230,7 +302,11 @@ console.log("2: sync");
 // 2: continues synchronously
 // 3: microtask runs after current script (drained before next macrotask)
 // 4: macrotask (setTimeout) runs after all microtasks are drained
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Microtask starvation: microtasks can block macrotasks ──
 // If a microtask keeps adding more microtasks, macrotasks NEVER run:
 // (Don't run this — it blocks forever)
@@ -238,7 +314,11 @@ console.log("2: sync");
 //     Promise.resolve().then(infiniteMicrotasks);
 // }
 // infiniteMicrotasks();  // setTimeout callbacks never run — microtask queue never empties
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Node.js: process.nextTick vs Promise.then ──
 // process.nextTick has HIGHER priority than Promise microtasks:
 // Node only:
@@ -264,7 +344,11 @@ const obj1 = { x: 1 };  // {x:1} allocated on the heap; obj1 is a reference on t
 const obj2 = obj1;       // obj2 copies the REFERENCE (points to same heap object)
 obj1.x = 99;            // mutates the shared heap object
 console.log(obj2.x);     // 99 — obj2 sees the change (same object)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Garbage collection (GC) ──
 // V8 uses a generational mark-and-sweep GC:
 //   - Young generation (nursery): new objects, short-lived. Scavenged (copied) frequently.
@@ -278,7 +362,11 @@ function createLeak() {
 }
 const leak = createLeak();  // huge array stays alive as long as `leak` exists
 leak = null;  // NOW the huge array can be GC'd (no more references)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── WeakRef: hold a reference without preventing GC ──
 const target = { data: "important" };
 const weakRef = new WeakRef(target);
@@ -300,7 +388,11 @@ const isWorker = typeof self !== "undefined" && typeof window === "undefined";
 // ── Feature-detect without UA sniffing ──
 const supportsWeakRef = typeof WeakRef !== "undefined";
 const supportsTopLevelAwait = true;  // ES2022+ — check by trying
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Use scheduler.yield() (Chrome 129+) to yield without setTimeout ──
 // Modern alternative to setTimeout(fn, 0) for yielding:
 async function yieldToEventLoop() {
@@ -310,7 +402,11 @@ async function yieldToEventLoop() {
         await new Promise(r => setTimeout(r, 0));  // fallback
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Measure engine performance with performance.now() ──
 const start = performance.now();
 // ... code to measure ...
@@ -339,7 +435,11 @@ const { Worker } = require("worker_threads");
 // w.on('message', arr => console.log(arr instanceof Array));  // false!
 // (Each realm has its own Array constructor → different prototypes)
 // Use Array.isArray(arr) instead — works across realms.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `typeof null === "object"` is a legendary bug (not fixable — would break the web) ──
 // In the original JS implementation, type tags used 3 bits:
 //   000: object, 001: integer, 010: double, 100: string, 110: boolean
@@ -347,14 +447,22 @@ const { Worker } = require("worker_threads");
 console.log(typeof null);        // "object" (bug, since 1995)
 console.log(null instanceof Object);  // false (null is NOT an Object instance)
 // Correct null check: val === null (strict equality)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `[]` and `{}` are truthy (unlike Python where they're falsy) ──
 if ([]) console.log("empty array is truthy");    // prints!
 if ({}) console.log("empty object is truthy");   // prints!
 if (0) console.log("0 is falsy");                 // does NOT print
 // Only 6 falsy values: false, 0, -0, 0n, "", null, undefined, NaN
 // (Empty array/object are NOT in the falsy list)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `NaN` is the only value not equal to itself ──
 console.log(NaN === NaN);  // false
 console.log(Number.isNaN(NaN));  // true (correct way)
@@ -379,13 +487,15 @@ queueMicrotask(() => console.log("E"));
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 A
 D
 C
 E
 B
 ```
+::
 
 1. `A` — synchronous (script is a macrotask, runs first)
 2. `D` — synchronous (continues)

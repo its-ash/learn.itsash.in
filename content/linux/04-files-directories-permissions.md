@@ -1,4 +1,30 @@
+---
+title: "04 — Files, Directories & Permissions"
+description: "Special bits, ACLs, capabilities, `umask`, setgid directories."
+section: "Foundations"
+tags: ["files", "directories", "permissions"]
+---
+
 # 04 — Files, Directories & Permissions
+
+**Practice goal** · Explain why a directory can be listed but a file cannot be opened.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+stat -c '%a %A' .
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Shows directory permissions. Read lists names while execute permits traversal.
+
+</details>
 
 Linux permissions control who can read, write, and execute files, and who owns them. This is the foundation of filesystem-level security. This chapter covers ownership, permission bits, special bits, ACLs, capabilities, and the traps that cause "permission denied" mysteries.
 
@@ -145,7 +171,7 @@ Files are created `666 & ~umask` — never `777`. So `umask 022` gives files `64
 
 Traditional permissions have only three classes. ACLs allow per-user or per-group permissions:
 
-::code-wrapper{language="language="bash"}
+::code-wrapper{language="bash"bash"}
 ```bash
 # Grant alice read-write, developers group read
 setfacl -m u:alice:rw file

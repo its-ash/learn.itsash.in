@@ -1,9 +1,30 @@
 ---
 title: "11 — Custom Hooks"
-description: "Extracting reusable stateful logic into custom hooks, naming conventions, composition patterns, rules of hooks, and production hooks: useDebounce, useFetch, useLocalStorage, usePrevious. Code-first reference for mid-to-senior React engineers."
+description: "Extracting and reusing stateful logic."
+section: "Intermediate"
+tags: ["custom", "hooks"]
 ---
 
 # 11 — Custom Hooks
+
+**Practice goal** · Share one counter across two controls.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+const a = useCounter(); const b = useCounter()
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Creates independent counters if the hook uses local state. Lift state to share one value.
+
+</details>
 
 ## What Custom Hooks Are
 
@@ -270,6 +291,7 @@ function useToggle(initialValue = false) {
 
 **Fix**: use the functional updater form so it doesn't depend on the closure:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function useToggle(initialValue = false) {
   const [value, setValue] = useState(initialValue)
@@ -277,6 +299,7 @@ function useToggle(initialValue = false) {
   return [value, toggle]
 }
 ```
+::
 
 The `useCallback` with `[]` makes `toggle` a stable reference (no re-creation), and `prev => !prev` uses the functional updater so it always has the latest value — no stale closure.
 

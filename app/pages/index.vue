@@ -1,159 +1,105 @@
 <script setup lang="ts">
+import catalog from '../../generated/catalog.json'
+
 const route = useRoute()
 const search = ref(typeof route.query.q === 'string' ? route.query.q : '')
-const isFocused = ref(false)
-
-const { data: pages } = await useAsyncData('all-pages', () =>
-  queryCollection('content').all()
-)
-
-useSeoMeta({
-  title: 'Index — Browse All Content — Learn',
-  description: 'Search and browse all available programming guides, Rust curriculum chapters, and technical documentation. Find exactly what you need.',
-  ogTitle: 'Index — Browse All Content',
-  ogDescription: 'Search and browse all available programming guides, Rust curriculum chapters, and technical documentation.',
-  ogType: 'website',
-  robots: 'index, follow',
+const field = ref<HTMLInputElement>()
+const groups = ['All topics', ...new Set(catalog.map(t => t.category))]
+const selected = ref(0)
+const saved = ref<string[]>([])
+const savedOnly = ref(false)
+const resume = ref('')
+const full = shallowRef<Record<string,string>>()
+const loading = ref(false)
+const failed = ref(false)
+onMounted(() => {
+  try {
+    const items = JSON.parse(localStorage.getItem('bookmarks') || '[]')
+    if (Array.isArray(items)) saved.value = items
+    resume.value = localStorage.getItem('lastChapter') || ''
+  } catch { saved.value = [] }
 })
-
-useHead({
-
-})
-
-const allItems = computed(() =>
-  (pages.value || [])
-    .filter((p: any) => p.path && p.path !== '/' && p.path !== '/browse')
-    .map((p: any) => {
-      const segments = p.path.split('/').filter(Boolean)
-      const category = segments[0] || 'misc'
-      const isSectionReadme = segments.length === 2 && segments[1] === 'readme'
-      return {
-        path: p.path,
-        title: p.title || segments.pop() || p.path,
-        description: p.description || '',
-        category,
-        depth: segments.length,
-        isSectionReadme,
-        label: formatLabel(p.path),
-      }
-    })
-)
-
-const filtered = computed(() => {
-  const q = search.value.trim().toLowerCase()
-  if (!q) return allItems.value
-  return allItems.value.filter(
-    (i) =>
-      i.title.toLowerCase().includes(q) ||
-      i.path.toLowerCase().includes(q) ||
-      i.description.toLowerCase().includes(q) ||
-      i.category.toLowerCase().includes(q)
-  )
-})
-
-const dropdownResults = computed(() => {
-  if (!search.value.trim()) return []
-  return filtered.value.slice(0, 8)
-})
-
-const grouped = computed(() => {
-  const seen = new Set<string>()
-  const items = filtered.value.filter((i) => {
-    if (seen.has(i.category)) return false
-    if (i.category === 'rust') {
-      if (i.isSectionReadme || i.depth <= 1) {
-        seen.add(i.category)
-        return true
-      }
-      return false
-    }
-    seen.add(i.category)
-    return true
-  })
-
-  const map: Record<string, typeof items> = {}
-  for (const item of items) {
-    if (!map[item.category]) map[item.category] = []
-    map[item.category].push(item)
-  }
-  return Object.entries(map).sort((a, b) => a[0].localeCompare(b[0]))
-})
-
-function formatLabel(path: string) {
-  return path
-    .split('/')
-    .pop()!
-    .replace(/-/g, ' ')
-    .replace(/^\d+\s+/, '')
-    .replace(/\b\w/g, (c) => c.toUpperCase())
+const last = computed(() => catalog.flatMap(t => t.chapters).find(c => c.path === resume.value))
+async function expand() {
+  loading.value = true
+  failed.value = false
+  try { full.value = await $fetch<Record<string,string>>('/search-index.json') }
+  catch { failed.value = true }
+  finally { loading.value = false }
 }
 
-function selectResult() {
-  if (dropdownResults.value.length > 0) {
-    navigateTo(dropdownResults.value[0].path)
-  }
+useSeoMeta({ title: 'Learning library | Learn', description: 'Browse programming courses and search individual chapters.' })
+
+const query = computed(() => search.value.trim().toLowerCase())
+const results = computed(() => catalog.flatMap(({path, name, icon, category, chapters}) => {
+  if (selected.value && groups[selected.value] !== category) return []
+  const matches = chapters.filter(p => (!savedOnly.value || saved.value.includes(p.path)) &&
+    ([name, p.path, p.title, p.description, p.section, ...p.tags].join(' ').toLowerCase().includes(query.value)
+    || full.value?.[p.path]?.includes(query.value)))
+  const items: { path: string; name: string; icon: string; detail: string }[] = []
+  if (!savedOnly.value && (!query.value || (name + ' ' + path).toLowerCase().includes(query.value)))
+    items.push({ path, name, icon, detail: chapters.length + ' chapters' })
+  if (query.value || savedOnly.value)
+    for (const p of matches) items.push({ path: p.path, name: p.title || p.path, icon, detail: name })
+  return items
+}))
+function reset() {
+  search.value = ''
+  savedOnly.value = false
+  selected.value = 0
+  field.value?.focus()
 }
 </script>
 
 <template>
-  <section class="relative z-10 py-16 md:py-24 lg:py-32">
-    <div class="mx-auto max-w-6xl px-6 md:px-8 lg:px-12">
-      <div class="mb-12 flex items-center gap-4">
-        <div class="h-1 w-16 bg-c-fg" />
-        <div class="h-4 w-4 border-2 border-c-fg" />
+  <section class="wrap library">
+    <div class="intro">
+      <div>
+        <h1>Learning library</h1>
+        <p>Pick a topic or jump straight to a chapter.</p>
+        <label class="search">
+          <Icon name="ph:magnifying-glass" size="22" />
+          <input ref="field" v-model="search" type="search" placeholder="Search topics and chapters" aria-label="Search topics and chapters"
+            @keydown.enter="results[0] && navigateTo(results[0].path, { external: true })">
+        </label>
       </div>
-
-      <h1 class="mb-2 font-serif text-6xl font-black tracking-tighter sm:text-7xl md:text-8xl" style="line-height: 1">
-        Index
-      </h1>
-      <p class="mb-12 max-w-xl text-lg leading-relaxed text-c-muted-fg">
-        Every section in the library, searchable. Type to filter.
-      </p>
-
-      <div class="relative mb-16 border-[2px] border-c-fg">
-        <input v-model="search" type="text" placeholder="Search pages..." autocomplete="off"
-          class="h-14 w-full border-none bg-transparent px-5 font-mono text-sm uppercase tracking-widest text-c-fg placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-c-muted-fg focus:outline-none"
-          @focus="isFocused = true" @blur="setTimeout(() => isFocused = false, 150)" @keydown.enter="selectResult" />
-
-        <div v-if="isFocused && dropdownResults.length > 0"
-          class="absolute inset-x-0 top-full z-50 mt-px border-[2px] border-t-0 border-c-fg bg-c-bg">
-          <NuxtLink v-for="item in dropdownResults" :key="item.path" :to="item.path"
-            class="group flex items-center justify-between gap-4 border-b border-c-border-light px-5 py-3 transition-colors duration-100 last:border-0 hover:bg-c-fg">
-            <div class="min-w-0 flex-1">
-              <p class="truncate font-serif text-base font-medium text-c-fg group-hover:text-c-bg">
-                {{ item.label }}
-              </p>
-              <p
-                class="mt-0.5 truncate font-mono text-xs uppercase tracking-widest text-c-muted-fg group-hover:text-c-bg/70">
-                {{ item.category }} · {{ item.path }}
-              </p>
-            </div>
-            <span class="shrink-0 font-mono text-xs text-c-muted-fg group-hover:text-c-bg">&rarr;</span>
-          </NuxtLink>
-        </div>
-      </div>
-
-      <div v-if="grouped.length === 0" class="py-24 text-center">
-        <p class="font-serif text-3xl italic text-c-muted-fg">
-          No results found.
-        </p>
-      </div>
-
-      <div v-else class="space-y-16">
-        <div v-for="[category] in grouped" :key="category">
-          <NuxtLink :to="'/' + category"
-            class="group block border border-c-fg transition-colors duration-100 hover:bg-c-fg">
-            <div class="flex items-center justify-between gap-4 px-5 py-6">
-              <h2 class="font-serif text-3xl font-bold capitalize tracking-tight text-c-fg group-hover:text-c-bg">
-                {{ category }}
-              </h2>
-              <span class="shrink-0 font-mono text-xs uppercase tracking-widest text-c-muted-fg group-hover:text-c-bg">
-                &rarr;
-              </span>
-            </div>
-          </NuxtLink>
-        </div>
-      </div>
+      <svg class="books" viewBox="0 0 300 166" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+        <ellipse cx="151" cy="147" rx="137" ry="10" fill="currentColor" opacity=".09"/>
+        <defs>
+          <g id="volume">
+            <path d="M184 0H16C-5 0-5 32 16 32H184Z" fill="currentColor"/>
+            <path d="M184 4H54C38 4 38 28 54 28H184Q178 16 184 4Z" fill="var(--paper)"/>
+            <path d="M54 12h117M62 19h116" opacity=".32"/>
+            <path d="M14 5v22M20 5v22" stroke="var(--paper)"/>
+          </g>
+        </defs>
+        <use href="#volume" transform="translate(51 114) scale(1.13 1)"/>
+        <use href="#volume" transform="translate(232 82) scale(-1 1)"/>
+        <g transform="translate(47 52) rotate(-7)">
+          <use href="#volume"/>
+          <path d="M125 16h19v39l-10-9-9 9Z" fill="var(--tint)"/>
+        </g>
+        <path d="M250 20q0 18 16 18-16 0-16 18 0-18-16-18 16 0 16-18Z M27 60v18m-9-9h18M103 8v16m-8-8h16"/>
+      </svg>
     </div>
+    <a v-if="last" class="resume" :href="last.path">Continue reading · {{ last.title }}</a>
+    <div class="filters">
+      <div role="group" aria-label="Filter by topic">
+        <button v-for="(group,i) in groups" :key="group" :aria-pressed="selected === i" @click="selected = i">{{ group }}</button>
+        <button :aria-pressed="savedOnly" @click="savedOnly = !savedOnly">Saved</button>
+      </div>
+      <span role="status">{{ results.length }} {{ query || savedOnly ? 'results' : 'topics' }}</span>
+    </div>
+    <button v-if="query && !full" class="study-action mb-4" :disabled="loading" @click="expand">
+      {{ loading ? 'Searching…' : failed ? 'Search unavailable · Retry' : 'Search inside lessons' }}
+    </button>
+    <div v-if="results.length" class="tiles" :class="{ matches: query || savedOnly }">
+      <a v-for="item in results" :key="item.path" :href="item.path" class="tile">
+        <span class="symbol"><Icon :name="item.icon" size="26" /></span>
+        <div><h2>{{ item.name }}</h2><small>{{ item.detail }}</small></div>
+        <Icon name="ph:arrow-right" size="20" />
+      </a>
+    </div>
+    <p v-else>No matches. <button class="underline" @click="reset">Clear search and filters</button></p>
   </section>
 </template>

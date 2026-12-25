@@ -1,4 +1,30 @@
+---
+title: "02 — SELECT Basics & Filtering"
+description: "Projection, `WHERE`, comparison & logical operators."
+section: "Foundations"
+tags: ["select", "basics", "filtering"]
+---
+
 # 02 — SELECT Basics & Filtering
+
+**Practice goal** · Return null and nonzero readings while excluding zero.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT 1 WHERE NULL <> 0;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns no rows. Unknown fails a WHERE filter. Use IS DISTINCT FROM to include nulls.
+
+</details>
 
 ## The SELECT Statement
 

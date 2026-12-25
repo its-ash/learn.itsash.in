@@ -1,9 +1,30 @@
 ---
-title: Lua 15 — Best Practices, Patterns & Production Engineering
-description: Production patterns for Lua: strict mode for global detection, module design with encapsulation and dependency injection, error architecture (structured errors, error boundaries), resource management with <close>, configuration management, logging, and the strict.lua pattern used by the Lua community.
+title: "15 — Best Practices, Patterns & Production Engineering"
+description: "Strict mode, module design, error architecture, RAII via `<close>`, config layering, logging, anti-patterns catalog."
+section: "Advanced"
+tags: ["best", "practices"]
 ---
 
 # 15 — Best Practices, Patterns & Production Engineering
+
+**Practice goal** · Preserve false, zero and an empty string in configuration.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+local enabled=false; print(enabled or true)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true. Use an explicit nil check to preserve a configured false.
+
+</details>
 
 Production Lua demands discipline: `local` everywhere (no accidental globals), strict mode to catch typos at runtime, structured error objects, deterministic resource cleanup, and module architectures that support testing and hot-reload. This chapter covers the patterns that separate hobby Lua from production Lua.
 
@@ -60,6 +81,7 @@ end
 
 return { declare = strict_declare }
 ```
+::
 
 ### Usage
 
@@ -74,6 +96,7 @@ x = 20              -- OK: modifying local
 typo_var = 5        -- ERROR: attempt to write undeclared global: typo_var
 print(undeclared)   -- ERROR: attempt to read undeclared global: undeclared
 ```
+::
 
 ## Module Design: Encapsulation & API
 
@@ -137,6 +160,7 @@ end
 -- 7. Return the module table (single return at the end)
 return M
 ```
+::
 
 ## Error Architecture: Structured Errors & Boundaries
 
@@ -194,6 +218,7 @@ local function handle_request(req)
   return 200, result
 end
 ```
+::
 
 ## Resource Management: `<close>` and RAII
 
@@ -230,6 +255,7 @@ local function with_resource(acquire_fn, use_fn)
   return resource.result
 end
 ```
+::
 
 ## Configuration Management
 
@@ -293,6 +319,7 @@ end
 
 local config = load_config({port = 9090})  -- CLI overrides everything else
 ```
+::
 
 ## Logging Architecture
 
@@ -347,6 +374,7 @@ log:info("server started", {port = 8080})
 log:debug("config loaded", {path = "config.lua"})
 log:error("connection failed", {host = "db.example.com", err = "timeout"})
 ```
+::
 
 ## Immutable Data & Functional Updates
 
@@ -380,6 +408,7 @@ print(state.user.address.city)      -- "NYC" (original unchanged)
 print(state2.user.address.city)     -- "LA" (new copy)
 print(state.user == state2.user)    -- false (different objects)
 ```
+::
 
 ## Anti-Patterns Catalog
 
@@ -428,6 +457,7 @@ local function count_nodes(node)  -- BAD: stack overflow on deep trees
 end
 -- Use iterative (explicit stack) or tail-recursive accumulator
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -496,19 +526,23 @@ end
 local u, err = process_user(42)
 print(u.name)
 ```
+::
 
 <details>
 <summary>Answer</summary>
 
 No bug in the shown code, but the error handling at the call site is incomplete:
 
+::code-wrapper{language="lua"}
 ```lua
 local u, err = process_user(42)
 print(u.name)  -- if u is nil (user not found), this errors: "attempt to index nil value"
 ```
+::
 
 The caller doesn't check `err` before accessing `u.name`. In production, every function that returns `(nil, error)` on failure must have its caller check for `nil`:
 
+::code-wrapper{language="lua"}
 ```lua
 local u, err = process_user(42)
 if not u then
@@ -516,6 +550,7 @@ if not u then
 end
 print(u.name)  -- safe: u is non-nil
 ```
+::
 
 This is the Lua equivalent of Go's `if err != nil` pattern. Forgetting the nil check is the #1 source of "attempt to index nil value" errors in production Lua.
 

@@ -1,4 +1,30 @@
+---
+title: "07 — Users, Groups & Authentication"
+description: "UID/GID model, PAM, `sudo`, SSH keys, NSS, `-aG` footgun."
+section: "Intermediate"
+tags: ["users", "groups", "auth"]
+---
+
 # 07 — Users, Groups & Authentication
+
+**Practice goal** · Compare current group membership with the account database.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+id -Gn
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Shows groups for the current process. A new login may be needed after a membership change.
+
+</details>
 
 Linux is a multi-user system. Every process runs **as** a user, every file is **owned** by a user, and access is controlled by comparing the process's identity to the file's ownership. This chapter covers the UID/GID model, the PAM authentication stack, `sudo`, SSH key authentication, and the gotchas that cause "permission denied" mysteries.
 

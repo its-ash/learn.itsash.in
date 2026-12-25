@@ -1,4 +1,30 @@
+---
+title: "31 — Performance"
+description: "Release-mode timing, `black_box`, hidden O(n²) loops, profiling."
+section: "Advanced"
+tags: ["performance"]
+---
+
 # 31 — Performance
+
+**Practice goal** · Count how many source items three matches consume.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let v: Vec<_> = (0..100).filter(|n| n % 2 == 0).take(3).collect();
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Collects 0, 2 and 4. Lazy iteration stops after three matches.
+
+</details>
 
 Rust is fast by default, but the biggest wins still come from **measuring** and picking the right data structure — not from clever tricks.
 

@@ -1,4 +1,30 @@
+---
+title: "05 — Functions"
+description: "`def`, `*args`/`**kwargs`, the mutable default argument trap."
+section: "Foundations"
+tags: ["functions"]
+---
+
 # 05 — Functions
+
+**Practice goal** · Collect two requests without sharing a default list.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+def collect(x, items=[]): items.append(x); return items
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Calling twice accumulates both inputs. Defaults are created once. Use None and allocate inside.
+
+</details>
 
 ## Defining and Calling Functions
 

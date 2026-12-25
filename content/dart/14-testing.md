@@ -1,9 +1,30 @@
 ---
 title: "Dart — Testing, Mocking & Async Test Patterns"
-description: "Deep-dive into Dart's test framework, matcher composition, async test semantics, mocktail vs mockito, parameterized testing, and test isolation patterns. Code-first engineering reference."
+description: "Matcher composition, async test semantics, `mocktail`, parameterized tests."
+section: "Advanced"
+tags: ["testing"]
 ---
 
 # Dart — Testing, Mocking & Async Test Patterns
+
+**Practice goal** · Test positive infinity separately from NaN.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+expect(double.nan, isNaN);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Passes with package:test. Direct equality fails because NaN differs from itself.
+
+</details>
 
 ## Test Structure — `group`, `setUp`, `tearDown`
 
@@ -176,7 +197,11 @@ test('fetch returns data (fixed)', () async {
   var data = await fetchData();
   expect(data, equals('hello'));
 });
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Testing that a future throws ──
 test('fetch throws on 404', () async {
   await expectLater(
@@ -184,7 +209,11 @@ test('fetch throws on 404', () async {
     throwsA(isA<UserNotFoundException>()),
   );
 });
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── expectLater for async matchers (completion, throwsA) ──
 test('future completes with value', () async {
   await expectLater(
@@ -192,7 +221,11 @@ test('future completes with value', () async {
     completion(equals(42)),
   );
 });
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Testing streams ──
 test('stream emits expected values', () async {
   final stream = Stream.fromIterable([1, 2, 3]);
@@ -334,7 +367,11 @@ abstract class UserRepository {
   Future<User> findById(int id);
   Future<void> save(User user);
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Production implementation (uses a real database) ──
 class SqlUserRepository implements UserRepository {
   @override
@@ -342,7 +379,11 @@ class SqlUserRepository implements UserRepository {
   @override
   Future<void> save(User user) async { /* real DB insert */ }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Mock for testing ──
 class MockUserRepository extends Mock implements UserRepository {}
 
@@ -357,7 +398,11 @@ class UserService {
     return user;
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Tests inject the mock ──
 void main() {
   group('UserService', () {
@@ -428,6 +473,7 @@ The test function is **not `async`** and doesn't `await`. `expect(future, comple
 
 The fix — make the test `async` and `await` the expectation (or `await` the future directly):
 
+::code-wrapper{language="dart"}
 ```dart
 // Option 1: await the expectation
 test('fetch returns data', () async {
@@ -441,6 +487,7 @@ test('fetch returns data', () async {
   expect(data, equals('hello'));
 });
 ```
+::
 
 With `async`/`await`, the test function returns a `Future`, and the framework waits for it to complete before evaluating pass/fail. Option 2 (await the future, then `expect`) is cleaner and more common.
 

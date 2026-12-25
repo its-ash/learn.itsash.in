@@ -1,4 +1,30 @@
+---
+title: "02 — Hello World & Cargo"
+description: "`Cargo.toml`, dependencies, workspaces."
+section: "Foundations"
+tags: ["hello", "world", "cargo"]
+---
+
 # 02 — Hello World & Cargo
+
+**Practice goal** · Pass a flag through Cargo to a binary.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+cargo run -- --help
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Passes help to the application. Without the separator Cargo handles its own flag.
+
+</details>
 
 ## Hello, World
 

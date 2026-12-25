@@ -1,4 +1,30 @@
+---
+title: "20 — Type Hints & Typing"
+description: "`typing`, generics, `Protocol`, `TypedDict`, `mypy`."
+section: "Advanced"
+tags: ["type", "hints", "typing"]
+---
+
 # 20 — Type Hints & Typing
+
+**Practice goal** · Detect a wrong return type before deployment.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+def count() -> int: return "3"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns a string at runtime. Annotations need a checker or explicit runtime validation.
+
+</details>
 
 ## Hints Are Not Checked at Run Time
 

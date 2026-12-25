@@ -1,9 +1,26 @@
 ---
 title: "13 — Tool Use & Function Calling"
-description: "From text generation to action execution — tool definitions, the calling loop, result formatting, error handling, multi-tool orchestration, parallel calls, and the tool-vs-prompt decision. Code-first reference for mid-to-senior engineers."
+description: "Tool definitions, the calling loop, result formatting, error handling, and the tool-vs-prompt decision."
+section: "Advanced"
+tags: ["tool", "use", "function", "calling"]
 ---
 
 # 13 — Tool Use & Function Calling
+
+**Practice goal** · Distinguish a rejected booking from an unknown outcome.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> A booking tool times out after submission. What should happen before a retry?
+
+<details>
+<summary>Check your reasoning</summary>
+
+Check the booking status using its request ID. Timeout leaves the outcome unknown.
+
+</details>
 
 ## Anatomy of a Tool Definition
 

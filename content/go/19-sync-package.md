@@ -1,9 +1,30 @@
 ---
 title: "19 — sync Package"
-description: "Mutex/RWMutex internals, WaitGroup race-free usage, Once lazy init, Cond condition variables, Pool allocation reuse, and Map concurrent patterns."
+description: "Mutex/RWMutex internals, WaitGroup race-free usage, Once lazy init, Cond, Pool allocation reuse, Map."
+section: "Advanced"
+tags: ["sync", "package"]
 ---
 
 # 19 — sync Package
+
+**Practice goal** · Verify one initialization under concurrent callers.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+var once sync.Once; once.Do(func(){}); once.Do(func(){fmt.Print(1)})
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints nothing. The first call consumes the only execution.
+
+</details>
 
 Channels are for "communicate by sharing"; `sync` provides lower-level primitives when you need mutexes, coordination, and object reuse.
 
@@ -31,7 +52,11 @@ func (c *Counter) Get() int {
 	defer c.mu.Unlock()
 	return c.count
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── RWMutex — multiple readers OR one writer ───
 type Cache struct {
 	mu    sync.RWMutex
@@ -60,6 +85,7 @@ func (c *Cache) Set(key, val string) {
 // │   For write-heavy or short sections, Mutex is faster.                 │
 // └──────────────────────────────────────────────────────────────────────┘
 ```
+::
 
 ## `sync.WaitGroup` — The Race-Free Pattern
 
@@ -105,6 +131,7 @@ func batchAdd() {
 	wg.Wait()
 }
 ```
+::
 
 ## `sync.Once` — Lazy Initialization
 
@@ -133,7 +160,11 @@ func GetDB() *Database {
 	})
 	return db
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Once with error handling ───
 // Once.Do doesn't support return values. For init that can fail, use a
 // separate variable:
@@ -149,6 +180,7 @@ func InitConfig() error {
 	return initErr  // returns the error from the first call (all callers see same)
 }
 ```
+::
 
 ## `sync.Cond` — Condition Variables
 
@@ -188,11 +220,16 @@ func (q *Queue) Get() int {
 	q.items = q.items[1:]
 	return item
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Broadcast vs Signal ───
 // Signal: wake ONE waiter (use when one item is added)
 // Broadcast: wake ALL waiters (use when the condition changes for everyone)
 ```
+::
 
 ## `sync.Pool` — Object Reuse to Reduce GC Pressure
 
@@ -219,7 +256,11 @@ func processRequest(data []byte) string {
 	buf.Write(data)
 	return buf.String()
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── When sync.Pool helps ───
 //   - Short-lived, allocation-heavy objects (buffers, temp structs)
 //   - High-frequency allocation (thousands per second)
@@ -230,6 +271,7 @@ func processRequest(data []byte) string {
 //   - Objects that grow (a buffer that grew to 1MB stays 1MB — memory leak)
 //   - Low-frequency allocation (pool overhead > allocation cost)
 ```
+::
 
 ## `sync.Map` — Concurrent Map (Use Sparingly)
 
@@ -259,7 +301,11 @@ func syncMapDemo() {
 		return true  // continue iteration
 	})
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Generic concurrent map (usually better than sync.Map) ───
 type ConcurrentMap[K comparable, V any] struct {
 	mu sync.RWMutex
@@ -280,6 +326,7 @@ func (c *ConcurrentMap[K, V]) Set(key K, val V) {
 }
 // Type-safe, often faster than sync.Map for balanced read/write workloads.
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -323,6 +370,7 @@ func main() {
 	f(s)
 }
 ```
+::
 
 What does `go vet` report?
 ::
@@ -331,14 +379,17 @@ What does `go vet` report?
 
 `go vet` reports:
 
-```
+::code-wrapper{language="text"}
+```text
 f passes lock by value: S contains sync.Mutex
 ```
+::
 
 Passing `S` by value copies the `sync.Mutex` — the copied mutex has its own (uninitialized) internal state. Locking the copy doesn't protect the original. This is a bug that `go vet` catches.
 
 The fix — pass by pointer:
 
+::code-wrapper{language="go"}
 ```go
 func f(s *S) {
 	s.mu.Lock()
@@ -346,6 +397,7 @@ func f(s *S) {
 	s.v++
 }
 ```
+::
 
 **The lesson**: types containing `sync.Mutex`, `sync.WaitGroup`, `sync.Once`, etc. must be passed by pointer, never by value. `go vet` catches this automatically.
 

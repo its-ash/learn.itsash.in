@@ -1,4 +1,8 @@
 ---
+name: Vue
+category: Web
+icon: "ph:stack"
+order: 5
 title: Learn Vue.js — Engineering Reference
 description: A production-grade Vue 3 reference for mid-to-senior developers. 24 chapters covering reactivity internals, component patterns, Pinia, Vue Router, TypeScript, testing, SSR/Nuxt, performance, security, and design patterns — taught through real-world code, edge cases, and anti-patterns.
 ---

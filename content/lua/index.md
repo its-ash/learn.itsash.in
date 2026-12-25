@@ -1,4 +1,8 @@
 ---
+name: Lua
+category: Languages
+icon: "ph:moon-stars"
+order: 13
 title: Learn Lua — Zero to Hero
 description: A comprehensive, code-first Lua curriculum for mid-to-senior engineers. Covers the runtime architecture, types, functions, tables, metatables, coroutines, I/O, performance, testing, and capstone projects. Production-grade examples with edge cases, anti-patterns, and real-world system patterns.
 ---

@@ -1,4 +1,30 @@
+---
+title: "30 — Design Patterns in Rust"
+description: "Builder, typestate, newtype, RAII."
+section: "Advanced"
+tags: ["design", "patterns"]
+---
+
 # 30 — Design Patterns in Rust
+
+**Practice goal** · Avoid computing a fallback on a cache hit.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let name = None::<String>.unwrap_or_else(|| String::from("guest"));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Builds a fallback only when missing. Eager defaults run even for Some.
+
+</details>
 
 Rust's ownership and type system change which patterns are useful. The common ones below are small, and each one turns a class of runtime bugs into compile errors.
 

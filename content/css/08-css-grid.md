@@ -1,9 +1,30 @@
 ---
 title: "08 — CSS Grid: Two-Dimensional Layout & Track Resolution"
-description: "fr distribution, minmax(0,1fr) for content overflow, auto-fit vs auto-fill, grid-template-areas, subgrid, and the intrinsic-minimum trap. Code-first reference with Holy Grail and responsive card-grid systems."
+description: "`fr` distribution, `minmax(0, 1fr)` overflow fix, `auto-fit` vs `auto-fill`, `grid-template-areas`, subgrid."
+section: "Intermediate"
+tags: ["css", "grid"]
 ---
 
 # 08 — CSS Grid: Two-Dimensional Layout & Track Resolution
+
+**Practice goal** · Collapse the first track without moving the second offscreen.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.grid { grid-template-columns: minmax(0, 1fr) 8rem; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Lets the first track shrink below its content minimum. A bare fraction can force overflow.
+
+</details>
 
 Grid lays items in rows *and* columns simultaneously. The engine resolves track sizes from `grid-template-columns`/`rows`, distributes free space by `fr`, and places items into tracks. The one bug: `1fr` has an implicit `minmax(auto, 1fr)` minimum — content with a large intrinsic width won't shrink, squeezing other tracks. `minmax(0, 1fr)` is the fix.
 

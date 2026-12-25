@@ -1,4 +1,30 @@
+---
+title: "17 — Modules & Packages"
+description: "Import system, `__init__.py`, circular imports, `__name__ == '__main__'`."
+section: "Advanced"
+tags: ["modules", "packages"]
+---
+
 # 17 — Modules & Packages
+
+**Practice goal** · Compare module identity after two imports.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+import sys; print(sys.modules["sys"] is sys)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints True. Imports normally reuse cached module state.
+
+</details>
 
 ## Modules: The Basic Unit of Code Organization
 

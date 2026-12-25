@@ -1,9 +1,30 @@
 ---
 title: "Dart — Async Internals, Futures & Stream Pipelines"
-description: "Deep-dive into Dart's event loop, Future composition patterns, Stream transformation pipelines, async generator semantics, Zone-based error isolation, and concurrency pitfalls. Code-first engineering reference."
+description: "Event loop, `Future.wait` composition, stream backpressure, zones."
+section: "Intermediate"
+tags: ["async", "programming"]
 ---
 
 # Dart — Async Internals, Futures & Stream Pipelines
+
+**Practice goal** · Schedule a timer alongside a microtask and trace the order.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+Future.microtask(() => print('saved')); print('queued');
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints queued first. Microtasks wait for synchronous work to finish.
+
+</details>
 
 ## Event Loop — Microtask vs Event Queues
 
@@ -47,7 +68,11 @@ Future<void> sequential() async {
   var c = await fetch('url-c');  // 1s — starts after b completes
   // Total: 3s
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Parallel: all futures start immediately, wait for all. ──
 // Total time = max of all durations. Use for independent operations.
 Future<void> parallel() async {
@@ -58,7 +83,11 @@ Future<void> parallel() async {
   ]);
   // Total: ~1s (the slowest one)
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Future.wait preserves input order, regardless of completion order. ──
 Future<List<int>> getAll() async {
   return Future.wait([
@@ -67,7 +96,11 @@ Future<List<int>> getAll() async {
   ]);
   // Returns [1, 2] — input order, NOT completion order.
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Future.wait with eagerError (default: true) ──
 // If any future fails, Future.wait completes with that error immediately
 // (doesn't wait for the rest). Set eagerError: false to wait for all.
@@ -126,7 +159,11 @@ Stream<String> searchStream = searchTextController.stream
     .distinct()                            // skip consecutive duplicates
     .map((text) => text.trim())
     .asyncMap((text) => api.search(text));  // async transform (returns Future)
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── asyncMap vs map ──
 // map: sync transform — 1:1, immediate.
 // asyncMap: async transform — awaits each Future, emits the result.
@@ -136,7 +173,11 @@ Stream<int> asyncTransform(Stream<int> input) =>
       await Future.delayed(Duration(milliseconds: 100));
       return n * 2;
     });
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Handling errors in a stream ──
 Stream<int> numbers = Stream.fromIterable([1, 2, 0, 4])
     .map((n) => 10 ~/ n)  // throws on n=0 (division by zero)
@@ -145,7 +186,11 @@ Stream<int> numbers = Stream.fromIterable([1, 2, 0, 4])
       print('Error: $error');
     });
 // Emits: 10, 5, (error: IntegerDivisionByZeroException), 2
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Single-subscription vs broadcast ──
 // Single-subscription (default): one listener. Listening twice throws.
 // Broadcast: multiple listeners. No buffering (late listeners miss events).
@@ -179,7 +224,11 @@ class EventBus {
 
 // ❌ Anti-pattern: forgetting to close the controller → resource leak.
 // Always close in dispose()/close() methods.
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Bridge: callback API to Stream ──
 class MouseTracker {
   final _controller = StreamController<Offset>();
@@ -191,7 +240,11 @@ class MouseTracker {
     _controller.close();  // ← MUST close — listeners stop, resources freed
   }
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── StreamController with pause/resume support ──
 // Single-subscription controllers support pause/resume (broadcast don't buffer).
 var controller = StreamController<int>(
@@ -339,6 +392,7 @@ This is `asyncMap`'s design: it applies backpressure, preventing the upstream fr
 
 If you want **parallel** processing (all fetches at once), you need a different approach:
 
+::code-wrapper{language="dart"}
 ```dart
 // Option 1: collect all, then Future.wait (loses streaming):
 Future<List<Data>> fetchAll(Stream<int> ids) async {
@@ -368,6 +422,7 @@ Stream<Data> fetchParallel(Stream<int> ids, {int concurrency = 3}) {
   return controller.stream;
 }
 ```
+::
 
 The "freeze" is actually correct behavior — `asyncMap` serializes operations. For parallel streaming, use a pool + controller pattern. Know which semantics you need.
 

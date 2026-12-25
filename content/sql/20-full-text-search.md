@@ -1,4 +1,30 @@
+---
+title: "20 — Full-Text Search"
+description: "`tsvector`, ranking, `tsquery`, trigrams, `LIKE` vs FTS."
+section: "Advanced"
+tags: ["full", "text", "search"]
+---
+
 # 20 — Full-Text Search
+
+**Practice goal** · Handle a search made entirely of stop words.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT plainto_tsquery('english', 'the');
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Produces an empty query because the term is a stop word. Offer a fallback for empty searches.
+
+</details>
 
 Full-text search (FTS) finds documents matching a query, ranked by relevance — far more powerful than `LIKE` for natural-language search. PostgreSQL has a built-in FTS engine via `tsvector`, `tsquery`, and GIN indexes.
 

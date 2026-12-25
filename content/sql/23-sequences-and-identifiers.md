@@ -1,9 +1,30 @@
 ---
 title: "23 — Sequences & Identifiers"
-description: "SEQUENCE primitive (nextval/currval/setval), SERIAL legacy shortcut, IDENTITY columns (ALWAYS vs BY DEFAULT), why sequence gaps are normal (non-transactional by design), CACHE for throughput, UUID vs sequential tradeoffs, replication failover — code-first reference with a production ID strategy and anti-patterns for SERIAL and gap-chasing."
+description: "`SERIAL`/`IDENTITY`/`SEQUENCE`, gaps, `currval`/`nextval`."
+section: "Advanced"
+tags: ["sequences", "identifiers"]
 ---
 
 # 23 — Sequences & Identifiers
+
+**Practice goal** · Find the owned sequence without relying on its name.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT pg_get_serial_sequence('orders', 'id');
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can return null if the column has no owned sequence. Avoid guessing the sequence name.
+
+</details>
 
 Auto-incrementing IDs have evolved through three mechanisms: `SEQUENCE` (the primitive), `SERIAL` (the legacy shortcut), and `IDENTITY` (the SQL standard). Understanding all three — and why sequence gaps are normal — prevents duplicate-key errors, replication failures, and migration headaches.
 
@@ -290,7 +311,11 @@ CREATE TABLE orders (
 -- BIGINT: no overflow risk (9.2 × 10^18 max)
 -- GENERATED ALWAYS: prevents manual id injection (collision-safe)
 -- CACHE 1000: each session reserves 1000 IDs → low lock contention
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── Strategy 2: UUID for distributed/client-side generation ──────
 -- Use when: client generates IDs before insert (idempotent retries),
 -- multi-master writes (no shared counter), or IDs span databases.
@@ -307,7 +332,11 @@ CREATE TABLE events (
 -- (random insert positions cause page splits). Larger indexes, worse
 -- cache locality. For large-scale UUID tables, consider UUIDv7
 -- (time-ordered, monotonic → append-only index behavior).
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── Post-migration reset ────────────────────────────────────────
 -- After loading a dump with explicit IDs into the orders table:
 -- The identity sequence is still at 1. Next auto-insert collides.
@@ -316,7 +345,11 @@ SELECT setval(pg_get_serial_sequence('orders', 'id'),
               (SELECT max(id) FROM users));
 -- Next INSERT INTO orders (customer_id, amount) VALUES (...) →
 -- nextval returns max(id)+1 → no collision.
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── Size comparison: bigint vs UUID ─────────────────────────────
 -- BIGINT: 8 bytes. UUID: 16 bytes (2x).
 -- In a B-tree index with 10M rows:
@@ -325,7 +358,11 @@ SELECT setval(pg_get_serial_sequence('orders', 'id'),
 -- Every FK that references the PK also doubles in size.
 -- Every composite index that includes the PK column grows.
 -- For large-scale systems, the 2x size difference is significant.
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── UUIDv7: time-ordered UUID for indexable distributed IDs ─────
 -- UUIDv7 combines a Unix timestamp (first 48 bits) with random bits.
 -- Monotonic-ish → append-only index behavior (no fragmentation).

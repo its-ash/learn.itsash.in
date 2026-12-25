@@ -1,4 +1,8 @@
 ---
+name: Rust
+category: Languages
+icon: "ph:gear-six"
+order: 3
 title: Learn Rust — From Zero to Pro
 description: A comprehensive, edge-case-covering, idiomatic Rust curriculum. 35 chapters covering ownership, borrowing, lifetimes, traits, generics, closures, async, macros, FFI, and more. Go from beginner to pro Rust developer.
 ---

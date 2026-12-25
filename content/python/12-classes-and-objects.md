@@ -1,4 +1,30 @@
+---
+title: "12 — Classes & Objects"
+description: "`__init__`, instance vs class attributes, `self`, dunder overview."
+section: "Intermediate"
+tags: ["classes", "objects"]
+---
+
 # 12 — Classes & Objects
+
+**Practice goal** · Create two carts and prove that editing one leaves the other empty.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+class Cart: items = []
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Two instances share the class list. Assign a fresh list in the initializer.
+
+</details>
 
 ## Defining a Class
 

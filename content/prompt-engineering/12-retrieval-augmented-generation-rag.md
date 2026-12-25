@@ -1,9 +1,26 @@
 ---
 title: "12 — Retrieval-Augmented Generation (RAG)"
-description: "Grounding answers in retrieved documents — the grounding instruction, citation requirements, contradiction handling, empty-retrieval fallback, chunk placement, and the RAG vs fine-tuning vs long-context decision. Code-first reference for mid-to-senior engineers."
+description: "Grounding instructions, citation verification, contradiction handling, and chunk placement strategy."
+section: "Intermediate"
+tags: ["retrieval", "augmented", "generation", "rag"]
 ---
 
 # 12 — Retrieval-Augmented Generation (RAG)
+
+**Practice goal** · Select the applicable policy on the effective date itself.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Use only policy A, effective June 1. The request was filed in May.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Ask for the earlier policy. A relevant passage can still be outside its effective period.
+
+</details>
 
 ## The Problem RAG Solves
 

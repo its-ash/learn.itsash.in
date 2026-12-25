@@ -1,4 +1,30 @@
+---
+title: "28 — Exercises & Projects"
+description: "Capstone projects from beginner to advanced."
+section: "Practice"
+tags: ["exercises", "projects"]
+---
+
 # 28 — Exercises & Projects
+
+**Practice goal** · Stop a row import when the last column is missing.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(list(zip(["a","b"], [1])))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Silently loses b. Use strict=True to reject mismatched import columns.
+
+</details>
 
 Reading is the first step; building is where you become a pro. This chapter gives you exercises and projects calibrated to internalize everything from chapters 01 through 27.
 
@@ -269,3 +295,11 @@ Build things. Break things on purpose. Read the standard library. Profile before
 Welcome to being a Python developer.
 
 🐍
+
+## 💡 Tips & Tricks
+
+**Workflow** · Use a temporary directory and compare the output of two identical imports.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · A truncated row can shift the remaining fields. Validate column counts before writing any records.

@@ -1,12 +1,36 @@
 ---
-title: Scala — Toolchain, Project Layout & JVM Execution Model
-description: Production Scala 3 toolchain setup — scala-cli, sbt, Coursier, mill, compiler phases, JVM bytecode mapping, and project scaffolding patterns used in real codebases.
+title: "01 — Toolchain, Project Layout & JVM Execution Model"
+description: "Compiler phases, bytecode mapping, sbt/scala-cli, project layout. Without this, you can't debug type errors or perf."
+section: "Foundations"
+tags: ["getting", "started"]
 ---
 
 # 01 — Toolchain, Project Layout & JVM Execution Model
 
+In a Scala console, try `val price = 4; println(price * 3)`. The compiler infers an integer type and the expression prints 12. Reassigning price fails because val creates a stable binding.
+
+**Practice goal** · Compare the runtime and compiler versions.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+println(scala.util.Properties.versionNumberString)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Reports the loaded Scala library version. Compare with the compiler version when diagnosing classpath issues.
+
+</details>
+
 ## Compiler Pipeline: `.scala` → JVM Bytecode
 
+::code-wrapper{language="scala"}
 ```scala
 // scalac pipeline (what actually happens):
 //   .scala → [parser] → AST → [typer] → typed AST → [uncurry] → [lazyVals]
@@ -17,6 +41,7 @@ description: Production Scala 3 toolchain setup — scala-cli, sbt, Coursier, mi
 //   scalac -Xprint:typer Simple.scala      // dump typed AST after typer phase
 //   scalac -Xprint:delambdafy Simple.scala // see how lambdas become classes
 ```
+::
 
 ::code-wrapper{language="bash"}
 ```bash

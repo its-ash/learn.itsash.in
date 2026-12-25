@@ -1,9 +1,32 @@
 ---
-title: Vue 3 Engineering Reference — Introduction & Setup
-description: Production-grade Vue 3 setup reference — Proxy reactivity internals, createApp isolation, SFC compilation pipeline, multi-instance mounting, DevTools integration, and edge cases that bite in real codebases.
+title: "01 — Introduction & Setup"
+description: "Proxy reactivity internals, `createApp` isolation, SFC compilation pipeline, multi-instance mounting."
+section: "Foundations"
+tags: ["introduction", "setup"]
 ---
 
 # 01 — Introduction & Setup
+
+A Vue template reads values from its component. In a component template, try `<p>{{ 2 + 3 }}</p>`. Vue evaluates the expression between the braces and displays 5. Next, replace a number with a reactive value and observe the updated text.
+
+**Practice goal** · Unmount the application from the original app instance.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+createApp(App).mount('#app')
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns the root component instance. Keep the application reference separately to unmount later.
+
+</details>
 
 ## Vue 3 Reactivity Engine — How It Actually Works
 

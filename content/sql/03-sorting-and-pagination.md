@@ -1,4 +1,30 @@
+---
+title: "03 — Sorting, Pagination & LIMIT"
+description: "`ORDER BY`, `LIMIT`/`OFFSET`, keyset pagination."
+section: "Foundations"
+tags: ["sorting", "pagination"]
+---
+
 # 03 — Sorting, Pagination & LIMIT
+
+**Practice goal** · Page through three rows with identical timestamps.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT * FROM orders ORDER BY created_at DESC, id DESC LIMIT 5;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Breaks timestamp ties with a unique ID. Ordering by time alone allows unstable pages.
+
+</details>
 
 ## ORDER BY
 

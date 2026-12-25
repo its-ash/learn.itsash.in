@@ -1,4 +1,30 @@
+---
+title: "09 — Storage & Filesystems"
+description: "Partitions, LVM, RAID, `fsck`, SMART, `dd`, XFS vs ext4."
+section: "Intermediate"
+tags: ["storage", "filesystems"]
+---
+
 # 09 — Storage & Filesystems
+
+**Practice goal** · Distinguish inode exhaustion from a full volume.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+df -h .; df -i .
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can show free bytes with no inodes remaining. Tiny files can exhaust metadata first.
+
+</details>
 
 Storage is where data lives persistently. This chapter covers disks, partitions, filesystems, mounting, LVM, RAID, `fsck`, and SMART — core sysadmin skills where mistakes cause the most damage (data loss).
 

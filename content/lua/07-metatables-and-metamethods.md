@@ -1,9 +1,30 @@
 ---
-title: Lua 07 — Metatables, Metamethods & Proxies
-description: Deep-dive into Lua's metaprogramming: every metamethod (__index, __newindex, __call, __add, __eq, __lt, __pairs, __len, __gc, __close), operator overloading for math types, OOP via __index chains, read-only and logging proxy tables, weak references for caches, and __gc/__close for resource management.
+title: "07 — Metatables, Metamethods & Proxies"
+description: "Full metamethod reference, operator overloading, `__index`/`__newindex` proxies, read-only tables, `__gc`/`__close` for resources."
+section: "Intermediate"
+tags: ["metatables", "metamethods"]
 ---
 
 # 07 — Metatables, Metamethods & Proxies
+
+**Practice goal** · Trigger a fallback only after deleting a field.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+local t=setmetatable({x=false},{__index={x=true}}); print(t.x)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. Fallback runs only for absent keys.
+
+</details>
 
 A **metatable** is a table attached to another table (or userdata) that defines behavior for operations on that table. The functions in the metatable are **metamethods**, keyed by event names (`__index`, `__add`, `__eq`, etc.). This is Lua's mechanism for operator overloading, OOP, prototype inheritance, lazy evaluation, property observation, and resource cleanup — all built from one simple primitive.
 
@@ -25,6 +46,7 @@ print(t)           -- "MyTable" (print calls tostring → __tostring)
 print(t.anything)  -- "default" (key not in t → __index called)
 rawget(t, "anything")  -- nil (bypass __index)
 ```
+::
 
 ## Full Metamethod Reference
 
@@ -81,6 +103,7 @@ local lazy_config = setmetatable({}, {
 })
 -- First access triggers load; subsequent accesses hit the cached value in self
 ```
+::
 
 ### Chained `__index` for Multi-Level Inheritance
 
@@ -121,6 +144,7 @@ local observed = setmetatable({}, {
 observed.x = 10  -- prints "SET x = 10"
 observed.x = 20  -- NO print (key x already exists → __newindex skipped)
 ```
+::
 
 ### Read-Only Proxy Pattern
 
@@ -218,6 +242,7 @@ local vecs = {Vector.new(3, 4), Vector.new(1, 1), Vector.new(0, 1)}
 table.sort(vecs)  -- uses __lt: {0,1}, {1,1}, {3,4}
 for _, v in ipairs(vecs) do print(v) end
 ```
+::
 
 ### Edge case: `__eq` only called for same-type operands
 
@@ -365,6 +390,7 @@ do
 end
 collectgarbage()  -- prints "table collected, cleanup: resource1"
 ```
+::
 
 ## `__close` — Resource Management (Lua 5.4+)
 
@@ -401,6 +427,7 @@ do
   -- f:close() called automatically at block end (even on error/exception)
 end
 ```
+::
 
 ## OOP: Class System with `__index` and `__call`
 
@@ -435,6 +462,7 @@ function Dog:speak() return self.name .. " barks" end  -- override
 local d = Dog("Rex", "Lab")  -- __call: Dog("Rex", "Lab") → Dog.new(...)
 print(d:speak())  -- "Rex barks"
 ```
+::
 
 ## Anti-Pattern: `__index` Recursion
 
@@ -462,6 +490,7 @@ local t3 = setmetatable({timeout = 1000}, {__index = defaults})
 print(t3.timeout)  -- 1000 (from t3 itself)
 print(t3.retries)  -- 3 (from defaults via __index table lookup)
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -561,6 +590,7 @@ local proxy = setmetatable({}, {
 })
 print(proxy.missing)
 ```
+::
 
 <details>
 <summary>Answer</summary>
@@ -571,16 +601,20 @@ print(proxy.missing)
 
 Fix: use `rawget` to check without triggering `__index`:
 
+::code-wrapper{language="lua"}
 ```lua
 __index = function(self, key)
   return rawget(self, key) or "default"
 end
 ```
+::
 
 Or use `__index` as a table (no recursion risk):
 
+::code-wrapper{language="lua"}
 ```lua
 __index = {default = "value"}
 ```
+::
 
 </details>

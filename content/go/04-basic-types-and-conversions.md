@@ -1,9 +1,30 @@
 ---
 title: "04 — Basic Types & Conversions"
-description: "Integer overflow mechanics, IEEE 754 float precision traps, UTF-8 string internals, rune vs byte, and zero-allocation conversion patterns."
+description: "Integer overflow, IEEE 754 float traps, UTF-8 string internals, `[]byte`↔`string` allocation cost."
+section: "Foundations"
+tags: ["basic", "types", "conversions"]
 ---
 
 # 04 — Basic Types & Conversions
+
+**Practice goal** · Reject 128 before converting a byte to int8.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+uint8Value := uint8(255); fmt.Println(int8(uint8Value))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints -1 for a uint8 variable holding 255. Narrow conversions keep low bits. Validate the range first.
+
+</details>
 
 ## Numeric Type Map
 
@@ -390,16 +411,19 @@ b[len(b)-1] = 't'
 fmt.Println(s)
 fmt.Println(string(b))
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 café
 caft
 ```
+::
 
 `s` is still `"café"` — strings are immutable, and `[]byte(s)` **copies** the data. Modifying `b` doesn't affect `s`. `string(b)` creates a new string from the modified bytes: `"caft"`.
 

@@ -1,9 +1,28 @@
 ---
-title: 01 — Introduction & How LLMs Work
-description: The mechanical underpinnings of LLMs — next-token prediction, tokenization, context budgets, and inference-time conditioning — shown through production-grade annotated code, anti-patterns, edge cases, and failure modes.
+title: "01 — Introduction & How LLMs Work"
+description: "Next-token prediction, tokenization, context budgets — the mechanistic model every technique builds on."
+section: "Foundations"
+tags: ["introduction", "how", "llms", "work"]
 ---
 
 # 01 — Introduction & How LLMs Work
+
+A prompt tells a model what to do with supplied information. Start with a short source sentence and one question whose answer you can check yourself. Compare every claim in the reply with the source before changing the wording.
+
+**Practice goal** · Remove an unsupported explanation from a sales summary.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Summarize “Revenue rose from 8 to 10” without adding a cause.
+
+<details>
+<summary>Check your reasoning</summary>
+
+A valid answer gives the change. A cause would be invented because the input contains none.
+
+</details>
 
 ## The Core Mechanism: Next-Token Prediction
 

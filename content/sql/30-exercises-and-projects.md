@@ -1,4 +1,30 @@
+---
+title: "30 — Exercises & Project Ideas"
+description: "From beginner to pro."
+section: "Practice"
+tags: ["exercises", "projects"]
+---
+
 # 30 — Exercises & Project Ideas
+
+**Practice goal** · Show an undefined percentage without a division error.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT round(100.0 * 3 / NULLIF(0, 0), 2);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns null for an undefined percentage. Report it as unavailable rather than zero.
+
+</details>
 
 ## Beginner
 
@@ -753,6 +779,14 @@ Build a dashboard materialized view (revenue by day by city) refreshed every 5 m
 - Keyset pagination over the materialized view (sorted by revenue DESC, city, date)
 - Stale data handling: the dashboard shows "last refreshed at" timestamp
 - pg_cron schedule with error handling (what if the refresh fails?)
+
+## 💡 Tips & Tricks
+
+**Workflow** · Reconcile report totals with a separate count at the original table grain.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · Joining two one-to-many relationships multiplies rows. Aggregate each side to the reporting grain before joining.
 
 ## 📚 Further Reading
 

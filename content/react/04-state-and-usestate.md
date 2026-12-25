@@ -1,9 +1,30 @@
 ---
-title: "04 — State & useState"
-description: "useState mechanics, batch updates, functional updates vs direct values, stale closures, lazy initialization, React 18 automatic batching, and anti-patterns for derived state. Code-first reference for mid-to-senior React engineers."
+title: "04 — State & `useState`"
+description: "Local state, batching, functional updates."
+section: "Foundations"
+tags: ["state", "usestate"]
 ---
 
 # 04 — State & `useState`
+
+**Practice goal** · Apply three increments in one click.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+setCount(count + 1); setCount(count + 1)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Requests the same value twice. Use two functional updates to increment twice.
+
+</details>
 
 ## useState Anatomy
 
@@ -304,11 +325,13 @@ All three `setCount(count + 1)` calls reference `count` from the **same render s
 
 **Fix**: use the functional updater form, which receives the *latest* queued state:
 
+::code-wrapper{language="javascript"}
 ```javascript
 setCount(prev => prev + 1)  // prev = 0 → sets to 1
 setCount(prev => prev + 1)  // prev = 1 → sets to 2
 setCount(prev => prev + 1)  // prev = 2 → sets to 3
 ```
+::
 
 Each updater builds on the result of the previous one, giving the correct `+3` result.
 

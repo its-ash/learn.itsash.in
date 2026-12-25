@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Component Communication
-description: Props down/events up contract, provide/inject dependency injection with typed symbols, $attrs forwarding, event bus alternatives, and v-model component patterns for production forms.
+title: "06 — Component Communication"
+description: "Props down/events up contract, `provide`/`inject` with typed `InjectionKey`, `$attrs` forwarding, multi-v-model."
+section: "Intermediate"
+tags: ["component", "communication"]
 ---
 
 # 06 — Component Communication
+
+**Practice goal** · Forward an event carrying zero through a wrapper.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+emit('save', 0)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Passes a valid zero to the direct parent. Component events do not bubble through ancestors.
+
+</details>
 
 ## Props Down, Events Up — The Unidirectional Contract
 
@@ -32,6 +53,7 @@ const user = ref({ name: '', email: '' })
   <!-- v-model is sugar for the above two-way binding pattern -->
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="UserForm.vue"}
 ```vue
@@ -81,6 +103,7 @@ const props = defineProps(['user'])
        Also makes data flow untraceable — who changed `user.name`? -->
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="FixedProp.vue"}
 ```vue

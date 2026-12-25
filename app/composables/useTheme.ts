@@ -1,6 +1,6 @@
 type ThemeMode = 'light' | 'dark' | 'warm'
 
-const theme = ref<ThemeMode>('light')
+const theme = ref<ThemeMode>('dark')
 
 export function useTheme() {
   function apply(mode: ThemeMode) {
@@ -9,14 +9,14 @@ export function useTheme() {
       const html = document.documentElement
       html.classList.remove('light', 'dark', 'warm')
       html.classList.add(mode)
-      localStorage.setItem('theme-mode', mode)
+      localStorage.setItem('reading-theme', mode)
     }
   }
 
   function init() {
     if (import.meta.client) {
-      const saved = localStorage.getItem('theme-mode') as ThemeMode | null
-      apply(saved || 'light')
+      const saved = localStorage.getItem('reading-theme') as ThemeMode | null
+      apply(saved === 'light' || saved === 'warm' ? saved : 'dark')
     }
   }
 

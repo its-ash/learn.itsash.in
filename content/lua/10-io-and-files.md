@@ -1,9 +1,30 @@
 ---
-title: Lua 10 — I/O, Files, Streams & Binary Protocols
-description: Deep-dive into Lua's I/O model: io.open with all modes, file handles as objects, streaming with :lines() for memory-efficient processing, binary I/O with string.byte/char, io.popen for subprocesses, seek/tell for random access, and production patterns for atomic writes, CSV streaming, and config persistence.
+title: "10 — I/O, Files, Streams & Binary Protocols"
+description: "File handle lifecycle, streaming with `:lines()`, `seek`/`tell`, binary I/O, `io.popen` subprocess, atomic writes, CSV/INI parsers."
+section: "Advanced"
+tags: ["io", "files"]
 ---
 
 # 10 — I/O, Files, Streams & Binary Protocols
+
+**Practice goal** · Detect a closed temporary file without writing to it.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+print(io.type(io.stdout))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints file. A closed handle reports closed file. Check before reuse.
+
+</details>
 
 Lua's I/O is minimal: `io.open` returns a file handle (userdata with methods), `io.read`/`io.write` for stdin/stdout, `io.popen` for subprocesses. File handles are **not** garbage-collected promptly — you must close them explicitly or use `<close>` (5.4+). Binary I/O uses strings as byte buffers with `string.byte`/`string.char`. There is no directory listing in the standard library — use `lfs` (LuaFileSystem) or `io.popen("ls")`.
 
@@ -36,6 +57,7 @@ end
 -- f:flush()          → flush buffer to OS
 -- f:close()          → close (MUST call — not reliably GC'd)
 ```
+::
 
 ## Reading
 
@@ -65,6 +87,7 @@ f:seek("set")
 local l1, l2, l3 = f:read("*l", "*l", "*l")  -- first 3 lines
 f:close()
 ```
+::
 
 ### Production: Memory-efficient line streaming
 
@@ -121,6 +144,7 @@ local a = assert(io.open("log.txt", "a"))
 a:write(os.date("%Y-%m-%d %H:%M:%S"), " log entry\n")
 a:close()
 ```
+::
 
 ### Production: Atomic write (temp file + rename)
 
@@ -177,6 +201,7 @@ f:close()
 
 -- NOTE: seeking doesn't work on pipes (io.popen), stdin, or special files
 ```
+::
 
 ## Binary I/O
 
@@ -215,6 +240,7 @@ for i = 1, #data do
   -- process byte
 end
 ```
+::
 
 ### Production: Struct binary reader
 
@@ -267,6 +293,7 @@ local function parse_packet(data)
   return {magic = magic, version = version, flags = flags, payload = payload}
 end
 ```
+::
 
 ## Standard Streams & `io` Library
 
@@ -293,6 +320,7 @@ print(io.type(f))  -- "file"
 f:close()
 print(io.type(f))  -- "closed file"
 ```
+::
 
 ## `io.popen` — Subprocess Communication
 
@@ -326,6 +354,7 @@ print(ok, reason, exit_code)  -- false "exit" 2 (command failed with exit code 2
 -- io.popen("echo " .. user_input)  -- user_input = "$(rm -rf /)" → disaster
 -- GOOD: use a safe API or validate input strictly
 ```
+::
 
 ## Directory Listing (no stdlib — use `lfs` or `popen`)
 
@@ -364,6 +393,7 @@ end
 --   end
 -- end
 ```
+::
 
 ## Production: CSV Writer (streaming, quoted)
 
@@ -395,6 +425,7 @@ write_csv("users.csv", {
   {"Bob", 25, "no issues"},
 })
 ```
+::
 
 ## Production: JSON-like Config Persistence
 
@@ -453,6 +484,7 @@ local fn = assert(loadfile("config.lua"))
 local loaded_config = fn()
 print(loaded_config.host)  -- "localhost"
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -542,6 +574,7 @@ end
 print(count_lines("data.txt"))
 print(read_first_line("data.txt"))
 ```
+::
 
 <details>
 <summary>Answer</summary>
@@ -552,6 +585,7 @@ Two bugs:
 
 Fix:
 
+::code-wrapper{language="lua"}
 ```lua
 local function count_lines(path)
   local f = assert(io.open(path, "r"))  -- error with clear message if missing
@@ -567,5 +601,6 @@ local function read_first_line(path)
   return f:read("*l")
 end
 ```
+::
 
 </details>

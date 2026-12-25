@@ -1,9 +1,30 @@
 ---
-title: "Bash 05 — Function Internals, Scope Mechanics & Signal Traps"
-description: "Deep-dive into Bash functions: call stack (FUNCNAME/BASH_SOURCE), dynamic scoping internals, return values (exit status vs stdout vs nameref), signal traps for cleanup, and production patterns for error propagation. Code-first reference for senior engineers."
+title: "05 — Function Internals, Scope Mechanics & Signal Traps"
+description: "Dynamic scoping internals (`FUNCNAME`/`BASH_SOURCE`/`BASH_LINENO`), `local` masks `set -e`, nameref (`local -n`) mechanics, signal traps for graceful shutdown, `export -f` for child processes."
+section: "Foundations"
+tags: ["functions", "scope"]
 ---
 
 # 05 — Function Internals, Scope Mechanics & Signal Traps
+
+**Practice goal** · Keep the parent directory unchanged after a failed build.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+status=idle; (status=busy); echo "$status"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints idle. Parentheses create a subshell. Use braces to keep the assignment.
+
+</details>
 
 ## Function Definition and the Call Stack
 
@@ -20,7 +41,11 @@ function greet() {
     echo "Hello, $1!"
 }
 # Note: `function greet` (without ()) is Bash-only and doesn't require ().
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── The call stack: FUNCNAME, BASH_SOURCE, BASH_LINENO ──
 trace() {
     local depth=${#FUNCNAME[@]}    # number of frames in the call stack
@@ -40,7 +65,11 @@ outer
 # → outer() at script.sh:12
 #   → inner() at script.sh:11
 #     → trace() at script.sh:7
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Functions get their own $1, $2, $@ (independent of the script's args) ──
 show_args() {
     echo "function args ($#): $*"     # the function's args, NOT the script's
@@ -77,7 +106,11 @@ is_even() {
 # ⚠️ return wraps to 0-255 (modulo 256):
 return 300   # actual exit status: 44 (300 % 256)
 # return is for FUNCTIONS. exit is for the SCRIPT. They're different!
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 2. stdout capture ($(...)) — for data ──
 get_date() {
     printf '%s' "$(date +%Y-%m-%d)"   # printf (not echo) — no trailing newline in the capture
@@ -92,7 +125,11 @@ get_name() { printf '%s' "Alice"; } # no \n — $(...) → "Alice" (same result,
 
 # ⚠️ Don't use echo for binary/special data — use printf:
 get_bytes() { printf '\x01\x02'; }  # raw bytes — echo can't handle \x00 or \x01 safely
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 3. Nameref (local -n) — for complex data (arrays, multiple values) ──
 parse_version() {
     local -n _result=$1   # nameref: _result is an alias for the caller's variable
@@ -126,7 +163,11 @@ good_func() {
     echo "reached"      # NEVER reached — script exits on the x=$(false) line
 }
 good_func   # script exits
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── The mechanism ──
 # `local` is a command that returns exit 0 (it's a variable declaration, always succeeds).
 # When you write `local x=$(false)`, the $(false) runs, but local's exit status overrides it.
@@ -162,7 +203,11 @@ inner() {
 outer
 # inner sees: x=outer's value
 # after inner: x=inner modified it  ← outer's x was modified by inner!
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `local` shadows: if inner declares its own local, it doesn't see outer's ──
 outer2() {
     local x="outer2"
@@ -178,7 +223,11 @@ inner2() {
 outer2
 # inner2 sees: x=inner2
 # outer2 after: x=outer2  ← outer2's x was NOT modified (inner2's local x shadowed it)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Lexical scoping (Python/JS) vs Dynamic scoping (Bash) ──
 # Python: inner() would NOT see x (x isn't defined in inner's lexical scope).
 # Bash: inner() SEES x (x is on the call stack — outer declared it, inner is called by outer).
@@ -213,7 +262,11 @@ count=0
 process   # processed: 1 (local count = global 0 + 1)
 process   # processed: 1 (local count = global 0 + 1 — global unchanged!)
 echo "global: $count"  # 0 — global was never modified
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── If you WANT to modify a global from a function, don't use local ──
 increment_global() {
     count=$((count + 1))   # no local — modifies the global
@@ -222,7 +275,11 @@ count=0
 increment_global
 increment_global
 echo "$count"   # 2 — global incremented
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Or use nameref for explicit pass-by-reference ──
 increment_ref() {
     local -n _c=$1   # nameref to the caller's variable
@@ -246,7 +303,11 @@ declare -n ref=target   # ref is now a nameref to target
 echo "$ref"              # hello — reads target
 ref="world"             # writes to target
 echo "$target"          # world — target was modified
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Returning arrays from functions via nameref ──
 filter_files() {
     local -n _out=$1    # nameref to caller's array
@@ -261,7 +322,11 @@ filter_files() {
 existing_files=()
 filter_files existing_files *.txt *.md *.json
 echo "${existing_files[@]}"   # only files that actually exist
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ⚠️ Nameref circular reference ──
 # If the nameref has the SAME NAME as the target, it's a circular reference:
 circular() {
@@ -278,7 +343,11 @@ safe() {
 }
 arr=(1 2 3)
 safe arr   # ✓ works — _ref references arr, no collision
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── nameref to an associative array ──
 set_config() {
     local -n _cfg=$1
@@ -307,7 +376,11 @@ tmpdir=$(mktemp -d)
 trap 'rm -f "$tmpfile"; rm -rf "$tmpdir"' EXIT
 # EXIT fires on: normal end, `exit`, `set -e` abort, and signals (if no specific trap).
 # It fires in the exiting shell — so $tmpfile is still in scope.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Graceful shutdown of a server ──
 server_pid=""
 cleanup() {
@@ -321,7 +394,11 @@ trap cleanup EXIT INT TERM
 # EXIT: normal exit or set -e abort
 # INT:  Ctrl-C (user interrupt)
 # TERM: kill (termination request)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ERR trap: log the failing command and line ──
 set -E   # -E makes ERR trap inherit into functions (essential!)
 on_error() {
@@ -333,7 +410,11 @@ on_error() {
 }
 trap on_error ERR
 # ERR fires on any command failure (with set -e). Without set -e, ERR doesn't fire.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── DEBUG trap: trace every command ──
 trace() {
     echo "DEBUG: line $LINENO: $BASH_COMMAND" >&2
@@ -344,7 +425,11 @@ trap trace DEBUG   # fires BEFORE every command — very verbose, but powerful f
 trap '' INT    # ignore Ctrl-C during critical section
 # ... critical work that shouldn't be interrupted ...
 trap - INT    # restore default INT behavior (Ctrl-C kills the script)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── HUP for config reload ──
 load_config() {
     # shellcheck source=/dev/null
@@ -352,7 +437,11 @@ load_config() {
     echo "config reloaded"
 }
 trap load_config HUP   # kill -HUP $pid reloads config without restart
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Combining traps ──
 # Multiple trap EXIT overwrite — last one wins. Combine in one function:
 cleanup_all() {
@@ -423,7 +512,11 @@ bash -c 'my_func'        # bash: my_func: command not found (child doesn't see i
 # ── `export -f` makes a function available to child processes ──
 export -f my_func
 bash -c 'my_func'        # hello from bash (child now has the function)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Use case: xargs/find -exec (they run in child processes) ──
 process_file() {
     local f=$1
@@ -434,7 +527,11 @@ export -f process_file
 
 # xargs runs `bash -c` in a subprocess — the function must be exported
 find . -name '*.txt' -print0 | xargs -0 -P4 -I{} bash -c 'process_file "$1"' _ {}
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ⚠️ `export -f` serializes the function body as an environment variable ──
 # The function becomes BASH_FUNC_my_func%% env var (with the function body as value).
 # This is a potential injection vector if function names come from untrusted input.
@@ -467,7 +564,11 @@ fib() {
 time fib 15   # ~2s (300+ subprocess forks)
 time fib 20   # ~30s (thousands of subprocess forks)
 time fib 30   # minutes — don't do this
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Iterative version (no subprocesses) ──
 fib_iter() {
     local n=$1 a=0 b=1
@@ -477,7 +578,11 @@ fib_iter() {
     echo "$a"
 }
 time fib_iter 30   # <0.01s — iterative is 1000x faster
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── If you MUST recurse, avoid $() — use namerefs or a different language ──
 # For pure computation, Bash is the wrong tool. Use Python/awk for complex algorithms.
 ```
@@ -501,7 +606,11 @@ greet() {
 greet          # Hello, World!
 greet Alice    # Hello, Alice!
 greet Alice Hi # Hi, Alice!
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Function that accepts a variable number of args ──
 sum() {
     local total=0 n
@@ -511,7 +620,11 @@ sum() {
     echo "$total"
 }
 sum 1 2 3 4 5   # 15
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `local -A` for function-private associative arrays ──
 parse_kv() {
     local -A result   # function-local associative array
@@ -527,7 +640,11 @@ parse_kv() {
         printf '%s=%s\n' "$key" "${result[$key]}"
     done
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `trap '' ''` to clear a trap ──
 trap - EXIT   # remove the EXIT trap (useful in subshells that shouldn't clean up parent's state)
 ```
@@ -546,7 +663,11 @@ trap - EXIT   # remove the EXIT trap (useful in subshells that shouldn't clean u
 my_func() { echo "$0"; }   # prints script name, NOT "my_func"
 # Use ${FUNCNAME[0]} for the current function name:
 my_func() { echo "${FUNCNAME[0]}"; }   # "my_func"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `return` vs `exit` in a sourced script ──
 # `exit` in a sourced script closes the CALLER's shell!
 # `return` exits the function/sourced script and returns to the caller.
@@ -555,7 +676,11 @@ my_func() { echo "${FUNCNAME[0]}"; }   # "my_func"
 # ── `trap` in a subshell doesn't affect the parent ──
 # Traps are shell-specific. `( trap 'echo sub' EXIT )` — the subshell's trap
 # doesn't apply to the parent shell.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `trap EXIT` with `set -e` ──
 # On a `set -e` abort, EXIT still fires (good — cleanup runs).
 # But the exit code in the EXIT trap is the failure's code, not 0.
@@ -565,7 +690,11 @@ my_func() { echo "${FUNCNAME[0]}"; }   # "my_func"
 declare -n ref=nonexistent
 ref="value"        # creates `nonexistent` with value "value" (not an error)
 echo "$nonexistent"  # value — created on first write
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `local` on a nameref is Bash 4.3+ ──
 # `local -n` requires Bash 4.3+. On older Bash, use `declare -n` (but not function-scoped).
 

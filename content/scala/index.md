@@ -1,4 +1,8 @@
 ---
+name: Scala
+category: Languages
+icon: "ph:stack-simple"
+order: 14
 title: Learn Scala — From Toolchain to Production
 description: A rigorous, code-first Scala 3 engineering reference covering the JVM execution model, persistent data structures, type-level programming, concurrency, and production interop. Built for mid-to-senior developers.
 ---

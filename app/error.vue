@@ -15,7 +15,7 @@ const handleError = () => clearError({ redirect: '/' })
     <div class="flex flex-col items-center gap-8 text-center">
       <div class="flex items-center gap-4">
         <div class="h-1 w-16 bg-c-fg" />
-        <div class="h-4 w-4 border-2 border-c-fg" />
+        <div class="h-4 w-4 rounded-xl bg-c-muted" />
       </div>
 
       <h1 class="font-serif text-[10rem] font-black tracking-tighter text-c-fg sm:text-[14rem]" style="line-height: 0.8">
@@ -43,7 +43,7 @@ const handleError = () => clearError({ redirect: '/' })
       <div class="flex flex-wrap items-center justify-center gap-4">
         <button
           type="button"
-          class="inline-flex items-center gap-2 border-2 border-c-fg px-6 py-3 font-mono text-xs font-medium uppercase tracking-widest text-c-fg transition-colors duration-100 hover:bg-c-fg hover:text-c-bg"
+          class="inline-flex items-center gap-2 rounded-xl bg-c-muted px-6 py-3 font-mono text-xs font-medium uppercase tracking-widest text-c-fg transition-colors duration-100 hover:bg-c-fg hover:text-c-bg"
           @click="handleError"
         >
           <span>&larr;</span>
@@ -51,7 +51,7 @@ const handleError = () => clearError({ redirect: '/' })
         </button>
         <NuxtLink
           to="/"
-          class="inline-flex items-center gap-2 border-2 border-c-fg px-6 py-3 font-mono text-xs font-medium uppercase tracking-widest text-c-fg transition-colors duration-100 hover:bg-c-fg hover:text-c-bg"
+          class="inline-flex items-center gap-2 rounded-xl bg-c-muted px-6 py-3 font-mono text-xs font-medium uppercase tracking-widest text-c-fg transition-colors duration-100 hover:bg-c-fg hover:text-c-bg"
         >
           <span>Browse index</span>
         </NuxtLink>
@@ -59,7 +59,7 @@ const handleError = () => clearError({ redirect: '/' })
 
       <div class="mt-8 flex items-center gap-4">
         <div class="h-1 w-16 bg-c-fg" />
-        <div class="h-4 w-4 border-2 border-c-fg" />
+        <div class="h-4 w-4 rounded-xl bg-c-muted" />
       </div>
     </div>
   </div>

@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — State Management with Pinia
-description: Setup store vs options store, composition-based store patterns, cross-store dependencies, store persistence, SSR state hydration, and $reset/$patch batch mutations for production apps.
+title: "10 — State Management with Pinia"
+description: "Setup vs options store, `$patch` batch mutations, cross-store deps, persistence plugin, SSR hydration."
+section: "Intermediate"
+tags: ["state", "management", "pinia"]
 ---
 
 # 10 — State Management with Pinia
+
+**Practice goal** · Keep a store field reactive after extraction.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const { count } = useCartStore()
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Loses reactivity for primitive state. Use storeToRefs for state and getters.
+
+</details>
 
 ## Setup Store — Composition API Style
 
@@ -215,6 +236,7 @@ export function persistPlugin({ store, options }: PiniaPluginContext) {
   // })
 }
 ```
+::
 
 ::code-wrapper{language="typescript" filename="main.ts"}
 ```typescript

@@ -1,9 +1,30 @@
 ---
-title: Lua 16 — Capstone: Projects & Exercises
-description: Production-grade capstone projects: a JSON parser using pattern matching, a coroutine-based async HTTP server skeleton, a metatable-based ORM query builder, and a Lua-hosted plugin system. Each project demonstrates multiple advanced concepts in a real-world context.
+title: "16 — Capstone: Projects & Exercises"
+description: "JSON parser, coroutine pipeline, ORM query builder, plugin sandbox system, LRU cache, binary search, type checker, mini-REPL."
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # 16 — Capstone: Projects & Exercises
+
+**Practice goal** · Unpack a row with a missing final column.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+local row=table.pack("id",nil,"paid"); print(row.n)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 3. The explicit count preserves missing fields for unpacking.
+
+</details>
 
 These projects integrate the concepts from all previous chapters into complete, working systems. Each is production-shaped: error handling, edge cases, and real-world patterns — not toy snippets.
 
@@ -282,6 +303,7 @@ for _, r in ipairs(results) do print(r) end
 -- [2024-01-15] ERROR: connection timeout to db
 -- [2024-01-15] ERROR: auth failed for user admin
 ```
+::
 
 ## Project 3: ORM Query Builder (Metatables + Chaining)
 
@@ -380,6 +402,7 @@ print(tostring(q))
 -- local sql, params = q:build()
 -- local results = db:execute(sql, unpack(params))
 ```
+::
 
 ## Project 4: Plugin System (Sandboxed Module Loading)
 
@@ -481,6 +504,7 @@ local ok, err = ps:load("malicious", [[
 print(ok, err)  -- false  runtime error: attempt to index nil value (global 'os')
 -- The sandbox holds: 'os' is not in the env table → nil → indexing nil → error
 ```
+::
 
 ## Exercise Set
 
@@ -626,6 +650,14 @@ assert(cache:get("d") == 4)
 -- assert(StrArray:check({1, 2}) == false)
 ```
 ::
+
+## 💡 Tips & Tricks
+
+**Workflow** · Assert the explicit field count before unpacking imported data.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · The length operator on a sparse table can return a border before the final field. Keep the count separately.
 
 ## 🧠 Final Challenge: Build a Mini-REPL
 

@@ -1,9 +1,30 @@
 ---
-title: Scala — Collections: Persistent Data Structures & Fusion
-description: Production deep-dive into Scala's persistent immutable collections, Vector RRB-trees, lazy views, streaming fusion, and performance characteristics of each collection type.
+title: "05 — Collections: Persistent Data Structures & Fusion"
+description: "Vector RRB-trees, structural sharing, lazy views, fusion, performance characteristics, streaming patterns."
+section: "Foundations"
+tags: ["collections"]
 ---
 
 # 05 — Collections: Persistent Data Structures & Fusion
+
+**Practice goal** · Count repeated events before deduplication.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+println(List(1, 1, 2).toSet.size)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 2. Set conversion loses multiplicity.
+
+</details>
 
 ## Immutable Collections — Persistent Data Structures
 
@@ -115,6 +136,7 @@ HashMap          O(log n)  —           O(log n) —         O(log n)  trie nod
 HashSet          O(log n)  —           O(log n) —         O(log n)  trie nodes
 ListMap          O(n)      —           O(1)     —         O(n)      cons per entry
 ```
+::
 
 ## Real-World: Streaming Log Aggregation
 

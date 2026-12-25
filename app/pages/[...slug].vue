@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import catalog from '../../generated/catalog.json'
 const route = useRoute()
 const router = useRouter()
 
@@ -35,11 +36,6 @@ watch(
   },
   { immediate: true }
 )
-
-const isIndexPage = computed(() => {
-  const segments = normalizePath(route.path).split('/').filter(Boolean)
-  return segments.length === 1
-})
 
 const breadcrumbs = computed(() => {
   const segments = route.path.split('/').filter(Boolean)
@@ -79,15 +75,19 @@ const pageImage = computed(() => {
 
 const currentUrl = computed(() => 'https://learn.itsash.in' + route.path)
 
-const readingTime = computed(() => {
-  const body = page.value?.body?.text || ''
-  const words = body.split(/\s+/).length
-  return Math.max(1, Math.ceil(words / 200))
-})
+const course = computed(() => catalog.find(t => t.path === '/' + route.path.split('/')[1]))
+const chapter = computed(() => course.value?.chapters.find(c => c.path === normalizePath(route.path)))
+const wordCount = computed(() => chapter.value?.words ?? course.value?.words ?? 0)
 
-const wordCount = computed(() => {
-  const body = page.value?.body?.text || ''
-  return body.split(/\s+/).length
+const neighbors = computed(() => {
+  const list = course.value?.chapters ?? []
+  const i = list.findIndex(c => c.path === chapter.value?.path)
+  const previous = list[i - 1]
+  const next = list[i + 1]
+  return [
+    ...(previous ? [{ ...previous, label: 'Previous' }] : []),
+    ...(next ? [{ ...next, label: i < 0 ? 'Start' : 'Next' }] : []),
+  ]
 })
 
 useSeoMeta({
@@ -159,12 +159,12 @@ definePageMeta({
 </script>
 
 <template>
-  <section class="relative z-10 py-12 md:py-16">
+  <section class="relative z-10 py-6 md:py-10">
     <ReadingProgress />
 
-    <div class="px-2 md:px-2 lg:px-2 mx-auto max-w-6xl">
+    <div class="wrap reader">
       <nav aria-label="Breadcrumb" itemscope itemtype="https://schema.org/BreadcrumbList"
-        class="mb-10 flex flex-wrap items-center gap-1.5 font-mono text-xs uppercase tracking-widest text-c-muted-fg">
+        class="mb-6 flex flex-wrap items-center gap-1.5 font-mono text-xs uppercase tracking-widest text-c-muted-fg">
         <template v-for="(crumb, i) in breadcrumbs" :key="crumb.to">
           <meta itemprop="position" :content="i + 1" />
           <NuxtLink :to="crumb.to" itemprop="item" class="py-1 transition-opacity duration-100 hover:opacity-60"
@@ -175,23 +175,20 @@ definePageMeta({
         </template>
       </nav>
 
+      <StudyTools v-if="course" :key="route.path" :course="course" :chapter="chapter" />
       <article class="md-prose" itemscope itemtype="https://schema.org/Article">
         <meta itemprop="author" content="Learn" />
         <meta itemprop="publisher" content="Learn" />
         <meta itemprop="wordCount" :content="wordCount" />
-        <div class="not-prose mb-12 flex items-center justify-between gap-4 border-b-[2px] border-c-fg pb-6">
-          <BackButton label="Back" />
-        </div>
-
         <ContentRenderer v-if="page" :value="page" />
         <div v-else-if="pending" class="flex items-center justify-center py-24">
           <span class="code-spinner" style="width: 1.5rem; height: 1.5rem; border-width: 2px;" />
         </div>
 
-        <div class="not-prose mt-16 flex items-center justify-between gap-4 border-t-[2px] border-c-fg pt-6">
-          <BackButton label="Go back" />
-        </div>
       </article>
+      <nav v-if="course" aria-label="Chapter navigation" class="chapter-links">
+        <a v-for="link in neighbors" :key="link.path" :href="link.path">{{ link.label }} · {{ link.title }}</a>
+      </nav>
     </div>
   </section>
 </template>

@@ -1,4 +1,30 @@
+---
+title: "25 — Unsafe Rust"
+description: "Raw pointers, safe wrappers, soundness, `Miri`."
+section: "Advanced"
+tags: ["unsafe", "rust"]
+---
+
 # 25 — Unsafe Rust
+
+**Practice goal** · Handle an index exactly equal to the slice length.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{:?}", [1, 2].get(2));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints None. Keep checked access unless a proven invariant establishes the index bound.
+
+</details>
 
 `unsafe` lets you do five things the compiler can't check. Inside an `unsafe` block **you** promise the rules are kept. If you break them, the result is **undefined behavior (UB)**: anything can happen, including "seems to work".
 

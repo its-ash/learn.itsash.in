@@ -1,9 +1,30 @@
 ---
 title: "13 — Type Assertions & Type Switches"
-description: "Comma-ok assertions, type switch dispatch, interface-to-interface capability checks, JSON float64 traps, and panic-safe patterns."
+description: "Comma-ok assertions, type switch dispatch, interface-to-interface capability checks, JSON `float64` trap."
+section: "Intermediate"
+tags: ["type", "assertions", "switches"]
 ---
 
 # 13 — Type Assertions & Type Switches
+
+**Practice goal** · Distinguish a missing type from a valid numeric zero.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+v, ok := any(3).(int64)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Gives zero and false. Assertions check exact concrete types. Convert an int explicitly.
+
+</details>
 
 ## Type Assertion — Panicking vs Comma-Ok
 
@@ -43,6 +64,7 @@ func assertionDemo() {
 // │   optional capabilities. This is the default in production code.     │
 // └──────────────────────────────────────────────────────────────────────┘
 ```
+::
 
 ## Type Switch — Multi-Type Dispatch
 
@@ -67,7 +89,11 @@ func describe(i any) string {
 		return fmt.Sprintf("unknown %T: %v", v, v)
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Multiple types in one case ───
 func numericType(i any) {
 	switch v := i.(type) {
@@ -79,7 +105,11 @@ func numericType(i any) {
 		fmt.Printf("float: %v\n", v)
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Type switch with init statement ───
 func switchWithInit(i any) {
 	switch v := i.(type); v {
@@ -88,6 +118,7 @@ func switchWithInit(i any) {
 	}
 }
 ```
+::
 
 ## Interface-to-Interface Assertion — Capability Checks
 
@@ -111,7 +142,11 @@ func capabilityCheck() {
 		fmt.Println(string(buf))  // "ell"
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Production pattern: optional capabilities ───
 func writeAll(w io.Writer, data []byte) error {
 	// If w supports io.Closer, close it after writing:
@@ -126,6 +161,7 @@ func writeAll(w io.Writer, data []byte) error {
 // some wrappers only implement io.Reader. Code checks for io.Closer
 // before calling Close to avoid panics.
 ```
+::
 
 ## The JSON float64 Trap
 
@@ -151,7 +187,11 @@ func jsonTrap() {
 		_ = count
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Better: use UseNumber for json.Number (string-backed) ───
 func jsonUseNumber() {
 	dec := json.NewDecoder(strings.NewReader(`{"count": 42}`))
@@ -162,7 +202,11 @@ func jsonUseNumber() {
 	n, _ := m["count"].(json.Number).Int64()  // parse as int64
 	fmt.Println(n)  // 42
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Best: unmarshal into a typed struct ───
 type Product struct {
 	Count int     `json:"count"`
@@ -174,6 +218,7 @@ func jsonStruct() {
 	fmt.Println(p.Count)  // 42 (int, not float64)
 }
 ```
+::
 
 ## Production Pattern — Custom Unmarshaler
 
@@ -213,6 +258,7 @@ func (f *FlexibleValue) UnmarshalJSON(data []byte) error {
 // This avoids the float64-for-everything problem — you control the
 // type inference instead of relying on json's default behavior.
 ```
+::
 
 ## ⚠️ Edge Cases & Gotchas
 
@@ -224,6 +270,10 @@ func (f *FlexibleValue) UnmarshalJSON(data []byte) error {
 - **Type assertions don't work on non-interface types**: `var x int = 5; x.(int)` is a compile error. Assertions are for interface values only.
 - **JSON numbers are float64**: `json.Unmarshal` into `any` makes all numbers `float64`. Asserting to `int` panics. Use `UseNumber` or typed structs.
 - **Assertion to an interface the type doesn't satisfy**: `i.(io.Writer)` where `i`'s type doesn't have `Write` → `ok = false` (comma-ok) or panic (single-value).
+
+## 💡 Tips & Tricks
+
+**Workflow** · Keep the success flag when asserting a value that might legitimately be zero.
 
 ## 🧠 Quick Quiz
 
@@ -241,15 +291,18 @@ func process(i any) {
 }
 process("hello")
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 int or string: hello
 ```
+::
 
 The `case int, string:` matches FIRST (it comes before `case string:`). In a type switch, the FIRST matching case wins — cases are checked top to bottom. The `case string:` below is unreachable (shadowed).
 

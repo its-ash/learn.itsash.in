@@ -1,4 +1,30 @@
+---
+title: "05 — Text Processing & Pipelines"
+description: "`grep`, `sed`, `awk`, `sort`/`uniq`, `xargs -0`, pipeline gotchas."
+section: "Foundations"
+tags: ["text", "processing"]
+---
+
 # 05 — Text Processing & Pipelines
+
+**Practice goal** · Sort numeric columns without losing the header.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+printf '10\n2\n' | sort
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Puts 10 first under ordinary lexical ordering. Use sort -n for quantities.
+
+</details>
 
 Linux philosophy: write small tools that do one thing well, then combine them with **pipes**. This chapter covers the core text-processing toolkit — `grep`, `sed`, `awk`, `cut`, `sort`, `uniq`, `tr`, `xargs` — composed into production-grade one-liners. This is arguably the most important skill for a Linux engineer.
 

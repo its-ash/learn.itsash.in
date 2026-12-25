@@ -1,4 +1,8 @@
 ---
+name: Linux
+category: Tools
+icon: "ph:desktop"
+order: 10
 title: Learn Linux — Engineering Reference
 description: A deep-dive, code-first Linux reference for mid-level developers moving to senior roles. 19 chapters covering architecture, the shell, filesystem, processes, users, permissions, networking, storage, systemd, package management, kernel, security, performance, troubleshooting, and a capstone — built around production patterns, edge cases, and annotated code.
 ---

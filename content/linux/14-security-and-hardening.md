@@ -1,4 +1,30 @@
+---
+title: "14 — Security & Hardening"
+description: "UFW/firewalld, SELinux/AppArmor, fail2ban, auditd, capabilities."
+section: "Advanced"
+tags: ["security", "hardening"]
+---
+
 # 14 — Security & Hardening
+
+**Practice goal** · Predict file and directory permissions under the same mask.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+umask 027; umask
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Shows the creation mask in this shell. Existing files keep their permissions. Run in a subshell to isolate changes.
+
+</details>
 
 Linux is relatively secure by default, but a stock install is not hardened. This chapter covers the defense-in-depth stack: firewall, SSH hardening, SELinux/AppArmor, `fail2ban`, `auditd`, capabilities, and the mindset of reducing attack surface. Security is layered — no single tool is sufficient.
 

@@ -1,9 +1,26 @@
 ---
 title: "04 — Clarity & Specificity"
-description: "The highest-leverage prompt engineering skill — eliminating ambiguity through explicit, checkable constraints. Production patterns for positive framing, quantitative boundaries, and anti-rebound instruction design. Code-first reference for mid-to-senior engineers."
+description: "Eliminating ambiguity through checkable constraints, positive framing, and anti-rebound instruction design."
+section: "Foundations"
+tags: ["clarity", "specificity"]
 ---
 
 # 04 — Clarity & Specificity
+
+**Practice goal** · Keep both the quantity and uncertainty in five words.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Shorten “Delivery may take five days” to four words. Preserve uncertainty.
+
+<details>
+<summary>Check your reasoning</summary>
+
+“Delivery may take days” loses the quantity. Specify both facts and accept “Allow about five days” only if the meaning fits.
+
+</details>
 
 ## Ambiguity Is the Default — Eliminate It Explicitly
 

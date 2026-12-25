@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Fetching Data & Async
-description: Race condition prevention with AbortController, request deduplication, SWR pattern, pagination cursor management, optimistic updates, and Suspense-based async orchestration.
+title: "12 — Fetching Data & Async"
+description: "AbortController race prevention, request deduplication, SWR pattern, pagination, optimistic updates, Suspense."
+section: "Intermediate"
+tags: ["fetching", "data", "async"]
 ---
 
 # 12 — Fetching Data & Async
+
+**Practice goal** · Handle an HTTP error before parsing the success body.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const data = await fetch('/api/items')
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns a Response even for a missing resource. Check ok before parsing.
+
+</details>
 
 ## useFetch — Production Race Condition Handler
 
@@ -331,6 +352,7 @@ onErrorCaptured((err) => {
   </div>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="DashboardChild.vue"}
 ```vue

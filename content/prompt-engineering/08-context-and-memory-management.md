@@ -1,9 +1,26 @@
 ---
 title: "08 — Context & Memory Management"
-description: "Context as a finite budget — sliding window, summarization, structured memory, prompt caching, and the layered production architecture. Anti-patterns for silent truncation and stale memory. Code-first reference for mid-to-senior engineers."
+description: "Sliding window, summarization, structured memory, prompt caching, and the layered production architecture."
+section: "Intermediate"
+tags: ["context", "memory", "management"]
 ---
 
 # 08 — Context & Memory Management
+
+**Practice goal** · Resolve two conflicting updates with equal timestamps.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Earlier status was pending. Latest status is canceled. Report current status only.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Canceled wins because the instruction defines recency. Include timestamps if order can change.
+
+</details>
 
 ## The Problem: Context Is Finite, Conversations Aren't
 

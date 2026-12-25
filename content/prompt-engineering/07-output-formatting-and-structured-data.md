@@ -1,9 +1,26 @@
 ---
 title: "07 — Output Formatting & Structured Data"
-description: "Reliable JSON, XML, and structured output for downstream automation — prompted vs. API-enforced schemas, function calling as structured output, common failure modes, and production parsing patterns. Code-first reference for mid-to-senior engineers."
+description: "Prompted vs. API-enforced schemas, function calling as structured output, and parsing failure modes."
+section: "Intermediate"
+tags: ["output", "formatting", "structured", "data"]
 ---
 
 # 07 — Output Formatting & Structured Data
+
+**Practice goal** · Preserve a leading zero in a schema and an example.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Extract the ID from “Account 0042”. Preserve the original representation.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Return a string. A numeric field drops the leading zeros.
+
+</details>
 
 ## Why Structured Output Matters
 
@@ -212,9 +229,9 @@ XML is often better than JSON when the structure includes variable-length lists 
 <!-- ANTI-PATTERN: what the model produces without explicit suppression -->
 Sure! Here's the JSON object you requested:
 
-```json
+~~~json
 {"title": "Senior Backend Engineer", ...}
-```
+~~~
 
 Let me know if you need anything else!
 ```

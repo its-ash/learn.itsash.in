@@ -1,9 +1,26 @@
 ---
 title: "05 — Chain-of-Thought Prompting"
-description: "CoT as self-generated context narrowing — zero-shot, few-shot, extended thinking, reasoning-answer separation, and the fluent-but-wrong failure mode. Production patterns for bounded reasoning and high-stakes verification. Code-first reference for mid-to-senior engineers."
+description: "CoT as self-generated context, extended thinking, and the fluent-but-wrong failure mode."
+section: "Foundations"
+tags: ["chain", "of", "thought", "prompting"]
 ---
 
 # 05 — Chain-of-Thought Prompting
+
+**Practice goal** · Verify the charge when every month is free.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> A plan costs 12 monthly with two free months. Give the annual cost and one checkable equation.
+
+<details>
+<summary>Check your reasoning</summary>
+
+120 follows from 12 × 10. Ask for a checkable calculation so reviewers can verify the discount.
+
+</details>
 
 ## The Mechanism: CoT as Self-Generated Context
 

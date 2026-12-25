@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Forms & v-model
-description: v-model modifier internals, multi-field form validation, custom input components, debounced inputs, dynamic form generation, and the .number/.lazy/.trim modifier edge cases.
+title: "09 — Forms & v-model"
+description: "Modifier internals, `.lazy`/`.number`/`.trim` edge cases, schema validation, custom inputs, debounced search."
+section: "Intermediate"
+tags: ["forms", "v", "model"]
 ---
 
 # 09 — Forms & v-model
+
+**Practice goal** · Validate a cleared numeric input separately from zero.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="vue"}
+```vue
+<input v-model.number="qty">
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can still yield an empty string when cleared. Validate before arithmetic.
+
+</details>
 
 ## v-model Modifier Expansion — What the Compiler Generates
 
@@ -79,6 +100,7 @@ function onInput(e) {
   <input :value="model" @input="onInput" class="base-input" />
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="BaseInputLegacy.vue"}
 ```vue

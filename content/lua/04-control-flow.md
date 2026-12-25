@@ -1,9 +1,30 @@
 ---
-title: Lua 04 — Control Flow, Dispatch Tables & Iterator Protocols
-description: Deep-dive into Lua's control flow: if/elseif as statements (not expressions), numeric/generic for loops with custom iterators, goto for state machines, table dispatch as switch replacement, and the iterator protocol (stateless, stateful, and coroutine-based).
+title: "04 — Control Flow, Dispatch Tables & Iterator Protocols"
+description: "`if` as statement, numeric/generic `for` with the iterator protocol, table dispatch as `switch`, `goto` for state machines."
+section: "Foundations"
+tags: ["control", "flow"]
 ---
 
 # 04 — Control Flow, Dispatch Tables & Iterator Protocols
+
+**Practice goal** · Count down past zero with a negative step.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+for i=3,1 do print(i) end
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints nothing. The default step is positive. Supply -1 to count down.
+
+</details>
 
 Lua's control flow is minimal: `if`/`elseif`/`else`, `while`, `repeat`/`until`, numeric `for`, generic `for` (iterator protocol), `break`, `goto`/labels, and `return`. No `switch`, no `continue`, no ternary expression. Production Lua replaces these with **table dispatch** (O(1) switch), **custom iterators** (the `for k, v in iter() do` protocol), and **goto for state machines**.
 
@@ -74,6 +95,7 @@ for i = 1, 3 do
 end
 print(fns[1](), fns[2](), fns[3]())  -- 1 2 3 (NOT 3 3 3)
 ```
+::
 
 ### Edge case: `for` with NaN or inf limits
 
@@ -95,6 +117,7 @@ for i = 1, 0/0 do print("never") end  -- 0/0 = NaN; i <= NaN is false; no iterat
 
 The generic `for` loop: `for var_1, ..., var_n in explist do ... end` desugars to:
 
+::code-wrapper{language="lua"}
 ```lua
 do
   local f, s, var = explist      -- iterator function, state, initial control variable
@@ -106,6 +129,7 @@ do
   end
 end
 ```
+::
 
 ::code-wrapper{language="lua"}
 ```lua
@@ -126,6 +150,7 @@ for i, v in my_ipairs({10, 20, 30}) do print(i, v) end
 -- Uses next() as the iterator: next(t, k) returns (next_key, next_value) or nil
 for k, v in pairs({a = 1, b = 2}) do print(k, v) end  -- a 1 / b 2 (or b 2 / a 1)
 ```
+::
 
 ### Custom iterator: reverse range (stateless)
 
@@ -145,6 +170,7 @@ end
 for i, v in reverse_ipairs({"a", "b", "c"}) do print(i, v) end
 -- 3 c / 2 b / 1 a
 ```
+::
 
 ### Custom iterator: stateful (closure-based)
 
@@ -230,6 +256,7 @@ until input == "y" or input == "n"  -- can see `input` (body-local visible to un
 -- CRITICAL: until condition sees locals from the LAST iteration of the body
 -- But NOT from a prior iteration (each iteration's locals are fresh)
 ```
+::
 
 ### `break` and the missing `continue`
 
@@ -307,6 +334,7 @@ local function parse_header(text)
   return true
 end
 ```
+::
 
 ### Anti-pattern: goto for general control flow
 
@@ -369,6 +397,7 @@ register_cmd("quit", function() os.exit(0) end, "exit program")
 -- Runtime extensible: add commands without touching the dispatch code
 register_cmd("version", function() print("v1.0") end, "show version")
 ```
+::
 
 ### Edge case: dispatch table with integer keys vs string keys
 
@@ -422,6 +451,7 @@ not false             -- true
 not 0                -- false (0 is truthy!)
 not ""               -- false ("" is truthy!)
 ```
+::
 
 ## `do`/`end` — Explicit Scope Blocks
 
@@ -445,6 +475,7 @@ do
   -- file:close() called automatically at end of block (even on error)
 end
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -491,7 +522,7 @@ local function dispatch(event_name, ...)
   if handler then return handler(...) end
   return default_handler(...)  -- finally default
 end
-``
+```
 ::
 
 ## ⚠️ Edge Cases & Gotchas
@@ -561,6 +592,7 @@ while i <= 3 do
 end
 print(fns[1](), fns[2](), fns[3]())
 ```
+::
 
 <details>
 <summary>Answer</summary>
@@ -571,6 +603,7 @@ Unlike the `for` loop (which creates a fresh `i` per iteration), the `while` loo
 
 Fix: introduce a new `local` inside the loop body to create a fresh cell per iteration:
 
+::code-wrapper{language="lua"}
 ```lua
 local i = 1
 while i <= 3 do
@@ -582,5 +615,6 @@ while i <= 3 do
 end
 -- Now fns[1]() → 1, fns[2]() → 2, fns[3]() → 3
 ```
+::
 
 </details>

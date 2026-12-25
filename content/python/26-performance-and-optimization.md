@@ -1,4 +1,30 @@
+---
+title: "26 — Performance & Optimization"
+description: "`cProfile`, memory views, `__slots__`, when to reach for C extensions."
+section: "Advanced"
+tags: ["performance", "optimization"]
+---
+
 # 26 — Performance & Optimization
+
+**Practice goal** · Measure membership without constructing a huge list.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(10**12 - 1 in range(10**12))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints True without building a trillion integers. Integer membership uses arithmetic.
+
+</details>
 
 ## Measure Before Optimizing
 

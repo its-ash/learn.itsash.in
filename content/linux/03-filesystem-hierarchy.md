@@ -1,4 +1,30 @@
+---
+title: "03 — Filesystem Hierarchy"
+description: "`/proc`/`/sys`, inodes, mounts, `fstab`, hard links vs symlinks."
+section: "Foundations"
+tags: ["filesystem", "hierarchy"]
+---
+
 # 03 — Filesystem Hierarchy
+
+**Practice goal** · Compare canonical locations of two executable paths.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+readlink -f /bin
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+May resolve to /usr/bin on merged systems. Compare canonical paths before counting installations.
+
+</details>
 
 Linux organizes every file under a single root directory, `/`. There are no drive letters (`C:`, `D:`) — additional disks are **mounted** into the tree at directories (mount points). This chapter covers the standard layout, virtual filesystems, inodes, and mount mechanics — through production patterns and edge-case behavior.
 

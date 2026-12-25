@@ -1,4 +1,30 @@
+---
+title: "09 — Window Functions"
+description: "`OVER`, `PARTITION BY`, frames, ranking, running totals."
+section: "Intermediate"
+tags: ["window", "functions"]
+---
+
 # 09 — Window Functions
+
+**Practice goal** · Produce a deterministic running sum across equal prices.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT sum(v) OVER (ORDER BY v) FROM (VALUES (1),(1)) t(v);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 2 twice. The default frame includes peers. Specify ROWS and a unique tie breaker for incremental totals.
+
+</details>
 
 Window functions perform calculations across a set of rows *related to the current row*, without collapsing them like `GROUP BY` does. They are the most powerful analytical feature in SQL — ranking, running totals, moving averages, lead/lag comparisons, and "top-N per group" all become one-liners.
 

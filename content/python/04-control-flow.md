@@ -1,4 +1,30 @@
+---
+title: "04 — Control Flow"
+description: "`if`/`while`/`for`, loop `else`, structural pattern matching (`match`/`case`)."
+section: "Foundations"
+tags: ["control", "flow"]
+---
+
 # 04 — Control Flow
+
+**Practice goal** · Reject an empty approval list.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(all([]), any([]))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints True and False. No element violates all. Check for nonempty input when at least one approval is required.
+
+</details>
 
 ## `if` / `elif` / `else`
 

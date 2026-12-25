@@ -1,4 +1,30 @@
+---
+title: "09 — Comprehensions & Generators"
+description: "All four comprehension forms, `yield`, `yield from`, `itertools`."
+section: "Intermediate"
+tags: ["comprehensions", "generators"]
+---
+
 # 09 — Comprehensions & Generators
+
+**Practice goal** · Compute two aggregates in one pass over a generator.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+g = (x for x in range(3)); print(sum(g), sum(g))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 3 then 0. The first pass exhausts the generator.
+
+</details>
 
 ## The Four Comprehension Forms
 

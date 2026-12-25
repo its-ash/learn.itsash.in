@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Slots & Scoped Slots
-description: Default and named slots, scoped slot data passing, renderless component patterns via slots, slot prop destructuring, fallback content, and slot compilation to render functions.
+title: "13 — Slots & Scoped Slots"
+description: "Default/named slots, scoped slot data passing, renderless components, slot compilation, conditional slots."
+section: "Intermediate"
+tags: ["slots", "scoped", "slots"]
 ---
 
 # 13 — Slots & Scoped Slots
+
+**Practice goal** · Compare fallback rendering with and without a supplied slot.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="vue"}
+```vue
+<slot>Empty</slot>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Uses fallback when slot content is absent. Whitespace and meaningful content can behave differently. Test both.
+
+</details>
 
 ## Default and Named Slots
 
@@ -35,6 +56,7 @@ description: Default and named slots, scoped slot data passing, renderless compo
   </div>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="CardUsage.vue"}
 ```vue
@@ -87,6 +109,7 @@ const props = defineProps<{
   </table>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="DataTableUsage.vue"}
 ```vue
@@ -132,6 +155,7 @@ onUnmounted(() => window.removeEventListener('mousemove', handler))
   <slot :x="x" :y="y" :distance="Math.sqrt(x**2 + y**2)" />
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="RenderlessUsage.vue"}
 ```vue
@@ -192,6 +216,7 @@ const visibleRange = computed(() => {
   </div>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="VirtualListUsage.vue"}
 ```vue
@@ -272,6 +297,7 @@ const activeContent = computed(() => slots[currentSlot.value])
   </SlotRenderer>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="ConditionalSlots.vue"}
 ```vue
@@ -372,6 +398,7 @@ A parent passes an empty `<template #header>` and expects the child's fallback c
   </header>
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="SlotBugParent.vue"}
 ```vue

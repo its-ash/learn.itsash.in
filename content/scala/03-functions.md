@@ -1,9 +1,30 @@
 ---
-title: Scala — Functions, Closures & Compile-Time Desugaring
-description: Production deep-dive into function types, closure capturing, tail-call optimization, by-name vs by-need, currying, and the JVM representation of Scala functions.
+title: "03 — Functions, Closures & Compile-Time Desugaring"
+description: "`Function1` JVM representation, closure capture, `@tailrec`, by-name vs by-need, currying, `inline def`."
+section: "Foundations"
+tags: ["functions"]
 ---
 
 # 03 — Functions, Closures & Compile-Time Desugaring
+
+**Practice goal** · Evaluate a by-name argument only once.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+def twice(x: => Int) = x + x
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Evaluates its argument twice. Bind it to a local lazy val to share one evaluation.
+
+</details>
 
 ## Function Types — JVM Representation
 

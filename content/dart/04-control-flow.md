@@ -1,9 +1,30 @@
 ---
 title: "Dart — Control Flow, Exhaustiveness & Pattern Matching"
-description: "Deep-dive into Dart 3 exhaustive switches, sealed class patterns, record destructuring, guard clauses, and control-flow edge cases. Code-first engineering reference."
+description: "Dart 3 exhaustive switches, sealed patterns, record destructuring, guards."
+section: "Foundations"
+tags: ["control", "flow"]
 ---
 
 # Dart — Control Flow, Exhaustiveness & Pattern Matching
+
+**Practice goal** · Handle zero and invalid input in different branches.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+if (int.tryParse('0') case final int n) print(n);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints zero. A type pattern rejects null while accepting zero.
+
+</details>
 
 ## Exhaustive Switches — The Compiler Safety Net
 
@@ -274,6 +295,7 @@ The `_` (wildcard) catches every unhandled case — including the newly added `S
 
 The fix — remove `_`, handle every case explicitly:
 
+::code-wrapper{language="dart"}
 ```dart
 enum Status { pending, active, completed, cancelled }
 
@@ -284,6 +306,7 @@ String label(Status s) => switch (s) {
   Status.cancelled => 'Cancelled',
 };
 ```
+::
 
 Now if `Status.shipped` is added later, this switch becomes a **compile error**: "The switch expression does not exhaustively cover all possible cases." The compiler forces you to handle `shipped` — no silent bugs.
 

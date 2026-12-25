@@ -1,9 +1,30 @@
 ---
 title: "06 — Display, Position & the Containing Block"
-description: "Block/inline/flex/grid formatting contexts, the five position schemes, containing-block resolution (including the transform-ancestor trap that breaks position:fixed), and stacking context basics. Code-first reference."
+description: "Formatting contexts, the five position schemes, the transform-ancestor trap that breaks `fixed`."
+section: "Intermediate"
+tags: ["display", "positioning"]
 ---
 
 # 06 — Display, Position & the Containing Block
+
+**Practice goal** · Keep a fixed menu anchored while its parent animates.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.wrapper { transform: translateZ(0); }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can make a fixed child scroll with its parent. A transform establishes a containing block.
+
+</details>
 
 `display` determines which *formatting context* an element participates in. `position` determines how its box is placed relative to its *containing block*. The containing block is not always the parent — `absolute` uses the nearest *positioned* ancestor; `fixed` uses the viewport *unless* a transform/filter ancestor intercepts. These two facts explain 90% of positioning bugs.
 

@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 30 — Exercises & Projects: Building Production Systems"
-description: "Capstone projects for senior JavaScript engineers: build a reactive state store, a promise-based API client with retry, a virtual DOM diffing engine, a WebSocket real-time chat, and a full testing suite. Code-first reference with production-grade implementations."
+title: "30 — Exercises & Projects: Building Production Systems"
+description: "State store, API client, virtual DOM, WebSocket chat, utilities — build production systems from scratch"
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # 30 — Exercises & Projects: Building Production Systems
+
+**Practice goal** · Group orders by status and include missing groups in the summary.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(Object.groupBy([{ paid: false }], order => String(order.paid)).true ?? [])
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns an empty array. Missing groups have no entry. Supply a default before rendering.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const summary = orders => { const groups = Object.groupBy(orders, o => o.status); return ['open', 'paid'].map(key => groups[key]?.length ?? 0) }
+```
+::
+
+Empty input gives two zeros. Unknown statuses do not appear in this fixed report.
+
+</details>
 
 ## Project 1: Reactive State Store (Redux-like)
 
@@ -47,7 +81,11 @@ function createStore(reducer, initialState, enhancer) {
 
     return { getState, dispatch, subscribe };
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Middleware: intercept actions before they reach the reducer ──
 function applyMiddleware(...middlewares) {
     return (createStore) => (reducer, initialState) => {
@@ -63,7 +101,11 @@ function applyMiddleware(...middlewares) {
         return { ...store, dispatch: enhancedDispatch };
     };
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Logger middleware ──
 const logger = store => next => action => {
     console.log("dispatching:", action.type, action);
@@ -71,7 +113,11 @@ const logger = store => next => action => {
     console.log("next state:", store.getState());
     return result;
 };
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Thunk middleware (async actions) ──
 const thunk = store => next => action => {
     if (typeof action === "function") {
@@ -79,7 +125,11 @@ const thunk = store => next => action => {
     }
     return next(action);  // pass through plain actions
 };
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Reducer (pure function: (state, action) → newState) ──
 function counterReducer(state = { count: 0 }, action) {
     switch (action.type) {
@@ -89,7 +139,11 @@ function counterReducer(state = { count: 0 }, action) {
         default:          return state;  // must return state for unknown actions
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage ──
 const store = createStore(counterReducer, undefined, applyMiddleware(thunk, logger));
 store.subscribe(() => console.log("state changed:", store.getState().count));
@@ -177,7 +231,11 @@ class ApiError extends Error {
         this.body = body;
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage ──
 const api = new ApiClient("https://api.example.com", { retries: 3, timeout: 5000 });
 try {
@@ -214,7 +272,11 @@ function h(tag, props = {}, ...children) {
         ),
     };
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Render a vnode to a real DOM node ──
 function render(vnode) {
     if (vnode.tag === "TEXT") return document.createTextNode(vnode.text);
@@ -233,7 +295,11 @@ function render(vnode) {
     for (const child of vnode.children) el.appendChild(render(child));
     return el;
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Diff two vnodes and patch the real DOM ──
 function patch(parent, oldVNode, newVNode, index = 0) {
     const el = parent.childNodes[index];
@@ -284,7 +350,11 @@ function patchProps(el, oldProps, newProps) {
         }
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage ──
 const oldTree = h("div", { id: "app" },
     h("h1", {}, "Hello"),
@@ -386,7 +456,11 @@ class ChatClient {
         this.ws?.close(1000, "client disconnect");
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage ──
 const chat = new ChatClient("wss://chat.example.com/ws");
 chat.on("connected", () => console.log("connected to chat"));
@@ -420,7 +494,11 @@ function debounce(fn, wait, { leading = false, trailing = true } = {}) {
     debounced.flush = () => { if (timerId) { clearTimeout(timerId); timerId = null; fn.apply(this, lastArgs); } };
     return debounced;
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Throttle: execute at most once per `wait` ms ──
 function throttle(fn, wait, { leading = true, trailing = true } = {}) {
     let lastCall = 0;
@@ -445,7 +523,11 @@ function throttle(fn, wait, { leading = true, trailing = true } = {}) {
     throttled.cancel = () => { clearTimeout(timerId); timerId = null; lastCall = 0; };
     return throttled;
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Memoize: cache results by argument identity (WeakMap for objects) ──
 function memoize(fn) {
     const primitiveCache = new Map();   // for primitive args
@@ -464,7 +546,11 @@ function memoize(fn) {
         return result;
     };
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage ──
 const debouncedSearch = debounce((query) => fetchResults(query), 300);
 input.addEventListener("input", (e) => debouncedSearch(e.target.value));
@@ -505,6 +591,7 @@ So `removeEventListener("click", onClick)` will throw a `ReferenceError: onClick
 
 **Fix**: declare the handler in the outer scope so `removeEventListener` can reference it:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function setupWidget() {
     const button = document.querySelector("#btn");
@@ -518,7 +605,16 @@ function setupWidget() {
 const cleanup = setupWidget();
 cleanup();  // ✅ listener removed, heavyData can be GC'd
 ```
+::
 
 **The lesson**: `removeEventListener` requires a reference to the **exact same function object** that was passed to `addEventListener`. Named function expressions (`const fn = function name() {}`) have the name available only inside the function — not in the enclosing scope. Always store the handler reference where the cleanup function can access it.
 
 </details>
+
+## 💡 Tips & Tricks
+
+**Workflow** · Inject the clock into retry logic so tests can advance time without sleeping.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · A retry can duplicate a successful write after a lost response. Reuse the operation identifier.

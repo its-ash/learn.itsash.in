@@ -1,9 +1,30 @@
 ---
 title: "07 — Flexbox: One-Dimensional Layout & the flex Algorithm"
-description: "Flex-grow/shrink/basis resolution, the min-width:auto trap, gap, alignment axes, and the flex shorthand production patterns. Code-first reference with app-layout and centering systems."
+description: "grow/shrink/basis resolution, `min-width: auto`, gap, the app-layout pattern."
+section: "Intermediate"
+tags: ["flexbox"]
 ---
 
 # 07 — Flexbox: One-Dimensional Layout & the flex Algorithm
+
+**Practice goal** · Fit an unbroken filename beside a fixed action button.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.row > .name { min-width: 0; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Allows a flex item to shrink below a long word. Add overflow-wrap for the word itself.
+
+</details>
 
 Flexbox arranges items along a single axis (row or column) with a grow/shrink/basis algorithm. The engine distributes free space according to `flex-grow`, shrinks according to `flex-shrink`, and sizes from `flex-basis`. The one bug every flexbox developer hits: `min-width: auto` preventing shrink. Master that, and flexbox is predictable.
 

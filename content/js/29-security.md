@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 29 — Security: XSS, CSRF, CSP & Prototype Pollution"
-description: "Deep-dive into JavaScript security: XSS prevention (textContent vs innerHTML, DOMPurify), CSRF tokens and SameSite cookies, Content Security Policy, prototype pollution attacks, and safe input validation. Code-first reference for senior engineers."
+title: "29 — Security: XSS, CSRF, CSP & Prototype Pollution"
+description: "XSS, CSRF, CSP, prototype pollution, input validation — protect against common web vulnerabilities"
+section: "Advanced"
+tags: ["security"]
 ---
 
 # 29 — Security: XSS, CSRF, CSP & Prototype Pollution
+
+**Practice goal** · Render a literal tag without creating an element.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+const label = document.createElement('span'); label.textContent = '<b>Sale</b>'; console.log(label.children.length)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints zero. Text insertion creates no markup. Keep untrusted labels in text nodes.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const safeLabel = text => document.createTextNode(text)
+```
+::
+
+Append the returned node. Even angle brackets remain literal text.
+
+</details>
 
 ## XSS: Cross-Site Scripting Prevention
 
@@ -38,7 +72,11 @@ function renderSanitized(html) {
     document.querySelector("#output").innerHTML = clean;
 }
 renderSanitized('<b>safe</b><script>alert("xss")</script>');  // <b>safe</b> (script stripped)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Dangerous sinks (never pass user input to these) ──
 element.innerHTML = userInput;       // ❌ HTML injection
 document.write(userInput);           // ❌ overwrites the page
@@ -66,7 +104,11 @@ function escapeHtml(str) {
     return div.innerHTML;
 }
 document.querySelector("#greeting").innerHTML = `Hello, ${escapeHtml(userName)}!`;
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── URL context: javascript: scheme is dangerous ──
 const userInput = "javascript:alert(document.cookie)";
 // ❌ NAIVE — allows javascript: URLs
@@ -83,7 +125,11 @@ function safeUrl(url) {
     return "#";  // fallback for dangerous or invalid URLs
 }
 document.querySelector("#link").href = safeUrl(userInput);  // "#" (blocked)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Attribute injection (event handlers in attributes) ──
 const userClass = 'foo" onmouseover="alert(1)';
 // ❌ NAIVE — quote breakout
@@ -116,7 +162,11 @@ fetch("/api/transfer", {
     body: JSON.stringify({ to: "alice", amount: 100 }),
     credentials: "same-origin",  // include cookies
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Defense 2: SameSite cookies (prevent cross-site cookie transmission) ──
 // Server sets: Set-Cookie: session=abc123; SameSite=Strict; Secure; HttpOnly
 // SameSite=Strict: cookie never sent on cross-site requests (most secure)
@@ -154,7 +204,11 @@ const csp = [
     "object-src 'none'",                     // no <object>/<embed> (Flash, Java)
     "upgrade-insecure-requests",             // upgrade HTTP to HTTPS
 ].join("; ");
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Nonce-based CSP (allow specific inline scripts) ──
 // Server generates a unique nonce per request:
 // Content-Security-Policy: script-src 'self' 'nonce-random123'
@@ -164,7 +218,11 @@ const csp = [
 // ── Hash-based CSP (allow scripts by their content hash) ──
 // script-src 'self' 'sha256-abc123...'
 // Only scripts with the matching hash execute.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Reporting (monitor violations without blocking) ──
 // Content-Security-Policy-Report-Only: default-src 'self'; report-to /csp-report
 // Sends violation reports to /csp-report (doesn't block — for testing before enforcing).
@@ -248,7 +306,11 @@ if (result.success) {
 } else {
     console.log(result.error.issues);  // validation errors
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── SQL injection prevention (use parameterized queries) ──
 // ❌ NAIVE — string concatenation (SQL injection)
 const query = `SELECT * FROM users WHERE name = '${userName}'`;
@@ -315,7 +377,11 @@ document.body.appendChild(script);  // the script runs
 // DOMPurify sanitizes for HTML context. For URL context, validate the scheme.
 // For JS string context, escape quotes and backslashes.
 // No single sanitizer works in all contexts — use the right tool for each.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `javascript:` URLs can bypass naive scheme checks ──
 // "java\tscript:alert(1)" → tab character bypasses /javascript:/ regex check
 // Use new URL() and check protocol (handles encoding correctly)
@@ -323,7 +389,11 @@ document.body.appendChild(script);  // the script runs
 // ── Prototype pollution via JSON ──
 // JSON.parse('{"__proto__": {"x": 1}}') → __proto__ is a key, not the prototype
 // But if you merge this into an object with a recursive merge, it can pollute.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `Object.freeze` doesn't prevent prototype pollution ──
 // Object.freeze(obj) prevents changes to obj's own properties,
 // but doesn't prevent changes to Object.prototype (the prototype).
@@ -359,6 +429,7 @@ Even though `query` is used in `.filter()` (not in the HTML), the `item.name` va
 
 **Fix**: Escape `item.name` before inserting into HTML:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function escapeHtml(str) {
     const div = document.createElement("div");
@@ -374,9 +445,11 @@ function highlightSearch(query) {
         .join("")}`;
 }
 ```
+::
 
 Or use `textContent` and `createElement` (no HTML parsing):
 
+::code-wrapper{language="javascript"}
 ```javascript
 function highlightSearch(query) {
     const results = document.querySelector("#results");
@@ -390,6 +463,7 @@ function highlightSearch(query) {
     results.appendChild(list);
 }
 ```
+::
 
 **The lesson**: every value inserted into `innerHTML` must be escaped or sanitized — including data from your own database (stored XSS). Use `textContent` for plain text, or `DOMPurify.sanitize()` for rich HTML.
 

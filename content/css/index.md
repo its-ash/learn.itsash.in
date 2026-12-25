@@ -1,4 +1,8 @@
 ---
+name: CSS
+category: Web
+icon: "ph:paint-brush"
+order: 6
 title: "CSS — Code-First Engineering Reference"
 description: "A 22-chapter code-first CSS reference for mid-to-senior engineers. Engine internals, cascade layers, box-model formatting contexts, flex/grid algorithms, container queries, the compositor pipeline, GPU layers, i18n logical properties, and production architecture. Dense annotated code, anti-pattern→correct pairs, edge cases, and gotchas."
 ---

@@ -1,9 +1,30 @@
 ---
-title: "07 — useContext & Prop Drilling"
-description: "Context API, provider/consumer patterns, re-render mechanics, context splitting for stable vs dynamic values, and custom hook idioms. Code-first reference for mid-to-senior React engineers."
+title: "07 — `useContext` & Prop Drilling"
+description: "Sharing state without threading props."
+section: "Intermediate"
+tags: ["usecontext", "prop", "drilling"]
 ---
 
 # 07 — `useContext` & Prop Drilling
+
+**Practice goal** · Compare an absent provider with an explicit undefined value.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+const theme = useContext(ThemeContext)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can be undefined when a provider explicitly supplies undefined. Defaults apply only without a matching provider.
+
+</details>
 
 ## The Problem: Prop Drilling
 
@@ -267,11 +288,13 @@ The `AuthContext.Provider` value is `{ user, setUser }` — a new object literal
 
 **Fix**: memoize the value object so it only changes when `user` changes:
 
+::code-wrapper{language="javascript"}
 ```javascript
 const authValue = useMemo(() => ({ user, setUser }), [user])
 // setUser is stable (useState guarantee), so deps only needs user.
 // Now the context value is referentially stable across unrelated re-renders.
 ```
+::
 
 </details>
 

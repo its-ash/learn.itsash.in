@@ -1,4 +1,30 @@
+---
+title: "18 — Error Handling"
+description: "`Result`/`Option`, `?`, `thiserror`/`anyhow`."
+section: "Intermediate"
+tags: ["error", "handling"]
+---
+
 # 18 — Error Handling
+
+**Practice goal** · Preserve the invalid character error from a parse.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{:?}", "bad".parse::<u32>().ok());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints None. Converting to Option discards the parse error. Keep Result for diagnostics.
+
+</details>
 
 Rust has two kinds of errors:
 

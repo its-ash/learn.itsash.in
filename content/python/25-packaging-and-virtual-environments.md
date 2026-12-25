@@ -1,4 +1,30 @@
+---
+title: "25 — Packaging & Virtual Environments"
+description: "`venv`, `pip`, `pyproject.toml`, `uv`/`poetry`, publishing to PyPI."
+section: "Advanced"
+tags: ["packaging", "virtual", "environments"]
+---
+
 # 25 — Packaging & Virtual Environments
+
+**Practice goal** · Verify a virtual environment from inside a running script.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+import sys; print(sys.prefix != sys.base_prefix)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Usually prints True inside a standard venv. Shell prompts alone can be misleading.
+
+</details>
 
 ## Why Isolation Matters
 

@@ -1,9 +1,30 @@
 ---
-title: "Bash 09 — Array Internals, Associative Maps & Data Structure Patterns"
-description: "Deep-dive into Bash array mechanics: indexed vs associative arrays, @ vs * expansion semantics, mapfile/readarray internals, sparse arrays, slicing, and production patterns for key-value stores and CSV processing. Code-first reference for senior engineers."
+title: "09 — Array Internals, Associative Maps & Data Structure Patterns"
+description: "Indexed vs associative internals, `[@]` vs `[*]` word semantics, sparse arrays, `mapfile -d ''` for null-delimited I/O, nameref array passing, CSV processing."
+section: "Intermediate"
+tags: ["arrays"]
 ---
 
 # 09 — Array Internals, Associative Maps & Data Structure Patterns
+
+**Practice goal** · Delete the first key and print the remaining indices.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+ids=([5]=42); echo "${#ids[@]}"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 1. Sparse arrays count assigned elements. Iterate over actual keys.
+
+</details>
 
 ## Indexed Arrays: Internal Representation
 
@@ -20,7 +41,11 @@ echo "${fruits[@]}"           # apple banana cherry — ALL elements, separate w
 echo "${fruits[*]}"           # apple banana cherry — ALL elements, ONE string (IFS-joined)
 echo "${#fruits[@]}"          # 3 — count of elements
 echo "${#fruits[0]}"          # 5 — length of first element ("apple")
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Modify ──
 fruits[1]="blueberry"        # replace element at index 1
 fruits[10]="date"            # sparse array! indices 4-9 are empty (unset)
@@ -30,7 +55,11 @@ echo "${!fruits[@]}"          # 0 1 2 10 — INDICES (not values)
 # ── Append ──
 fruits+=("elderberry")       # append at next available index (11, not 3 — sparse)
 fruits+=("fig" "grape")      # append multiple
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Delete ──
 unset 'fruits[0]'            # remove element at index 0 (leaves a gap)
 echo "${fruits[@]}"          # blueberry cherry date elderberry fig grape
@@ -54,7 +83,11 @@ for x in "${arr[@]}"; do echo "[$x]"; done
 # [a]
 # [b c]    ← preserved as one word
 # [d]
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Quoted * (joins into one string) ──
 for x in "${arr[*]}"; do echo "[$x]"; done
 # [a b c d]  ← ONE iteration with all joined by IFS (space)
@@ -65,7 +98,11 @@ for x in ${arr[@]}; do echo "[$x]"; done
 # [b]       ← "b c" was split!
 # [c]
 # [d]
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Unquoted * (same as unquoted @ — word-splits everything) ──
 for x in ${arr[*]}; do echo "[$x]"; done
 # [a] [b] [c] [d]  ← same as unquoted @
@@ -76,7 +113,11 @@ IFS=':'
 echo "${arr[*]}"    # a:b c:d — joined by IFS (colon)
 echo "${arr[@]}"    # a b c d — unaffected by IFS
 IFS=$save
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Counting args with @ vs * ──
 count_args() { echo "$#"; }
 count_args "${arr[@]}"   # 3 — three separate args
@@ -110,7 +151,11 @@ done
 # [my file.txt]
 # [other file.txt]
 # [third.txt]
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Why $files (without [@]) is wrong ──
 # $files is shorthand for ${files[0]} — only the FIRST element.
 # It's a legacy POSIX sh compatibility feature (POSIX has no arrays, so $arr is the first element).
@@ -130,7 +175,11 @@ config[host]="localhost"
 config[port]="8080"
 config[debug]=true
 config["log_level"]="info"   # quotes around key are optional (for non-special keys)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Access ──
 echo "${config[host]}"        # localhost
 echo "${config[port]}"        # 8080
@@ -140,7 +189,11 @@ echo "${config[nonexistent]}"  # (empty — not an error with set -u if you use 
 echo "${!config[@]}"          # host port debug log_level — KEYS (order is undefined!)
 echo "${config[@]}"           # localhost 8080 true info — VALUES
 echo "${#config[@]}"          # 4 — count
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Iterate (order is NOT guaranteed — hash map) ──
 for key in "${!config[@]}"; do
     echo "$key = ${config[$key]}"
@@ -151,7 +204,11 @@ if [[ -v config[host] ]]; then   # true if key exists (even if value is empty)
     echo "host is set"
 fi
 # ⚠️ [[ -n "${config[host]}" ]] is false if value is "" — use -v for key existence
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Delete a key ──
 unset 'config[debug]'   # quotes prevent glob expansion of the key
 echo "${#config[@]}"    # 3
@@ -184,14 +241,22 @@ load_config() {
         config["$key"]="$value"
     done < "$config_file"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Config file (config.env) ──
 # host=localhost
 # port=8080
 # debug=true
 
 load_config config.env
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Access with defaults ──
 host="${config[host]:-localhost}"
 port="${config[port]:-8080}"
@@ -212,7 +277,11 @@ mapfile -t lines < /etc/passwd
 echo "${#lines[@]}"      # number of lines
 echo "${lines[0]}"       # first line
 echo "${lines[-1]}"      # last line
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── -t: strip trailing newline (almost always want this) ──
 mapfile -t lines < file.txt   # without -t, each element includes \n
 
@@ -229,7 +298,11 @@ done
 mapfile -d '' -t py_files < <(find . -name "*.py" -print0)
 # -d '' sets the delimiter to null byte (matches -print0)
 # This is the ONLY safe way to read filenames into an array.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Skip lines: -s N (skip first N lines) ──
 mapfile -t -s 1 lines < file.txt   # skip header (first line)
 
@@ -256,7 +329,11 @@ echo "${fruits[@]}"   # apple banana cherry
 
 # Method 2: Parameter expansion + array (for simple cases)
 # (No direct split, but you can use () with a pre-split string)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ⚠️ IFS=',' read changes IFS ONLY for that read command ──
 # The global IFS is NOT affected (the IFS=, is a per-command prefix)
 echo "$IFS"   # still " \t\n" (default) — not changed
@@ -265,7 +342,11 @@ echo "$IFS"   # still " \t\n" (default) — not changed
 str="a,b;c:d"
 IFS=',;:' read -ra parts <<< "$str"
 echo "${parts[@]}"   # a b c d — split on any of , ; :
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Array → string: join ──
 arr=("apple" "banana" "cherry")
 
@@ -306,7 +387,11 @@ echo "${arr[@]:2:3}"    # 2 3 4 — from index 2, 3 elements
 echo "${arr[@]:5}"      # 5 6 7 8 9 — from index 5 to end
 echo "${arr[@]: -3}"    # 7 8 9 — last 3 (SPACE before - is required!)
 echo "${arr[@]:0-3}"    # 7 8 9 — alternative: 0-3 (no space needed)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Slice to a new array ──
 subset=("${arr[@]:2:3}")  # subset = (2 3 4)
 echo "${subset[@]}"       # 2 3 4
@@ -315,7 +400,11 @@ echo "${subset[@]}"       # 2 3 4
 # ${arr[@]:-3}  → default expansion: if arr is empty, use "3" (the :- operator)
 # ${arr[@]: -3} → slice: last 3 elements (space before - makes it arithmetic)
 # Always use the space or 0-3 to avoid ambiguity.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Reindex after unset (remove gaps) ──
 sparse=([0]="a" [5]="b" [10]="c")
 unset 'sparse[5]'     # remove element at index 5
@@ -396,7 +485,11 @@ push "first"
 push "second"
 pop stack   # second
 pop stack   # first
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Simulate a queue ──
 queue=()
 enqueue() { queue+=("$1"); }   # append to end
@@ -406,7 +499,11 @@ dequeue() {
     queue=("${queue[@]}")       # reindex
     echo "$first"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Flatten a nested array (Bash has no real nesting) ──
 # Use a naming convention: arr_0, arr_1, etc.
 # Or store as strings with a delimiter:
@@ -414,7 +511,11 @@ declare -A matrix
 matrix["0_0"]="a"   matrix["0_1"]="b"
 matrix["1_0"]="c"   matrix["1_1"]="d"
 # Access: echo "${matrix["${row}_${col}"]}"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Array of arrays via namerefs ──
 declare -A arrays
 arr1=(1 2 3)
@@ -430,7 +531,11 @@ get_array() {
 }
 get_array my_arr "set1"
 echo "${my_arr[@]}"   # 1 2 3
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Dedup an array (preserve order) ──
 dedup_array() {
     local -n _arr=$1
@@ -461,7 +566,11 @@ echo "${arr[@]}"     # a c d — value gone
 echo "${!arr[@]}"    # 0 2 3 — index 1 is a GAP
 echo "${#arr[@]}"    # 3 — count excludes gap
 # Reindex: arr=("${arr[@]}")  → indices 0 1 2
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `"${arr[@]: -1}"` needs a space (Bash < 4.3) ──
 echo "${arr[@]: -1}"  # last element (space before -)
 echo "${arr[@]:0-1}"  # also last element (0-1 is arithmetic)
@@ -473,7 +582,11 @@ echo "${!m[@]}"       # z a m OR a z m OR ... — order is hash-dependent, NOT i
 # If you need ordered keys, maintain a separate indexed array of keys:
 keys=("z" "a" "m")   # explicit order
 for k in "${keys[@]}"; do echo "$k = ${m[$k]}"; done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `arr+="x"` appends to arr[0], NOT as a new element ──
 arr=("a" "b")
 arr+="c"             # ❌ arr is now ("ac" "b") — string append to first element!
@@ -483,7 +596,11 @@ arr+=("c")           # ✅ arr is now ("a" "b" "c") — array append (parenthese
 echo "a b c" | read -a arr   # arr is set in the SUBSHELL — lost after!
 echo "${arr[@]}"             # empty — subshell didn't leak
 # Fix: read -a arr <<< "a b c"  (here-string — no subshell)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `local -n arr=$1` circular reference ──
 func() { local -n arr=$1; echo "${arr[@]}"; }
 arr=(1 2 3)
@@ -515,11 +632,13 @@ echo "values: ${arr[@]}"
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 count: 4
 indices: 0 1 2 10
 values: a b c d
 ```
+::
 
 Bash arrays are **sparse** — you can assign to any index, and gaps don't count toward `${#arr[@]}`. The count is the number of **set** elements, not the highest index + 1.
 

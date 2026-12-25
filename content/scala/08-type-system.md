@@ -1,9 +1,30 @@
 ---
-title: Scala — Type System: Variance, Bounds, Givens & Phantom Types
-description: Deep-dive into Scala 3's type system — variance annotations and their constraints, upper/lower bounds, context abstractions (given/using), type classes, higher-kinded types, phantom types for compile-time state machines, and match types.
+title: "08 — Type System: Variance, Bounds, Givens & Phantom Types"
+description: "Variance constraints, type classes (given/using), higher-kinded types, phantom types for state machines, match types."
+section: "Advanced"
+tags: ["type", "system"]
 ---
 
 # 08 — Type System: Variance, Bounds, Givens & Phantom Types
+
+**Practice goal** · Represent a missing Java string without wrapping null in Some.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+val x: Option[String] = Option(null)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Produces None. Explicit Some(null) retains a null payload.
+
+</details>
 
 ## Variance — The Subtyping of Generics
 

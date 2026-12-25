@@ -1,4 +1,32 @@
+---
+title: "01 — Introduction & Setup"
+description: "CPython vs PyPy, `pyenv`, the REPL, `.py` vs `.pyc`."
+section: "Foundations"
+tags: ["introduction", "setup"]
+---
+
 # 01 — Introduction & Setup
+
+At the Python prompt, enter `price = 4; print(price * 3)`. The first statement binds a name to a number. The second reads that number and prints 12. Change the value to `"4"` and predict how repetition changes the output.
+
+**Practice goal** · Verify which interpreter owns a package installation.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+import sys; print(sys.executable)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Shows the active interpreter. Use that executable with -m pip to avoid installing into another environment.
+
+</details>
 
 ## Execution Model: Source → Bytecode → VM
 

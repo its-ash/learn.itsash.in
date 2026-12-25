@@ -1,9 +1,30 @@
 ---
-title: Scala — Classes, Traits & the Object Model
-description: Deep-dive into Scala's OOP: trait linearization, super calls, self types, open classes, universal equality, and the JVM representation of traits and objects.
+title: "06 — Classes, Traits & the Object Model"
+description: "Trait linearization, self types, `open`/`sealed`, universal equality, companion objects, path-dependent types."
+section: "Intermediate"
+tags: ["classes", "objects"]
 ---
 
 # 06 — Classes, Traits & the Object Model
+
+**Practice goal** · Keep two carts independent of each other.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+class Cart { val items = scala.collection.mutable.ArrayBuffer.empty[Int] }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Allocates one buffer per instance. An object would share a singleton.
+
+</details>
 
 ## Class Construction — Constructor & Fields
 

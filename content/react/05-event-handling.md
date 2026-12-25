@@ -1,9 +1,30 @@
 ---
 title: "05 — Event Handling"
-description: "Synthetic events, event delegation architecture, handler binding patterns, preventDefault/stopPropagation in production, debouncing, and the React 17 root-attachment change. Code-first reference for mid-to-senior React engineers."
+description: "Synthetic events, delegation, handler patterns."
+section: "Foundations"
+tags: ["event", "handling"]
 ---
 
 # 05 — Event Handling
+
+**Practice goal** · Pass an order ID without triggering a render-time request.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<button onClick={save()}>Save</button>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Calls save during render. Pass the function itself to defer execution.
+
+</details>
 
 ## Synthetic Events: What React Wraps and Why
 
@@ -421,9 +442,11 @@ function SelectAllCheckbox({ onSelectAll }) {
 
 **Fix**: wrap in an arrow function so it only executes when the event fires:
 
+::code-wrapper{language="javascript"}
 ```javascript
 <input type="checkbox" onClick={() => onSelectAll(true)} />
 ```
+::
 
 **The lesson**: JSX event props need a function *reference*, not a function *call*. Any handler that needs arguments must be wrapped: `onClick={() => fn(arg)}`, not `onClick={fn(arg)}`.
 

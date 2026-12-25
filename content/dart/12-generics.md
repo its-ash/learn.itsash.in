@@ -1,9 +1,30 @@
 ---
 title: "Dart — Reified Generics, Bounds & Covariance"
-description: "Deep-dive into Dart's reified generics, bounded type parameters, covariance soundness, generic method inference, and runtime type checking patterns. Code-first engineering reference."
+description: "Runtime type info, bounded params, covariance soundness, `is T` vs `as T`."
+section: "Advanced"
+tags: ["generics"]
 ---
 
 # Dart — Reified Generics, Bounds & Covariance
+
+**Practice goal** · Reject an invalid list write at compile time.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print(<int>[] is List<num>);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true. Covariance allows the view, but adding a double through it fails at runtime.
+
+</details>
 
 ## Reified Generics — Runtime Type Information
 
@@ -117,7 +138,11 @@ var repo = Repository<User>();  // ✓ User extends Model
 // var bad = Repository<String>();  // ✗ String doesn't extend Model
 repo.add(User(1, 'Alice'));
 print(repo.findById(1)?.name);  // 'Alice'
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Self-bounded: T extends Comparable<T> ──
 // T must be comparable to itself — enables sorting.
 class SortedList<T extends Comparable<T>> {
@@ -168,6 +193,7 @@ var dogList = <Dog>[Dog()];
 // addCat(dogList);  // ✗ runtime TypeError: Cat is not a Dog
 // At runtime, the VM checks the actual type (List<Dog>) and rejects Cat.
 ```
+::
 
 ### Covariance Anti-Pattern
 
@@ -318,6 +344,7 @@ The `as T` cast blindly trusts the caller's type parameter. There's no validatio
 
 The fix — use `is T` (reified check) to validate before returning:
 
+::code-wrapper{language="dart"}
 ```dart
 class Cache {
   final _cache = <String, Object>{};
@@ -338,6 +365,7 @@ void main() {
   print(name);  // null — handle gracefully
 }
 ```
+::
 
 Using `is T` (enabled by reified generics) validates the type at runtime. If the stored value isn't a `T`, it returns `null` instead of throwing. The caller handles the `null` case — no opaque `TypeError` deep in the cache.
 

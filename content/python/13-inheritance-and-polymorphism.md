@@ -1,4 +1,30 @@
+---
+title: "13 — Inheritance & Polymorphism"
+description: "MRO/C3 linearization, `super()`, abstract base classes."
+section: "Intermediate"
+tags: ["inheritance", "polymorphism"]
+---
+
 # 13 — Inheritance & Polymorphism
+
+**Practice goal** · Reject a boolean where an integer count is required.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(isinstance(True, int))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints True because bool subclasses int. Exclude bool explicitly when validating counts.
+
+</details>
 
 ## Single Inheritance Basics
 

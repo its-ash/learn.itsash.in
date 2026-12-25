@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 08 — Array Internals: Sparse Holes, Iteration Methods & Mutation Semantics"
-description: "Deep-dive into JavaScript array mechanics: holes (empty slots) vs undefined, typed arrays, mutation vs non-mutation methods, reduce/fold patterns, and array-like objects. Code-first reference for senior engineers."
+title: "08 — Array Internals: Sparse Holes, Iteration Methods & Mutation Semantics"
+description: "Holes vs undefined, mutation methods, reduce, typed arrays — avoid array pitfalls"
+section: "Intermediate"
+tags: ["arrays", "array", "methods"]
 ---
 
 # 08 — Array Internals: Sparse Holes, Iteration Methods & Mutation Semantics
+
+**Practice goal** · Sort prices numerically without changing the input array.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log([10, 2, 1].toSorted())
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns [1, 10, 2]. Default ordering compares strings. Pass (a, b) => a - b for numeric order.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const prices = [10, 2, 1]; console.log(prices.toSorted((a, b) => a - b), prices)
+```
+::
+
+The new order is 1, 2, 10. The original still starts at 10.
+
+</details>
 
 ## Array Holes: Empty Slots vs `undefined`
 
@@ -15,7 +49,11 @@ console.log(arr.length);     // 3
 console.log(arr[1]);         // undefined (accessing a hole returns undefined)
 console.log(1 in arr);       // false — index 1 has NO element (it's a hole)
 console.log(arr.hasOwnProperty(1));  // false — no property at index 1
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Holes vs explicit undefined: behavior differs across methods ──
 const withHole = [1, , 3];
 const withUndefined = [1, undefined, 3];
@@ -23,7 +61,11 @@ const withUndefined = [1, undefined, 3];
 // ── forEach: SKIPS holes, visits undefined ──
 withHole.forEach(x => console.log(x));     // 1, 3 (skips index 1!)
 withUndefined.forEach(x => console.log(x));  // 1, undefined, 3 (visits all)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── map: SKIPS holes (preserves them) ──
 console.log(withHole.map(x => x * 2));         // [2, <empty>, 6] (hole preserved)
 console.log(withUndefined.map(x => x * 2));    // [2, NaN, 6] (undefined * 2 = NaN)
@@ -31,7 +73,11 @@ console.log(withUndefined.map(x => x * 2));    // [2, NaN, 6] (undefined * 2 = N
 // ── filter: skips holes ──
 console.log(withHole.filter(() => true));     // [1, 3] (hole skipped, not in result)
 console.log(withUndefined.filter(() => true));  // [1, undefined, 3] (undefined kept)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── spread and Array.from: convert holes to undefined ──
 console.log([...withHole]);  // [1, undefined, 3] (holes → undefined)
 console.log(Array.from(withHole));  // [1, undefined, 3]
@@ -41,7 +87,11 @@ const empty = Array(3);  // [empty × 3] — 3 holes (NOT 3 undefined values!)
 console.log(empty.map(x => x));  // [empty × 3] — map skips holes, does nothing
 console.log([...Array(3)]);      // [undefined, undefined, undefined] — spread fills with undefined
 console.log(Array(3).fill(0));   // [0, 0, 0] — fill replaces holes with a value
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Array(n) vs Array.of(n) ──
 Array(3);     // [empty × 3] — creates array with 3 holes (length 3)
 Array.of(3);  // [3] — creates array with 3 as a single element
@@ -74,7 +124,7 @@ arr2.filter(x => x > 1);   // [3, 2] — new array
 arr2.slice(0, 2);          // [3, 1] — new array (subarray)
 arr2.concat([4, 5]);      // [3, 1, 2, 4, 5] — new array
 arr2.flatMap(x => [x, x]); // [3, 3, 1, 1, 2, 2] — new array
-[...arr2].sort();          // [1, 2, 3] — copy + sort (original unchanged)
+arr2.toSorted((a, b) => a - b);          // [1, 2, 3] — copy + sort (original unchanged)
 ```
 ::
 
@@ -90,7 +140,11 @@ arr2.flatMap(x => [x, x]); // [3, 3, 1, 1, 2, 2] — new array
 // ✅ CORRECT — numeric sort with comparator
 [10, 2, 1, 21].sort((a, b) => a - b);  // [1, 2, 10, 21] — numeric ascending
 [10, 2, 1, 21].sort((a, b) => b - a);  // [21, 10, 2, 1] — numeric descending
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Comparator semantics ──
 // (a, b) => a - b  → ascending (return <0: a first, >0: b first, 0: equal)
 // (a, b) => b - a  → descending
@@ -105,7 +159,11 @@ const people = [
 people.sort((a, b) => a.age - b.age || a.name.localeCompare(b.name));
 // Sort by age ascending, then name ascending (for ties)
 // `||` falls through to the next criterion when the first returns 0 (tie)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ⚠️ .sort() MUTATES the original array ──
 const original = [3, 1, 2];
 const sorted = original.sort();  // both `original` and `sorted` are [1, 2, 3]
@@ -124,7 +182,11 @@ console.log(original === sorted);  // true — same reference, original was modi
 // ── Sum ──
 const sum = [1, 2, 3, 4].reduce((acc, cur) => acc + cur, 0);  // 10
 // Step: 0+1=1, 1+2=3, 3+3=6, 6+4=10
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Product ──
 const product = [1, 2, 3, 4].reduce((acc, cur) => acc * cur, 1);  // 24
 
@@ -139,7 +201,11 @@ const grouped = people.reduce((acc, person) => {
     return acc;
 }, {});
 // { admin: ["Alice", "Charlie"], user: ["Bob"] }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── reduceRight: fold right (processes right-to-left) ──
 // Useful for building nested structures from inside-out
 const piped = [double, addOne, square].reduceRight((acc, fn) => fn(acc), 5);
@@ -165,7 +231,11 @@ const pipeline = pipe(
     x => x - 3,       // 12 → 9
 );
 console.log(pipeline(5));  // 9
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Async pipeline (each step is async) ──
 const pipeAsync = (...fns) => (input) =>
     fns.reduce(async (acc, fn) => fn(await acc), Promise.resolve(input));
@@ -175,7 +245,11 @@ const asyncPipeline = pipeAsync(
     async x => { await delay(100); return x * 2; },
 );
 asyncPipeline(5).then(console.log);  // 12 (after ~200ms)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Array flattening with flat and flatMap ──
 [[1, 2], [3, 4], [5]].flat();       // [1, 2, 3, 4, 5] (1 level deep)
 [[1, [2, [3]]]].flat();             // [1, 2, [3]] (1 level — [3] still nested)
@@ -207,7 +281,11 @@ Array.from(arrayLike);     // ["a", "b"] — creates a real Array
 [...arrayLike];            // ["a", "b"] — spread works on iterables (but arrayLike isn't iterable by default!)
 // Actually: spread works on iterables; array-like objects aren't iterable unless they have Symbol.iterator.
 // For array-like: use Array.from() (handles array-like) or Array.prototype.slice.call(arrayLike).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Real array-like objects ──
 // `arguments` object (in regular functions):
 function example() {
@@ -220,7 +298,11 @@ example(1, 2);
 // NodeList (from DOM):
 // document.querySelectorAll("div")  — array-like, not a real Array
 // const divs = Array.from(document.querySelectorAll("div"));
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Typed arrays: fixed-length, typed numeric arrays (for binary data) ──
 const uint8 = new Uint8Array([255, 256, 257]);  // [255, 0, 1] (overflow: 256→0, 257→1)
 const int32 = new Int32Array([1, 2, 3]);  // 32-bit signed integers
@@ -247,7 +329,11 @@ Array.from({ length: 3 }, () => Math.random());  // [random, random, random]
 // ── Array.from with Set for deduplication ──
 const unique = Array.from(new Set([1, 2, 2, 3, 3, 3]));  // [1, 2, 3]
 // Or: [...new Set([1, 2, 2, 3])] — spread a Set (ES2015+)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Finding: find and findIndex / findLast / findLastIndex (ES2023) ──
 [1, 2, 3, 4].find(x => x > 2);          // 3 (first match)
 [1, 2, 3, 4].findIndex(x => x > 2);     // 2 (index of first match)
@@ -257,7 +343,11 @@ const unique = Array.from(new Set([1, 2, 2, 3, 3, 3]));  // [1, 2, 3]
 // ── Includes vs indexOf (NaN handling) ──
 [1, 2, NaN].includes(NaN);  // true (includes finds NaN!)
 [1, 2, NaN].indexOf(NaN);   // -1 (indexOf can't find NaN — uses ===)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── at() for negative indexing (ES2022) ──
 [1, 2, 3].at(-1);  // 3 (last element — cleaner than arr[arr.length - 1])
 [1, 2, 3].at(-2);  // 2
@@ -282,7 +372,11 @@ arr.with(0, 99);                 // [99, 1, 2] — new array with index 0 replac
 // ── .sort() converts to string by default (lexicographic, not numeric) ──
 [10, 2, 1].sort();  // [1, 10, 2] — "10" < "2" (string comparison)
 // Always pass a comparator for numeric sort: .sort((a, b) => a - b)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── .sort() MUTATES the original array ──
 const arr = [3, 1, 2];
 const sorted = arr.sort();  // arr is now [1, 2, 3] (mutated!)
@@ -291,7 +385,11 @@ const sorted = arr.sort();  // arr is now [1, 2, 3] (mutated!)
 // ── .includes() finds NaN, .indexOf() doesn't ──
 [NaN].includes(NaN);  // true (uses SameValueZero algorithm)
 [NaN].indexOf(NaN);   // -1 (uses strict equality ===, NaN !== NaN)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── .splice() mutates and returns removed elements ──
 const arr = [1, 2, 3, 4];
 const removed = arr.splice(1, 2, "a", "b");  // removes [2, 3], inserts ["a", "b"]
@@ -322,6 +420,7 @@ console.log(arr.indexOf(undefined));
 <details>
 <summary>Answer</summary>
 
+::code-wrapper{language="javascript"}
 ```javascript
 [2, <empty>, 6]   // map: skips holes (index 1 is a hole, not visited, preserved in output)
 [1, 3]            // filter: skips holes (only non-hole elements pass through)
@@ -329,6 +428,7 @@ console.log(arr.indexOf(undefined));
 undefined         // forEach: returns undefined (always); visits 1 and 3, skips hole at 1
 -1                // indexOf: undefined is not at any index (the hole is NOT undefined)
 ```
+::
 
 **The key insight**: holes (empty slots from `[1, , 3]`) are NOT the same as `undefined`. Holes are missing properties — they have no value at all. Array methods like `map`, `forEach`, `filter`, and `reduce` **skip holes** entirely (don't call the callback for that index). But `undefined` is a real value that methods do process.
 

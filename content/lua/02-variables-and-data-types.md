@@ -1,9 +1,30 @@
 ---
-title: Lua 02 — Types, Scoping, Integers & Memory Semantics
-description: Deep-dive into Lua's 8-type system, integer/float duality, lexical scoping vs block scoping, _ENV upvalue mechanics, and table reference semantics. Production patterns for type guards, nil-safe chains, and memory-safe defaults.
+title: "02 — Types, Scoping, Integers & Memory Semantics"
+description: "8-type system, integer/float duality, `_ENV` mechanics, upvalue cells, table reference semantics, weak tables."
+section: "Foundations"
+tags: ["variables", "data", "types"]
 ---
 
 # 02 — Types, Scoping, Integers & Memory Semantics
+
+**Practice goal** · Preserve an explicit false when merging options.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+print(0 and "yes" or "no")
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints yes. Only false and nil are falsy.
+
+</details>
 
 Lua has 8 types: `nil`, `boolean`, `number`, `string`, `table`, `function`, `userdata`, `thread`. There is no integer/float type distinction at the language level — `number` is a union. There is no block scope — only lexical (function/block) scope via `local`. Strings are immutable interned byte sequences. Tables are reference-allocated objects with an array part + hash part. Every one of these facts has production-level consequences.
 
@@ -531,6 +552,7 @@ end
 items[1]()  -- ???
 items[5]()  -- ???
 ```
+::
 
 <details>
 <summary>Answer</summary>

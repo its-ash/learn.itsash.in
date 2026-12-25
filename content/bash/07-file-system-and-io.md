@@ -1,9 +1,30 @@
 ---
-title: "Bash 07 — File System, Redirection Internals & Safe I/O Patterns"
-description: "Deep-dive into Bash file descriptor mechanics, redirection order semantics, heredoc/herestring internals, find with null-delimited I/O, mktemp race-free patterns, and production-safe file operations. Code-first reference for senior engineers."
+title: "07 — File System, Redirection Internals & Safe I/O Patterns"
+description: "File descriptor mechanics (fd 0-9), redirection order semantics, `find -print0` + `read -d ''`, `mktemp` race-free patterns, `flock` locking, atomic writes (temp + `mv`)."
+section: "Intermediate"
+tags: ["file", "system", "io"]
 ---
 
 # 07 — File System, Redirection Internals & Safe I/O Patterns
+
+**Practice goal** · Count records with and without the final newline.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+printf '%s' final | wc -l
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Counts zero newlines. Use awk 'END {print NR}' to count an unterminated record.
+
+</details>
 
 ## File Descriptor Mechanics
 
@@ -28,7 +49,11 @@ cmd < file           # fd 0 (stdin) ← file
 cmd <> file          # fd 0 ← file (open for read AND write — bidirectional)
 cmd >&-              # close fd 1 (stdout)
 cmd 2>&-             # close fd 2 (stderr)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Opening custom fds ──
 exec 3> /tmp/log.txt   # open fd 3 for writing to /tmp/log.txt (persists in the shell)
 echo "log line" >&3    # write to fd 3
@@ -37,7 +62,11 @@ exec 3>&-              # close fd 3 (good practice — fd leak prevention)
 exec 4< input.txt      # open fd 4 for reading from input.txt
 read -r line <&4      # read from fd 4
 exec 4<&-              # close fd 4
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Save and restore stdout ──
 exec 5>&1              # save current stdout to fd 5
 exec > /tmp/output.txt # redirect stdout to file
@@ -68,7 +97,11 @@ cmd > output.txt 2>&1
 # ✅ CORRECT — Bash shorthand
 cmd &> output.txt     # both → output.txt (cleaner, but Bash-only, not POSIX)
 cmd &>> output.txt    # both → output.txt (append)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Piping stderr only ──
 cmd 2>&1 >/dev/null | grep "error"
 # 2>&1: stderr → old stdout (which will be the pipe, after the pipe is set up... no, wait)
@@ -78,7 +111,11 @@ cmd 2>&1 >/dev/null | grep "error"
 # Actually: the pipe is set up first (stdout → pipe), then 2>&1 → stderr goes to the pipe,
 # then >/dev/null → stdout goes to /dev/null (but stderr still goes to the pipe).
 # Result: only stderr reaches grep, stdout is discarded. ✓
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Swap stdout and stderr ──
 cmd 3>&1 1>&2 2>&3 3>&-
 # 3>&1: save old stdout to fd 3
@@ -104,7 +141,11 @@ cat <<'EOF'
 $USER is literal       # no expansion — printed as-is
 $(date) too
 EOF
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Strip leading tabs (NOT spaces) with <<- ──
 cat <<-EOF
 		Indented line      # tabs stripped, spaces preserved
@@ -112,7 +153,11 @@ cat <<-EOF
 EOF
 # ⚠️ <<- strips TABS only. Configure editor to use tabs for heredoc indentation.
 # Spaces are NOT stripped — the heredoc will include leading spaces.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Heredoc to a variable ──
 config=$(cat <<EOF
 host=localhost
@@ -120,7 +165,11 @@ port=8080
 EOF
 )
 echo "$config"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Heredoc to a file ──
 cat <<EOF > config.txt
 host=localhost
@@ -131,7 +180,11 @@ EOF
 read -r line <<< "hello world"     # line="hello world" (single string)
 awk '{print $1}' <<< "hello world"  # hello (single string as stdin)
 grep "pattern" <<< "$input_string"  # search in a variable
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Heredoc with command substitution ──
 cat <<EOF
 Date: $(date)
@@ -139,7 +192,11 @@ User: $USER
 Home: $HOME
 Files: $(ls | wc -l)
 EOF
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Heredoc as a function body (write a file from a script) ──
 write_config() {
     cat <<EOF > "$1"
@@ -163,7 +220,11 @@ find . -type f                    # files only
 find . -type d                    # directories only
 find . -type l                    # symlinks only
 find . -type f -name "*.py"       # combine: files AND name matches
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── By time ──
 find . -mtime -7                  # modified in last 7 days
 find . -mtime +30                 # modified more than 30 days ago
@@ -172,7 +233,11 @@ find . -mmin +60                  # modified more than 60 min ago
 find . -newer reference.txt       # newer than reference file
 find . -newermt "2024-01-01"     # newer than specific date
 find . -newermt "2024-01-01" ! -newermt "2024-02-01"  # between two dates
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── By size ──
 find . -size +10M                 # larger than 10MB
 find . -size -1k                  # smaller than 1KB
@@ -184,7 +249,11 @@ find . -perm 644                  # exactly 644
 find . -perm -644                 # AT LEAST 644 (has rw-r--r--)
 find . -perm /644                 # ANY of 644 bits set (r for user OR w for group OR r for other)
 find . -perm -u+x                # executable by user
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Boolean operators ──
 find . -name "*.py" -o -name "*.sh"          # OR (match .py OR .sh)
 find . -name "*.py" -a -type f               # AND (default, but explicit with -a)
@@ -197,7 +266,11 @@ find . -name "*.tmp" -exec rm {} \;       # run rm for EACH file (one subprocess
 find . -name "*.tmp" -exec rm {} +         # run rm with ALL files at once (batch — faster)
 find . -name "*.log" -exec gzip {} +       # gzip all .log files (batch)
 find . -name "*.py" -exec wc -l {} +      # count lines in all .py files (batch — single wc call)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── -exec ... \; vs -exec ... + ──
 # \; — runs command ONCE PER FILE (one subprocess per file — slow for many files)
 # +  — runs command ONCE with ALL files as args (batch — fast, like xargs)
@@ -209,7 +282,11 @@ find . -name "*.py" -exec wc -l {} +      # count lines in all .py files (batch 
 # For shell features, use `bash -c`:
 find . -name "*.py" -exec bash -c 'echo "$1: $(wc -l < "$1") lines"' _ {} \;
 # _ is $0 (unused), {} becomes $1
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── -execdir (safer than -exec) ──
 find . -name "*.log" -execdir rm {} \;
 # -execdir runs the command from the directory containing the file (CWD changes).
@@ -245,7 +322,11 @@ find . -name "*.txt" -print0 | xargs -0 cp -t /backup/
 
 # ✅ CORRECT (exec batch) — no need for null delimiters, find handles it
 find . -name "*.txt" -exec cp {} /backup/ +
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Why null bytes are the only safe delimiter ──
 # Filenames can contain ANY byte EXCEPT null (\x00):
 #   - spaces:  "my file.txt"
@@ -269,7 +350,11 @@ chmod 600 file    # rw------- (private file, e.g. SSH keys)
 chmod 700 dir     # rwx------ (private directory)
 chmod 755 dir     # rwxr-xr-x (typical directory — needs execute to enter)
 chmod 777 file    # rwxrwxrwx (EVERYONE can read/write/exec — usually a mistake)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Symbolic notation: who + action + what ──
 # who:  u (user/owner), g (group), o (other), a (all — default)
 # action: + (add), - (remove), = (set exactly)
@@ -282,7 +367,11 @@ chmod +x file         # add execute for all (default who = a)
 chmod u+s file        # setuid bit (run as owner — dangerous, use sparingly)
 chmod g+s dir         # setgid bit (new files inherit group — shared dirs)
 chmod +t dir          # sticky bit (only owner can delete files — /tmp uses this)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Recursive ──
 chmod -R 755 dir     # recursive (dirs AND files get 755 — usually wrong for files!)
 # Best practice: separate dirs (need execute) from files (don't need execute):
@@ -296,7 +385,11 @@ find dir -type f -exec chmod 644 {} +    # files: rw-r--r--
 chmod 4755 /usr/bin/sudo    # setuid root (rwsr-xr-x — the 's' replaces 'x')
 chmod 2755 shared_dir       # setgid (rwxr-sr-x — 's' in group execute position)
 chmod 1777 /tmp             # sticky (rwxrwxrwt — 't' in other execute position)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── umask: default permission mask ──
 umask   # current umask (e.g. 022)
 umask 022   # files created with 644 (666 - 022), dirs with 755 (777 - 022)
@@ -365,7 +458,11 @@ du -d 1 -h .             # same on BSD/macOS du
 du -ah dir               # all files (not just dirs)
 du -ch file1 file2 | tail -1  # total of multiple files (-c: grand total)
 du -sh --exclude=node_modules .  # exclude directories (GNU du)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── df: disk space ──
 df -h                    # human-readable sizes
 df -h /                  # space on root filesystem
@@ -379,7 +476,11 @@ stat -f '%z' file.txt    # size in bytes (BSD/macOS)
 stat -c '%y' file.txt    # last modification time (GNU)
 stat -c '%a' file.txt    # octal permissions (GNU)
 stat -f '%A' file.txt    # octal permissions (BSD/macOS)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── file: detect file type ──
 file file.txt            # "ASCII text"
 file image.png           # "PNG image data, 1920 x 1080, ..."
@@ -398,7 +499,11 @@ tmpfile=$(mktemp "$file.XXXXXX")
 echo "content" > "$tmpfile"
 mv "$tmpfile" "$file"    # atomic rename — readers never see a partial write
 # If the script crashes during echo, the original file is intact (temp file is orphaned).
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Lock file to prevent concurrent execution ──
 lockfile=$(mktemp /tmp/myapp.lock.XXXXXX)
 exec 9> "$lockfile"        # open fd 9 for writing
@@ -408,7 +513,11 @@ if ! flock -n 9; then     # try to acquire exclusive lock (non-blocking)
 fi
 # Lock is held until fd 9 is closed (script exits or exec 9>&-)
 # flock is Linux-only; macOS: brew install flock or use mkdir for locking
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── mkdir-based locking (portable, no flock needed) ──
 lockdir="/tmp/myapp.lock"
 mkdir "$lockdir" 2>/dev/null || { echo "already running" >&2; exit 1; }
@@ -417,7 +526,11 @@ trap 'rmdir "$lockdir" 2>/dev/null' EXIT
 
 # ── Copy with progress (rsync) ──
 rsync -ah --progress src/ dest/   # -a archive, -h human-readable, --progress
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Safe rm with a trash function ──
 trash() {
     local trash_dir="${TRASH:-$HOME/.trash}"
@@ -442,7 +555,11 @@ trash() {
 cp src dst    # silently overwrites dst!
 # Use: cp -i (interactive) or cp -n (no overwrite)
 # Or check: [[ ! -e "$dst" ]] || { echo "exists"; exit 1; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── macOS `cp`/`mv` differ from GNU ──
 # BSD cp doesn't have --backup. BSD mv has different -i behavior.
 # Install GNU coreutils: brew install coreutils → gcp, gmv, etc.
@@ -451,7 +568,11 @@ cp src dst    # silently overwrites dst!
 ln -s target link          # if target is relative, it's relative to the LINK's dir, not CWD
 ln -s /absolute/path link  # absolute target — always works
 ln -s ../file.txt link     # relative target — resolves relative to link's location
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `find` default action is -print (even with -exec) ──
 find . -name "*.txt" -exec echo {} \;   # ALSO prints each filename (default -print)
 find . -name "*.txt" -exec echo {} \; -print  # explicit (same)

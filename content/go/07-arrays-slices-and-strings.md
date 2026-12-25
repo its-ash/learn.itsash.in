@@ -1,9 +1,30 @@
 ---
 title: "07 — Arrays, Slices & Strings"
-description: "Slice header memory layout, append growth strategy, aliasing and full-slice expressions, the slices package, and zero-allocation string/byte patterns."
+description: "Slice header memory layout, `append` growth strategy, aliasing traps, `slices` package, zero-allocation strings."
+section: "Intermediate"
+tags: ["arrays", "slices", "strings"]
 ---
 
 # 07 — Arrays, Slices & Strings
+
+**Practice goal** · Compare bytes and runes in a decomposed accent.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+fmt.Println(len("€"))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 3. Strings count bytes. Count runes separately for code points.
+
+</details>
 
 ## Array vs Slice — The Type Distinction
 
@@ -43,6 +64,7 @@ func goodSum(arr []int) int {
 //   — RGB color: [3]uint8
 //   — Matrix math: [4][4]float64
 ```
+::
 
 ## Slice Header — The Memory Model
 
@@ -83,6 +105,7 @@ func main() {
 	fmt.Println(s)  // [99 2 3] — s[0] changed, but len is still 3 (append not visible)
 }
 ```
+::
 
 ## `append` — Growth Strategy and the Reassignment Rule
 
@@ -102,7 +125,11 @@ func appendBad(s []int, x int) {
 func appendGood(s []int, x int) []int {
 	return append(s, x)  // returns the (possibly new) header
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Go's growth strategy (runtime/slice.go) ───
 //   - For small slices (cap < 256): doubles the capacity
 //   - For large slices (cap >= 256): grows by ~1.25x + 192 bytes
@@ -120,6 +147,7 @@ func preAlloc(n int) []int {
 	return s
 }
 ```
+::
 
 ### The aliasing trap
 
@@ -149,6 +177,7 @@ func noAliasing() {
 	fmt.Println(s)  // [0 0 0] — s's underlying array untouched
 }
 ```
+::
 
 ## `copy` and `slices.Clone`
 
@@ -177,6 +206,7 @@ func cloneDemo() {
 	fmt.Println(copy)      // [99 2 3]
 }
 ```
+::
 
 ## `slices` Package (Go 1.21+) — Production Slice Operations
 
@@ -219,6 +249,7 @@ func slicesPkg() {
 	_ = compact
 }
 ```
+::
 
 ## Zero-Allocation String/Byte Patterns
 
@@ -237,7 +268,11 @@ func buildString(parts []string) string {
 	}
 	return b.String()  // zero-copy: returns the internal buffer directly
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── bytes.Buffer — mutable byte buffer (for byte-level work) ───
 func buildBytes(parts [][]byte) []byte {
 	var buf bytes.Buffer
@@ -246,7 +281,11 @@ func buildBytes(parts [][]byte) []byte {
 	}
 	return buf.Bytes()  // returns the internal slice (alias, not a copy)
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── unsafe zero-copy string ↔ []byte (Go 1.20+ — advanced) ───
 // import "unsafe"
 func unsafeZeroCopy() {
@@ -265,6 +304,7 @@ func unsafeZeroCopy() {
 	_ = s2
 }
 ```
+::
 
 ## Performance — Pre-allocation Benchmark
 
@@ -296,6 +336,7 @@ func BenchmarkAppendPrealloc(b *testing.B) {
 //         ~8000 B/op
 // ~10x fewer allocations, same memory — the allocation overhead is the win
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -336,6 +377,7 @@ func main() {
 	fmt.Println(cap(s), cap(t))
 }
 ```
+::
 
 What's printed?
 ::
@@ -344,10 +386,12 @@ What's printed?
 
 `s` and `t` likely share the same underlying array:
 
-```
+::code-wrapper{language="text"}
+```text
 [] [1 2 3]
 2 4
 ```
+::
 
 Wait — let's trace it:
 1. `s := make([]int, 0, 2)` — len 0, cap 2
@@ -362,10 +406,12 @@ But the old array has `1` and `2` written to it (from steps 2-3). So:
 - `grow`'s `t` = `[1, 2, 3]` (new array, cap 4)
 
 Output:
-```
+::code-wrapper{language="text"}
+```text
 [] [1 2 3]
 2 4
 ```
+::
 
 The key insight: `grow` receives a copy of the slice header. The first two appends modify the shared underlying array (visible to `main` if it slices further), but the third append triggers a reallocation — `grow`'s `s` now points to a new array, while `main`'s `s` still points to the old one. The returned `t` is the new header.
 

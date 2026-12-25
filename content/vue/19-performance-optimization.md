@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Performance Optimization
-description: Patch flag compiler hints, v-memo for expensive list items, shallowRef for large data, v-once for static content, manual chunk splitting, and runtime profiler analysis.
+title: "19 — Performance Optimization"
+description: "Patch flag compiler hints, `v-memo` for large lists, `shallowRef` for big data, `v-once`, manual chunk splitting."
+section: "Advanced"
+tags: ["performance", "optimization"]
 ---
 
 # 19 — Performance Optimization
+
+**Practice goal** · Update one row in a shallow collection and trigger a render.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const rows = shallowRef([{ id: 1 }]); rows.value[0].id++
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Does not notify shallow subscribers. Replace the outer array or trigger the ref explicitly.
+
+</details>
 
 ## Compiler Patch Flags — How Vue Minimizes DOM Diffing
 
@@ -86,6 +107,7 @@ function updateItem(id, patch) {
   </div>
 </template>
 ```
+::
 
 ### Anti-Pattern: v-memo with Changing Deps
 
@@ -211,6 +233,7 @@ export default defineConfig({
   // cssCodeSplit: false,  // enable for small apps; disable for large (parallel CSS load)
 })
 ```
+::
 
 ::code-wrapper{language="typescript" filename="lazy-routes.ts"}
 ```typescript

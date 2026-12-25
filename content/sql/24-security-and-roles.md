@@ -1,9 +1,30 @@
 ---
 title: "24 — Security, Roles & Permissions"
-description: "Roles vs users (LOGIN), group roles, GRANT/REVOKE, privilege table, DEFAULT PRIVILEGES for future objects, column-level privileges, Row-Level Security with multi-tenant isolation, BYPASSRLS, search_path hijacking — code-first reference with a multi-tenant SaaS security model and anti-patterns for over-broad grants and superuser app connections."
+description: "`GRANT`/`REVOKE`, roles, RLS, least privilege."
+section: "Advanced"
+tags: ["security", "roles"]
 ---
 
 # 24 — Security, Roles & Permissions
+
+**Practice goal** · Record both the login and effective role.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT current_user, session_user;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can differ after a role change. Record both for audit context.
+
+</details>
 
 Database security is **least privilege**: every role gets exactly the access it needs, no more. Over-broad grants (`GRANT ALL`), superuser app connections, and missing `DEFAULT PRIVILEGES` are how data leaks and breaches happen. PostgreSQL's security model is role-based with table/column/row-level granularity.
 
@@ -261,7 +282,11 @@ CREATE ROLE tenant_migrator;        -- schema migrations (DDL, no BYPASSRLS)
 CREATE ROLE app_connection LOGIN PASSWORD '...' NOSUPERUSER NOBYPASSRLS;
 GRANT tenant_app_role TO app_connection;
 -- app_connection inherits tenant_app_role's privileges.
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── 3. Schema and tenant-scoped tables ──────────────────────────
 CREATE SCHEMA IF NOT EXISTS tenant_data;
 
@@ -283,14 +308,22 @@ CREATE TABLE tenant_data.customers (
 -- Index the tenant_id column (RLS policies filter on it → needs an index)
 CREATE INDEX orders_tenant_idx ON tenant_data.orders(tenant_id);
 CREATE INDEX customers_tenant_idx ON tenant_data.customers(tenant_id);
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── 4. Enable RLS on all tenant-scoped tables ───────────────────
 ALTER TABLE tenant_data.orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tenant_data.customers ENABLE ROW LEVEL SECURITY;
 -- Force RLS on the owner too (in case the migrator role owns the tables):
 ALTER TABLE tenant_data.orders FORCE ROW LEVEL SECURITY;
 ALTER TABLE tenant_data.customers FORCE ROW LEVEL SECURITY;
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── 5. RLS policy: tenant isolation via session variable ────────
 -- The app sets app.current_tenant at the start of each request.
 -- RLS ensures no query can leak data across tenants.
@@ -308,7 +341,11 @@ CREATE POLICY tenant_isolation_customers ON tenant_data.customers
   TO tenant_app_role
   USING (tenant_id = current_setting('app.current_tenant', true)::bigint)
   WITH CHECK (tenant_id = current_setting('app.current_tenant', true)::bigint);
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── 6. Table-level grants ───────────────────────────────────────
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA tenant_data TO tenant_app_role;
 GRANT SELECT ON ALL TABLES IN SCHEMA tenant_data TO tenant_readonly;
@@ -323,7 +360,11 @@ ALTER DEFAULT PRIVILEGES FOR ROLE tenant_migrator IN SCHEMA tenant_data
   GRANT SELECT ON TABLES TO tenant_readonly;
 ALTER DEFAULT PRIVILEGES FOR ROLE tenant_migrator IN SCHEMA tenant_data
   GRANT USAGE, SELECT ON SEQUENCES TO tenant_app_role;
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── 8. Usage: the app sets the tenant per request ───────────────
 -- App code (after authenticating the user, determining their tenant):
 --   SET app.current_tenant = '42';

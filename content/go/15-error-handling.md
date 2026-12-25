@@ -1,9 +1,30 @@
 ---
 title: "15 — Error Handling"
-description: "Error wrapping chains, errors.Is/As semantics, sentinel vs typed errors, the nil-interface trap on errors, and the panic-vs-error decision."
+description: "Error wrapping chains, `errors.Is`/`As`, sentinel vs typed errors, nil-interface trap, `errors.Join`, panic-vs-error."
+section: "Intermediate"
+tags: ["error", "handling"]
 ---
 
 # 15 — Error Handling
+
+**Practice goal** · Find a wrapped sentinel through two layers of context.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+fmt.Println(errors.Is(fmt.Errorf("read: %w", io.EOF), io.EOF))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true. Wrapping preserves the cause. Formatting with %v loses it.
+
+</details>
 
 Go has no exceptions. Errors are values returned from functions. This makes error handling explicit and visible — every failure point is a visible `if err != nil` check.
 
@@ -41,6 +62,7 @@ func createUser(ctx context.Context, db *sql.DB, u *User) error {
 // Final error message: "create user: save user 42: connection refused"
 // The original *pq.Error is preserved for errors.Is/As at the bottom.
 ```
+::
 
 ## `errors.Is` — Sentinel Error Matching
 
@@ -79,6 +101,7 @@ func handleFile(path string) {
 // if err == os.ErrNotExist { ... }  // false if err wraps os.ErrNotExist
 // ✅ errors.Is walks the chain — works with wrapped errors
 ```
+::
 
 ## `errors.As` — Typed Error Extraction
 
@@ -101,7 +124,11 @@ func handleDBError(err error) {
 		}
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Custom error type with structured fields ───
 type ValidationError struct {
 	Field   string
@@ -138,6 +165,7 @@ func createUser(u *User) {
 	}
 }
 ```
+::
 
 ## Sentinel Errors — Package-Level Error Values
 
@@ -184,6 +212,7 @@ func handler(ctx context.Context, store *UserStore, id int64) {
 	_ = u
 }
 ```
+::
 
 ## The Nil-Interface Trap on Errors
 
@@ -221,6 +250,7 @@ func goodFunc(fail bool) error {
 //   is non-nil — the caller's err != nil check passes, but calling err.Error()
 //   panics.
 ```
+::
 
 ## `panic` and `recover` — When and How
 
@@ -239,7 +269,11 @@ func MustParseTemplate(src string) *template.Template {
 }
 // "Must" prefix convention: the input is a compile-time constant; if it
 // fails, it's a programmer mistake that should be caught during development.
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── recover — catching panics (rare, mainly in middleware) ───
 func safeHandler(fn func()) (err error) {
 	defer func() {
@@ -252,7 +286,11 @@ func safeHandler(fn func()) (err error) {
 	fn()
 	return nil
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── recover in goroutines (prevent program crash) ───
 func safeGo(fn func()) {
 	go func() {
@@ -269,6 +307,7 @@ func safeGo(fn func()) {
 // Always recover in goroutines that handle external input (HTTP handlers,
 // message consumers) — a single bad request shouldn't take down the server.
 ```
+::
 
 ## Production Pattern — Error Categorization
 
@@ -311,6 +350,7 @@ func httpStatusFor(err error) int {
 	return http.StatusInternalServerError  // 500
 }
 ```
+::
 
 ## `errors.Join` (Go 1.20+)
 
@@ -339,6 +379,7 @@ func validateAll(u *User) error {
 // errors.Is checks all joined errors:
 // errors.Is(joinedErr, someErr) — true if any joined error matches
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -381,16 +422,19 @@ func main() {
 	fmt.Println(err == ErrNotFound)
 }
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 true
 false
 ```
+::
 
 - `errors.Is(err, ErrNotFound)` → `true` — `errors.Is` walks the wrap chain and finds `ErrNotFound` inside the `fmt.Errorf`-wrapped error.
 - `err == ErrNotFound` → `false` — `err` is `"getUser 0: not found"` (a wrapped error), not `ErrNotFound` itself. Direct `==` only matches the top-level error, not wrapped ones.

@@ -1,9 +1,30 @@
 ---
 title: "15 — Composition vs. Inheritance"
-description: "Why React has no component inheritance, children prop patterns, named slots, compound components with Context, render props, HOCs vs hooks as the modern composition mechanism, and specialization via configuration. Code-first reference for mid-to-senior React engineers."
+description: "Slots, render props, compound components."
+section: "Intermediate"
+tags: ["composition", "vs", "inheritance"]
 ---
 
 # 15 — Composition vs. Inheritance
+
+**Practice goal** · Keep a draft across a cosmetic layout change.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<Panel><Editor key={id} /></Panel>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Resets editor state when id changes. Keep the key stable to retain a draft.
+
+</details>
 
 ## Why React Has No Component Inheritance
 
@@ -707,6 +728,7 @@ function ReportModal() {
 
 **Fix**: place `CloseButton` *inside* `<Modal>`, and give `createContext` a meaningful default (or add a null-check that throws a clear error):
 
+::code-wrapper{language="javascript"}
 ```javascript
 function ReportModal() {
   return (
@@ -717,6 +739,7 @@ function ReportModal() {
   )
 }
 ```
+::
 
 The lesson: a compound component's sub-components only receive shared state from an ancestor `Provider` actually rendered **above** them — placing `Modal.CloseButton` as a sibling rather than a child of `Modal` breaks the implicit contract compound components rely on.
 

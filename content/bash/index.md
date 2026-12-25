@@ -1,4 +1,8 @@
 ---
+name: Bash
+category: Tools
+icon: "ph:terminal-window"
+order: 9
 title: "Bash — Engineering Deep-Dive: Internals, Patterns & Production Systems"
 description: "A code-first, engineering-grade Bash curriculum for mid-to-senior developers. 15 chapters covering shell architecture, expansion internals, control flow mechanics, function scope, text processing pipelines, file I/O, process management, arrays, string manipulation, CLI parsing, error handling architecture, production script patterns, testing, and capstone projects. Every chapter is dense with production-grade code, anti-patterns, edge cases, and under-the-hood commentary."
 ---

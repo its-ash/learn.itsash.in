@@ -7,7 +7,7 @@ export function useFontSize() {
   function apply(v: number) {
     size.value = v
     if (import.meta.client) {
-      document.documentElement.style.fontSize = `${v}px`
+      document.documentElement.style.setProperty('--reading-size', `${v}px`)
       localStorage.setItem('font-size', String(v))
     }
   }

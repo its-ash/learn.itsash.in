@@ -1,9 +1,30 @@
 ---
 title: "17 — Channels"
-description: "Unbuffered vs buffered semantics, close rules and ownership, directional channels, nil channel patterns, and channel memory mechanics."
+description: "Channel semantics table, close rules, directional channels, nil channel patterns, `chan struct{}` signals."
+section: "Advanced"
+tags: ["channels"]
 ---
 
 # 17 — Channels
+
+**Practice goal** · Drain a closed channel that still contains zero.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+ch := make(chan int); close(ch); v, ok := <-ch
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Gives zero and false. A closed drained channel returns immediately.
+
+</details>
 
 ## Channel Semantics — The Complete Table
 
@@ -43,6 +64,7 @@ func basics() {
 	fmt.Println(<-bch)  // 1 (FIFO)
 }
 ```
+::
 
 ## Closing Channels — Rules and Ownership
 
@@ -72,7 +94,11 @@ func main() {
 	go producer(ch)
 	consumer(ch)
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Multiple senders — the coordinator pattern ───
 // If multiple goroutines send, none should close directly (another might send).
 // Use a coordinator goroutine that closes after all senders are done.
@@ -98,6 +124,7 @@ func multiSender(jobs []int) <-chan int {
 	return out
 }
 ```
+::
 
 ## Directional Channels — Compiler-Enforced Intent
 
@@ -131,6 +158,7 @@ func main() {
 	consumer(ch)              // implicitly converts to <-chan int
 }
 ```
+::
 
 ## Nil Channels in `select` — Dynamic Case Control
 
@@ -158,7 +186,11 @@ func dynamicSelect() {
 		fmt.Println("timeout")
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Production pattern: state machine with nil channels ───
 func stateMachine(input <-chan int, output chan<- int) {
 	var pending int
@@ -181,6 +213,7 @@ func stateMachine(input <-chan int, output chan<- int) {
 	}
 }
 ```
+::
 
 ## Signal/Done Channels — `chan struct{}`
 
@@ -220,6 +253,7 @@ func signalPattern() {
 // │ For "pass a value", use send — it's point-to-point.                  │
 // └──────────────────────────────────────────────────────────────────────┘
 ```
+::
 
 ## Buffer Sizing — Deliberate, Not Default
 
@@ -271,6 +305,7 @@ func workerPool(jobs []Job, numWorkers int) {
 	}
 }
 ```
+::
 
 ## Channel Memory Mechanics
 
@@ -298,6 +333,7 @@ func workerPool(jobs []Job, numWorkers int) {
 // A channel with 1M structs (100 bytes each): 96 + 1M×100 = ~100MB
 //   — be careful with large buffers for big element types
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -338,17 +374,20 @@ func main() {
 	fmt.Println(v3, ok3)
 }
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 1 true
 2 true
 0 false
 ```
+::
 
 The channel has 2 buffered values. After `close(ch)`:
 - First receive: `v1=1, ok1=true` (buffered value)

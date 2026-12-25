@@ -1,4 +1,30 @@
+---
+title: "13 — Pattern Matching"
+description: "All pattern forms, binding modes, guards."
+section: "Intermediate"
+tags: ["pattern", "matching"]
+---
+
 # 13 — Pattern Matching
+
+**Practice goal** · Handle both range endpoints and one outside value.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{}", matches!(Some(0), Some(1..=9)));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. The inclusive range still excludes zero.
+
+</details>
 
 Patterns appear in `match`, `if let`, `while let`, `let`, `for` and function parameters. They both **test** a value's shape and **pull pieces out** of it.
 

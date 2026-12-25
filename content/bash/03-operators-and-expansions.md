@@ -1,9 +1,30 @@
 ---
-title: "Bash 03 — Arithmetic Engine, Test Conditionals & Expansion Pipelines"
-description: "Deep-dive into Bash arithmetic evaluation ((...)), test conditionals ([[]] vs []), command/process substitution internals, brace expansion, and glob mechanics. Code-first reference for senior engineers."
+title: "03 — Arithmetic Engine, Test Conditionals & Expansion Pipelines"
+description: "`((...))` exit status quirk, `[[]]` vs `[]` mechanics, `BASH_REMATCH` capture groups, process substitution fds, glob mechanics (`nullglob`/`failglob`/`extglob`)."
+section: "Foundations"
+tags: ["operators", "expansions"]
 ---
 
 # 03 — Arithmetic Engine, Test Conditionals & Expansion Pipelines
+
+**Practice goal** · Generate log names from 08 through 12 with leading zeros.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+echo {1..3}.log
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints three names even in an empty directory. Brace expansion generates strings before file matching.
+
+</details>
 
 ## Arithmetic Evaluation: `((...))` vs `$((...))`
 
@@ -19,7 +40,11 @@ x=10
 ((++x))               # 17 — prefix increment (increments first, returns new value)
 ((x *= 2))            # 34 — compound assignment
 ((x %= 5))            # 4  — 34 % 5 = 4
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── As a condition (returns exit status) ──
 ((x > 10)) && echo "big"       # big — exit 0 (true) since 17 > 10
 ((x < 10)) || echo "not big"   # not big — exit 1 (false), so || fires
@@ -37,7 +62,11 @@ echo "$((0b1010))"    # 10 — binary literal (Bash 2.21+... wait, actually Bash
 echo "$((2#1010))"    # 10 — base#number notation (2# = binary, 8# = octal, 16# = hex)
 echo "$((8#777))"     # 511 — octal
 echo "$((16#FF))"     # 255 — hex (same as 0xFF)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Variables don't need $ inside ((...)) — but they CAN have it ──
 a=5
 ((a + 1))             # evaluates a+1=6, returns 0 (non-zero result)
@@ -104,14 +133,22 @@ str="hello"
 [[ "$str" == "hello" ]]   # also true — quoting is safe but unnecessary
 [ "$str" = "hello" ]      # true — MUST quote in [ ] (or [ $str = hello ] breaks with empty str)
 # Note: [ ] uses `=` for string equality. [[ ]] accepts both `=` and `==` (use == for clarity).
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Pattern matching (glob, RIGHT side only) ──
 file="report_2024.txt"
 [[ $file == *.txt ]]       # true — glob pattern on right side
 [[ $file == report_* ]]   # true — prefix glob
 [[ $file == *2024* ]]     # true — substring glob
 [[ $file != *.log ]]      # true — negated glob
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Regex matching (extended regex, RIGHT side) ──
 email="user@example.com"
 re='^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
@@ -124,7 +161,11 @@ date="2024-01-15"
 echo "${BASH_REMATCH[1]}"  # 2024 — first capture group
 echo "${BASH_REMATCH[2]}"  # 01 — second capture group
 echo "${BASH_REMATCH[3]}"  # 15 — third capture group
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ⚠️ Don't quote the regex — quoting makes it a literal string ──
 [[ $date =~ "^([0-9]{4})" ]]  # ✗ matches literal "^([0-9]{4})" — not a regex
 [[ $date =~ ^([0-9]{4}) ]]   # ✓ regex match (but hard to read inline)
@@ -134,7 +175,11 @@ echo "${BASH_REMATCH[3]}"  # 15 — third capture group
 [[ -f "$file" && -r "$file" ]]   # true if file exists AND is readable
 [[ $x -gt 0 || $x -lt -10 ]]    # true if x > 0 OR x < -10
 # In [ ], you'd need: [ -f "$file" -a -r "$file" ] (deprecated, error-prone)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Integer comparison ──
 # Both [[ ]] and [ ] support -eq, -ne, -lt, -le, -gt, -ge for integers
 # But (( )) is better for arithmetic comparisons:
@@ -156,7 +201,11 @@ echo "${BASH_REMATCH[3]}"  # 15 — third capture group
 [[ -p $f ]]    # is a named pipe (FIFO)
 [[ -b $f ]]    # is a block device
 [[ -c $f ]]    # is a character device
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Permissions (tests the EFFECTIVE user's permissions) ──
 [[ -r $f ]]    # readable
 [[ -w $f ]]    # writable
@@ -164,7 +213,11 @@ echo "${BASH_REMATCH[3]}"  # 15 — third capture group
 [[ -u $f ]]    # has setuid bit
 [[ -g $f ]]    # has setgid bit
 [[ -k $f ]]    # has sticky bit
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Content ──
 [[ -s $f ]]    # exists AND size > 0 (not empty)
 
@@ -172,7 +225,11 @@ echo "${BASH_REMATCH[3]}"  # 15 — third capture group
 [[ $f1 -nt $f2 ]]  # f1 is NEWER than f2 (by mtime — or exists when f2 doesn't)
 [[ $f1 -ot $f2 ]]  # f1 is OLDER than f2
 [[ $f1 -ef $f2 ]]  # f1 and f2 are the SAME file (same inode — hard links or same path)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Edge: -e follows symlinks, -L doesn't ──
 ln -s /nonexistent broken_link
 [[ -e broken_link ]]  # false — target doesn't exist
@@ -196,7 +253,11 @@ files=`ls \`pwd\``
 # ✅ MODERN — $(...) nests cleanly
 files=$(ls $(pwd))
 inner=$(echo "outer: $(echo "inner: $(date +%H:%M)")")  # "outer: inner: 14:30"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Trailing newline stripping is significant ──
 output=$(printf 'line1\nline2\n\n\n')  # trailing \n\n\n are ALL stripped → "line1\nline2"
 # To preserve: add a sentinel and strip it:
@@ -207,7 +268,11 @@ output="${output%X}"  # "line1\nline2\n\n\n" — preserved!
 x=before
 output=$(x=after; echo "$x")  # output is "after"
 echo "$x"                      # before — the subshell's x=after didn't leak
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `set -e` is inherited by subshells in Bash 4.4+ (inherit_errexit) ──
 set -e
 # Without inherit_errexit: x=$(false); echo "reached"  → "reached" (false's failure is masked!)
@@ -227,7 +292,11 @@ shopt -s inherit_errexit  # enable this (Bash 4.4+) — makes $(...) respect set
 diff <(sort file1.txt) <(sort file2.txt)
 # Equivalent without process substitution:
 # sort file1.txt > /tmp/a; sort file2.txt > /tmp/b; diff /tmp/a /tmp/b; rm /tmp/a /tmp/b
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Feed a while loop without the subshell trap ──
 # ❌ PIPE TRAP: while loop runs in a subshell — variables don't persist
 echo "1 2 3" | while read -r num; do total=$((total + num)); done
@@ -239,7 +308,11 @@ while read -r num; do
     total=$((total + num))
 done < <(echo "1 2 3")
 echo "$total"  # 6 — persists (no subshell for the while body)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Compare files from different servers ──
 diff <(ssh server1 cat /etc/hosts) <(ssh server2 cat /etc/hosts)
 
@@ -247,7 +320,11 @@ diff <(ssh server1 cat /etc/hosts) <(ssh server2 cat /etc/hosts)
 # Tee output to both a file and a pipeline:
 make 2> >(grep -i error >&2) > build.log
 # stderr goes to grep (which sends matches to stderr), stdout goes to build.log
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Multiple process substitutions ──
 paste <(cut -d, -f1 data.csv) <(cut -d, -f3 data.csv)  # side-by-side from different columns
 
@@ -272,7 +349,11 @@ echo {01..10}            # 01 02 03 ... 10 — zero-padded (Bash 4+)
 echo {5..1}              # 5 4 3 2 1 — reverse range
 echo {a..z..2}           # a c e g i k m o q s u w y — step 2 (Bash 4+)
 echo {1..10..3}          # 1 4 7 10 — step 3 (Bash 4+)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── List expansion ──
 echo {foo,bar,baz}       # foo bar baz
 echo file{1..3}.txt      # file1.txt file2.txt file3.txt — prefix/suffix
@@ -282,7 +363,11 @@ mkdir -p project/{src,lib,test}/{bin,lib}  # creates project/src/bin, project/sr
 prefix="file"
 echo {$prefix,backup}   # {file,backup} — brace expansion sees literal $prefix (not its value)
 echo ${prefix}{.txt,.log}  # file.txt file.log — brace expansion on the SUFFIX works (prefix already expanded)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Nested braces ──
 echo a{b,c}d{e,f}       # abde abdf acde acdf — cartesian product
 echo {{a,b},{c,d}}       # a b c d — nested lists flatten
@@ -305,7 +390,11 @@ echo file{1..3}.txt      # BRACE: always → "file1.txt file2.txt file3.txt" (ev
 [a-z]      # matches a through z (locale-dependent!)
 [!abc]     # matches anything NOT a, b, c (POSIX) / [^abc] in some shells
 **         # recursive (needs shopt -s globstar)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Globbing happens AFTER word splitting and variable expansion ──
 pattern="*.txt"
 echo "$pattern"   # *.txt — quoted: no glob, literal string
@@ -316,7 +405,11 @@ shopt -s nullglob
 echo *.nonexistent   # (empty) — no match → empty, not "*.nonexistent"
 shopt -u nullglob
 echo *.nonexistent   # *.nonexistent — no match → literal string passed through
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── failglob: error if no match (Bash 3+, strongest safety) ──
 shopt -s failglob
 echo *.nonexistent   # bash: no match: *.nonexistent — script aborts (catches typos!)
@@ -328,7 +421,11 @@ echo **/*.py         # all .py files in current dir and all subdirs (recursively
 # ⚠️ ** only matches recursively if it's a path component by itself:
 echo **.py           # matches: dir.py (NOT recursive — ** is not a standalone component)
 echo **/*.py         # matches: subdir/file.py (recursive — ** is a standalone component)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── extglob: extended pattern matching (Bash 2.02+, needs shopt) ──
 shopt -s extglob
 # ?(pattern)  — zero or one match
@@ -339,7 +436,11 @@ shopt -s extglob
 echo !(*.txt)        # all files NOT ending in .txt
 echo @(*.jpg|*.png)  # all .jpg or .png files
 echo *(.bak|.tmp)    # all files ending in .bak or .tmp (zero or more — includes files with no extension)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── dotglob: include hidden files (dotfiles) in globs ──
 shopt -s dotglob
 echo *               # includes .hidden_file (default: * excludes dotfiles)
@@ -392,14 +493,22 @@ perms=0
 ((perms & EXEC)) || echo "not exec"     # not exec — bit not set
 ((perms & ~READ))          # 2 — mask off read bit (doesn't modify perms)
 ((perms &= ~WRITE))         # clear write bit from perms → perms is now 1
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Random numbers ──
 echo "$RANDOM"               # 0-32767 (pseudo-random, seeded from $$ and time)
 echo "$((RANDOM % 100))"    # 0-99 — dice roll
 echo "$((RANDOM % 6 + 1))"  # 1-6 — die
 # For better randomness (crypto): read /dev/urandom
 od -An -tu4 -N4 /dev/urandom | tr -d ' '  # 32-bit random integer
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Sequence generation without seq (Bash 4+) ──
 echo {1..100}                # 1 2 3 ... 100 — no subprocess
 # ❌ seq 1 100 — forks a subprocess
@@ -427,7 +536,11 @@ set -e
 x=1
 ((x = 0))    # ✗ script EXITS — the assignment evaluates to 0, exit status 1!
 # Fix: ((x = 0)) || true  — or use: x=0 (plain assignment, no arithmetic context)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `[[ =~ ]]` regex is reset by each match ──
 [[ "abc" =~ a ]]; echo "${BASH_REMATCH[0]}"  # a
 [[ "xyz" =~ x ]]; echo "${BASH_REMATCH[0]}"  # x — previous match "a" is gone
@@ -437,14 +550,22 @@ x=1
 # These are PCRE shortcuts. Bash uses ERE (extended regex), which doesn't have them.
 [[ "123" =~ \d+ ]]     # ✗ false — \d is not ERE
 [[ "123" =~ [0-9]+ ]]  # ✓ true — use character classes
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Glob in case patterns is not regex ──
 case "$file" in
     *.txt) echo "text" ;;   # glob — matches anything ending in .txt
     *)     echo "other" ;;
 esac
 # case patterns are globs (*, ?, [...]), NOT regex. For regex, use [[ =~ ]].
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Process substitution is Bash-only ──
 # <(...) doesn't work in POSIX sh. Use temp files for portable scripts.
 
@@ -470,10 +591,12 @@ echo "x=$x status=$?"
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 x=4 status=0
 x=3 status=0
 ```
+::
 
 Wait — let's trace carefully:
 

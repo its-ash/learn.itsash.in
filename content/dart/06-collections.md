@@ -1,9 +1,30 @@
 ---
 title: "Dart — Collections, Iterables & Allocation Patterns"
-description: "Deep-dive into Dart collection internals, lazy Iterable chains, spread/collection-if semantics, unmodifiable views vs copies, and zero-allocation patterns. Code-first engineering reference."
+description: "Lazy chain evaluation, spread/collection-if, immutable views vs copies."
+section: "Intermediate"
+tags: ["collections"]
 ---
 
 # Dart — Collections, Iterables & Allocation Patterns
+
+**Practice goal** · Preserve duplicate events while deduplicating their IDs.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print({1, 1, 2}.length);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 2. Set literals collapse duplicate values.
+
+</details>
 
 ## Lazy Iterable Chains — Evaluation Semantics
 
@@ -255,6 +276,7 @@ When `.last` is called, the iterable is traversed **again from the beginning** (
 
 The fix — materialize once if you need multiple accesses, and be aware that lazy chains process all upstream elements up to the point of the match:
 
+::code-wrapper{language="dart"}
 ```dart
 // Materialize once, reuse:
 var materialized = numbers
@@ -264,5 +286,6 @@ var materialized = numbers
 print(materialized.first);  // 6 (no re-evaluation)
 print(materialized.last);   // 10 (no re-evaluation)
 ```
+::
 
 </details>

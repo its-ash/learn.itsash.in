@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 18 — Error Handling Architecture: Custom Errors, Async & Stack Traces"
-description: "Deep-dive into JavaScript error handling: try/catch/finally semantics, the Error object and stack trace internals, custom error hierarchies, async error propagation, and global error handlers. Code-first reference for senior engineers."
+title: "18 — Error Handling Architecture: Custom Errors, Async & Stack Traces"
+description: "Error internals, custom hierarchy, async errors, global handlers — robust error strategies"
+section: "Intermediate"
+tags: ["error", "handling"]
 ---
 
 # 18 — Error Handling Architecture: Custom Errors, Async & Stack Traces
+
+**Practice goal** · Recover the original cause after wrapping twice.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+const cause = new Error('disk'); console.log(new Error('save', { cause }).cause === cause)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true. The wrapper preserves the original error object for diagnostics.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const wrap = cause => new Error('context', { cause }); console.log(wrap(wrap(new Error('disk'))).cause.cause.message)
+```
+::
+
+The deepest message is disk. Production code should stop when a cause is missing.
+
+</details>
 
 ## The `Error` Object Internals
 
@@ -75,7 +109,11 @@ class DatabaseError extends AppError {
         this.query = query;
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage with instanceof (hierarchical error handling) ──
 function handleApiError(error) {
     if (error instanceof ValidationError) {
@@ -92,7 +130,11 @@ function handleApiError(error) {
     console.error("unexpected error:", error);
     return { status: 500, error: { code: "INTERNAL_ERROR", message: "unexpected error" } };
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Throwing and catching ──
 try {
     throw new ValidationError("invalid email", { field: "email" });
@@ -124,7 +166,11 @@ async function fetchData(url) {
         throw error;  // re-throw HTTP errors and parse errors
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Promise.catch for error handling (alternative to try/catch) ──
 fetchData(url)
     .then(data => console.log(data))
@@ -154,7 +200,11 @@ async function processData() {
         throw error;
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `finally` with async (cleanup that always runs) ──
 async function withDatabase() {
     const client = await connectDB();
@@ -214,14 +264,22 @@ window.addEventListener("error", (event) => {
     reportError(event.error);
     event.preventDefault();  // prevent the default error console output
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Browser: unhandledrejection (catches uncaught Promise rejections) ──
 window.addEventListener("unhandledrejection", (event) => {
     console.error("Unhandled rejection:", event.reason);
     reportError(event.reason);
     event.preventDefault();  // prevent console warning
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Node.js: process error events ──
 // process.on("uncaughtException", (error) => {
 //     console.error("uncaught:", error);
@@ -233,7 +291,11 @@ window.addEventListener("unhandledrejection", (event) => {
 //     console.error("unhandled rejection:", reason);
 //     process.exit(1);
 // });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Error boundary pattern (React-style) ──
 class ErrorBoundary {
     constructor() {
@@ -265,7 +327,11 @@ try {
     throw new Error("API call failed", { cause: networkError });
     // The original error is preserved in .cause — full debug trail
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Error.captureStackTrace (V8/Node) for clean stack traces ──
 class MyError extends Error {
     constructor(message) {
@@ -273,7 +339,11 @@ class MyError extends Error {
         Error.captureStackTrace(this, MyError);  // skips the MyError constructor frame
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `throw` can throw anything (not just Error objects) ──
 // throw "string error";   // works but bad practice (no stack trace)
 // throw { code: 42 };     // works but bad practice
@@ -287,7 +357,11 @@ const errors = [
 ];
 throw new AggregateError(errors, "multiple failures");
 // catch: err.errors → [Error("error 1"), Error("error 2")]
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Structured error for API responses ──
 function toApiError(error) {
     return {
@@ -317,7 +391,11 @@ function f() {
     finally { return "finally"; }  // overrides "try" — returns "finally"
 }
 // Don't return from finally — it silently swallows errors and return values.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Async errors don't propagate to the caller's try/catch without await ──
 async function f() { throw new Error("async error"); }
 try {
@@ -326,7 +404,11 @@ try {
     console.log("caught");  // NOT reached — the rejection is unhandled
 }
 // Fix: await f() or f().catch(...)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `catch` without a parameter (ES2019) ──
 try { JSON.parse(data) } catch { console.log("parse failed") }  // no (e) needed
 
@@ -334,7 +416,11 @@ try { JSON.parse(data) } catch { console.log("parse failed") }  // no (e) needed
 // V8 (Chrome/Node): multi-line string with function names and positions
 // SpiderMonkey (Firefox): different format
 // Don't parse .stack programmatically — use Error.prepareStackTrace (V8) or source maps.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `Error.captureStackTrace` is V8-only (not in Firefox/Safari) ──
 // Use optional chaining: Error.captureStackTrace?.(this, constructor)
 
@@ -366,11 +452,13 @@ test().catch(e => console.log("E", e.message));
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 B A
 D
 E C
 ```
+::
 
 1. `test()` is called. Inside: `throw new Error("A")` → caught by `catch`.
 2. `B A` — catch logs `"B"` and the error message `"A"`.

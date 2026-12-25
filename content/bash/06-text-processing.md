@@ -1,9 +1,30 @@
 ---
-title: "Bash 06 — Text Processing Pipelines: grep, sed, awk & Log Analysis Internals"
-description: "Deep-dive into production text processing: grep regex internals (BRE vs ERE vs PCRE), sed stream editing with in-place pitfalls, awk as a mini programming language, and pipeline composition for log analysis. Code-first reference with real-world patterns."
+title: "06 — Text Processing Pipelines: grep, sed, awk & Log Analysis Internals"
+description: "`grep` BRE/ERE/PCRE modes, `sed -i` GNU vs BSD breakage, `awk` as a mini language (BEGIN/END, associative arrays), pipeline composition for log analysis, `LC_ALL=C` determinism."
+section: "Intermediate"
+tags: ["text", "processing"]
 ---
 
 # 06 — Text Processing Pipelines: grep, sed, awk & Log Analysis Internals
+
+**Practice goal** · Extract the remainder of a row containing three delimiters.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+printf 'a:b:c\n' | cut -d: -f2-
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints b:c. The trailing dash keeps every field from the second onward.
+
+</details>
 
 ## `grep`: Regex Engine Internals
 
@@ -17,7 +38,11 @@ description: "Deep-dive into production text processing: grep regex internals (B
 # ── BRE (default) — need to escape +, ?, |, () ──
 grep "error\|warning" log.txt       # BRE: \| means alternation (ugly)
 grep "foo\+" log.txt               # BRE: \+ means one or more
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ERE (preferred) — unescaped +, ?, |, () ──
 grep -E "error|warning" log.txt      # ERE: clean alternation
 grep -E "foo+" log.txt              # ERE: one or more 'o'
@@ -27,7 +52,11 @@ grep -E "(error|warning|critical)" log.txt  # ERE: grouping
 grep -P "\d{4}-\d{2}-\d{2}" log.txt  # PCRE: \d (GNU Linux, not macOS BSD)
 # macOS fallback: use [0-9] with -E:
 grep -E "[0-9]{4}-[0-9]{2}-[0-9]{2}" log.txt
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Flags that matter ──
 grep -i "error" log.txt             # case-insensitive
 grep -v "debug" log.txt             # INVERT: lines NOT matching
@@ -92,7 +121,11 @@ sed 's/old/new/3g' file.txt     # 3rd and all subsequent occurrences
 sed 's/^/prefix /' file.txt     # add prefix to every line
 sed 's/$/ suffix/' file.txt     # add suffix to every line
 sed 's/  */ /g' file.txt       # collapse multiple spaces to single space
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Multiple commands: -e ──
 sed -e 's/foo/bar/g' -e 's/baz/qux/g' file.txt   # apply both substitutions
 sed 's/foo/bar/g; s/baz/qux/g' file.txt          # same with semicolons
@@ -102,14 +135,22 @@ sed -n '5,10p' file.txt         # print lines 5-10 (-n suppresses default output
 sed -n '5p' file.txt           # print only line 5
 sed -n '/pattern/,/pattern2/p' file.txt  # print from first match to second match
 sed -n '/error/,$p' file.txt   # print from first "error" to end of file
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Delete (d) ──
 sed '/pattern/d' file.txt       # delete lines matching pattern
 sed '5d' file.txt              # delete line 5
 sed '5,10d' file.txt           # delete lines 5-10
 sed '/^$/d' file.txt           # delete blank lines
 sed '/^[[:space:]]*$/d' file.txt  # delete blank lines (including whitespace-only)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Alternative delimiters (critical for paths) ──
 # ❌ HARD TO READ — escaping slashes
 sed 's/\/old\/path/\/new\/path/g' file.txt
@@ -171,7 +212,11 @@ awk '{print $(NF-1)}' file.txt         # second-to-last field
 awk '{print NR, $0}' file.txt          # NR = line number, prefix each line
 awk '{print FNR, $0}' file1 file2      # FNR = line number PER FILE (resets for file2)
 awk '{print NF}' file.txt              # NF = number of fields in current line
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Field separator ──
 awk -F',' '{print $1}' file.csv        # comma-delimited
 awk -F'\t' '{print $1}' file.tsv       # tab-delimited
@@ -179,7 +224,11 @@ awk -F'|' '{print $1, $3}' file.txt    # pipe-delimited
 awk -F'[ ,]+' '{print $1}' file.txt    # regex: one or more spaces or commas
 awk 'BEGIN{FS=","} {print $1}' file.csv  # same as -F,', but can set in BEGIN
 awk 'BEGIN{FS=","; OFS=" | "} {print $1, $2}' file.csv  # OFS = output field separator
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Conditions (pattern matching) ──
 awk '$3 > 100' file.txt                # print lines where field 3 > 100 (default action: print)
 awk 'NR >= 5 && NR <= 10' file.txt     # print lines 5-10
@@ -188,7 +237,11 @@ awk '/error/' file.txt                 # print lines matching "error" (like grep
 awk '!/debug/' file.txt                # print lines NOT matching "debug" (like grep -v)
 awk '$1 == "GET"' access.log           # lines where field 1 is exactly "GET"
 awk '$9 >= 400 && $9 < 500' access.log # lines where field 9 (HTTP status) is 4xx
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Accumulation (sum, count, average) ──
 awk '{sum += $1} END {print sum}' nums.txt     # sum of first column
 awk '{sum += $1; count++} END {print sum/count}' nums.txt  # average
@@ -219,21 +272,33 @@ log="${1:-access.log}"    # default to access.log
 # ── Top 10 IPs by request count ──
 # $1 = client IP; sort | uniq -c | sort -rn | head = frequency-sorted
 awk '{print $1}' "$log" | sort | uniq -c | sort -rn | head -10
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Top 10 requested URLs ──
 # $7 = request path (field 7 in Common Log Format: "GET /path HTTP/1.1")
 awk '{print $7}' "$log" | sort | uniq -c | sort -rn | head -10
 
 # ── HTTP status code distribution ──
 awk '{print $9}' "$log" | sort | uniq -c | sort -rn
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Busiest hour (hour with most requests) ──
 # $4 = timestamp "[10/Jan/2024:14:32:01" → cut -d: -f2 = "14"
 awk '{print $4}' "$log" | cut -d: -f2 | sort | uniq -c | sort -rn | head -1
 
 # ── 4xx/5xx errors by IP ──
 awk '$9 >= 400 {print $1, $9}' "$log" | sort | uniq -c | sort -rn | head -20
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Bandwidth by IP (sum of $10 = bytes sent) ──
 awk '{bandwidth[$1] += $10} END {for (ip in bandwidth) printf "%s %d\n", ip, bandwidth[ip]}' "$log" | sort -k2 -rn | head -10
 
@@ -264,7 +329,11 @@ sort -R file.txt            # random shuffle
 sort -s -k2 file.txt        # stable sort (preserve order of equal-key lines)
 sort -S 50% file.txt        # use 50% of RAM for sorting (large files)
 sort --parallel=4 file.txt  # use 4 threads (GNU sort)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ⚠️ LC_ALL=C for deterministic sorting ──
 # Locale affects sort order: en_US.UTF-8 may sort case-insensitively or accent-awarely
 sort file.txt               # locale-dependent: might be case-insensitive
@@ -317,7 +386,11 @@ awk '!seen[tolower($0)]++' file.txt
 echo "hello" | tr 'a-z' 'A-Z'          # HELLO — lowercase to uppercase
 echo "hello" | tr 'el' 'ip'            # hippo — e→i, l→p
 echo "hello world" | tr ' ' '_'        # hello_world — spaces to underscores
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Delete (-d) ──
 echo "hello 123 world" | tr -d '0-9'   # hello  world — delete digits
 echo "hello" | tr -d 'l'               # heo — delete l's
@@ -326,14 +399,22 @@ echo "hello world" | tr -d '[:space:]' # helloworld — delete all whitespace
 # ── Squeeze (-s) — collapse repeats ──
 echo "hello    world" | tr -s ' '      # hello world — collapse multiple spaces to one
 echo "aaabbbccc" | tr -s 'abc'        # abc — squeeze each repeated char
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Delete complement (-dc) — keep ONLY matching ──
 echo "hello123world" | tr -dc '0-9'    # 123 — delete everything EXCEPT digits
 echo "hello world" | tr -dc 'a-z\n'   # helloworld — keep only lowercase + newlines
 
 # ── Rot13 ──
 echo "hello" | tr 'a-zA-Z' 'n-za-mN-ZA-M'  # uryyb — rot13 encoding
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ⚠️ tr is CHARACTER-based, not pattern-based ──
 echo "abc" | tr 'abc' '123'   # 123 — each char: a→1, b→2, c→3
 echo "abc" | tr 'abc' '12'    # 122 — c maps to 2 (last char of set2 repeats for extra chars in set1)
@@ -352,7 +433,11 @@ grep "ERROR" log.txt | sed 's/^\[.*\] //' | sort -u
 
 # ── Lines longer than 80 chars ──
 awk 'length > 80' file.txt
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Largest files (top 10) ──
 du -s * | sort -rn | head -10
 
@@ -361,14 +446,22 @@ tr '[:space:][:punct:]' '\n' < file.txt | grep -v '^$' | sort | uniq -c | sort -
 
 # ── Find all unique file extensions in a directory ──
 find . -type f -name '*.*' | sed 's/.*\.//' | sort | uniq -c | sort -rn
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Count lines of code by language ──
 find . -name '*.sh' -exec wc -l {} + | tail -1
 find . -name '*.py' -exec wc -l {} + | tail -1
 
 # ── Extract all URLs from a file ──
 grep -oE 'https?://[^ ]+' file.txt | sort -u
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── CSV: sum of column 2, grouped by column 1 ──
 awk -F',' '{sum[$1] += $2} END {for (k in sum) printf "%s,%d\n", k, sum[k]}' data.csv | sort
 
@@ -387,7 +480,11 @@ str="hello world"
 upper=$(echo "$str" | sed 's/.*/\U&/')   # GNU sed only
 # ✅ FAST (in-process)
 upper="${str^^}"                         # Bash 4+ parameter expansion
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Use `awk` instead of `grep + sed + cut` for complex field extraction ──
 # ❌ CHAINED (3 subprocesses)
 grep "error" log.txt | sed 's/.*error: //' | cut -d' ' -f1
@@ -398,7 +495,11 @@ awk '/error/ {sub(/.*error: /, ""); print $1}' log.txt
 printf '%s\n' '1.2.3' '1.2.10' '1.2.2' | sort -V
 # 1.2.2 1.2.3 1.2.10 — correct (numeric version ordering)
 # Without -V: 1.2.10 1.2.2 1.2.3 — wrong (string sort: "10" < "2")
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `tac` (reverse) for processing a file bottom-to-top ──
 tac log.txt | head -100   # last 100 lines, in order (tac reverses, head takes first 100)
 tail -100 log.txt         # same result (faster for large files)
@@ -420,7 +521,11 @@ grep -Pzo '"key"\s*:\s*"value"' file.json   # -z: null-delimited (GNU only)
 # ── macOS grep vs GNU grep ──
 # macOS BSD grep doesn't support -P (PCRE). Use -E (ERE) or install ripgrep (rg).
 # macOS BSD grep -o behaves slightly differently with capture groups.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `sed` regex differs between GNU and BSD ──
 # GNU sed: supports \s, \d, \b, etc. (GNU extensions)
 # BSD sed: POSIX BRE only — no \s, \d. Use [[:space:]], [0-9], etc.
@@ -429,7 +534,11 @@ grep -Pzo '"key"\s*:\s*"value"' file.json   # -z: null-delimited (GNU only)
 # ── `cut` can't handle quoted CSV ──
 echo '"Smith, John",30' | cut -d',' -f1    # "Smith  — broken (comma inside quotes)
 # Use a proper CSV parser: csvkit, mlr (Miller), or awk with a CSV module.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `sort` locale: LC_ALL=C for determinism ──
 # en_US.UTF-8: sort might be case-insensitive, accent-aware, or locale-version-dependent
 # C: pure ASCII byte order — always the same. Use LC_ALL=C in scripts.
@@ -437,7 +546,11 @@ echo '"Smith, John",30' | cut -d',' -f1    # "Smith  — broken (comma inside qu
 # ── `uniq -c` output has leading spaces ──
 sort file | uniq -c | sort -rn   # uniq -c adds leading spaces: "  5 hello"
 # To strip: | sed 's/^ *//' or | awk '{print $1, $2}'
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `xargs` breaks on spaces without -0 ──
 find . -name "*.txt" | xargs grep "pattern"      # breaks on filenames with spaces
 find . -name "*.txt" -print0 | xargs -0 grep "pattern"  # safe (null-delimited)

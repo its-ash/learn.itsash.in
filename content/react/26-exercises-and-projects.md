@@ -1,9 +1,30 @@
 ---
 title: "26 — Exercises & Projects"
-description: "Capstone exercises and project ideas spanning beginner, intermediate, and advanced levels. 15 exercises (5 per tier) with Requirements + Stretch, 5 full project ideas, and mastery self-check questions. References earlier chapters for deeper exploration."
+description: "From beginner to pro."
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # 26 — Exercises & Projects
+
+**Practice goal** · Switch users without retaining the previous shopping cart.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<Cart key={accountId} />
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Resets local state on account changes. Test switching accounts with an unfinished order.
+
+</details>
 
 Reading twenty-five chapters builds vocabulary; building things builds judgment. Each exercise and project references the chapters where the relevant concepts are covered — hit a wall, then go back to that chapter. The wall is where the learning happens.
 
@@ -167,3 +188,11 @@ A Next.js (or RSC framework) blog with Server Components, streaming, and SEO.
 //    the curriculum. If not, the chapter reference tells you exactly where to go back.
 ```
 ::
+
+## 💡 Tips & Tricks
+
+**Workflow** · Record one interaction in the profiler before memoizing list rows.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · Index keys can move edited text between records after deletion. Use persistent IDs.

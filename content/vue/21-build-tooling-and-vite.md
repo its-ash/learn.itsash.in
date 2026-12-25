@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Build Tooling & Vite
-description: Vite dev server HMR internals, plugin pipeline, production build optimization, environment variables, CSS code splitting, and alias configuration.
+title: "21 — Build Tooling & Vite"
+description: "HMR internals, plugin pipeline, env variables, CSS scoped/modules/preprocessors, production build optimization."
+section: "Advanced"
+tags: ["build", "tooling", "vite"]
 ---
 
 # 21 — Build Tooling & Vite
+
+**Practice goal** · Distinguish a missing environment flag from the string false.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+console.log(import.meta.env.VITE_PUBLIC_FLAG === 'true')
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Compares a string. The nonempty string false is truthy in a Boolean conversion.
+
+</details>
 
 ## Vite Dev Server — HMR (Hot Module Replacement)
 
@@ -223,6 +244,7 @@ export default defineConfig({
 }
 </style>
 ```
+::
 
 ::code-wrapper{language="scss" filename="preprocessor.scss"}
 ```scss
@@ -332,6 +354,7 @@ The env variable is named `API_KEY`, but Vite only exposes variables prefixed wi
 # .env
 VITE_API_KEY=my-secret-key  # VITE_ prefix → exposed to client
 ```
+::
 
 ::code-wrapper{language="typescript" filename="EnvFixed.ts"}
 ```typescript

@@ -1,9 +1,26 @@
 ---
 title: "14 — Multi-Agent & Agentic Workflows"
-description: "Orchestrator/sub-agent patterns, structured handoffs, parallel vs sequential execution, synthesis design, human-in-the-loop checkpoints, and multi-agent failure modes. Code-first reference for mid-to-senior engineers."
+description: "Orchestrator/sub-agent patterns, structured handoffs, synthesis design, and human-in-the-loop enforcement."
+section: "Advanced"
+tags: ["multi", "agent", "agentic", "workflows"]
 ---
 
 # 14 — Multi-Agent & Agentic Workflows
+
+**Practice goal** · Specify which reviewer can resolve an evidence conflict.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Two reviewers disagree on a refund. Return the disputed clause and its source.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Compare cited evidence. Voting alone cannot resolve different policy versions.
+
+</details>
 
 ## Single Agent vs. Multi-Agent: The Actual Decision
 

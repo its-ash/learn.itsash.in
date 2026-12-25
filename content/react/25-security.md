@@ -1,9 +1,30 @@
 ---
 title: "25 — Security"
-description: "XSS in React, dangerouslySetInnerHTML, URL/href injection, CSP headers, dependency auditing, and where React's automatic escaping ends. Code-first reference for mid-to-senior React engineers."
+description: "XSS boundaries, dependency risk, secrets, CSP."
+section: "Advanced"
+tags: ["security"]
 ---
 
 # 25 — Security
+
+**Practice goal** · Render a user-supplied tag literally.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<p>{comment}</p>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Renders string markup as text. Keep user comments out of raw HTML insertion.
+
+</details>
 
 ## React's Automatic XSS Protection
 
@@ -82,7 +103,7 @@ function SafeLink({ href, children, ...props }) {
 ## Content Security Policy (CSP)
 
 ::code-wrapper{language="text" filename="csp_header.txt"}
-```
+```text
 # CSP header — defense in depth against XSS even if a sanitization bug exists.
 # Set as a response header: Content-Security-Policy: ...
 
@@ -225,6 +246,7 @@ What's the risk?
 
 **Fix**: sanitize with DOMPurify regardless of the source:
 
+::code-wrapper{language="javascript"}
 ```javascript
 import DOMPurify from 'dompurify'
 
@@ -236,6 +258,7 @@ function Comment({ content }) {
   return <div dangerouslySetInnerHTML={{ __html: clean }} />
 }
 ```
+::
 
 The lesson: never bypass React's escaping without sanitization, regardless of the content source. "Trusted" users can be compromised, and stored XSS is the most dangerous type — it persists and affects every viewer.
 

@@ -1,9 +1,30 @@
 ---
 title: "23 — Encoding: JSON, CSV, gob"
-description: "Struct tag mechanics, streaming JSON, json.Number precision, custom marshalers, CSV streaming, and gob for Go-to-Go serialization."
+description: "Struct tags, `omitempty` traps, streaming JSON, `json.Number` precision, custom marshalers, `gob`."
+section: "Advanced"
+tags: ["encoding"]
 ---
 
 # 23 — Encoding: JSON, CSV, gob
+
+**Practice goal** · Produce an empty array for zero API results.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+b, _ := json.Marshal([]int(nil)); fmt.Println(string(b))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints null. Initialize an empty slice to encode an empty array.
+
+</details>
 
 ## JSON — Struct Tags and `omitempty`
 
@@ -18,7 +39,11 @@ type User struct {
 	Age      *int   `json:"age,omitempty"`              // *int: nil=omit, 0=include
 	CreatedAt time.Time `json:"created_at"`              // snake_case in JSON
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── omitempty traps ───
 type Response struct {
 	Count int    `json:"count,omitempty"`   // 0 → omitted (but 0 may be valid!)
@@ -41,6 +66,7 @@ fr := FixedResponse{Count: &c}
 data, _ = json.Marshal(fr)
 // {"count":0}  — 0 is included because *int is non-nil
 ```
+::
 
 ## JSON — Streaming with `json.Encoder`/`Decoder`
 
@@ -61,7 +87,11 @@ func writeNDJSON(path string, records []User) error {
 	}
 	return nil
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Decoder — streaming read (HTTP bodies, large files) ───
 func decodeStream(r io.Reader) error {
 	dec := json.NewDecoder(r)
@@ -75,7 +105,11 @@ func decodeStream(r io.Reader) error {
 	}
 	return nil
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── DisallowUnknownFields — strict schema ───
 func strictDecode(r io.Reader, v any) error {
 	dec := json.NewDecoder(r)
@@ -84,6 +118,7 @@ func strictDecode(r io.Reader, v any) error {
 }
 // Useful for API clients where the server shouldn't add fields silently.
 ```
+::
 
 ## JSON — The `float64` Number Trap
 
@@ -122,6 +157,7 @@ func jsonStruct() {
 	fmt.Println(d.ID)  // 12345678901234567890 — exact
 }
 ```
+::
 
 ## Custom Marshalers — `MarshalJSON`/`UnmarshalJSON`
 
@@ -160,6 +196,7 @@ p := Product{Price: Money{cents: 1234}}
 data, _ := json.Marshal(p)
 // {"price":"$12.34"}
 ```
+::
 
 ## JSON — Handling Null and Empty
 
@@ -197,6 +234,7 @@ func nullDemo() {
 // For APIs: distinguish "field absent" (null) from "field is empty" ("")
 // Use *string (null = absent, "" = explicitly empty).
 ```
+::
 
 ## CSV — Streaming Read/Write
 
@@ -235,6 +273,7 @@ func writeCSV(path string, records [][]string) error {
 	return w.Flush()  // ✅ check Flush error (defer discards it)
 }
 ```
+::
 
 ## `gob` — Go-to-Go Binary Serialization
 
@@ -278,6 +317,7 @@ func gobDecode(data []byte) ([]CacheEntry, error) {
 // gob.Register(MyType{})
 // Without registration, decoding an interface value panics.
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -313,15 +353,18 @@ type T struct {
 t := T{A: 0, B: "", C: nil}
 data, _ := json.Marshal(t)
 ```
+::
 
 What's the JSON output?
 ::
 <details>
 <summary>Answer</summary>
 
+::code-wrapper{language="json"}
 ```json
 {"a":0}
 ```
+::
 
 - `A` → `"a":0` — no `omitempty`, always included.
 - `B` → omitted — `omitempty` + zero value (`""`).

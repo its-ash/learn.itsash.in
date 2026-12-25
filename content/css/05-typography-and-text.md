@@ -1,9 +1,30 @@
 ---
 title: "05 — Typography Engine: Font Loading, Variable Fonts & Text Overflow"
-description: "Font-display strategies, variable font axes, line-height unitless math, single and multi-line truncation, and white-space/word-break edge cases. Code-first reference for production typography systems."
+description: "`font-display` strategies, variable font axes, unitless line-height, single/multi-line truncation."
+section: "Foundations"
+tags: ["typography", "text"]
 ---
 
 # 05 — Typography Engine: Font Loading, Variable Fonts & Text Overflow
+
+**Practice goal** · Check whether a large inline link clips at double zoom.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+p { line-height: 1.5; } p strong { font-size: 20px; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Gives strong a 30px line height. A unitless multiplier is inherited and recomputed.
+
+</details>
 
 Typography is 80% of web UI. The engine handles it through: font matching (fallback stack), font loading (FOIT/FOUT), text layout (line boxes, wrapping, truncation), and OpenType features (variable font axes). Every "my text overlaps" or "my font flashes" bug is in one of these stages.
 

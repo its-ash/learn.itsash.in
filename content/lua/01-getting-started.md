@@ -1,9 +1,32 @@
 ---
-title: Lua 01 — Runtime Architecture, Embedding & Execution Model
-description: Deep-dive into Lua's VM, chunk compilation, registry, embedding boundary, and the require/dofile/loadfile execution pipeline. Production-grade patterns for sandboxing, hot-reload, and C interop.
+title: "01 — Runtime Architecture, Embedding & Execution Model"
+description: "Chunk compilation, `load`/`loadfile`/`require` pipeline, `_G` registry, sandboxing, hot-reload."
+section: "Foundations"
+tags: ["getting", "started"]
 ---
 
 # 01 — Runtime Architecture, Embedding & Execution Model
+
+At a Lua prompt, enter `local price = 4; print(price * 3)` as one line. The local name lives within the submitted chunk. A later interactive line may run as a separate chunk.
+
+**Practice goal** · Record the interpreter version beside a failing test.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+print(_VERSION)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Reports the active interpreter. A second installed binary can run a different language version.
+
+</details>
 
 Lua is a register-based VM that compiles source to bytecode, then executes on a stack-machine. The entire runtime is a C library (`liblua`) — the `lua` executable is a thin 200-line wrapper. Understanding the compilation→execution boundary, the registry, and how chunks are loaded is the difference between "scripting" and engineering with Lua.
 

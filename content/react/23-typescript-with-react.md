@@ -1,13 +1,34 @@
 ---
 title: "23 — TypeScript with React"
-description: "Typing props, state, hooks, events, refs, and context in React. Discriminated unions for component variants, utility types, generics, and common type pitfalls. Code-first reference for mid-to-senior React engineers."
+description: "Typed props, hooks, generics, event types."
+section: "Advanced"
+tags: ["typescript", "with", "react"]
 ---
 
 # 23 — TypeScript with React
 
+**Practice goal** · Require a handler only in editable mode.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="typescript"}
+```typescript
+type Props = { mode: 'read' } | { mode: 'edit'; save: () => void }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Permits save only after narrowing to edit. A single optional callback would allow invalid editing props.
+
+</details>
+
 ## Typing Component Props
 
-::code-wrapper{language="typescript" filename="typing_props.tsx"}
+::code-wrapper{language="tsx" filename="typing_props.tsx"}
 ```tsx
 import { type ReactNode, type PropsWithChildren } from 'react'
 
@@ -41,7 +62,7 @@ function Button({ label, variant = 'primary', size = 'md', onClick, disabled, ch
 
 ## Discriminated Unions for Variant Props
 
-::code-wrapper{language="typescript" filename="discriminated_unions.tsx"}
+::code-wrapper{language="tsx" filename="discriminated_unions.tsx"}
 ```tsx
 // DISCRIMINATED UNION: different prop shapes for different variants.
 // The `variant` field is the discriminant — TypeScript narrows based on it.
@@ -78,7 +99,7 @@ function Input(props: InputProps) {
 
 ## Typing Event Handlers
 
-::code-wrapper{language="typescript" filename="typing_events.tsx"}
+::code-wrapper{language="tsx" filename="typing_events.tsx"}
 ```tsx
 // React provides typed event interfaces. The generic is the DOM element type.
 
@@ -120,7 +141,7 @@ function Form() {
 
 ## Typing Hooks
 
-::code-wrapper{language="typescript" filename="typing_hooks.tsx"}
+::code-wrapper{language="tsx" filename="typing_hooks.tsx"}
 ```tsx
 // useState: inferred from initial value, or explicit generic
 const [count, setCount] = useState(0)           // infers number
@@ -153,7 +174,7 @@ const [state, dispatch] = useReducer(reducer, initialState)
 
 ## Typing Refs and forwardRef
 
-::code-wrapper{language="typescript" filename="typing_forwardref.tsx"}
+::code-wrapper{language="tsx" filename="typing_forwardref.tsx"}
 ```tsx
 import { forwardRef, useRef, useImperativeHandle } from 'react'
 
@@ -188,7 +209,7 @@ const ControlledInput = forwardRef<InputHandle, ControlledInputProps>(
 
 ## Utility Types for Props
 
-::code-wrapper{language="typescript" filename="utility_types.tsx"}
+::code-wrapper{language="tsx" filename="utility_types.tsx"}
 ```tsx
 import { type ComponentProps, type PropsWithChildren, type HTMLAttributes } from 'react'
 
@@ -218,7 +239,7 @@ type OnlyClickProps = Pick<ComponentProps<'button'>, 'onClick' | 'disabled'>
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.tsx"}
+::code-wrapper{language="tsx" filename="tips.tsx"}
 ```tsx
 // [Idiom] Use `type` for props (not `interface`) when you need unions, intersections,
 // or utility types. Use `interface` when you need declaration merging (rare for props).
@@ -242,7 +263,7 @@ type OnlyClickProps = Pick<ComponentProps<'button'>, 'onClick' | 'disabled'>
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge_cases.tsx"}
+::code-wrapper{language="tsx" filename="edge_cases.tsx"}
 ```tsx
 // [Gotcha] useRef<T>(null) creates a ref of type RefObject<T | null>. You can't
 // pass it to a DOM element that expects Ref<T> without the null check.
@@ -270,7 +291,7 @@ type OnlyClickProps = Pick<ComponentProps<'button'>, 'onClick' | 'disabled'>
 
 A component receives a `ref` prop but TypeScript says it's not a valid prop:
 
-::code-wrapper{language="typescript" filename="spot_the_bug.tsx"}
+::code-wrapper{language="tsx" filename="spot_the_bug.tsx"}
 ```tsx
 function MyInput(props: { value: string; onChange: (v: string) => void; ref?: React.Ref<HTMLInputElement> }) {
   return <input ref={props.ref} value={props.value} onChange={e => props.onChange(e.target.value)} />
@@ -284,6 +305,7 @@ function MyInput(props: { value: string; onChange: (v: string) => void; ref?: Re
 
 `ref` is not a regular prop in React — it's special. React intercepts `ref` and doesn't pass it through to `props`. You can't type it as a regular prop and expect it to work. You must use `forwardRef`:
 
+::code-wrapper{language="tsx"}
 ```tsx
 const MyInput = forwardRef<HTMLInputElement, Omit<MyInputProps, 'ref'>>(
   function MyInput(props, ref) {
@@ -291,6 +313,7 @@ const MyInput = forwardRef<HTMLInputElement, Omit<MyInputProps, 'ref'>>(
   }
 )
 ```
+::
 
 The same applies to `key` — React also intercepts it and doesn't pass it as a prop.
 
@@ -298,7 +321,7 @@ The same applies to `key` — React also intercepts it and doesn't pass it as a 
 
 ## Key Takeaways
 
-::code-wrapper{language="typescript" filename="key_takeaways.tsx"}
+::code-wrapper{language="tsx" filename="key_takeaways.tsx"}
 ```tsx
 // 1. Type props with interface or type. Use discriminated unions for variant
 //    components — the discriminant gives exhaustive switch checking + autocomplete.

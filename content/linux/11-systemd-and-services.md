@@ -1,4 +1,30 @@
+---
+title: "11 — systemd & Services"
+description: "Units, drop-ins, `daemon-reload`, timers, resource limits, `journalctl`."
+section: "Intermediate"
+tags: ["systemd", "services"]
+---
+
 # 11 — systemd & Services
+
+**Practice goal** · Identify a service that is enabled but inactive.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+systemctl is-enabled ssh.service
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Checks startup configuration on systems with this unit. Use is-active for current state.
+
+</details>
 
 **systemd** is the init system and service manager on virtually every modern Linux distribution. It starts at boot (PID 1), launches all other services, monitors them, manages logging, networking, timers, and more. This chapter covers unit management, drop-in overrides, timers, resource limits, and the gotchas that cause service failures.
 

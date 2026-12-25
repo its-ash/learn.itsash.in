@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 28 — TypeScript Essentials: Type System, Generics & Conditional Types"
-description: "Deep-dive into TypeScript: structural typing vs nominal, type vs interface, generics with constraints, conditional types and inference, mapped types, utility types, and declaration files. Code-first reference for senior engineers."
+title: "28 — TypeScript Essentials: Type System, Generics & Conditional Types"
+description: "Structural typing, generics, conditional types, utility types, declaration files — add type safety to JS"
+section: "Advanced"
+tags: ["typescript", "essentials"]
 ---
 
 # 28 — TypeScript Essentials: Type System, Generics & Conditional Types
+
+**Practice goal** · Limit a function parameter to IDs in a readonly tuple.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="typescript"}
+```typescript
+const ids = [1, 2] as const; type Id = typeof ids[number]
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Produces the literal union of 1 and 2. Without const assertion it widens to number.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="typescript"}
+```typescript
+const select = (id: Id) => id
+```
+::
+
+With the tuple above, select(3) fails type checking. Validate external input separately at runtime.
+
+</details>
 
 ## Structural Typing vs Nominal Typing
 
@@ -47,7 +81,11 @@ interface Window {  // declaration merging — adds to the existing interface
     anotherProp: number;
 }
 // window.customProp;  window.anotherProp;  // both available
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── type: more flexible (unions, intersections, primitives, mapped types) ──
 type ID = number | string;           // union (interface can't do this)
 type Callback<T> = (value: T) => void; // function type
@@ -57,14 +95,22 @@ type Pair = [string, number];        // tuple (interface can't do this)
 // ── When to use which ──
 // interface: object shapes, class implementations, extensible (merging), public API
 // type: unions, intersections, tuples, mapped types, utility types, internal types
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Extending ──
 interface Animal { name: string; }
 interface Dog extends Animal { bark(): void; }  // interface extends interface
 
 type Animal2 = { name: string };
 type Dog2 = Animal2 & { bark(): void };  // type intersection (&)
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Both can represent object shapes ──
 type UserType = { id: number; name: string };
 interface UserInterface { id: number; name: string; }
@@ -83,7 +129,11 @@ function identity<T>(value: T): T {  // T is a type parameter
 }
 const result = identity("hello");  // T is inferred as string → result: string
 const num = identity(42);          // T is inferred as number → num: number
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Generic constraints: restrict what T can be (extends) ──
 function getLength<T extends { length: number }>(value: T): number {
     return value.length;  // T must have a `length` property
@@ -91,7 +141,11 @@ function getLength<T extends { length: number }>(value: T): number {
 getLength("hello");  // ✅ string has length
 getLength([1, 2, 3]); // ✅ array has length
 getLength(123);       // ❌ number doesn't have length
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── keyof constraint: get keys of a type ──
 function getProperty<T, K extends keyof T>(obj: T, key: K): T[K] {
     return obj[key];  // return type is T[K] (the type of the property at key K)
@@ -100,7 +154,11 @@ const user = { name: "Alice", age: 30 };
 getProperty(user, "name");  // returns string (type of user.name)
 getProperty(user, "age");   // returns number (type of user.age)
 getProperty(user, "email"); // ❌ "email" is not a key of user
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Generic class: type parameter on the class ──
 class Stack<T> {
     private items: T[] = [];
@@ -111,7 +169,11 @@ class Stack<T> {
 const numberStack = new Stack<number>();
 numberStack.push(1);    // ✅ number
 numberStack.push("a");  // ❌ string is not assignable to number
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Default type parameters ──
 function createArray<T = string>(length: number, value: T): T[] {
     return Array.from({ length }, () => value);
@@ -135,7 +197,11 @@ type ReturnType<T> = T extends (...args: any[]) => infer R ? R : never;
 // If T is a function, infer its return type as R; otherwise, never.
 type F = ReturnType<() => string>;  // string
 type G = ReturnType<(x: number) => boolean>;  // boolean
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Extract promise inner type ──
 type Awaited2<T> = T extends Promise<infer U> ? U : T;
 type H = Awaited2<Promise<number>>;  // number
@@ -145,7 +211,11 @@ type I = Awaited2<string>;           // string (not a promise → returns itself
 type ElementOf<T> = T extends (infer E)[] ? E : never;
 type J = ElementOf<string[]>;  // string
 type K = ElementOf<number[]>;  // number
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Extract function parameters ──
 type FirstParam<T> = T extends (first: infer P, ...rest: any[]) => any ? P : never;
 type L = FirstParam<(name: string, age: number) => void>;  // string
@@ -176,7 +246,11 @@ interface User { id: number; name: string; email: string; }
 type ReadonlyUser = Readonly<User>;     // { readonly id: number; readonly name: string; ... }
 type OptionalUser = Optional<User>;     // { id?: number; name?: string; ... }
 type NullableUser = Nullable<User>;     // { id: number | null; name: string | null; ... }
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Key remapping (TypeScript 4.1+) ──
 type Getters<T> = {
     [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K];
@@ -184,7 +258,11 @@ type Getters<T> = {
 };
 type UserGetters = Getters<User>;
 // { getId: () => number; getName: () => string; getEmail: () => string }
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Built-in utility types ──
 type PartialUser = Partial<User>;         // all properties optional
 type RequiredUser = Required<User>;       // all properties required (remove ?)
@@ -213,7 +291,11 @@ function process(value: string | number) {
         value.toFixed(2);  // narrowed to number
     }
 }
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── instanceof narrowing (class types) ──
 function handleError(error: Error | string) {
     if (error instanceof Error) {
@@ -222,7 +304,11 @@ function handleError(error: Error | string) {
         error.trim();  // narrowed to string
     }
 }
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── in narrowing (property check) ──
 interface Cat { meow(): void; }
 interface Dog { bark(): void; }
@@ -233,7 +319,11 @@ function speak(animal: Cat | Dog) {
         animal.bark();  // narrowed to Dog
     }
 }
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Custom type guards (user-defined type predicates) ──
 function isString(value: unknown): value is string {  // `value is string` is the predicate
     return typeof value === "string";
@@ -243,7 +333,11 @@ function processUnknown(value: unknown) {
         value.toUpperCase();  // narrowed to string (type guard worked)
     }
 }
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Discriminated unions (narrowing on a common property) ──
 type Result =
     | { status: "success"; data: string }
@@ -276,7 +370,11 @@ declare global {
     }
 }
 // Now `window.myCustomAPI` is typed throughout the project.
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── module.d.ts: declare types for an untyped JS module ──
 // untyped-lib.d.ts:
 declare module "untyped-lib" {
@@ -284,7 +382,11 @@ declare module "untyped-lib" {
     export const version: string;
     export type Config = { timeout: number; retries: number };
 }
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Ambient declarations (declare without implementation) ──
 declare const API_URL: string;  // provided by webpack DefinePlugin or Vite define
 // tsconfig.json: "compilerOptions": { "typeRoots": ["./node_modules/@types", "./src/types"] }
@@ -341,7 +443,11 @@ const routes = {
     about: "/about",
 } satisfies Record<string, string>;
 // `satisfies` checks the type but keeps the literal types (home: "/", not string)
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── `import type`: type-only imports (erased at runtime) ──
 import type { User } from "./types.js";  // no runtime import (just types)
 import { getUser } from "./api.js";       // runtime import (value)
@@ -354,7 +460,11 @@ function process(value: unknown) {
     }
 }
 // `any` disables all checks — `unknown` forces you to narrow before use.
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Exhaustive checking (never type) ──
 type Status = "pending" | "active" | "inactive";
 function handle(status: Status) {
@@ -381,14 +491,22 @@ function isUser(value: any): value is User {
     // Can't use `value instanceof User` (interface has no runtime presence).
     // Must manually check properties (structural validation).
 }
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── `any` disables type checking (escape hatch — avoid) ──
 // Use `unknown` instead (forces narrowing before use).
 
 // ── `null` and `undefined` are different types ──
 // strict: true enables strictNullChecks — null and undefined are not assignable to other types.
 // string | undefined ≠ string | null ≠ string | null | undefined
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── Excess property checking only applies to object literals ──
 interface User { id: number; name: string; }
 const user: User = { id: 1, name: "Alice", extra: "x" };  // ❌ excess property
@@ -399,7 +517,11 @@ const user2: User = obj;  // ✅ no excess check (obj is not a literal — struc
 const value: any = "hello";
 const num: number = value as number;  // compiles, but runtime: num is still "hello" (string)
 // `as` only affects the compiler — no runtime conversion. Use Number(value) for conversion.
+```
+::
 
+::code-wrapper{language="typescript"}
+```typescript
 // ── `interface` merging can cause surprises ──
 // If you declare the same interface twice, they merge (additive).
 // This can accidentally augment global types (like Window) — be careful.
@@ -439,6 +561,7 @@ So the handler receives the literal string `"Click"` — probably not what you w
 
 **Fix**: If you want the handler to receive an actual event object (not a string), define a proper event type:
 
+::code-wrapper{language="typescript"}
 ```typescript
 interface ClickEvent { target: HTMLElement; type: "click"; }
 type EventMap = { onClick: ClickEvent; onHover: { type: "hover" } };
@@ -449,6 +572,7 @@ function on<K extends keyof EventMap>(event: K, handler: (e: EventMap[K]) => voi
 
 on("onClick", (event) => { event.target; });  // event: ClickEvent (properly typed)
 ```
+::
 
 **The lesson**: template literal types and `infer` extract string fragments at the type level — they produce string literal types, not runtime values. If you need proper event types, use a mapped type (`EventMap`) that maps event names to their payload types.
 

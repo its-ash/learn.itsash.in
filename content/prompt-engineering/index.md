@@ -1,4 +1,8 @@
 ---
+name: Prompt engineering
+category: Tools
+icon: "ph:chats"
+order: 11
 title: "Prompt Engineering — Engineering Reference"
 description: "A code-first, production-grade prompt-engineering reference for mid-to-senior engineers. 20 chapters covering LLM mechanics, prompt structure, core and advanced techniques, RAG, tool use, multi-agent workflows, model-specific conventions, security, and evaluation at scale — through annotated code, anti-patterns, and edge cases."
 ---

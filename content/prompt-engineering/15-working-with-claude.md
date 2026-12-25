@@ -1,9 +1,26 @@
 ---
 title: "15 — Working with Claude"
-description: "Claude-specific conventions — system prompt structure, XML tags for input delimiting, extended thinking mode, literal instruction-following, and pushback encouragement. Code-first reference for mid-to-senior engineers."
+description: "XML tags, system prompt structure, extended thinking, literal instruction-following, and pushback encouragement."
+section: "Advanced"
+tags: ["working", "with", "claude"]
 ---
 
 # 15 — Working with Claude
+
+**Practice goal** · Test an empty document and a whitespace-only document.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Summarize the document inside the document tags. If empty, say “No document”.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Empty tags should trigger the fallback. Test whitespace-only input too.
+
+</details>
 
 ## System Prompt Structure
 

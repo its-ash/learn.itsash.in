@@ -1,9 +1,30 @@
 ---
 title: "11 — Methods & Receivers"
-description: "Value vs pointer receiver semantics, method-set rules for interface satisfaction, nil receiver methods, embedding promotion, and the consistency rule."
+description: "Value vs pointer semantics, consistency rule, nil receiver methods, method promotion, builder pattern."
+section: "Intermediate"
+tags: ["methods", "receivers"]
 ---
 
 # 11 — Methods & Receivers
+
+**Practice goal** · Update a counter through a pointer receiver.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+func (c Counter) Inc() { c++ }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Leaves a numeric Counter unchanged because the receiver is copied. Use a pointer receiver for mutation.
+
+</details>
 
 Methods are functions with a receiver bound to a type. Go has no classes — methods on named types provide the closest analog.
 
@@ -44,6 +65,7 @@ func demo() {
 // │ Method set: T                      │ Method set: T and *T (all)     │
 // └──────────────────────────────────────────────────────────────────────┘
 ```
+::
 
 ## The Consistency Rule
 
@@ -80,6 +102,7 @@ func (a *Account) Withdraw(amt float64) error {                  // pointer
 // Account{} satisfies only value-receiver methods (none here) —
 // users must use &Account{} or a constructor.
 ```
+::
 
 ## Method Sets and Interface Satisfaction
 
@@ -114,11 +137,16 @@ func methodSetExample() {
 
 	// This is the #1 interface gotcha: using a value where a pointer is needed.
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── The compile-time check idiom ───
 var _ Saver = (*Doc)(nil)  // compile error if *Doc doesn't satisfy Saver
 var _ Loader = Doc{}       // compile error if Doc doesn't satisfy Loader
 ```
+::
 
 ## Nil Receiver Methods — Safe Patterns
 
@@ -148,7 +176,11 @@ func (t *Tree) Find(target int) bool {
 
 // This lets you traverse a tree without nil-checking at every node:
 //   tree.Find(42)  — works even if tree is nil (returns false)
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Value receivers PANIC on nil ───
 type BadTree struct{ value int }
 func (t BadTree) Value() int { return t.value }  // value receiver
@@ -160,6 +192,7 @@ func nilValuePanic() {
 	_ = t
 }
 ```
+::
 
 ## Method Promotion via Embedding
 
@@ -188,7 +221,11 @@ func embeddingDemo() {
 	// COMPILE TIME by the static type, not the runtime type.
 	// This differs from Java/C++ virtual methods.
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Method promotion and pointer receivers ───
 type Service struct{ name string }
 func (s *Service) Name() string { return s.name }
@@ -206,6 +243,7 @@ func ptrEmbeddingDemo() {
 	fmt.Println(a.Name())  // "api" (promoted from *Service)
 }
 ```
+::
 
 ## Pointer-Receiver Methods on Unaddressable Values
 
@@ -239,6 +277,7 @@ func unaddressable() {
 	m2["a"].Inc()  // ✅ *Counter is addressable (the pointer, not the map entry)
 }
 ```
+::
 
 ## Methods on Non-Struct Types
 
@@ -262,6 +301,7 @@ func (m MyInt) IsEven() bool { return m%2 == 0 }
 // func (s []int) Sum() int { ... }  // compile error
 // Fix: name the type first: type IntSlice []int; func (s IntSlice) Sum() int
 ```
+::
 
 ## Production Pattern — Builder with Fluent API
 
@@ -316,6 +356,7 @@ req := (&RequestBuilder{}).
 	Timeout(30 * time.Second).
 	Build()
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -352,15 +393,18 @@ func main() {
 	fmt.Println(c.Value())
 }
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 2
 ```
+::
 
 Even though `Value()` has a value receiver and `Inc()` has a pointer receiver, `c.Inc()` works because `c` is an addressable variable — Go auto-takes `&c` for the pointer-receiver method call. Both `Inc()` calls modify the original `c` via the pointer.
 

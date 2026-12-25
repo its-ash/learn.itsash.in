@@ -1,4 +1,8 @@
 ---
+name: JavaScript
+category: Languages
+icon: "ph:brackets-curly"
+order: 1
 title: "JavaScript — Zero to Hero"
 description: "A comprehensive JavaScript curriculum covering engine internals, language fundamentals, async patterns, browser APIs, functional programming, design patterns, testing, performance, TypeScript, security, and production projects."
 ---

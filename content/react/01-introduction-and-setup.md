@@ -1,9 +1,32 @@
 ---
 title: "01 — Introduction & Setup"
-description: "React's declarative rendering model, virtual DOM diffing, project scaffolding with Vite, Strict Mode behavior, and the JSX-to-JS compilation pipeline. Code-first reference for mid-to-senior React engineers."
+description: "Toolchain, project scaffolding, mental model."
+section: "Foundations"
+tags: ["introduction", "setup"]
 ---
 
 # 01 — Introduction & Setup
+
+A component is a function that describes part of a screen. In a JSX project, try `function Total() { return <strong>{2 + 3}</strong> }` and render `<Total />`. The braces evaluate an expression, so the page shows 5.
+
+**Practice goal** · Measure an element only after it mounts.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+createRoot(node).render(<App />)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns before effects necessarily run. Read mounted DOM in an effect or ref.
+
+</details>
 
 ## What React Actually Is
 
@@ -109,7 +132,7 @@ export default defineConfig({
 ## Production Project Structure
 
 ::code-wrapper{language="text" filename="project_structure.txt"}
-```
+```text
 src/
 ├── main.jsx               # entry — createRoot().render(<App/>)
 ├── App.jsx                # root component, router setup
@@ -284,6 +307,7 @@ The button text updates, but `document.title` sometimes lags or shows the wrong 
 
 `document.title = ...` runs in the render body, not in a `useEffect`. React may render a component multiple times before committing to the DOM (especially in StrictMode, which double-invokes render). The render phase must be **pure** — no side effects, no mutations. Side effects belong in `useEffect`, which runs *after* the DOM commit:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function Counter() {
   const [count, setCount] = useState(0)
@@ -293,6 +317,7 @@ function Counter() {
   return <button onClick={() => setCount(c => c + 1)}>Count: {count}</button>
 }
 ```
+::
 
 In StrictMode (dev), the render body runs twice per update — the `document.title` gets set twice with potentially stale values from an abandoned render. In production it usually works by accident, but the render phase is not guaranteed to be a 1:1 mapping to commits. Move side effects to `useEffect`.
 

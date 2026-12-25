@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Reactivity Fundamentals
-description: Proxy-based reactivity internals — track/trigger dependency graph, ref vs reactive unwrapping, destructuring traps, toRef/toRefs ref creation, shallowRef for large data, custom ref factories.
+title: "03 — Reactivity Fundamentals"
+description: "Track/trigger dependency graph, ref vs reactive, destructuring trap, `toRef`/`toRefs`, `shallowRef`, `customRef`."
+section: "Foundations"
+tags: ["reactivity", "fundamentals"]
 ---
 
 # 03 — Reactivity Fundamentals
+
+**Practice goal** · Keep a destructured count reactive.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const state = reactive({ n: 0 }); const { n } = state; state.n++; console.log(n)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 0. Destructuring copies a primitive. Use toRefs for a live binding.
+
+</details>
 
 ## Dependency Tracking — How Vue Knows What to Re-render
 
@@ -131,6 +152,7 @@ watchEffect(() => {
 })
 state.count = 5  // the effect does NOT re-run; local `count` is still 0
 ```
+::
 
 ::code-wrapper{language="typescript" filename="destructuring-fix.ts"}
 ```typescript

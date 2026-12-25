@@ -1,9 +1,30 @@
 ---
-title: Lua 09 — Error Handling, pcall & Structured Errors
-description: Deep-dive into Lua's error model: error() with levels and objects, pcall/xpcall semantics, structured error types with metatables, try/catch/finally simulation, error propagation with traceback preservation, debug library introspection, and production patterns for retry, circuit breakers, and resource cleanup with <close>.
+title: "09 — Error Handling, `pcall` & Structured Errors"
+description: "`error` levels, `pcall`/`xpcall`, structured errors with metatables, retry with backoff, circuit breaker, `<close>` cleanup."
+section: "Intermediate"
+tags: ["error", "handling"]
 ---
 
 # 09 — Error Handling, `pcall` & Structured Errors
+
+**Practice goal** · Distinguish a false result from a thrown error.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+print(pcall(function() return false end))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true then false. The first result records call success.
+
+</details>
 
 Lua's error model: `error()` throws, `pcall()`/`xpcall()` catch. There are no `try`/`catch` keywords — error handling is functional. Errors carry a message (string or any value). The `debug` library provides stack traces and local variable introspection. Lua 5.4 adds `<close>` for deterministic cleanup. This chapter covers production patterns: structured errors, error propagation with level correction, retry/circuit-breaker logic, and traceback-preserving error handlers.
 
@@ -32,6 +53,7 @@ divide(10, 0)  -- error: stdin:LINE: division by zero (points here, not inside d
 -- Error with a table (structured error — Lua 5.2+ preserves the table)
 error({code = "E_AUTH", message = "invalid token", details = {user = "alice"}})
 ```
+::
 
 ## `pcall()` — Protected Call
 
@@ -60,6 +82,7 @@ print(ok3, lo, hi)  -- true  5  10
 local ok4, e1, e2 = pcall(function() error("oops") end)
 print(ok4, e1, e2)  -- false  "oops"  nil (only ok + err, no 3rd value)
 ```
+::
 
 ## `xpcall()` — Protected Call with Handler
 
@@ -89,6 +112,7 @@ if not ok then
   print(err_obj.traceback)   -- full stack trace
 end
 ```
+::
 
 ## Structured Errors with Metatables
 
@@ -146,6 +170,7 @@ if not ok then
   end
 end
 ```
+::
 
 ## `try`/`catch`/`finally` Simulation
 
@@ -183,6 +208,7 @@ local content = try_catch_finally(
 )
 print(content)  -- file content or nil
 ```
+::
 
 ## Error Propagation with Level Correction
 
@@ -206,6 +232,7 @@ end
 log_and_reraise(function() error("original") end, "processing user input")
 -- error: "original" — traceback points to the log_and_reraise call site
 ```
+::
 
 ## `debug` Library — Introspection
 
@@ -258,6 +285,7 @@ debug.sethook(line_hook, "l")  -- "l" = line, "c" = call, "r" = return
 -- ... code to trace ...
 debug.sethook()  -- remove hook (pass nothing)
 ```
+::
 
 ## Production: Retry with Exponential Backoff
 
@@ -300,6 +328,7 @@ end, {
   end,
 })
 ```
+::
 
 ## Production: Circuit Breaker
 
@@ -352,6 +381,7 @@ for i = 1, 10 do
   if not result then print("call " .. i .. " failed: " .. tostring(err)) end
 end
 ```
+::
 
 ## `<close>` for Deterministic Cleanup (Lua 5.4+)
 
@@ -390,6 +420,7 @@ do
   -- lock released here automatically (deterministic, not GC-based)
 end
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -468,6 +499,7 @@ end
 
 handler()
 ```
+::
 
 <details>
 <summary>Answer</summary>
@@ -476,6 +508,7 @@ The `debug.traceback` call produces a **useless trace** — by the time `pcall` 
 
 To capture the **original** stack trace, you must use `xpcall` with a handler that calls `debug.traceback` **before** the stack unwinds:
 
+::code-wrapper{language="lua"}
 ```lua
 local function risky() error("failed") end
 
@@ -489,6 +522,7 @@ end
 
 handler()
 ```
+::
 
 The key insight: `pcall` unwinds the stack before returning control. Only `xpcall`'s handler runs while the stack is still intact.
 

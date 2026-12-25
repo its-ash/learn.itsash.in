@@ -1,4 +1,30 @@
+---
+title: "02 — The Shell & Command Line"
+description: "Redirection order, pipeline concurrency, exit codes, job control."
+section: "Foundations"
+tags: ["shell", "command", "line"]
+---
+
 # 02 — The Shell & Command Line
+
+**Practice goal** · Print a literal dollar sign beside an expanded path.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+printf '<%s>\n' "$HOME" '$HOME'
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Expands only the double-quoted variable. Single quotes preserve the dollar sign.
+
+</details>
 
 The shell reads commands, interprets them, and runs programs. On Linux, the default is **Bash** (GNU Bourne Again Shell). This chapter covers the shell as a production interface — redirection mechanics, pipeline concurrency, process lifecycle, and the gotchas that cause silent failures in scripts.
 

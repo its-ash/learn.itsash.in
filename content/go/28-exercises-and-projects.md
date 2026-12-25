@@ -1,9 +1,30 @@
 ---
 title: "28 — Exercises & Project Ideas"
-description: "Production-graded exercises from beginner to expert — covering generics, concurrency patterns, I/O streaming, error handling, and a capstone concurrent web crawler."
+description: "From beginner to expert: generics, concurrency patterns, concurrent web crawler, graceful server, capstone task queue."
+section: "Practice"
+tags: ["exercises", "projects"]
 ---
 
 # 28 — Exercises & Project Ideas
+
+**Practice goal** · Reject an empty record while retaining an empty field.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+fmt.Println(strings.Split("", ","))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Looks like an empty slice but contains one empty string. Check length before accepting an import.
+
+</details>
 
 Practice exercises progressing from beginner to expert, covering every chapter. Set up a module and work through them.
 
@@ -72,6 +93,7 @@ func main() {
 	enc.Encode(result)
 }
 ```
+::
 
 ### 2. Stack and Queue with Generics
 
@@ -108,6 +130,7 @@ func (s *Stack[T]) Len() int { return len(s.items) }
 //     assert(s.Len() == 1)
 // }
 ```
+::
 
 ### 3. Word Frequency Counter
 
@@ -208,6 +231,7 @@ func (c *Cache) evictExpired() {
 	}
 }
 ```
+::
 
 ## Advanced
 
@@ -338,6 +362,7 @@ func (c *Crawler) fetch(ctx context.Context, j job) (Result, []string) {
 	return Result{URL: j.url, Title: title, Depth: j.depth}, links
 }
 ```
+::
 
 ### 11. JSON Streaming Server
 
@@ -396,6 +421,7 @@ func main() {
 	log.Println("server stopped")
 }
 ```
+::
 
 ## Expert
 
@@ -434,6 +460,14 @@ Build a task queue with:
 5. **Run `go vet` and `golangci-lint`** — catch issues before they become bugs.
 6. **Use `go test -race`** — catch data races in concurrent code.
 7. **Profile with `pprof`** — find the actual bottleneck before optimizing.
+
+## 💡 Tips & Tricks
+
+**Workflow** · Run the smallest failing input under the race detector before adding more workers.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Boundary** · A receiver that exits early can strand a sender. Make cancellation reachable at every blocking send.
 
 ## 📚 What's Next
 

@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 02 — Variable Binding, TDZ Internals & Type Coercion Engine"
-description: "Deep-dive into JavaScript variable mechanics: let/const/var scope and hoisting internals, the Temporal Dead Zone (TDZ), primitive vs reference memory model, and the abstract type coercion algorithm. Code-first reference for senior engineers."
+title: "02 — Variable Binding, TDZ Internals & Type Coercion Engine"
+description: "TDZ, type coercion, IEEE 754 floats, BigInt — avoid silent bugs from coercion and floating-point"
+section: "Foundations"
+tags: ["variables", "data", "types"]
 ---
 
 # 02 — Variable Binding, TDZ Internals & Type Coercion Engine
+
+**Practice goal** · Preserve false, zero and an empty string while defaulting null.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+const quota = 0; console.log(quota ?? 10)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Keeps zero. Logical OR would replace a valid zero. Nullish coalescing only replaces null and undefined.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+[false, 0, '', null, undefined].map(value => value ?? 'missing')
+```
+::
+
+Only the last two entries change. Check the input contract before choosing a default.
+
+</details>
 
 ## `let` / `const` / `var`: Scope and Hoisting Internals
 
@@ -21,9 +55,13 @@ function varScope() {
     }
     console.log(x);  // 10 — var leaks out of the block
 }
-// var x is visible from the point of declaration to the END of the function
+// var x is visible throughout the function, including before the assignment
 // (not just the block it's declared in)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── let/const: block-scoped (lexical block scope) ──
 function letScope() {
     if (true) {
@@ -31,15 +69,23 @@ function letScope() {
     }
     console.log(y);  // ReferenceError: y is not defined
 }
+```
+::
 
-// ── Hoisting: all declarations are moved to the top of their scope ──
+::code-wrapper{language="javascript"}
+```javascript
+// ── Hoisting: bindings are prepared before execution ──
 // But let/const go into the TDZ (not initialized):
 console.log(v);  // undefined (var is hoisted + initialized to undefined)
 var v = 5;
 
 console.log(l);  // ReferenceError: Cannot access 'l' before initialization (TDZ!)
 let l = 5;
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── The TDZ is a region from the start of the scope to the declaration ──
 {
     // TDZ for x starts here (block opening)
@@ -47,7 +93,11 @@ let l = 5;
     let x = 10;       // TDZ ends — x is now accessible
     console.log(x);  // 10
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── const: immutable binding, not immutable value ──
 const obj = { x: 1 };
 obj.x = 2;        // ✓ the object is mutable — const only prevents reassignment
@@ -86,7 +136,11 @@ for (var i = 0; i < 3; i++) {
     })(i);                  // pass current i as argument → j is a copy
 }
 // Output: 0, 1, 2
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── How let in loops actually works ──
 // `for (let i = 0; i < 3; i++)` is desugared to create a NEW binding per iteration:
 //   { let i = 0; setTimeout(() => console.log(i), 0); }
@@ -113,7 +167,11 @@ let num = 42;
 let numCopy = num;
 num = 99;
 console.log(numCopy);  // 42 — unchanged
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Reference types (stored by reference, mutable) ──
 // Object, Array, Function, Date, RegExp, Map, Set, etc.
 // References point to heap-allocated objects — copying a reference shares the object.
@@ -122,7 +180,11 @@ const arr = [1, 2, 3];
 const arrRef = arr;     // arrRef points to the SAME array (copy of the reference)
 arr.push(4);
 console.log(arrRef);    // [1, 2, 3, 4] — shared mutation
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Passing to functions: primitives copy value, references share object ──
 function modifyPrim(n) { n = 99; }  // n is a copy — modifying it doesn't affect caller
 function modifyRef(o) { o.x = 99; } // o is a reference — mutating the object affects caller
@@ -134,7 +196,11 @@ console.log(x);  // 10 — unchanged (primitive was copied)
 let obj = { x: 10 };
 modifyRef(obj);
 console.log(obj.x);  // 99 — changed (shared object was mutated)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Reassigning a reference inside a function does NOT affect the caller ──
 function reassign(o) { o = { x: 99 }; }  // o is a local reference, now points to a NEW object
 let myObj = { x: 10 };
@@ -170,7 +236,11 @@ null == false;       // false
 "[object Object]" == {};       // true — {} → "[object Object]"
 "1,2,3" == [1, 2, 3];         // true — array → "1,2,3" → "1,2,3" == "1,2,3"
 "1" == [1];                    // true — [1] → "1" → 1 == 1
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── NaN: the only value not equal to itself ──
 NaN == NaN;   // false
 NaN === NaN;  // false
@@ -179,7 +249,11 @@ Number.isNaN(NaN);  // true (correct — doesn't coerce)
 // ── `===` is always safer: no coercion, checks type first ──
 1 === "1";     // false (different types — immediate false)
 null === undefined;  // false (different types)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Object.is: the "truly correct" equality (handles NaN and -0) ──
 Object.is(NaN, NaN);    // true (unlike == and ===)
 Object.is(-0, 0);       // false (unlike === which says -0 === 0 → true)
@@ -206,7 +280,11 @@ function processSafe(data) {
         doWork(data);  // explicit: not null, is object, has elements
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── The 8 falsy values ──
 // false, 0, -0, 0n, "", null, undefined, NaN
 // Everything else is truthy (including [], {}, "0", "false", Infinity)
@@ -219,7 +297,11 @@ let default2 = count ?? 10;   // 0 — ?? only uses default for null/undefined
 let name = "";
 let n1 = name || "Anonymous";  // "Anonymous" — || treats "" as falsy
 let n2 = name ?? "Anonymous"; // "" — ?? keeps empty string
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `??` (nullish coalescing) only triggers on null/undefined ──
 // Use ?? for "optional with fallback"; use || for "falsy with fallback"
 let port = config.port ?? 3000;  // 3000 only if config.port is null/undefined
@@ -244,7 +326,11 @@ typeof {};           // "object"
 typeof [];           // "object" ⚠️ arrays are objects
 typeof function(){}; // "function"
 typeof null;         // "object" ⚠️ legendary bug
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Reliable type checks ──
 const type = (val) => {
     if (val === null) return "null";
@@ -256,14 +342,22 @@ type(null);     // "null"
 type([]);       // "array"
 type({});       // "object"
 type(42);       // "number"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Object.prototype.toString (the most reliable) ──
 Object.prototype.toString.call("");      // "[object String]"
 Object.prototype.toString.call([]);      // "[object Array]"
 Object.prototype.toString.call(null);    // "[object Null]"
 Object.prototype.toString.call(new Map()); // "[object Map]"
 Object.prototype.toString.call(async function(){}); // "[object AsyncFunction]"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── instanceof: checks the prototype chain (reference types only) ──
 [] instanceof Array;     // true
 [] instanceof Object;    // true (Array extends Object — prototype chain)
@@ -288,7 +382,11 @@ console.log(Number.MAX_SAFE_INTEGER);  // 9007199254740991 (2^53 - 1)
 console.log(Number.MIN_SAFE_INTEGER);  // -9007199254740991
 console.log(Number.MAX_VALUE);         // 1.7976931348623157e+308
 console.log(Number.EPSILON);           // 2.220446049250313e-16
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Precision loss beyond MAX_SAFE_INTEGER ──
 console.log(9007199254740991 + 1);  // 9007199254740992 (correct)
 console.log(9007199254740991 + 2);  // 9007199254740992 (WRONG! precision lost)
@@ -309,7 +407,11 @@ function addMoney(a, b) {
     return (Math.round(a * 100) + Math.round(b * 100)) / 100;  // work in cents
 }
 console.log(addMoney(0.1, 0.2));  // 0.3
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── BigInt: arbitrary-precision integers (no precision loss) ──
 const big = 9007199254740993n;  // n suffix → BigInt
 console.log(big + 1n);          // 9007199254740994n (correct!)
@@ -367,7 +469,11 @@ console.log(typeof undeclaredVar);  // "undefined" (no error — typeof is safe 
 const arr = [1, 2, 3];
 arr.push(4);  // ✓ mutates the array (const only prevents reassigning `arr`)
 // arr = [];  // ✗ TypeError: Assignment to constant variable
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `let` in the global scope does NOT create a global object property ──
 let x = 10;
 console.log(window.x);  // undefined (let doesn't create window property)
@@ -379,7 +485,11 @@ var a = 1;
 var a = 2;  // ✓ var allows re-declaration
 let b = 1;
 // let b = 2;  // ✗ SyntaxError: Identifier 'b' has already been declared
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `0.1 + 0.2` and the `toFixed` trap ──
 (0.1 + 0.2).toFixed(2);  // "0.30" (toFixed rounds to string)
 // ⚠️ toFixed returns a STRING, not a number

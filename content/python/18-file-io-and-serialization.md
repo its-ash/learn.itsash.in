@@ -1,4 +1,30 @@
+---
+title: "18 — File I/O & Serialization"
+description: "`open()` modes, `pathlib`, `json`/`pickle`/`csv`, encoding pitfalls."
+section: "Advanced"
+tags: ["file", "io", "serialization"]
+---
+
 # 18 — File I/O & Serialization
+
+**Practice goal** · Round-trip numeric keys without changing their type.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+import json; print(json.loads(json.dumps({1: "x"})))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns a string key. JSON object keys are strings. Normalize keys before comparing.
+
+</details>
 
 ## Opening Files: Modes and the Context Manager
 

@@ -1,9 +1,30 @@
 ---
-title: Scala — Testing: ScalaTest, ScalaCheck & Property-Based Testing
-description: Production testing patterns — test fixtures, property-based testing with ScalaCheck, mock-free design with traits, parallel test execution, and CI integration with sbt and munit.
+title: "10 — Testing: ScalaTest, ScalaCheck & Property-Based Testing"
+description: "Fixtures, property-based testing with shrinking, mock-free design with fakes, tagged integration tests, async testing."
+section: "Advanced"
+tags: ["testing"]
 ---
 
 # 10 — Testing: ScalaTest, ScalaCheck & Property-Based Testing
+
+**Practice goal** · Assert that an invalid numerical result is NaN.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+assert(Double.NaN == Double.NaN)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Fails because NaN is unequal to itself. Check isNaN.
+
+</details>
 
 ## Test Styles — Choosing the Right One
 

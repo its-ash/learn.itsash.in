@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 23 — Functional Programming: Immutability, Pure Functions & Monads"
-description: "Deep-dive into functional programming in JavaScript: pure functions and referential transparency, immutability patterns, functor/monad laws, the Either monad for error handling, and transducers for efficient data pipelines. Code-first reference for senior engineers."
+title: "23 — Functional Programming: Immutability, Pure Functions & Monads"
+description: "Pure functions, immutability, Either monad, Redux reducer — write predictable, testable code"
+section: "Advanced"
+tags: ["functional", "programming"]
 ---
 
 # 23 — Functional Programming: Immutability, Pure Functions & Monads
+
+**Practice goal** · Define the empty result of a product reduction.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log([].reduce((sum, n) => sum + n, 0))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints zero. An empty input without an initial accumulator throws.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const product = values => values.reduce((total, n) => total * n, 1)
+```
+::
+
+An empty product equals one. Zero would erase every nonempty product too.
+
+</details>
 
 ## Pure Functions and Referential Transparency
 
@@ -34,7 +68,11 @@ addItem([1, 2], 3);  // mutates the input array — caller's array is modified
 // ✅ Pure: returns a new array (no mutation)
 const addItemPure = (list, item) => [...list, item];
 addItemPure([1, 2], 3);  // [1, 2, 3] — original array unchanged
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Why purity matters ──
 // Pure functions are:
 //   - Easy to test (no mocks needed — just call and check the return)
@@ -55,7 +93,11 @@ const user = { name: "Alice", age: 30 };
 // ❌ Mutable: user.age = 31;
 // ✅ Immutable: spread + override
 const updatedUser = { ...user, age: 31 };  // new object, original unchanged
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Nested object updates ──
 const state = { user: { profile: { name: "Alice" } } };
 // ✅ Immutable nested update (spread at each level):
@@ -63,21 +105,33 @@ const newState = {
     ...state,
     user: { ...state.user, profile: { ...state.user.profile, name: "Bob" } },
 };
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Array updates ──
 const items = [1, 2, 3];
 // Add: [...items, 4]
 // Remove: items.filter(x => x !== 2)  → [1, 3]
 // Update: items.map(x => x === 2 ? 99 : x)  → [1, 99, 3]
 // Insert at index: [...items.slice(0, 1), 99, ...items.slice(1)]  → [1, 99, 2, 3]
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Immutable update at a nested array index ──
 const lists = [{ id: 1, name: "A" }, { id: 2, name: "B" }];
 const updated = lists.map(item =>
     item.id === 2 ? { ...item, name: "B updated" } : item
 );
 // → [{ id: 1, name: "A" }, { id: 2, name: "B updated" }] (original unchanged)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Freeze for immutability enforcement (dev mode) ──
 const frozen = Object.freeze({ count: 0, nested: { value: 1 } });
 // frozen.count = 1;  // silently fails (strict mode: TypeError)
@@ -109,7 +163,11 @@ const Right = (value) => ({
     isLeft: false,
     value,
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage: validate without try/catch ──
 const parseJSON = (str) => {
     try {
@@ -175,7 +233,11 @@ function reducer(state = initialState, action) {
             return state;  // pure: return same state for unknown actions
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── State transitions are predictable and testable ──
 const s1 = reducer(initialState, { type: "ADD_ITEM", payload: { id: 1, name: "A" } });
 const s2 = reducer(s1, { type: "ADD_ITEM", payload: { id: 2, name: "B" } });
@@ -199,7 +261,11 @@ const formatName = pipe(
     name => name.replace(/\b\w/g, c => c.toUpperCase()),  // title case
 );
 formatName("  aLICE jones  ");  // "Alice Jones"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Currying for reusable partial functions ──
 const curry = (fn) => (...args) =>
     args.length >= fn.length ? fn(...args) : curry(fn.bind(null, ...args));
@@ -209,7 +275,11 @@ const info = log("INFO");
 const error = log("ERROR");
 info("started");   // [INFO] started
 error("crashed");  // [ERROR] crashed
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Lens pattern for immutable deep updates ──
 const lens = (get, set) => ({ get, set });
 const propLens = (key) => lens(
@@ -271,12 +341,15 @@ const getId = () => ++counter;
 
 A pure version would take the counter as an argument and return the new value:
 
+::code-wrapper{language="javascript"}
 ```javascript
 const nextId = (counter) => counter + 1;  // pure — same input → same output
 ```
+::
 
 Or use a closure with explicit state management (accepting that it's impure by design for IDs):
 
+::code-wrapper{language="javascript"}
 ```javascript
 const createIdGenerator = () => {
     let counter = 0;
@@ -284,6 +357,7 @@ const createIdGenerator = () => {
 };
 const getId = createIdGenerator();
 ```
+::
 
 **The lesson**: a pure function's output depends only on its inputs and has no side effects. Functions that mutate external state or return different values on repeated calls with the same arguments are impure.
 

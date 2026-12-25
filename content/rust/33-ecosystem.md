@@ -1,4 +1,30 @@
+---
+title: "33 — The Ecosystem"
+description: "`serde`, `clap`, `anyhow`/`thiserror`, logging, choosing crates."
+section: "Advanced"
+tags: ["ecosystem"]
+---
+
 # 33 — The Ecosystem
+
+**Practice goal** · Identify duplicate package versions in a dependency tree.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+cargo tree -d
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Reports dependencies present in different versions. Identically named types from distinct versions can be incompatible.
+
+</details>
 
 Crates are found on [crates.io](https://crates.io) and documented on [docs.rs](https://docs.rs). Add one with `cargo add name`.
 

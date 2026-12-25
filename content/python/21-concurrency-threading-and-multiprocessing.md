@@ -1,4 +1,30 @@
+---
+title: "21 — Concurrency: Threading & Multiprocessing"
+description: "The GIL, `threading`, `multiprocessing`, race conditions."
+section: "Advanced"
+tags: ["concurrency", "threading", "multiprocessing"]
+---
+
 # 21 — Concurrency: Threading & Multiprocessing
+
+**Practice goal** · Submit two tasks before waiting for either result.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+from concurrent.futures import ThreadPoolExecutor; print(ThreadPoolExecutor(1).submit(pow, 2, 3).result())
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 8. Calling result immediately blocks. Submit other independent work first and manage the pool with a context manager.
+
+</details>
 
 ## Starting a Thread
 

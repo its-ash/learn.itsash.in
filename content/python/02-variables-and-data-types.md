@@ -1,4 +1,30 @@
+---
+title: "02 — Variables & Data Types"
+description: "Dynamic typing, `int`/`float`/`bool`/`str`/`None`, duck typing."
+section: "Foundations"
+tags: ["variables", "data", "types"]
+---
+
 # 02 — Variables & Data Types
+
+**Practice goal** · Change one list without affecting another.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+a = b = []; a.append(1); print(b)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints [1]. Both names point to one list. Create separate lists for independent state.
+
+</details>
 
 ## Names Are Labels, Not Boxes
 

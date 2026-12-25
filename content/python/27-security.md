@@ -1,4 +1,30 @@
+---
+title: "27 — Security"
+description: "`pickle` risks, `eval`/`exec` dangers, SQL injection, `secrets`."
+section: "Advanced"
+tags: ["security"]
+---
+
 # 27 — Security
+
+**Practice goal** · Pass a filename containing spaces as one argument.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+import shlex; print(shlex.join(["echo", "a b"]))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Preserves one argument in POSIX shell syntax. Pass argument lists directly to subprocess when possible.
+
+</details>
 
 ## `pickle` — Loading Data Can Run Code
 

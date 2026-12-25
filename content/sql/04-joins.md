@@ -1,4 +1,30 @@
+---
+title: "04 — Joins"
+description: "`INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`, join mechanics."
+section: "Foundations"
+tags: ["joins"]
+---
+
 # 04 — Joins
+
+**Practice goal** · Show a customer with zero orders and count only matched rows.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT count(*) FROM (VALUES (1)) a(id) LEFT JOIN (VALUES (2)) b(id) USING (id);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 1. The unmatched left row survives. Count b.id for actual matches.
+
+</details>
 
 Joins combine rows from two (or more) tables based on a related column. They are the defining feature of relational databases — the "relational" in "relational" is realized through joins.
 

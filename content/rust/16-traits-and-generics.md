@@ -1,4 +1,30 @@
+---
+title: "16 — Traits & Generics"
+description: "Trait bounds, object safety, `impl Trait`."
+section: "Intermediate"
+tags: ["traits", "generics"]
+---
+
 # 16 — Traits & Generics
+
+**Practice goal** · Accept a printable value without requiring a copy.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+fn print_id<T: std::fmt::Display>(id: T) { println!("{id}"); }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Accepts strings and integers. A Debug implementation alone does not satisfy Display.
+
+</details>
 
 A **trait** is a set of methods a type promises to have (like an interface). **Generics** let one function or struct work with many types. Together: "this works for any `T` that implements `Trait`".
 

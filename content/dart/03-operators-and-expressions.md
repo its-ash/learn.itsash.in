@@ -1,9 +1,30 @@
 ---
 title: "Dart — Operators, Promotion Rules & Expression Semantics"
-description: "Deep-dive into Dart's operator semantics, null-aware operator chains, type promotion rules across closures and async gaps, cascade mechanics, and overflow behavior. Code-first engineering reference."
+description: "Null-aware chains, type promotion rules, cascade mechanics, overflow."
+section: "Foundations"
+tags: ["operators", "expressions"]
 ---
 
 # Dart — Operators, Promotion Rules & Expression Semantics
+
+**Practice goal** · Compare truncation and flooring for a negative offset.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print(-5 ~/ 2);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints -2. Truncating division rounds toward zero.
+
+</details>
 
 ## Null-Aware Operator Chains — Production Patterns
 
@@ -317,6 +338,7 @@ Two problems — what are they?
 
 The fix — snapshot to a final local, then use the local inside the closure:
 
+::code-wrapper{language="dart"}
 ```dart
 class Cache {
   String? _value;
@@ -331,6 +353,7 @@ class Cache {
   }
 }
 ```
+::
 
 The local `value` is `final` — it can't be reassigned, so the promotion holds inside the closure. The snapshot captures the value at check time, making it immune to concurrent mutation of `_value`.
 

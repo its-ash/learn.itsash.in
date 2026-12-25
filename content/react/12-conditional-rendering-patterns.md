@@ -1,9 +1,30 @@
 ---
 title: "12 — Conditional Rendering Patterns"
-description: "Ternary, &&, IIFE, early returns, enum lookups, show/hide vs mount/unmount, extracting conditional logic — production-grade patterns and anti-patterns for mid-to-senior React engineers."
+description: "`&&`, ternaries, early returns, pitfalls."
+section: "Intermediate"
+tags: ["conditional", "rendering", "patterns"]
 ---
 
 # 12 — Conditional Rendering Patterns
+
+**Practice goal** · Keep a zero price visible while hiding a missing price.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+{items.length ? <List /> : null}
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Renders nothing for zero items. An AND expression with a numeric left operand would print zero.
+
+</details>
 
 ## The Core Mechanisms
 
@@ -698,9 +719,11 @@ function NotificationBadge({ notifications }) {
 
 **Fix**: use an explicit comparison that produces a boolean:
 
+::code-wrapper{language="javascript"}
 ```javascript
 {notifications.length > 0 && <sup className="badge">{notifications.length}</sup>}
 ```
+::
 
 `> 0` evaluates to `true`/`false`, and `false` is ignored by React (renders nothing). The same trap applies to `array.filter(...).length && ...` — always use `> 0` or a ternary with `null`.
 

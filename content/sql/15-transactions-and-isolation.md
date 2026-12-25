@@ -1,4 +1,30 @@
+---
+title: "15 — Transactions & Isolation"
+description: "ACID, `BEGIN`/`COMMIT`/`ROLLBACK`, isolation levels, deadlocks."
+section: "Intermediate"
+tags: ["transactions", "isolation"]
+---
+
 # 15 — Transactions & Isolation
+
+**Practice goal** · Measure wall time inside a long transaction.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+BEGIN; SELECT now() = now(); ROLLBACK;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns true. PostgreSQL fixes now at transaction start. Use clock_timestamp for wall time.
+
+</details>
 
 Transactions group operations into atomic, consistent, isolated, durable units. Without them, partial failures corrupt data. This chapter is a code-first reference for ACID, isolation levels, MVCC, anomalies, explicit locking, deadlocks, and the retry patterns that make SERIALIZABLE safe.
 

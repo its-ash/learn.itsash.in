@@ -1,4 +1,30 @@
+---
+title: "08 — References & Borrowing"
+description: "`&T`/`&mut T`, NLL, borrow rules."
+section: "Intermediate"
+tags: ["references", "borrowing"]
+---
+
 # 08 — References & Borrowing
+
+**Practice goal** · Move the last read across a mutation and explain the compiler error.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let mut s = String::from("x"); let r = &s; println!("{r}"); s.clear();
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Compiles because the borrow ends after its last use. Move the print after clear to expose the conflict.
+
+</details>
 
 A **reference** lets you use a value without taking ownership. Creating one is called **borrowing**.
 

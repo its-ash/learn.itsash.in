@@ -1,9 +1,30 @@
 ---
 title: "Dart — Classes, Sealed Hierarchies & Mixin Composition"
-description: "Deep-dive into Dart class mechanics, const constructors and canonicalization, sealed class exhaustiveness, mixin linearization, factory patterns, and value equality. Code-first engineering reference."
+description: "Const canonicalization, sealed exhaustiveness, mixin linearization, factories."
+section: "Intermediate"
+tags: ["classes", "objects"]
 ---
 
 # Dart — Classes, Sealed Hierarchies & Mixin Composition
+
+**Practice goal** · Reject February 29 in a non-leap year.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+print(DateTime(2024, 2, 30).day);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 1. The constructor normalizes overflow into March. Validate input by comparing components.
+
+</details>
 
 ## Const Constructors — Canonicalization & Immutability
 
@@ -377,6 +398,7 @@ Without `_`, adding `Loading` would cause a **compile error**: "The switch expre
 
 The fix — remove `_`, handle every case explicitly:
 
+::code-wrapper{language="dart"}
 ```dart
 T unwrap<T>(Result<T> r) => switch (r) {
   Success(:final value) => value,
@@ -384,6 +406,7 @@ T unwrap<T>(Result<T> r) => switch (r) {
   Loading() => throw Exception('Still loading — unwrap called too early'),
 };
 ```
+::
 
 Now adding a new subtype to `Result` causes a compile error here, forcing you to decide how to handle it. This is the entire point of sealed classes — **never add `_` or `default` to a switch over a sealed type.**
 

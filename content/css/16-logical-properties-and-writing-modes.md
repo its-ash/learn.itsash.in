@@ -1,9 +1,30 @@
 ---
 title: "16 — Logical Properties & Writing Modes: i18n-Ready CSS"
-description: "Inline/block and start/end logical axes, logical equivalents for every physical property, writing-mode (vertical-rl for CJK), text-align:start, and the logical/physical mixing trap. Code-first reference for RTL-ready production CSS."
+description: "inline/block axes, logical equivalents, vertical-rl, the logical/physical mixing trap."
+section: "Advanced"
+tags: ["logical", "properties", "writing", "modes"]
 ---
 
 # 16 — Logical Properties & Writing Modes: i18n-Ready CSS
+
+**Practice goal** · Mirror a navigation row in RTL without physical offsets.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+[dir=rtl] { padding-inline-start: 1rem; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Pads the right side in horizontal RTL text. Switch direction and compare physical padding.
+
+</details>
 
 Physical properties (`left`, `right`, `top`, `bottom`, `width`) don't flip in RTL or vertical writing modes. Logical properties (`inline-start`, `block-start`, `inline-size`) are *flow-relative* — they adapt to the writing direction automatically. Writing logical CSS from day one makes your code i18n-ready at zero cost.
 

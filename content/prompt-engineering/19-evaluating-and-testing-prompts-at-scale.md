@@ -1,9 +1,26 @@
 ---
 title: "19 — Evaluating & Testing Prompts at Scale"
-description: "Production-grade eval harnesses — eval set design, LLM-as-judge calibration, CI-gated regression testing, cost/latency as first-class metrics, and statistical significance at small sample sizes. Code-first reference for mid-to-senior engineers."
+description: "Eval harnesses, LLM-as-judge calibration, CI-gated regression testing, cost/latency metrics, and statistical significance."
+section: "Advanced"
+tags: ["evaluating", "testing", "prompts", "at", "scale"]
 ---
 
 # 19 — Evaluating & Testing Prompts at Scale
+
+**Practice goal** · Compute recall when one of two urgent cases is missed.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> A classifier gets 99 of 100 cases right but misses the only urgent case.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Urgent recall is zero. Report per-class errors alongside aggregate accuracy.
+
+</details>
 
 ## Building a Real Eval Set
 

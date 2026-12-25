@@ -1,9 +1,30 @@
 ---
 title: "17 — Fetching Data"
-description: "useEffect + fetch and why it's not ideal, the four fetch states, race conditions and AbortController, loading state patterns, retry with backoff, waterfalls vs parallel fetching, React Query vs SWR comparison, caching strategies, and Suspense for data fetching (React 18+). Code-first reference for mid-to-senior React engineers."
+description: "Effects, loading/error states, aborting requests."
+section: "Advanced"
+tags: ["fetching", "data"]
 ---
 
 # 17 — Fetching Data
+
+**Practice goal** · Prevent an older response from replacing a newer result.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+const response = await fetch('/orders/42')
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can fulfill for HTTP 404. Check response.ok before consuming a success payload.
+
+</details>
 
 ## The Four States Every Fetch Needs
 
@@ -851,6 +872,7 @@ There is no guard against out-of-order resolution — every keystroke fires a ne
 
 **Fix**: add a `cancelled` flag or `AbortController` tied to the effect's cleanup:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function Autocomplete({ query }) {
   const [suggestions, setSuggestions] = useState([])
@@ -871,6 +893,7 @@ function Autocomplete({ query }) {
   return <ul>{suggestions.map(s => <li key={s}>{s}</li>)}</ul>
 }
 ```
+::
 
 The lesson: any `useEffect`-based fetch whose triggering value can change again before the current request resolves needs an explicit guard — without one, "last requested" and "last resolved" are two different things, and only one is safe to trust.
 

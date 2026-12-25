@@ -1,9 +1,30 @@
 ---
 title: "18 — Architecture: BEM, OOCSS, ITCSS, Atomic & Cascade Layers"
-description: "BEM flat-specificity naming, OOCSS structure/skin separation, ITCSS inverted-triangle ordering, Atomic/Tailwind utility-first, and @layer as the native architecture primitive. Code-first reference with the modifier-needs-base trap."
+description: "Flat-specificity naming, structure/skin separation, `@layer` as the native architecture primitive."
+section: "Advanced"
+tags: ["architecture", "methodology"]
 ---
 
 # 18 — Architecture: BEM, OOCSS, ITCSS, Atomic & Cascade Layers
+
+**Practice goal** · Override a vendor rule using layer order alone.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+@layer reset, components;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Sets priority before either layer has rules. Normal components win ties across these layers even if loaded first.
+
+</details>
 
 Without architecture, CSS rots: specificity wars, dead code, inconsistent naming. Methodologies bring order through naming conventions and organizational rules. The modern approach: BEM for flat specificity + `@layer` for explicit precedence. This is the architecture that scales.
 

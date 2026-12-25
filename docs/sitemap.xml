@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://learn.itsash.in/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
+  <url><loc>https://learn.itsash.in/bash</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/bash/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/bash/02-variables-and-data-types</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/bash/03-operators-and-expansions</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -16,7 +17,7 @@
   <url><loc>https://learn.itsash.in/bash/13-best-practices</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/bash/14-testing</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/bash/15-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/bash</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/css</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/css/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/css/02-selectors-and-specificity</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/css/03-box-model</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -39,7 +40,7 @@
   <url><loc>https://learn.itsash.in/css/20-browser-compatibility</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/css/21-preprocessors-and-build-tools</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/css/22-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/css</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/dart</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/dart/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/dart/02-variables-and-data-types</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/dart/03-operators-and-expressions</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -59,7 +60,7 @@
   <url><loc>https://learn.itsash.in/dart/17-server-side-dart</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/dart/18-tooling-and-ecosystem</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/dart/19-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/dart</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/go</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/go/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/go/02-hello-world-and-go-command</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/go/03-variables-constants-and-types</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -88,7 +89,7 @@
   <url><loc>https://learn.itsash.in/go/26-concurrency-patterns</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/go/27-profiling-and-performance</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/go/28-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/go</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/js</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/js/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/js/02-variables-and-data-types</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/js/03-operators-and-expressions</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -119,7 +120,7 @@
   <url><loc>https://learn.itsash.in/js/28-typescript-essentials</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/js/29-security</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/js/30-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/js</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/linux</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/linux/01-introduction-and-architecture</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/linux/02-shell-and-command-line</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/linux/03-filesystem-hierarchy</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -139,7 +140,7 @@
   <url><loc>https://learn.itsash.in/linux/17-containers-and-namespaces</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/linux/18-troubleshooting-and-recovery</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/linux/19-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/linux</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/lua</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/lua/01-getting-started</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/lua/02-variables-and-data-types</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/lua/03-functions</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -156,7 +157,7 @@
   <url><loc>https://learn.itsash.in/lua/14-testing</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/lua/15-best-practices</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/lua/16-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/lua</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/prompt-engineering</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/prompt-engineering/01-introduction-and-how-llms-work</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/prompt-engineering/02-anatomy-of-a-prompt</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/prompt-engineering/03-zero-shot-and-few-shot-prompting</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -177,7 +178,7 @@
   <url><loc>https://learn.itsash.in/prompt-engineering/18-prompt-injection-and-security</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/prompt-engineering/19-evaluating-and-testing-prompts-at-scale</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/prompt-engineering/20-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/prompt-engineering</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/python</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/python/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/python/02-variables-and-data-types</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/python/03-operators-and-expressions</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -206,7 +207,7 @@
   <url><loc>https://learn.itsash.in/python/26-performance-and-optimization</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/python/27-security</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/python/28-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/python</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/react</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/react/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/react/02-jsx-deep-dive</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/react/03-components-and-props</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -233,7 +234,7 @@
   <url><loc>https://learn.itsash.in/react/24-testing</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/react/25-security</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/react/26-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/react</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/rust</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/rust/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/rust/02-hello-world-and-cargo</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/rust/03-variables-and-mutability</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -269,7 +270,7 @@
   <url><loc>https://learn.itsash.in/rust/33-ecosystem</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/rust/34-common-pitfalls</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/rust/35-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/rust</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/scala</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/scala/01-getting-started</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/scala/02-variables-and-data-types</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/scala/03-functions</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -281,7 +282,7 @@
   <url><loc>https://learn.itsash.in/scala/09-concurrent-programming</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/scala/10-testing</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/scala/11-java-interoperability</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/scala</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/sql</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/sql/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/sql/02-select-basics-and-filtering</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/sql/03-sorting-and-pagination</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -312,7 +313,7 @@
   <url><loc>https://learn.itsash.in/sql/28-database-administration</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/sql/29-common-pitfalls</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/sql/30-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/sql</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/vue</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/vue/01-introduction-and-setup</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/vue/02-template-syntax-and-directives</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/vue/03-reactivity-fundamentals</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
@@ -337,5 +338,4 @@
   <url><loc>https://learn.itsash.in/vue/22-security</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/vue/23-design-patterns</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/vue/24-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
-  <url><loc>https://learn.itsash.in/vue</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
 </urlset>

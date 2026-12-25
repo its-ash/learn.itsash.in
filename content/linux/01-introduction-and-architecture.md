@@ -1,4 +1,32 @@
+---
+title: "01 — Introduction & Architecture"
+description: "Kernel vs userspace, syscall mechanics, FHS, virtual filesystems."
+section: "Foundations"
+tags: ["introduction", "architecture"]
+---
+
 # 01 — Introduction & Architecture
+
+Run `pwd` in a terminal. The path is the current directory of your shell. Run `uname -s` to identify the operating system kernel. The shell interprets your command and the kernel manages access to system resources.
+
+**Practice goal** · Identify the active kernel after installing another release.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+uname -r
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Reports the running kernel, which can differ from the newest installed kernel until reboot.
+
+</details>
 
 Linux is a monolithic kernel managing CPU, memory, devices, and process scheduling. Combined with GNU userspace tools, a display server, and applications, it forms a **Linux distribution**. This chapter covers the kernel–userspace boundary, syscall mechanics, the FHS, and the virtual filesystems that make Linux a unified system — through the lens of production code and edge-case behavior.
 

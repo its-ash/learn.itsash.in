@@ -1,9 +1,30 @@
 ---
-title: Lua 08 — Modules, Packages & Dependency Management
-description: Deep-dive into Lua's module system: require mechanics, package.path/cpath, package.loaded cache, searchers and preload, module patterns (table, closure, class), circular dependency resolution via lazy require, hot-reload, and luarocks integration.
+title: "08 — Modules, Packages & Dependency Management"
+description: "`require` cache, `package.searchers`/`preload`, circular dependency resolution, hot-reload, dependency injection, `luarocks`."
+section: "Intermediate"
+tags: ["modules", "packages"]
 ---
 
 # 08 — Modules, Packages & Dependency Management
+
+**Practice goal** · Check module identity across two imports.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+package.loaded.demo=false; print(package.loaded.demo == nil)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. Despite being present, a false cache value makes require search again.
+
+</details>
 
 A **module** is a chunk that returns a value (usually a table). `require(name)` loads, executes, caches, and returns the module. The search path, the cache (`package.loaded`), and the searchers (`package.searchers`) control resolution. Understanding the cache semantics, circular dependency resolution, and hot-reload mechanics is essential for structuring non-trivial Lua applications.
 
@@ -32,6 +53,7 @@ package.loaded["utils"] = nil
 local utils3 = require("utils")      -- re-executes the chunk, returns new value
 print(utils == utils3)              -- false (different object after reload)
 ```
+::
 
 ## Search Path & `package.searchpath`
 
@@ -61,6 +83,7 @@ local path, err = package.searchpath("mylib.utils", package.path)
 local path = package.searchpath("mylib::utils", package.path, "::", "/")
 -- treats :: as separator, replaces with / for file path
 ```
+::
 
 ## Searchers (`package.searchers`)
 
@@ -91,6 +114,7 @@ table.insert(package.searchers, 1, function(name)
   return fn  -- loader function (will be called by require)
 end)
 ```
+::
 
 ## Module Patterns
 
@@ -223,6 +247,7 @@ function M.use_a()
 end
 return M
 ```
+::
 
 ### Anti-pattern: accessing circular dep at module load time
 
@@ -240,6 +265,7 @@ local M = {}
 function M.get_a_value() return A.value end  -- A is complete by call time
 return M
 ```
+::
 
 ### Pattern: lazy require (defer the require itself)
 
@@ -279,6 +305,7 @@ end)
 -- If module registers callbacks at load time, you get double registration
 -- Solution: provide an init() function called explicitly, not at load time
 ```
+::
 
 ## Package Structure & `init.lua`
 
@@ -306,6 +333,7 @@ local mylib = require("mylib")
 mylib.utils.trim("  hello  ")
 local user = mylib.models.user.new("Alice")
 ```
+::
 
 ## `luarocks` — Package Manager
 
@@ -327,6 +355,7 @@ luarocks install --local lua-cjson  # → ~/.luarocks/
 # Create a rockspec (package descriptor)
 luarocks new-mod  -- generates a template rockspec
 ```
+::
 
 ::code-wrapper{language="lua" filename="myproject-1.0-1.rockspec"}
 ```lua
@@ -380,6 +409,7 @@ local mock_http = { request = function(url) return "mock: " .. url end }
 local client = require("myclient").new({ http = mock_http })
 print(client.fetch_user(42))  -- "mock: http://api/users/42"
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -469,6 +499,7 @@ function M.use(x) return A.process(x) + 1 end
 
 -- What happens when b.lua is required first?
 ```
+::
 
 <details>
 <summary>Answer</summary>

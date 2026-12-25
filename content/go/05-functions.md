@@ -1,9 +1,30 @@
 ---
 title: "05 — Functions"
-description: "Multiple returns, closure capture semantics, defer execution model, variadic mechanics, and function-type patterns for production Go."
+description: "Multiple returns, closure capture semantics, `defer` execution model, variadic options pattern."
+section: "Foundations"
+tags: ["functions"]
 ---
 
 # 05 — Functions
+
+**Practice goal** · Trace two deferred changes to one result.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+func fee(n int) (v int) { defer func(){ v++ }(); return n }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 6 for 5. Deferred code can change a named result after assignment.
+
+</details>
 
 ## Declaration Forms and Return Patterns
 
@@ -96,7 +117,11 @@ func sum(nums ...int) int {
 }
 // sum(1, 2, 3) → 6
 // nums := []int{1, 2, 3}; sum(nums...) → 6  (spread a slice)
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Production pattern: functional options ───
 type Server struct {
 	addr    string
@@ -155,7 +180,11 @@ func counter() func() int {
 }
 // c := counter(); c() → 1; c() → 2; c() → 3
 // Each call to counter() creates a NEW n (independent counters).
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Generator pattern ───
 func fibonacci() func() int {
 	a, b := 0, 1
@@ -165,7 +194,11 @@ func fibonacci() func() int {
 	}
 }
 // f := fibonacci(); f() → 1; f() → 1; f() → 2; f() → 3; f() → 5
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── The loop variable capture trap (pre-Go 1.22) ───
 func captureTrap() {
 	var fns []func()
@@ -246,7 +279,11 @@ func deferOrder() {
 	fmt.Println("4")        // runs 1st (immediate)
 	// Output: 4, 3, 2, 1
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Argument evaluation timing ───
 func deferArgEval() {
 	i := 1
@@ -255,7 +292,11 @@ func deferArgEval() {
 	defer func() { fmt.Println(i) }()  // prints 2 — i evaluated at RUN time
 	// Output: 2, 1  (LIFO: the closure runs first, then the println(i))
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Resource cleanup (the primary use) ───
 func readFile(path string) ([]byte, error) {
 	f, err := os.Open(path)
@@ -270,7 +311,11 @@ func readFile(path string) ([]byte, error) {
 	}
 	return data, nil  // f.Close() runs here
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── defer in reverse order (nested resources) ───
 func nestedResources() error {
 	db, _ := sql.Open("postgres", dsn)
@@ -415,6 +460,7 @@ func f() (result int) {
 	return 5
 }
 ```
+::
 
 What does `f()` return?
 ::

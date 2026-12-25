@@ -1,4 +1,30 @@
+---
+title: "03 — Operators & Expressions"
+description: "Arithmetic, `is` vs `==`, chained comparisons, the walrus operator."
+section: "Foundations"
+tags: ["operators", "expressions"]
+---
+
 # 03 — Operators & Expressions
+
+**Practice goal** · Reconstruct a negative dividend from quotient and remainder.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(-7 // 3, -7 % 3)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints -3 and 2. Floor division rounds down and the remainder restores the dividend.
+
+</details>
 
 ## Arithmetic — Floor Division and Modulo Are Not C-Style
 

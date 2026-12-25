@@ -1,9 +1,30 @@
 ---
 title: "21 — Concurrent Features"
-description: "React 18 concurrent rendering: useTransition, useDeferredValue, startTransition, automatic batching, Suspense for data fetching, concurrent rendering implications, purity requirements, and when concurrent helps vs doesn't. Code-first reference for mid-to-senior React engineers."
+description: "`useTransition`, `useDeferredValue`, Suspense."
+section: "Advanced"
+tags: ["concurrent", "features"]
 ---
 
 # 21 — Concurrent Features
+
+**Practice goal** · Keep typing responsive during an expensive filter.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+startTransition(() => setQuery(next))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can lag if query controls a text field. Update the input urgently and defer expensive results.
+
+</details>
 
 ## Automatic Batching — React 18's Default Behavior
 
@@ -688,6 +709,7 @@ Two problems compound here:
 
 **Fix**: keep urgent updates outside the transition, keep the transition callback synchronous, and perform async work outside then mark only the state update:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function handleChange(e) {
   const value = e.target.value
@@ -698,6 +720,7 @@ function handleChange(e) {
   })
 }
 ```
+::
 
 **The lesson**: only wrap the state updates that are genuinely non-urgent inside `startTransition`, keep urgent updates outside, and keep the transition callback synchronous — `await` inside it silently escapes the low-priority scheduling for anything after the awaited expression.
 

@@ -1,9 +1,30 @@
 ---
 title: "10 — Pointers"
-description: "Escape analysis, stack vs heap allocation, value vs pointer receiver method sets, nil safety patterns, and when pointers help vs hurt performance."
+description: "Escape analysis (stack vs heap), value vs pointer method sets, nil receiver safety, when pointers hurt."
+section: "Intermediate"
+tags: ["pointers"]
 ---
 
 # 10 — Pointers
+
+**Practice goal** · Return an absent pointer without dereferencing it.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+var p *int; fmt.Println(p == nil)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true. The zero pointer has no target. Allocate before writing through it.
+
+</details>
 
 ## Pointer Basics and Auto-Dereferencing
 
@@ -48,6 +69,7 @@ func autoDeref() {
 	// u.Method() == u.Method()    (if pointer receiver — already a pointer)
 }
 ```
+::
 
 ## Escape Analysis — Stack vs Heap
 
@@ -84,6 +106,7 @@ func heapAlloc() *int {
 //   ./main.go:5:2: moved to heap: x    (x escaped because &x was returned)
 //   ./main.go:10:2: x does not escape   (x stays on stack)
 ```
+::
 
 ### Escape analysis — the interface escape
 
@@ -112,6 +135,7 @@ func processInt(n int) { _ = n }
 // ...any, so every argument is boxed into an interface → heap allocation.
 // In hot paths, avoid fmt; use strconv or direct writes.
 ```
+::
 
 ## When to Use Pointers — Decision Guide
 
@@ -129,7 +153,11 @@ func processInt(n int) { _ = n }
 // │                                     │   method set rules)      │
 // │ Map/slice/chan (already reference)  │ Value (pass directly)    │
 // └─────────────────────────────────────┴──────────────────────────┘
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Value: small, read-only ───
 type Point struct{ X, Y float64 }  // 16 bytes — copy is cheap
 
@@ -138,7 +166,11 @@ func distance(p1, p2 Point) float64 {  // values — no aliasing, no GC
 	dy := p1.Y - p2.Y
 	return math.Sqrt(dx*dx + dy*dy)
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Pointer: large struct, mutation ───
 type BigConfig struct {
 	DSN       string
@@ -152,7 +184,11 @@ type BigConfig struct {
 func updateConfig(cfg *BigConfig, key string, val time.Duration) {  // pointer
 	cfg.Timeouts[key] = val  // modifies the caller's config
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Pointer: nil is meaningful ───
 type OptionalUser struct {
 	User *User  // nil = no user, non-nil = user present
@@ -165,6 +201,7 @@ func findUser(id int64) *User {  // nil = not found
 	return &User{ID: id}
 }
 ```
+::
 
 ## Returning Pointers — Safe in Go
 
@@ -193,6 +230,7 @@ func badNewUser() User {  // returns a value — but if the caller takes &result
 	return User{Name: "Alice"}  // it escapes anyway. Let the compiler decide.
 }
 ```
+::
 
 ## Pointers and Interface Method Sets
 
@@ -222,7 +260,11 @@ func methodSetDemo() {
 	// RULE: if ANY method has a pointer receiver, you MUST use *T to
 	// satisfy an interface that includes that method.
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Consistency rule ───
 // If any method of a type has a pointer receiver, make ALL methods
 // pointer receivers. Mixing causes confusion and is flagged by linters.
@@ -233,6 +275,7 @@ func methodSetDemo() {
 //   // Dog{} satisfies Name but not SetName; &Dog{} satisfies both.
 //   // This asymmetry is a common source of interface satisfaction bugs.
 ```
+::
 
 ## Nil Pointer Safety Patterns
 
@@ -254,7 +297,11 @@ func nilSafeDemo() {
 	l.Log("hello")  // ✅ prints "[null-logger] hello" — no panic
 	// This works because the method checks for nil receiver.
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── The nil receiver trap (value receiver) ───
 type BadLogger struct{ prefix string }
 func (b BadLogger) Log(msg string) {  // VALUE receiver
@@ -269,7 +316,11 @@ func badNilDemo() {
 	// Go tries to dereference b (nil) to copy BadLogger → panic.
 	_ = b
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Production pattern: nil as "no value" sentinel ───
 type Config struct {
 	Timeout *time.Duration  // nil = no timeout (use default), non-nil = set
@@ -285,6 +336,7 @@ func (c *Config) GetTimeout() time.Duration {
 // This pattern (pointer to a value type) lets you distinguish
 // "not set" (nil) from "set to zero value" (e.g., *Duration = 0).
 ```
+::
 
 ## `new` vs `&T{}`
 
@@ -302,6 +354,7 @@ u := &User{Name: "Alice"}  // *User, fields initialized
 // non-struct type and don't want a named variable:
 //   p := new(int)  vs  var x int; p := &x  — new is slightly cleaner here.
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -340,6 +393,7 @@ func g() int {
 	return x
 }
 ```
+::
 
 Which function's `x` escapes to the heap, and why?
 ::
@@ -351,11 +405,13 @@ Which function's `x` escapes to the heap, and why?
 **`g()`'s `x` stays on the stack.** `x` is returned by value (copied to the caller), and its address never escapes. No heap allocation.
 
 You can verify:
+::code-wrapper{language="bash"}
 ```bash
 go build -gcflags='-m' main.go
 # ./main.go:2:2: moved to heap: x    ← f's x escapes
 # (g's x doesn't appear — it stays on the stack, no message)
 ```
+::
 
 The lesson: returning `&x` forces a heap allocation. For small types, returning the value (not the pointer) keeps it on the stack — zero allocation, zero GC pressure. Only return pointers when you need to (large structs, nil-sentinel, mutation).
 

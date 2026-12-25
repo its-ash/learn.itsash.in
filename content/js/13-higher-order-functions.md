@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 13 — Higher-Order Functions: Composition, Currying & Partial Application"
-description: "Deep-dive into higher-order functions: map/filter/reduce internals, function composition pipelines, currying and partial application, point-free style, and the functor/monad patterns. Code-first reference for senior engineers."
+title: "13 — Higher-Order Functions: Composition, Currying & Partial Application"
+description: "map/filter/reduce, compose/pipe, curry, point-free, validators — the foundation of functional JS"
+section: "Intermediate"
+tags: ["higher", "order", "functions"]
 ---
 
 # 13 — Higher-Order Functions: Composition, Currying & Partial Application
+
+**Practice goal** · Parse decimal strings while rejecting trailing junk.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(['10', '10', '10'].map(parseInt))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints [10, NaN, 2]. The index becomes the radix. Map with s => Number.parseInt(s, 10).
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const parseId = s => /^[0-9]+$/.test(s) && Number.isSafeInteger(+s) ? +s : null
+```
+::
+
+The string 12px fails before conversion. For identifiers with meaningful leading zeros keep the original string.
+
+</details>
 
 ## Map, Filter, Reduce: The Functional Trinity
 
@@ -16,7 +50,11 @@ description: "Deep-dive into higher-order functions: map/filter/reduce internals
 const doubled = [1, 2, 3].map(x => x * 2);  // [2, 4, 6]
 // map calls the callback for each element, collects results into a new array.
 // Returns a new array of the SAME LENGTH (always — even if callback returns undefined).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── filter: select elements that pass a test (1:0 or 1:1) ──
 const evens = [1, 2, 3, 4].filter(x => x % 2 === 0);  // [2, 4]
 // filter calls the callback for each element, keeps elements where callback returns truthy.
@@ -27,7 +65,11 @@ const sum = [1, 2, 3, 4].reduce((acc, x) => acc + x, 0);  // 10
 // reduce calls the callback with (accumulator, current) for each element.
 // The accumulator carries state between calls. Initial value is the second argument.
 // Step: 0+1=1, 1+2=3, 3+3=6, 6+4=10
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Composition: chain map/filter/reduce (each creates a new array) ──
 const result = [1, 2, 3, 4, 5, 6]
     .filter(x => x % 2 === 0)      // [2, 4, 6]
@@ -58,7 +100,11 @@ const double = x => x * 2;
 const transform = compose(double, addOne, square);
 // Applied right-to-left: square(3)=9 → addOne(9)=10 → double(10)=20
 console.log(transform(3));  // 20
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── pipe: left-to-right composition (more intuitive reading order) ──
 // pipe(f, g, h)(x) = h(g(f(x)))
 const pipe = (...fns) => (x) => fns.reduce((acc, fn) => fn(acc), x);
@@ -66,7 +112,11 @@ const pipe = (...fns) => (x) => fns.reduce((acc, fn) => fn(acc), x);
 const transformPipe = pipe(square, addOne, double);
 // Applied left-to-right: square(3)=9 → addOne(9)=10 → double(10)=20
 console.log(transformPipe(3));  // 20 (same result, different order)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Async pipe (each function is async) ──
 const pipeAsync = (...fns) => (x) =>
     fns.reduce(async (acc, fn) => fn(await acc), x);
@@ -77,7 +127,11 @@ const asyncPipeline = pipeAsync(
     async x => x - 3,     // 12 → 9
 );
 asyncPipeline(5).then(console.log);  // 9
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Compose with multiple arguments ──
 const composeMulti = (...fns) => fns.reduceRight((f, g) => (...args) => f(g(...args)));
 const addAndMultiply = composeMulti(
@@ -106,21 +160,33 @@ const add = curry((a, b, c) => a + b + c);
 add(1)(2)(3);    // 6 (fully curried — one arg at a time)
 add(1, 2)(3);    // 6 (partial application — first two, then last)
 add(1, 2, 3);   // 6 (all at once — same as calling the original)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Currying for reusable partial functions ──
 const log = curry((level, message) => console.log(`[${level}] ${message}`));
 const logInfo = log("INFO");    // partial: level fixed to "INFO"
 const logError = log("ERROR");  // partial: level fixed to "ERROR"
 logInfo("started");   // [INFO] started
 logError("crashed");  // [ERROR] crashed
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Currying for filter predicates ──
 const matches = curry((prop, value, obj) => obj[prop] === value);
 const findByName = matches("name");
 const findAlice = findByName("Alice");
 const users = [{ name: "Alice" }, { name: "Bob" }];
 users.filter(findAlice);  // [{ name: "Alice" }]
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Partial application: pre-fill some args (not full currying) ──
 const partial = (fn, ...preset) => (...rest) => fn(...preset, ...rest);
 const add10 = partial((a, b) => a + b, 10);
@@ -156,7 +222,11 @@ const getNames2 = map(getName);
 const getActiveUsers2 = filter(isActive);
 const getActiveNames = compose(getNames2, getActiveUsers2);
 // getActiveNames(users) — no `users` parameter mentioned in the definition
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Point-free pipeline for data transformation ──
 const parseJson = (str) => JSON.parse(str);
 const getData = prop("data");
@@ -200,7 +270,11 @@ const Validator = {
     first: (...validators) => (value) =>
         validators.reduce((err, v) => err || v(value), null),
 };
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Usage ──
 const validateUsername = Validator.all(
     Validator.required,
@@ -245,7 +319,11 @@ const result = pipe(
     log,           // logs again
     x => x - 3,
 )(5);  // logs 6 and 12, returns 9
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `memoize` with a cache (higher-order function for caching) ──
 const memoize = (fn) => {
     const cache = new Map();
@@ -255,7 +333,11 @@ const memoize = (fn) => {
         return cache.get(key);
     };
 };
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `debounce` as a higher-order function ──
 const debounce = (fn, ms) => {
     let timer;
@@ -264,7 +346,11 @@ const debounce = (fn, ms) => {
         timer = setTimeout(() => fn(...args), ms);
     };
 };
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `once` as a higher-order function ──
 const once = (fn) => {
     let done = false, result;
@@ -289,7 +375,11 @@ getNames([{ name: "Alice" }, { name: "Bob" }]);  // ["Alice", "Bob"]
 // ── `map` skips holes (sparse arrays) ──
 [1, , 3].map(x => x * 2);  // [2, <empty>, 6] (hole skipped, not processed)
 // Use [...arr].map() or arr.flat() first if you need to process all elements.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `filter` with `Boolean` for truthiness filtering ──
 [0, 1, "", "a", null, undefined, NaN, false].filter(Boolean);  // [1, "a"]
 // Boolean is a function: Boolean(0) = false, Boolean("a") = true
@@ -298,7 +388,11 @@ getNames([{ name: "Alice" }, { name: "Bob" }]);  // ["Alice", "Bob"]
 const arr = [3, 1, 2];
 const sorted = arr.sort();  // arr is now [1, 2, 3] (mutated!)
 // Use [...arr].sort() or arr.toSorted() (ES2023) for non-mutating sort.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `curry` with rest params: fn.length is unreliable ──
 function restFn(...args) { return args.reduce((a, b) => a + b, 0); }
 restFn.length;  // 0 (rest params don't count toward .length)

@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Routing with Vue Router
-description: Route guards composition, lazy loading with code splitting, scroll behavior restoration, nested route params, beforeRouteUpdate vs watch $route, and type-safe route definitions.
+title: "11 — Routing with Vue Router"
+description: "Lazy loading + code splitting, guard composition, scroll restoration, `beforeRouteUpdate`, typed routes."
+section: "Intermediate"
+tags: ["routing", "vue", "router"]
 ---
 
 # 11 — Routing with Vue Router
+
+**Practice goal** · Fetch both the initial route ID and its replacement.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+watch(() => route.params.id, load)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Misses the initial ID until it changes. Use immediate true for initial loading.
+
+</details>
 
 ## Route Definition — Lazy Loading and Code Splitting
 

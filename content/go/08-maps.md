@@ -1,9 +1,30 @@
 ---
 title: "08 — Maps"
-description: "Hash map internals, bucket layout, the concurrency fatal error, the non-addressable value trap, ordered maps, and concurrent map patterns."
+description: "Hash map bucket layout, the non-addressable value trap, concurrent map fatal error, ordered map impl."
+section: "Intermediate"
+tags: ["maps"]
 ---
 
 # 08 — Maps
+
+**Practice goal** · Separate absent inventory from zero inventory.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+v, ok := map[string]int{"used": 0}["used"]
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Gives 0 and true. A missing key also reads as zero. Check membership separately.
+
+</details>
 
 ## Hash Map Internals
 
@@ -45,6 +66,7 @@ func internals() {
 	// incrementally, rehashing multiple times to reach B=7.
 }
 ```
+::
 
 ## Declaration and the Comma-OK Idiom
 
@@ -84,6 +106,7 @@ func basics() {
 	// nilMap["a"] = 1  // panic: assignment to entry in nil map
 }
 ```
+::
 
 ## The Non-Addressable Value Trap
 
@@ -132,6 +155,7 @@ func (s *SessionStore) Touch(id string) {
 	}
 }
 ```
+::
 
 ## Concurrent Map Access — The Fatal Error
 
@@ -192,6 +216,7 @@ cache.Range(func(k, v any) bool {
 // ✅ Pattern 3: channel-owned map (owner goroutine pattern)
 // See chapter 26 — one goroutine owns the map, others send commands.
 ```
+::
 
 ## Ordered Map — Production Implementation
 
@@ -243,6 +268,7 @@ func (m *OrderedMap[K, V]) Range(fn func(K, V) bool) {
 	}
 }
 ```
+::
 
 ## Key Types — What Can Be a Map Key
 
@@ -272,6 +298,7 @@ paths := map[[32]byte]*Node{}  // SHA-256 hash → node
 // ⚠️ This allocates (string(bytes) copies). For high-frequency keys,
 // use a string from the start (avoid the conversion).
 ```
+::
 
 ## Iteration — Randomized Order and Safe Deletion
 
@@ -306,6 +333,7 @@ func iteration() {
 	// new keys may or may not be iterated — don't rely on this behavior
 }
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -342,16 +370,19 @@ m["b"] = &y
 fmt.Println(*m["a"] == *m["b"])
 fmt.Println(m["a"] == m["b"])
 ```
+::
 
 What's printed?
 ::
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 true
 false
 ```
+::
 
 - `*m["a"] == *m["b"]` → `true` — the pointed-to values are both 1.
 - `m["a"] == m["b"]` → `false` — the pointers are different (`&x` ≠ `&y`, different addresses).

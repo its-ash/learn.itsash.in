@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Custom Directives
-description: Directive hook lifecycle (created, beforeMount, mounted, beforeUpdate, updated, beforeUnmount, unmounted), hook argument shape, directive function shorthand, and production patterns for intersection observer and copy directives.
+title: "15 — Custom Directives"
+description: "Hook lifecycle (created→unmounted), directive binding shape, `v-lazy` with IntersectionObserver, `v-copy` clipboard."
+section: "Advanced"
+tags: ["custom", "directives"]
 ---
 
 # 15 — Custom Directives
+
+**Practice goal** · Focus a field after a hidden panel becomes visible.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const vFocus = { mounted: el => el.focus() }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Runs on mount. Toggling visibility with v-show does not remount the element.
+
+</details>
 
 ## Directive Hook Lifecycle
 

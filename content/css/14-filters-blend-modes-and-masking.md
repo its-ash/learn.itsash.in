@@ -1,9 +1,30 @@
 ---
 title: "14 — Filters, Blend Modes & Masking: Compositing Pipeline"
-description: "filter vs drop-shadow vs box-shadow, backdrop-filter glassmorphism (translucency requirement), mix-blend-mode stacking-context creation, mask for soft alpha fades. Code-first reference with compositing gotchas."
+description: "`drop-shadow` vs `box-shadow`, `backdrop-filter` translucency, `mix-blend-mode` contexts, `mask` soft fades."
+section: "Advanced"
+tags: ["filters", "blend", "modes", "masking"]
 ---
 
 # 14 — Filters, Blend Modes & Masking: Compositing Pipeline
+
+**Practice goal** · Dim a photograph while keeping its caption fully opaque.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.avatar { filter: opacity(0.5); }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Fades the whole rendered group including its label. Use an alpha background to keep text opaque.
+
+</details>
 
 `filter` applies Photoshop-like effects to an element. `backdrop-filter` filters the content *behind* an element (glassmorphism). `mix-blend-mode` blends an element with its backdrop. All three create stacking contexts — that's the trap.
 

@@ -1,9 +1,30 @@
 ---
 title: "20 — Context"
-description: "Cancellation trees, deadlines, request-scoped values, the cancel-leak pattern, and context propagation through API boundaries."
+description: "Cancellation trees, deadlines, the `cancel` leak, request-scoped values, `errgroup` bounded concurrency."
+section: "Advanced"
+tags: ["context"]
 ---
 
 # 20 — Context
+
+**Practice goal** · Stop a worker and wait for its exit separately.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+ctx, cancel := context.WithCancel(context.Background()); cancel(); fmt.Println(ctx.Err())
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints context canceled. Cancellation signals work to stop but does not join workers.
+
+</details>
 
 The `context` package is Go's mechanism for **cancellation, deadlines, and request-scoped values** across API boundaries and goroutines.
 
@@ -40,6 +61,7 @@ func treeDemo() {
 	_ = grandchild
 }
 ```
+::
 
 ## The `cancel` Leak — The #1 Context Bug
 
@@ -69,6 +91,7 @@ func goodFetch(ctx context.Context, url string) (*http.Response, error) {
 // WithTimeout/WithDeadline allocate a timer goroutine. cancel() stops it.
 // Without cancel, the timer lives until the deadline, leaking resources.
 ```
+::
 
 ## Cancellation Propagation
 
@@ -95,7 +118,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── Downstream function checks ctx.Done() ───
 func fetchUser(ctx context.Context, id int64) (*User, error) {
 	// Quick check before work:
@@ -120,6 +147,7 @@ func fetchUser(ctx context.Context, id int64) (*User, error) {
 	return &u, nil
 }
 ```
+::
 
 ## Worker Goroutine with Cancellation
 
@@ -147,7 +175,11 @@ func worker(ctx context.Context, input <-chan int, output chan<- int) error {
 		}
 	}
 }
+```
+::
 
+::code-wrapper{language="go"}
+```go
 // ─── CPU-bound loop with periodic cancellation checks ───
 func computeIntensive(ctx context.Context, data []int) (int, error) {
 	total := 0
@@ -165,6 +197,7 @@ func computeIntensive(ctx context.Context, data []int) (int, error) {
 	return total, nil
 }
 ```
+::
 
 ## Request-Scoped Values — Use Sparingly
 
@@ -201,6 +234,7 @@ func requestIDFrom(ctx context.Context) string {
 // ❌ ANTI-PATTERN: using WithValue for business data (not cross-cutting)
 // ctx = context.WithValue(ctx, "user", user)  // pass user as a parameter!
 ```
+::
 
 ## Production Pattern — Request ID Middleware
 
@@ -234,6 +268,7 @@ func myHandler(w http.ResponseWriter, r *http.Request) {
 	// ...
 }
 ```
+::
 
 ## `errgroup.Group` — Bounded Concurrent Error Handling
 
@@ -267,6 +302,7 @@ func fetchAll(ctx context.Context, urls []string) ([][]byte, error) {
 	return results, nil
 }
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -304,6 +340,7 @@ func doWork(ctx context.Context) {
 	time.Sleep(10 * time.Second)
 }
 ```
+::
 
 What's the problem?
 ::
@@ -322,6 +359,7 @@ The real problem: if `handler` is called thousands of times per second (it's an 
 
 The fix:
 
+::code-wrapper{language="go"}
 ```go
 func handler(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -330,6 +368,7 @@ func handler(ctx context.Context) {
 	doWork(ctx)
 }
 ```
+::
 
 </details>
 

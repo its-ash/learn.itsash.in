@@ -1,6 +1,7 @@
 @reference "./tailwind.css";
 
 .md-prose {
+  font-family: var(--font-serif);
   @apply text-c-fg;
 }
 
@@ -16,7 +17,6 @@
   @apply mb-4 mt-16 text-3xl font-bold tracking-tight text-c-fg sm:text-4xl;
   line-height: 1.1;
   scroll-margin-top: 5rem;
-  border-bottom: 2px solid var(--c-fg);
   padding-bottom: 0.5rem;
 }
 
@@ -46,7 +46,6 @@
   margin-right: 0.5rem;
   margin-top: 0.25rem;
   padding: 0.25rem 0.5rem;
-  border: 2px solid var(--c-fg);
 }
 
 .md-prose a {
@@ -93,7 +92,7 @@
 .md-prose code {
   font-family: var(--font-mono);
   @apply px-1.5 py-0.5 text-[0.85em] font-medium text-c-fg;
-  font-size: 1.2rem;
+  font-size: .88em;
 }
 
 .md-prose h1 code {
@@ -120,54 +119,34 @@
   font-size: 1em;
 }
 
-.md-prose pre {
-  @apply mb-6;
-}
-
-.md-prose pre.shiki {
-  overflow-x: auto;
-  border: 1px solid var(--c-fg);
-  padding: 1rem;
+.md-prose pre, .md-prose pre *, .md-prose code * {
   font-family: var(--font-mono);
-  font-size: 0.875rem;
+}
+
+.md-prose pre {
+  margin-bottom: 1.5rem;
+  overflow-x: auto;
+  border-radius: .75rem;
+  padding: 1rem;
+  background: var(--paper);
+  font-size: clamp(1rem, var(--reading-size, 18px), 1.5rem);
   line-height: 1.6;
+  scrollbar-color: var(--c-muted-fg) transparent;
 }
 
-.md-prose pre.shiki::-webkit-scrollbar {
-  height: 0.5rem;
-  width: 0.5rem;
+@media (max-width: 44rem) {
+  .md-prose pre {
+    font-size: clamp(1rem, calc(var(--reading-size, 18px) - 2px), 1.5rem);
+    padding: .75rem;
+  }
 }
 
-.md-prose pre.shiki::-webkit-scrollbar-track {
-  background: var(--c-bg);
-}
-
-.md-prose pre.shiki::-webkit-scrollbar-thumb {
-  background: var(--c-fg);
-  border-radius: 0.25rem;
-}
-
-.md-prose pre.shiki::-webkit-scrollbar-thumb:hover {
-  background: var(--c-muted-fg);
-}
-
-.md-prose pre.shiki {
-  scrollbar-width: thin;
-  scrollbar-color: var(--c-fg) var(--c-bg);
-}
-
-.md-prose .code-wrapper pre.shiki {
-  border: none;
-  border-top: 0;
-  margin: 0;
-}
-
-.md-prose pre.shiki code {
-  font-family: inherit;
-  background: transparent;
-  border: none;
+.md-prose pre code {
+  font-size: inherit;
+  font-weight: 400;
   padding: 0;
   white-space: pre;
+  background: transparent;
 }
 
 .md-prose pre.shiki .line {
@@ -190,14 +169,6 @@ html.warm .md-prose pre.shiki span {
   color: var(--shiki-default) !important;
 }
 
-.md-prose pre.shiki {
-  background: var(--c-bg);
-}
-
-html.dark .md-prose pre.shiki {
-  background: var(--c-bg);
-}
-
 .md-prose a code {
   @apply transition-colors duration-100;
 }
@@ -207,7 +178,7 @@ html.dark .md-prose pre.shiki {
 }
 
 .md-prose blockquote {
-  @apply mb-8 border-l-4 border-c-fg py-2 pl-6 pr-4 text-xl italic text-c-fg sm:text-2xl;
+  @apply mb-8 rounded-2xl bg-c-muted p-6 text-xl italic text-c-fg sm:text-2xl;
   font-family: var(--font-serif);
 }
 
@@ -221,11 +192,11 @@ html.dark .md-prose pre.shiki {
 }
 
 .md-prose hr {
-  @apply my-12 h-1 border-0 bg-c-fg;
+  @apply my-12 h-1 rounded-full border-0 bg-c-muted;
 }
 
 .md-prose img {
-  @apply mb-6 border-2 border-c-fg grayscale transition-all duration-300;
+  @apply mb-6 rounded-2xl grayscale transition-all duration-300;
 }
 
 .md-prose strong {
@@ -233,23 +204,19 @@ html.dark .md-prose pre.shiki {
 }
 
 .md-prose table {
-  @apply mb-6 w-full border-2 border-c-fg text-left text-sm;
+  @apply mb-6 w-full rounded-2xl text-left text-sm;
   display: block;
   overflow-x: auto;
   white-space: nowrap;
   -webkit-overflow-scrolling: touch;
 }
 
-.md-prose thead {
-  @apply border-b-2 border-c-fg;
-}
-
 .md-prose th {
-  @apply border-b-2 border-c-fg px-4 py-3 font-mono text-xs font-medium uppercase tracking-widest text-c-fg whitespace-nowrap;
+  @apply px-4 py-3 font-mono text-xs font-medium uppercase tracking-widest text-c-fg whitespace-nowrap;
 }
 
 .md-prose td {
-  @apply border-b border-c-border-light px-4 py-3 text-c-fg align-top whitespace-nowrap;
+  @apply px-4 py-3 text-c-fg align-top whitespace-nowrap;
 }
 
 @media (min-width: 768px) {
@@ -263,35 +230,134 @@ html.dark .md-prose pre.shiki {
   }
 }
 
-.md-prose tbody tr {
-  @apply transition-colors duration-100;
-}
-
-.md-prose tbody tr:hover {
-  @apply bg-c-fg;
-}
-
-.md-prose tbody tr:hover td {
-  @apply text-c-bg;
-}
-
-.md-prose tbody tr:hover a {
-  @apply text-c-bg;
-}
-
-.md-prose tbody tr:hover code {
-  @apply border-c-bg text-c-bg;
-}
-
-.md-prose tbody tr:last-child {
-  @apply border-0;
-}
-
-.md-prose tbody tr:last-child td {
-  @apply border-0;
-}
+.md-prose tbody tr:nth-child(even) { background: var(--c-bg) }
+.md-prose tbody tr:hover { background: var(--tint) }
 
 .md-prose input,
 .md-prose textarea {
-  @apply h-12 w-full border-b-2 border-c-fg bg-transparent px-0 text-base text-c-fg transition-all duration-100 placeholder:italic placeholder:text-c-muted-fg focus:border-b-[4px] focus:outline-none;
+  @apply h-12 w-full rounded-xl px-4 text-base text-c-fg placeholder:text-c-muted-fg;
+  background: var(--paper);
+  box-shadow: var(--surface-shadow);
 }
+
+.wrap {
+  width: min(68rem, 100% - 2 * max(1rem, env(safe-area-inset-left), env(safe-area-inset-right)));
+  margin-inline: auto;
+}
+.mast {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  background: color-mix(in oklch, var(--paper) 94%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 4px 16px var(--shade);
+  padding-top: env(safe-area-inset-top);
+}
+.mast .wrap, .mast dialog div, .filters, .brand, .mast button, .search, .tile, .intro {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+}
+.mast .wrap, .intro, .filters { justify-content: space-between }
+.mast .wrap { min-height: 4.5rem }
+.brand { font-size: 1.5rem; font-weight: 750; letter-spacing: -.05em; min-height: 44px }
+.mast button, .filters button {
+  min-height: 44px;
+  min-width: 44px;
+  justify-content: center;
+  border-radius: .65rem;
+  font-size: .9rem;
+  font-weight: 550;
+  padding-inline: 1rem;
+}
+button:not(:disabled) { cursor: pointer }
+button:disabled { opacity: .5 }
+.mast button, .filters div { background: var(--tint) }
+.mast button:hover, .filters button:hover { background: color-mix(in oklch, var(--accent) 22%, var(--paper)) }
+.mast dialog {
+  margin: auto;
+  box-shadow: var(--surface-shadow);
+  width: min(23rem, 100% - 2rem);
+  padding: 1rem;
+  color: var(--c-fg);
+  background: var(--paper);
+  border-radius: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+.mast dialog::backdrop { background: rgb(0 0 0 / .55) }
+.mast dialog div { gap: .5rem; flex-wrap: wrap }
+.mast dialog div + div { margin-top: 1rem }
+.mast dialog button:first-of-type { margin-left: auto }
+.mast h2 { font-weight: 650 }
+.library { padding-top: clamp(2rem, 5vw, 4rem) }
+.intro > div { width: min(100%, 36rem) }
+.books { width: 29%; margin-right: 4%; color: var(--accent) }
+.intro h1 { font: bold clamp(2.15rem, 5vw, 3.75rem)/1.14 var(--font-serif); letter-spacing: -.05em }
+.intro p { margin-top: .5rem; color: var(--c-muted-fg) }
+.search, .tile {
+  background: var(--paper);
+  border-radius: 1rem;
+  box-shadow: var(--surface-shadow);
+}
+.search {
+  margin-top: 1.5rem;
+  padding-inline: 1rem;
+  border-radius: .875rem;
+  color: var(--c-fg);
+}
+.search input { width: 100%; min-width: 0; height: 3.25rem; outline: none }
+.search input::placeholder, .filters, .tile small { color: var(--c-muted-fg) }
+.search:focus-within, :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px }
+.filters { margin-block: 2.5rem 1.25rem; flex-wrap: wrap; font-size: .875rem }
+.filters div { display: flex; padding: .25rem; background: var(--tint); border-radius: .875rem; flex-wrap: wrap }
+.filters [aria-pressed=true], .filters [aria-pressed=true]:hover { background: var(--accent); color: var(--paper) }
+.tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem }
+.tiles.matches { grid-template-columns: 1fr }
+.tile { padding: 1.5rem; gap: 1rem; overflow-wrap: anywhere }
+.tile:hover, .tile:active { background: var(--tint) }
+.symbol { display: grid; place-items: center; width: 3rem; height: 3rem; border-radius: .875rem; background: var(--tint); color: var(--accent); flex: none }
+.tile h2 { font-weight: 650; letter-spacing: -.025em; font-size: 1.125rem }
+.tile small { font-size: .875rem }
+.tile > :last-child { margin-left: auto; color: var(--accent); flex: none }
+footer.wrap { margin-top: 3rem; padding-block: 1.5rem calc(1.5rem + env(safe-area-inset-bottom)); font-size: .875rem; color: var(--c-muted-fg) }
+.reader { max-width: 52rem; overflow-wrap: anywhere }
+.reader nav a { display: inline-flex; align-items: center; min-height: 44px }
+.reader .md-prose :is(p,ul,ol,td,th) { font-size: var(--reading-size, 18px) }
+.reader .md-prose h1 { font-size: clamp(2rem, 6vw, 3rem); line-height: 1.15 }
+.reader .md-prose h2 { font-size: clamp(1.5rem, 4vw, 2rem) }
+.reader .md-prose table { display: block; overflow-x: auto; overflow-wrap: normal }
+.reader .md-prose a { color: var(--accent) }
+.reader .code-wrapper-parent { padding-inline: 0 }
+.reader .code-wrapper { border-radius: .75rem }
+html { scroll-padding-top: calc(5rem + env(safe-area-inset-top)) }
+@media (max-width: 62rem) {
+  .tiles { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .tile { padding: 1rem }
+}
+@media (max-width: 44rem) {
+  .books, .filters > span { display: none }
+  .tiles { grid-template-columns: 1fr; gap: .75rem }
+  .filters { margin-block: 1.5rem 1rem }
+  .filters div { width: 100% }
+  .filters button { padding-inline: .25rem; flex: auto; font-size: .8125rem }
+  .mast .wrap { min-height: 4rem }
+  .reader .code-dot { display: none }
+}
+.reader .md-prose :is(th,td) { white-space: normal; overflow-wrap: anywhere; min-width: 8rem; padding: .75rem; font-size: calc(var(--reading-size, 18px) * .9) }
+.reader .md-prose :is(th,td):first-child { min-width: 3rem; overflow-wrap: normal }
+.reader .md-prose table { background: var(--paper); box-shadow: var(--surface-shadow) }
+.reader .md-prose th { background: var(--tint); font: 600 .875rem system-ui; text-transform: none; letter-spacing: normal }
+.reader .md-prose td a { display: inline-block; padding-block: .5rem }
+.study-tools, .chapter-links { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; margin-block: 1.5rem; font-size: .9rem }
+.study-action, .chapter-links a, .resume, .reader details {
+  background: var(--paper);
+  padding: .75rem 1rem;
+  border-radius: .875rem;
+  min-height: 44px;
+}
+.study-action:hover, .chapter-links a:hover, .resume:hover { background: var(--tint) }
+.study-action[aria-pressed=true] { background: var(--accent); color: var(--paper) }
+.chapter-links a { flex: 1 1 16rem }
+.resume { display: block; margin-top: 1.5rem }
+.reader summary { cursor: pointer; color: var(--accent); min-height: 44px; line-height: 1.6; padding-block: .5rem }
+.reader details p:last-child { margin-bottom: 0 }

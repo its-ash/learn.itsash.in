@@ -1,4 +1,30 @@
+---
+title: "27 — Attributes & `cfg`"
+description: "`#[cfg]`, `#[derive]`, lints, `#[non_exhaustive]`."
+section: "Advanced"
+tags: ["attributes", "cfg"]
+---
+
 # 27 — Attributes & `cfg`
+
+**Practice goal** · Keep a test helper out of release builds.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+#[cfg(test)] fn fixture() {}
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Removes the item outside test builds. Integration tests link the ordinary library build.
+
+</details>
 
 An **attribute** is metadata in `#[...]` that tells the compiler something about the next item. `#![...]` (with `!`) applies to the **whole enclosing** module or crate.
 

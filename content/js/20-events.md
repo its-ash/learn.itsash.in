@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 20 — Event System: Bubbling, Capturing, Delegation & Custom Events"
-description: "Deep-dive into the DOM event model: capture and bubble phases, event delegation, stopPropagation vs stopImmediatePropagation, Custom Events, AbortController for cleanup, and passive listeners. Code-first reference for senior engineers."
+title: "20 — Event System: Bubbling, Capturing, Delegation & Custom Events"
+description: "Capture/bubble, delegation, stopPropagation, CustomEvent, passive listeners — master browser events"
+section: "Advanced"
+tags: ["events"]
 ---
 
 # 20 — Event System: Bubbling, Capturing, Delegation & Custom Events
+
+**Practice goal** · Dispatch a bubbling event and compare target with currentTarget.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(new Event('save').bubbles)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. Delegated listeners need the bubbles option set to true.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+parentNode.addEventListener('save', e => console.log(e.target === e.currentTarget))
+```
+::
+
+Dispatch a bubbling save event on a child of parentNode. The listener prints false because it runs on the ancestor.
+
+</details>
 
 ## Event Propagation: Capture → Target → Bubble
 
@@ -23,7 +57,11 @@ description: "Deep-dive into the DOM event model: capture and bubble phases, eve
 //   Phase 1 (Capture): document → html → body → div → button
 //   Phase 2 (Target):  button (both capture and bubble fire on target)
 //   Phase 3 (Bubble):  button → div → body → html → document
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── addEventListener: third arg = useCapture (default: false = bubble phase) ──
 document.querySelector("#parent").addEventListener("click", (e) => {
     console.log("parent bubble:", e.target.tagName);
@@ -37,7 +75,11 @@ document.querySelector("#parent").addEventListener("click", (e) => {
 // Capture order: document → ... → parent (capture fires) → child
 // Target order: child (both capture and bubble fire on the target)
 // Bubble order: child → parent (bubble fires) → ... → document
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── e.target vs e.currentTarget ──
 document.querySelector("#parent").addEventListener("click", (e) => {
     console.log(e.target);        // the ACTUAL element clicked (e.g., #child or a span inside)
@@ -69,7 +111,11 @@ document.querySelector("#list").addEventListener("click", (e) => {
     console.log("clicked:", item.dataset.id);
 });
 // Adding a new item? No need to add a listener — the parent's delegation handles it automatically.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Delegation with data attributes for actions ──
 document.querySelector("#app").addEventListener("click", (e) => {
     const action = e.target.closest("[data-action]");
@@ -104,7 +150,11 @@ document.querySelector("#button").addEventListener("click", (e) => {
 document.querySelector("#button").addEventListener("click", (e) => {
     console.log("listener 2");  // ALSO fires (same element, different listener)
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── stopImmediatePropagation: stop propagation AND prevent other listeners on same element ──
 document.querySelector("#button").addEventListener("click", (e) => {
     e.stopImmediatePropagation();  // no further listeners fire (same element + propagation)
@@ -113,7 +163,11 @@ document.querySelector("#button").addEventListener("click", (e) => {
 document.querySelector("#button").addEventListener("click", (e) => {
     console.log("listener 2");  // DOES NOT fire (stopImmediatePropagation blocked it)
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── preventDefault: prevent the default browser behavior ──
 document.querySelector("form").addEventListener("submit", (e) => {
     e.preventDefault();  // prevents form submission (page reload)
@@ -148,7 +202,11 @@ const event = new CustomEvent("app:ready", {
     composed: true,      // event crosses Shadow DOM boundaries (default: false)
 });
 target.dispatchEvent(event);
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Use case: component communication ──
 class Store extends EventTarget {
     #state = {};
@@ -164,7 +222,11 @@ store.addEventListener("change", (e) => {
     console.log("state changed:", e.detail.key, e.detail.value);
 });
 store.set("user", { name: "Alice" });  // dispatches "change" event
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── AbortController: cancel event listeners (modern cleanup) ──
 const controller = new AbortController();
 document.addEventListener("scroll", handler, { signal: controller.signal });
@@ -193,14 +255,22 @@ document.addEventListener("touchmove", (e) => {
     updateIndicator();  // runs, but e.preventDefault() does NOTHING (passive ignores it)
 }, { passive: true });  // browser doesn't wait — scrolls immediately
 // Use passive for scroll/touch/wheel handlers that don't need preventDefault.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── once: listener auto-removes after first invocation ──
 document.addEventListener("DOMContentLoaded", init, { once: true });
 // equivalent to: document.addEventListener("DOMContentLoaded", () => {
 //     init();
 //     document.removeEventListener("DOMContentLoaded", init);
 // });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Combining options ──
 document.addEventListener("scroll", handleScroll, {
     passive: true,   // won't call preventDefault (fast scroll)
@@ -227,7 +297,11 @@ const debounce = (fn, ms) => {
 window.addEventListener("scroll", debounce(() => {
     console.log("scroll position:", window.scrollY);
 }, 100));
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── AbortController for bulk listener cleanup ──
 function setupListeners(element) {
     const controller = new AbortController();
@@ -238,14 +312,22 @@ function setupListeners(element) {
 }
 const cleanup = setupListeners(form);
 // Later: cleanup();  // removes all listeners at once (no individual removeEventListener calls)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Check if default was prevented ──
 element.addEventListener("click", (e) => {
     if (!e.defaultPrevented) {  // another handler hasn't called preventDefault
         doSomething();
     }
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Dispatch synthetic events (for testing or automation) ──
 const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
 element.dispatchEvent(clickEvent);  // triggers click listeners as if the user clicked
@@ -263,7 +345,11 @@ element.addEventListener("click", () => doSomething());
 function handler() { doSomething(); }
 element.addEventListener("click", handler);
 element.removeEventListener("click", handler);  // ✓ can remove
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── removeEventListener must match the exact same function and options ──
 element.addEventListener("click", handler, { passive: true });
 element.removeEventListener("click", handler);  // ⚠️ might not remove (options differ)
@@ -277,7 +363,11 @@ element.addEventListener("click", () => {
     // console.log(this);  // `this` is NOT the element (arrow — lexical `this`)
     // Use e.currentTarget instead: console.log(e.currentTarget)
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Events on disabled elements don't fire ──
 // <button disabled> — click events don't fire on disabled elements
 // Fix: wrap in a parent and listen on the parent (event delegation)
@@ -287,7 +377,11 @@ element.addEventListener("touchmove", (e) => {
     e.preventDefault();  // ⚠️ no-op! (passive: true ignores preventDefault)
     // Console warning: "Unable to preventDefault inside passive event listener"
 }, { passive: true });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Custom events don't bubble by default ──
 const event = new CustomEvent("myevent");  // bubbles: false (default)
 // Must set { bubbles: true } to bubble up the DOM

@@ -1,9 +1,30 @@
 ---
-title: "Bash 02 — Variable Internals, Quoting Mechanics & Expansion Order"
-description: "Deep-dive into Bash variable assignment, word-splitting internals, IFS semantics, quoting rules, declare attributes, and parameter expansion. Code-first reference with production patterns and anti-patterns."
+title: "02 — Variable Internals, Quoting Mechanics & Expansion Order"
+description: "Expansion pipeline order (brace → tilde → param → arith → cmd → process → split → glob), word-splitting internals, IFS semantics, `declare` attributes, `${!var}` indirect expansion."
+section: "Foundations"
+tags: ["variables", "data", "types"]
 ---
 
 # 02 — Variable Internals, Quoting Mechanics & Expansion Order
+
+**Practice goal** · Compare an unset label with an empty label.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+label=''; echo "${label-default}"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints a blank line. A single minus handles unset values only. Use ${label:-default} for empty values too.
+
+</details>
 
 ## Variable Assignment: No Spaces, No Mercy
 
@@ -47,7 +68,11 @@ x=42; y=$x; z=$x       # each is a separate statement — persists.
 # 7. Word splitting:      (only on unquoted results of 3,4,5)
 # 8. Pathname expansion:  *.txt          → file1.txt file2.txt
 # 9. Quote removal:        strips quotes from already-expanded tokens
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Why order matters: brace expansion happens BEFORE variable expansion ──
 prefix="file"
 echo {$prefix,backup}          # {file,backup} — brace expansion sees literal $prefix, NOT its value
@@ -59,7 +84,11 @@ echo "$str"                   # "hello world" — quoted: no split, one word
 echo $str                     # hello world — unquoted: split into two words, then rejoined by echo
 count=$(echo $str | wc -w)    # 2 — unquoted split into 2 words
 count=$(echo "$str" | wc -w)  # 1 — quoted: one word
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Pathname expansion (globbing) happens AFTER word splitting ──
 pattern="*.txt"
 echo "$pattern"               # *.txt — quoted: no glob
@@ -79,7 +108,11 @@ echo $pattern                 # file1.txt file2.txt — unquoted: glob expands (
 # No quotes             → expansion + word splitting + globbing (usually a bug)
 
 file="my file.txt"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── The word-splitting trap ──
 rm $file          # ✗ rm my file.txt — three args: "rm" "my" "file.txt" → deletes wrong things!
 rm "$file"        # ✓ rm "my file.txt" — one arg, correct
@@ -88,7 +121,11 @@ rm "$file"        # ✓ rm "my file.txt" — one arg, correct
 pattern="*.txt"
 ls $pattern       # ✗ globs to all .txt files (if any match) — probably not intended
 ls "$pattern"     # ✓ ls "*.txt" — literal pattern (or: no match if file named "*.txt" doesn't exist)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Single quotes: literal, no expansion ──
 echo '$HOME'        # $HOME — literal
 echo "$HOME"        # /home/user — expanded
@@ -122,7 +159,11 @@ fi
 if [[ $x == "hello" ]]; then  # safe even with empty x
     echo "match"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── The glob expansion trap in [ ] ──
 x="*.txt"
 if [ $x = "file.txt" ]; then   # if glob matches: [ file1.txt = "file.txt" ] — might work or error
@@ -151,28 +192,44 @@ x=$1               # if $1 is "abc" → x becomes 0
 declare -r PI=3.14159
 # PI=3  → bash: PI: readonly variable (fatal with set -u, just an error otherwise)
 readonly EPOCH=0    # `readonly` is equivalent to `declare -r` but also works in POSIX sh
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── declare -x / export: environment variable (inherited by child processes) ──
 declare -x API_KEY="secret"   # child processes see API_KEY in their environment
 export API_KEY="secret"       # same thing — `export` is the common form
 # Without export: shell variable, NOT inherited by children:
 API_KEY="secret"
 bash -c 'echo $API_KEY'        # (empty) — child doesn't see it
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── declare -n: nameref (Bash 4.3+) — reference to another variable ──
 target="hello"
 declare -n ref=target          # ref is now an alias for target
 echo "$ref"                    # hello — reads target's value
 ref="world"                    # writes to target
 echo "$target"                 # world — target was modified via the nameref
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── declare -A: associative array (Bash 4+) — see chapter 09 ──
 declare -A config=([host]="localhost" [port]=8080)
 echo "${config[host]}:${config[port]}"  # localhost:8080
 
 # ── declare -a: indexed array (explicit, but default) ──
 declare -a files=()
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── declare -g: force global scope (even inside a function) ──
 set_global() {
     declare -g GVAR=42   # GVAR is global, not local, despite being in a function
@@ -190,7 +247,11 @@ echo "${var-default}"     # "default" if unset only (empty string passes through
 echo "${var:=default}"    # "default" if unset/empty AND assigns to var
 echo "${var:?error msg}"  # if unset/empty: print "error msg" to stderr, EXIT (fatal)
 echo "${var:+set}"        # "set" if non-empty, else empty (opposite of :-)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── String length ──
 str="hello"
 echo "${#str}"            # 5
@@ -200,21 +261,33 @@ echo "${str:0:3}"         # hel — offset 0, length 3
 echo "${str:2}"           # llo — offset 2 to end
 echo "${str: -2}"         # lo — last 2 (SPACE before - is required, else it's :- default!)
 echo "${str:0-2}"         # lo — alternative: 0-2 (no space needed, arithmetic offset)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Replace (glob patterns, NOT regex) ──
 str="hello world"
 echo "${str/world/WORLD}"  # hello WORLD — replace first match
 echo "${str//l/L}"         # heLLo worLd — replace all matches
 echo "${str/#hello/HELLO}" # HELLO world — replace only at start (#)
 echo "${str/%world/WORLD}" # hello WORLD — replace only at end (%)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Delete/trim (prefix/suffix) ──
 path="/usr/local/bin/bash"
 echo "${path##*/}"        # bash — remove LONGEST prefix matching */ (basename)
 echo "${path#*/}"         # usr/local/bin/bash — remove SHORTEST prefix */
 echo "${path%/*}"         # /usr/local/bin — remove SHORTEST suffix /* (dirname)
 echo "${path%%/*}"        # (empty) — remove LONGEST suffix /* (removes everything starting with /)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Case conversion (Bash 4+) ──
 str="Hello World"
 echo "${str^}"            # Hello World — first char uppercase (already is)
@@ -223,7 +296,11 @@ echo "${str,}"            # hello World — first char lowercase
 echo "${str,,}"           # hello world — all lowercase
 echo "${str~~}"           # hELLO wORLD — toggle each char
 echo "${str^^[aeiou]}"    # hEllO wOrld — uppercase only matching chars (vowels)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Variable name expansion (indirect) ──
 var_name="HOME"
 echo "${!var_name}"       # /home/user — expands the variable whose NAME is in var_name
@@ -307,7 +384,11 @@ show_args_joined() {
         echo "  [$arg]"      # loop runs ONCE with the full joined string
     done
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Test with args containing spaces ──
 show_args "a" "b c" "d"
 # count: 3
@@ -318,7 +399,11 @@ show_args "a" "b c" "d"
 show_args_joined "a" "b c" "d"
 # count: 3
 #   [a b c d]   ← all joined by IFS (space) into one string
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── The unquoted trap ──
 show_args_unquoted() {
     for arg in $@; do         # ✗ unquoted: word-splits EVERY arg on IFS
@@ -330,7 +415,11 @@ show_args_unquoted "a" "b c" "d"
 #   [b]         ← split!
 #   [c]         ← split!
 #   [d]
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Changing IFS affects "$*" but NOT "$@" ──
 save_ifs=$IFS
 IFS=':'
@@ -350,14 +439,22 @@ set_global() {
 }
 set_global
 echo "$x"          # 42 — x was set globally
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `local` creates function-scoped variable ──
 set_local() {
     local y=99     # y is local to set_local — does NOT leak
 }
 set_local
 echo "${y:-unset}"  # unset — y didn't leak
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Dynamic scoping (not lexical) ──
 # Bash uses DYNAMIC scoping: a local var in outer() is visible to functions it calls.
 outer() {
@@ -371,7 +468,11 @@ outer              # outer's x
 
 # In lexical scoping (Python/JS), inner() would NOT see x (x isn't defined in inner's scope).
 # In Bash's dynamic scoping, inner() sees whatever local x the CALLER has on the stack.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `local` always shadows ──
 shadow_test() {
     local x="shadowed"    # this shadows any caller's x
@@ -405,7 +506,11 @@ echo "$last"      # 3 — leaked
     echo "inside: $last"   # 3
 )
 echo "outside: ${last:-unset}"  # unset — subshell didn't leak
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── The pipe-into-while subshell trap ──
 # ❌ NAIVE — variables set in a `while` after a pipe are lost (subshell!)
 echo "1 2 3" | while read num; do
@@ -435,7 +540,11 @@ echo "total: $total"         # 6 — correct
 # -s      → silent (no echo — passwords)
 # -t N    → timeout N seconds
 # -N n    → read exactly n chars (not line-delimited)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Safe line reading ──
 while IFS= read -r line; do
     printf '%s\n' "$line"
@@ -445,7 +554,11 @@ done < file.txt
 # Default IFS splits on whitespace — each var gets one word, last gets the rest
 echo "Alice Smith 30 NYC" | { read -r first last age city; echo "$first $last $age $city"; }
 # Alice Smith 30 NYC — last var (city) gets "NYC" (the rest of the line)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── read with a custom delimiter (CSV) ──
 IFS=',' read -r name,age,role <<< "Alice,30,admin"
 # ── read with timeout ──
@@ -454,7 +567,11 @@ read -r -t 5 -p "Answer (5s): " answer || { echo "Timeout!" >&2; answer=""; }
 # ── read returns non-zero on EOF (ends while loop) ──
 # This is WHY `while IFS= read -r line; do ...; done < file` works:
 # read returns 1 at EOF → while condition is false → loop exits.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── read in a pipeline runs in a subshell (variables lost!) ──
 echo "hello" | { read -r x; echo "in block: $x"; }  # in block: hello (block is a subshell)
 echo "after: ${x:-unset}"                            # after: unset — subshell didn't leak x
@@ -472,7 +589,11 @@ str="hello world"
 new=$(echo "$str" | sed 's/world/earth/')
 # ✅ FAST: in-process parameter expansion (no subprocess)
 new="${str/world/earth}"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Indirect expansion for dynamic variable names ──
 # Instead of eval (dangerous), use ${!var}:
 prefix="CONFIG_DB"
@@ -486,7 +607,11 @@ arr=()
 arr+=("a" "b" "c")         # array append (3 elements)
 arr+="d"                   # ❌ CAREFUL: appends "d" to arr[0], NOT as a new element!
                             # arr is now ("ad" "b" "c") — the += on a string context appends to [0].
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `printf -v`: write formatted output to a variable (no subprocess!) ──
 printf -v padded '%05d' 42   # padded="00042" — no $(printf ...) subprocess
 printf -v json '{"name":"%s","age":%d}' "Alice" 30  # padded JSON string
@@ -515,21 +640,33 @@ set -u
 declare -a arr=()
 echo "${arr[@]}"    # Bash 4.4+: OK (empty). Bash < 4.4: "unbound variable" error!
 # Fix: echo "${arr[@]:-}"  — the :- makes it safe
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `local` and `declare` have different return codes ──
 # `local x=$(false)` — local's exit status is 0 (not false's!) — masks failures with set -e
 set -e
 f() { local x=$(false); echo "reached"; }  # "reached" — local ate the failure!
 # Fix: separate the assignment:
 f() { local x; x=$(false); echo "reached"; }  # exits — false's status propagates
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `${var:-default}` vs `${var-default}` ──
 unset_var=
 echo "${unset_var:-default}"  # "default" — :- triggers on unset OR empty
 echo "${unset_var-default}"   # "" — - triggers on unset ONLY (empty passes through)
 unset unset_var
 echo "${unset_var-default}"    # "default" — now it's unset, so - triggers
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `export` doesn't affect parent or sibling processes ──
 # export only propagates DOWN to child processes, never UP to parent.
 # In a script: export FOO=bar — the calling shell doesn't see FOO.
@@ -538,7 +675,11 @@ echo "${unset_var-default}"    # "default" — now it's unset, so - triggers
 # ── `${var:?msg}` exits even in a subshell ──
 # ${var:?msg} sends msg to stderr and exits. If in a subshell, only the subshell exits.
 ( echo "${UNSET:?need a value}" ) 2>/dev/null || echo "subshell exited"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Nameref circular reference ──
 # local -n arr=$1  — if $1 is "arr" (same name as the nameref), circular reference!
 process() { local -n arr=$1; echo "${arr[@]}"; }

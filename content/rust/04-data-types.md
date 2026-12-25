@@ -1,4 +1,30 @@
+---
+title: "04 — Data Types"
+description: "Integers, floats, char, tuples, arrays, casts."
+section: "Foundations"
+tags: ["data", "types"]
+---
+
 # 04 — Data Types
+
+**Practice goal** · Handle the largest byte plus one without a panic.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{}", 255u8.checked_add(1).is_none());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true across profiles. Choose checked arithmetic when overflow is an error.
+
+</details>
 
 Rust is statically typed: every value has one type, known at compile time. The compiler usually infers it.
 

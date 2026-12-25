@@ -1,9 +1,26 @@
 ---
 title: "09 — Iterative Refinement & Prompt Testing"
-description: "Prompts as versioned, regression-tested production code — evaluation sets, A/B testing, LLM-as-judge, and the iteration loop that separates prompt engineering from ad hoc tweaking. Code-first reference for mid-to-senior engineers."
+description: "Eval sets, A/B testing, LLM-as-judge, and the iteration loop that separates engineering from tweaking."
+section: "Intermediate"
+tags: ["iterative", "refinement", "prompt", "testing"]
 ---
 
 # 09 — Iterative Refinement & Prompt Testing
+
+**Practice goal** · Score length and correctness independently.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Compare “be brief” with “use at most 20 words” on the same five tickets.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Only the second provides a measurable length threshold. Score factual coverage separately.
+
+</details>
 
 ## "It Looks Good" Is Not Evidence
 

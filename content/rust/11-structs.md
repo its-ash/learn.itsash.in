@@ -1,4 +1,30 @@
+---
+title: "11 — Structs"
+description: "Named/tuple/unit, `impl`, derives."
+section: "Intermediate"
+tags: ["structs"]
+---
+
 # 11 — Structs
+
+**Practice goal** · Reject an order ID where a user ID is required.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+struct Id(u64);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Creates a distinct type. A type alias would still accept a plain integer.
+
+</details>
 
 A **struct** groups related values under one name.
 

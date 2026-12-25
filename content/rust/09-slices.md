@@ -1,4 +1,30 @@
+---
+title: "09 — Slices"
+description: "`&[T]`, `&str`, fat pointers."
+section: "Intermediate"
+tags: ["slices"]
+---
+
 # 09 — Slices
+
+**Practice goal** · Read the first complete Unicode scalar without slicing a partial byte sequence.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{:?}", "é".get(0..1));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints None. The byte range splits a UTF-8 code point. Direct indexing by that range panics.
+
+</details>
 
 A **slice** is a borrowed view into part of an array, `Vec` or string. It stores only a pointer and a length — it never owns or copies data.
 

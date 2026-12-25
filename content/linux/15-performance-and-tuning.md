@@ -1,4 +1,30 @@
+---
+title: "15 — Performance & Tuning"
+description: "`vmstat`, `iostat`, `perf`, OOM killer, swappiness, cgroups, BBR."
+section: "Advanced"
+tags: ["performance", "tuning"]
+---
+
 # 15 — Performance & Tuning
+
+**Practice goal** · Identify reclaimable memory before diagnosing a leak.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+free -h
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can show little free RAM alongside substantial available RAM because caches are reclaimable.
+
+</details>
 
 Linux performance tuning is about finding the **bottleneck** (CPU, memory, disk I/O, network) and addressing it — without making things worse. This chapter covers the tools to identify bottlenecks, the tuning knobs, and the kernel's built-in responses (OOM killer, swappiness).
 

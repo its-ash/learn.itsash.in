@@ -1,4 +1,30 @@
+---
+title: "10 — Networking Fundamentals"
+description: "`ip`, routing, DNS, `ss`, `curl`, SSH tunnels, `rsync`, firewalls."
+section: "Intermediate"
+tags: ["networking", "fundamentals"]
+---
+
 # 10 — Networking Fundamentals
+
+**Practice goal** · Compare IPv4 and IPv6 localhost resolution.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+getent hosts localhost
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can return IPv6 first. Test the address family your application actually uses.
+
+</details>
 
 Networking is how your Linux box talks to other machines — via TCP/IP, DNS, HTTP, SSH. This chapter covers the network stack, interface configuration (`ip`), routing, DNS, sockets (`ss`), and the everyday tools (`curl`, `ssh`, `rsync`).
 

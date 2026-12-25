@@ -1,4 +1,30 @@
+---
+title: "16 — Views & Materialized Views"
+description: "Virtual tables, refresh strategies, updatable views."
+section: "Intermediate"
+tags: ["views", "materialized", "views"]
+---
+
 # 16 — Views & Materialized Views
+
+**Practice goal** · Compare a live view with a stale materialized result.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+CREATE TEMP VIEW stamp AS SELECT clock_timestamp() AS seen;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Evaluates the expression when queried. A materialized view stores results until refreshed.
+
+</details>
 
 Views are saved queries that act as virtual tables — they encapsulate complexity, enforce consistency, and control access. Materialized views persist the query result, trading freshness for speed. Both are essential tools in a production schema, but they have fundamentally different storage, refresh, and concurrency semantics.
 

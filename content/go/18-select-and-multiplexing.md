@@ -1,9 +1,30 @@
 ---
 title: "18 — Select & Multiplexing"
-description: "Timeout patterns, the time.After leak, fan-in/fan-out, priority selects, for-select loops, and the nil-channel state machine pattern."
+description: "`time.After` leak, fan-in/fan-out, priority selects, for-select loops, nil-channel state machines."
+section: "Advanced"
+tags: ["select", "multiplexing"]
 ---
 
 # 18 — Select & Multiplexing
+
+**Practice goal** · Disable one select branch with a nil channel.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+select { case <-time.After(time.Second): fmt.Print(1); default: fmt.Print(2) }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 2 when the timer is pending. Default makes selection nonblocking.
+
+</details>
 
 `select` is Go's concurrent control flow — it waits on multiple channel operations, proceeding with whichever is ready first.
 
@@ -37,6 +58,7 @@ func selectBasics() {
 	}
 }
 ```
+::
 
 ## Timeout — `time.After` and the Leak
 
@@ -74,6 +96,7 @@ func timeoutGood(input <-chan int) {
 }
 // timer.Stop() in the defer cleans up. timer.Reset() reuses the same timer.
 ```
+::
 
 ## The For-Select Loop — The Standard Pattern
 
@@ -114,6 +137,7 @@ loop:
 	}
 }
 ```
+::
 
 ## Fan-In — Merging Multiple Channels
 
@@ -164,6 +188,7 @@ func main() {
 	}
 }
 ```
+::
 
 ## Fan-Out — Distributing Work
 
@@ -198,6 +223,7 @@ func fanOut(ctx context.Context, jobs <-chan Job, numWorkers int) <-chan Result 
 	return results
 }
 ```
+::
 
 ## Priority Select — The Nested Pattern
 
@@ -229,6 +255,7 @@ func prioritySelect(high, low <-chan int) {
 // This drains high before processing low. But ⚠️ if high is always
 // ready, low starves — use a separate goroutine or time-based fairness.
 ```
+::
 
 ## The Done Channel Pattern (Pre-Context)
 
@@ -268,6 +295,7 @@ func workerCtx(ctx context.Context, input <-chan int) error {
 	}
 }
 ```
+::
 
 ## Non-Blocking Operations with `default`
 
@@ -298,6 +326,7 @@ func dropPattern(events chan<- Event, e Event) {
 // ⚠️ Don't use default in a for-select loop — it causes a busy-spin (100% CPU).
 // Only use default for one-shot non-blocking checks.
 ```
+::
 
 ## Production Pattern — Graceful Shutdown
 
@@ -335,6 +364,7 @@ func main() {
 	}
 }
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -373,6 +403,7 @@ func main() {
 	}
 }
 ```
+::
 
 Which case runs?
 ::
@@ -381,9 +412,11 @@ Which case runs?
 
 The **receive case** runs:
 
-```
+::code-wrapper{language="text"}
+```text
 received 1
 ```
+::
 
 Both cases could be ready:
 - `case v := <-ch`: ready — there's a buffered value (1)

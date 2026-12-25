@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Testing
-description: Vitest + Vue Test Utils component mounting, props/emit stubbing, Pinia store mocking, composable testing with effectScope, async test patterns, and coverage configuration.
+title: "18 — Testing"
+description: "Vue Test Utils mounting, `effectScope` for composable tests, Pinia store mocking, async test patterns, `flushPromises`."
+section: "Advanced"
+tags: ["testing"]
 ---
 
 # 18 — Testing
+
+**Practice goal** · Wait for both an API response and a DOM update.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+await wrapper.find('button').trigger('click')
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Waits for Vue updates. A pending network promise may still need flushPromises.
+
+</details>
 
 ## Component Mount — Vue Test Utils
 

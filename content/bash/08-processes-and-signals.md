@@ -1,9 +1,30 @@
 ---
-title: "Bash 08 — Process Management, Signal Handling & Parallel Execution"
-description: "Deep-dive into Bash process lifecycle: background jobs, signal dispatch, trap mechanics, wait/n job pools, xargs parallelism, timeout enforcement, and production patterns for graceful shutdown. Code-first reference for senior engineers."
+title: "08 — Process Management, Signal Handling & Parallel Execution"
+description: "`$!`/`wait` mechanics, `wait -n` job pools, signal dispatch table, `trap` for graceful shutdown, `timeout` enforcement, `xargs -P` parallelism, `nohup`/`disown`/`setsid`."
+section: "Intermediate"
+tags: ["processes", "signals"]
 ---
 
 # 08 — Process Management, Signal Handling & Parallel Execution
+
+**Practice goal** · Collect both statuses when one of two workers fails.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+sleep 0 & pid=$!; wait "$pid"; echo "$?"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 0 after completion. Starting a job only reports launch status. Wait for its PID.
+
+</details>
 
 ## Process Lifecycle: Foreground, Background, Subshell
 
@@ -16,14 +37,22 @@ description: "Deep-dive into Bash process lifecycle: background jobs, signal dis
 ./long_running.sh &
 # [1] 12345    ← job number 1, PID 12345
 # The shell prints job number and PID, then returns to the prompt.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Subshell: a child process that's a copy of the current shell ──
 (                    # ( starts a subshell (fork)
     cd /tmp          # subshell's CWD changes — does NOT affect parent
     echo "in $(pwd)"  # /tmp
 )
 echo "parent: $(pwd)"  # parent's CWD unchanged (subshell didn't leak)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Command substitution is also a subshell ──
 x=before
 output=$(x=after; echo "$x")   # subshell: x is set to "after"
@@ -32,7 +61,11 @@ echo "$x"                      # before — subshell's x didn't leak
 
 # ── Process substitution runs in a subshell too ──
 diff <(sort file1) <(sort file2)   # sort runs in subshells, output exposed as fds
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Job control ──
 ./job1.sh &        # background job 1
 ./job2.sh &        # background job 2
@@ -58,7 +91,11 @@ echo "started PID $pid"
 wait "$pid"
 status=$?
 echo "exit status: $status"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Wait for all background jobs ──
 ./job1.sh &
 ./job2.sh &
@@ -81,7 +118,11 @@ else
     echo "failed: j1=$status1 j2=$status2 j3=$status3"
     exit 1
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── wait -n: wait for ANY one job to finish (Bash 5.1+) ──
 for i in 1 2 3 4 5; do
     ./worker.sh "$i" &
@@ -136,7 +177,11 @@ $all_ok && echo "all succeeded" || echo "some failed"
 # SIGSTOP    19   stop (pause)      NO         pause process (can't be caught)
 # SIGCONT    18   resume            yes        resume a stopped process
 # SIGTSTP    20   stop              yes        Ctrl-Z (terminal stop — can be caught)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Sending signals ──
 kill $pid            # SIGTERM (default) — polite, can be trapped for cleanup
 kill -TERM $pid      # same, explicit
@@ -147,7 +192,11 @@ kill -INT $pid       # SIGINT — like Ctrl-C
 kill -USR1 $pid      # SIGUSR1 — custom trigger
 kill -l              # list all signals (with numbers)
 kill -0 $pid         # check if process exists (exit 0 = alive, exit 1 = dead)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Signal shortcuts ──
 kill -9 $pid         # SIGKILL — force, no cleanup. LAST RESORT.
 kill -TERM $pid      # SIGTERM — polite. Try this FIRST, then -9 after a timeout.
@@ -172,7 +221,11 @@ cleanup() {
 tmpfile=$(mktemp)
 child_pid=""
 trap cleanup EXIT INT TERM   # handle normal exit, Ctrl-C, and SIGTERM
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Start a child process ──
 ./server.sh &
 child_pid=$!
@@ -182,7 +235,11 @@ while true; do
     echo "working..."
     sleep 1
 done
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── When the script exits (normally, Ctrl-C, or kill) ──
 # EXIT: fires on any exit (normal, set -e abort, signals if no specific trap)
 # INT:  fires on Ctrl-C (user interrupt)
@@ -193,14 +250,22 @@ done
 trap '' INT    # ignore Ctrl-C during critical work
 # ... critical section that shouldn't be interrupted ...
 trap - INT    # restore default (Ctrl-C kills the script)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Reload on SIGHUP ──
 load_config() {
     source "$CONFIG_FILE"
     echo "config reloaded at $(date -Iseconds)"
 }
 trap load_config HUP   # kill -HUP $pid reloads config
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Multiple signals, one handler ──
 trap 'echo "signal received: $?"' INT TERM HUP
 
@@ -282,7 +347,11 @@ wait "$server_pid"
 echo "file1 file2 file3" | xargs rm                 # rm file1 file2 file3
 find . -name "*.log" | xargs grep "error"           # grep "error" in all .log files
 find . -name "*.log" -print0 | xargs -0 grep "error"  # safe (null-delimited)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── -P N: run N processes in parallel ──
 find . -name "*.png" -print0 | xargs -0 -P4 -I{} convert {} {}.thumb.png
 # -P4: 4 processes in parallel
@@ -294,7 +363,11 @@ echo "a b c d e f" | xargs -n2 echo
 # a b
 # c d
 # e f
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── -I{}: custom placeholder ──
 find . -name "*.py" -print0 | xargs -0 -I{} python -m py_compile {}
 # {} is replaced with each filename (one at a time with -I)
@@ -310,7 +383,11 @@ export -f process_file
 find . -name "*.txt" -print0 | xargs -0 -P4 -I{} bash -c 'process_file "$1"' _ {}
 # _ is $0 (shell name, unused), {} becomes $1
 # export -f is required because xargs runs bash -c in a CHILD PROCESS
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Parallel with max args per process ──
 find . -name "*.py" -print0 | xargs -0 -P4 -n10 py_compile
 # -P4: 4 parallel processes, -n10: 10 files per process (40 files in flight)
@@ -367,7 +444,11 @@ elif ((status == 137)); then
 else
     echo "exit: $status"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Timeout with retry ──
 retry_with_timeout() {
     local max=$1 t=$2; shift 2
@@ -399,7 +480,11 @@ nohup ./long_job.sh &  # survives terminal close (SIGHUP is ignored)
 # Best practice: redirect explicitly:
 nohup ./long_job.sh > /tmp/job.log 2>&1 &
 disown                 # also remove from job table (so the shell doesn't warn on exit)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── disown: remove a job from the shell's job table ──
 ./job.sh &
 disown                  # job is no longer in the job table — shell won't send SIGHUP on exit
@@ -408,7 +493,11 @@ disown                  # job is no longer in the job table — shell won't send
 # ── setsid: start in a new session (fully detached) ──
 setsid ./job.sh &      # job runs in a new session — no controlling terminal
 # More thorough than nohup — the job is fully detached from the terminal.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── For production: use a process manager (systemd, supervisord) ──
 # systemd service file (/etc/systemd/system/myapp.service):
 # [Service]
@@ -428,7 +517,11 @@ ps -ef              # all processes (POSIX syntax)
 ps -fp $pid         # details for a specific PID
 ps aux | grep bash  # find bash processes (includes the grep itself — use [b]ash trick)
 ps aux | grep '[b]ash'  # [b]ash matches "bash" but not "[b]ash" (hides the grep process)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── pgrep: find PIDs by name (no grep subprocess, no self-match issue) ──
 pgrep -f "script.sh"    # PIDs matching "script.sh" in the command line
 pgrep -f "script.sh" -a # PIDs + full command line
@@ -438,7 +531,11 @@ pgrep -u root bash      # PIDs owned by root running bash
 pkill -f "script.sh"    # SIGTERM all processes matching "script.sh"
 pkill -9 -f "script.sh" # SIGKILL all matching (force)
 pkill -u user bash      # kill all bash processes for a user
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── pstree: process tree ──
 pstree -p              # tree with PIDs
 pstree -p $pid         # tree starting from a specific PID
@@ -463,7 +560,11 @@ for task in "${tasks[@]}"; do
     ((running >= max_jobs)) && { wait -n; ((running--)); }
 done
 wait  # wait for remaining jobs
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Portable job pool (no wait -n, works on older Bash) ──
 max_jobs=4
 pids=()
@@ -483,7 +584,11 @@ for task in "${tasks[@]}"; do
     }
 done
 wait  # wait for remaining
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Check if a process is alive ──
 if kill -0 "$pid" 2>/dev/null; then
     echo "process $pid is running"
@@ -491,7 +596,11 @@ else
     echo "process $pid is dead"
 fi
 # kill -0 sends signal 0 (no actual signal) — just checks if the process exists.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Coprocess (Bash 4+) ──
 coproc sql { sqlite3 mydb.db; }   # start a coprocess with bidirectional pipe
 echo "SELECT 1+1;" >&"${sql[1]}"  # write to coprocess stdin (fd in sql[1])
@@ -511,14 +620,22 @@ echo "result: $result"            # "2"
 # ── `$!` changes with each new background command ──
 # Capture it immediately: cmd &; pid=$!
 # If you run another cmd & in between, $! is the new command's PID.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `wait` only works for jobs of the CURRENT shell ──
 # In a subshell: ( cmd & ); wait  → fails (the subshell's job is gone after it exits)
 # Run wait inside the subshell: ( cmd &; wait )  → works
 
 # ── `trap` in a subshell doesn't affect the parent ──
 # ( trap 'echo sub' EXIT; echo "in sub" )  → the parent's EXIT trap is unchanged.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `trap EXIT` fires ONCE ──
 # On exit, the EXIT trap runs once. If you set multiple trap EXIT, last one wins.
 # Combine all cleanup in one function: trap 'cleanup_all' EXIT
@@ -526,7 +643,11 @@ echo "result: $result"            # "2"
 # ── `timeout` exit code 124 means "timed out" ──
 # But 124 could also be the command's own exit code (if it happens to exit 124).
 # Distinguish: `timeout --preserve-status` returns the command's real exit code.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `nohup` redirects to nohup.out if stdout is a terminal ──
 # If stdout is not a terminal (piped, redirected), nohup doesn't create nohup.out.
 # Always redirect explicitly: nohup cmd > /tmp/log 2>&1 &

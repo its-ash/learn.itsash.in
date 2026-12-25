@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 26 — Performance: Memory Leaks, Hidden Classes & Benchmarking"
-description: "Deep-dive into JavaScript performance: V8 hidden classes and inline caches, closure-induced memory leaks, structuredClone vs JSON, benchmarking with performance.now, and lazy evaluation patterns. Code-first reference for senior engineers."
+title: "26 — Performance: Memory Leaks, Hidden Classes & Benchmarking"
+description: "V8 hidden classes, closure leaks, benchmarking, lazy evaluation — make JS fast and memory-efficient"
+section: "Advanced"
+tags: ["performance", "optimization"]
 ---
 
 # 26 — Performance: Memory Leaks, Hidden Classes & Benchmarking
+
+**Practice goal** · Deduplicate by ID while retaining the latest object.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(new Set([{ id: 1 }, { id: 1 }]).size)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 2. Object identity drives membership. Index by id for value-based deduplication.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const latest = rows => [...new Map(rows.map(row => [row.id, row])).values()]
+```
+::
+
+Repeated IDs replace the value but retain the first insertion position. Sort separately for chronological output.
+
+</details>
 
 ## V8 Hidden Classes and Inline Caches
 
@@ -31,7 +65,11 @@ const b = new BadPoint2(1, 2);  // hidden class: {y, x} — DIFFERENT → can't 
 const p3 = new Point(1, 2);
 p3.z = 3;  // hidden class transition: Point{x, y} → Point{x, y, z} (slower for this instance)
 // Future Point instances still use Point{x, y} — p3 has a different (slower) hidden class.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Inline caches: V8 remembers the hidden class at property access sites ──
 function getX(obj) { return obj.x; }
 getX(p1); getX(p1); getX(p1);  // V8 caches: "obj is Point{x,y}, x is at offset N"
@@ -66,7 +104,11 @@ function createSafe() {
     return () => length;  // closure captures `length` (a number), not `hugeArray`
     // hugeArray is no longer referenced → GC'd after createSafe returns
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Detached DOM elements (closure + DOM = leak) ──
 function setupLeak() {
     const element = document.querySelector("#removed");
@@ -85,7 +127,11 @@ function setupClean() {
     element.addEventListener("click", handler, { signal: controller.signal });
     return () => controller.abort();  // cleanup: removes listener → element can be GC'd
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Timer leaks (setInterval keeps running) ──
 function timerLeak() {
     setInterval(() => {
@@ -120,7 +166,11 @@ const { perOp } = benchmark(() => {
     [1, 2, 3].map(x => x * 2);
 });
 console.log(`${perOp.toFixed(4)}ms per operation`);
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Compare two implementations ──
 function compare(label1, fn1, label2, fn2, iterations = 100000) {
     // Warm up both
@@ -132,7 +182,11 @@ function compare(label1, fn1, label2, fn2, iterations = 100000) {
     console.log(`${label2}: ${t2.toFixed(6)}ms`);
     console.log(`ratio: ${(t1 / t2).toFixed(2)}x`);
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Example: parameter expansion vs spread ──
 compare(
     "spread", () => Math.max(...[1, 2, 3, 4, 5]),
@@ -180,7 +234,11 @@ function deepClone(obj, cache = new WeakMap()) {
     }
     return clone;
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Benchmark: structuredClone vs JSON vs manual ──
 const data = { users: Array.from({ length: 1000 }, (_, i) => ({ id: i, name: `User${i}` })) };
 // structuredClone(data): ~1ms (fastest for complex types)
@@ -209,7 +267,11 @@ class Config {
 const config = new Config(rawJson);
 // config.rawJson is stored, but data isn't parsed until config.data is accessed.
 // If data is never accessed, the parse never runs (saves CPU).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Memoization: cache results (same input → cached output) ──
 function memoize(fn) {
     const cache = new Map();
@@ -228,7 +290,11 @@ const expensiveCompute = memoize((n) => {
 });
 expensiveCompute(42);  // logs "computing...", returns 84
 expensiveCompute(42);  // returns 84 (cached, no log)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Lazy range generator (compute on demand, not upfront) ──
 function* range(start, end, step = 1) {
     for (let i = start; i < end; i += step) yield i;
@@ -236,7 +302,11 @@ function* range(start, end, step = 1) {
 const lazyRange = range(0, 1_000_000_000);  // doesn't create a billion items
 lazyRange.next().value;  // 0 (computes on demand)
 // Only computes values as they're consumed — O(1) memory, infinite sequences possible.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Virtual list (only render visible items) ──
 function* visibleItems(items, scrollTop, viewportHeight, itemHeight) {
     const start = Math.floor(scrollTop / itemHeight);
@@ -256,7 +326,11 @@ function getCoords() { return { x: Math.random(), y: Math.random() }; }
 // ✅ Reuse a pre-allocated object (avoid allocation in hot paths)
 const coords = { x: 0, y: 0 };
 function getCoordsFast() { coords.x = Math.random(); coords.y = Math.random(); return coords; }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Use typed arrays for numeric data (contiguous memory, no boxing) ──
 const floats = new Float64Array(1000);  // 8KB, contiguous, cache-friendly
 // vs: const floats = new Array(1000).fill(0);  // each element is a boxed number (slower)
@@ -264,7 +338,11 @@ const floats = new Float64Array(1000);  // 8KB, contiguous, cache-friendly
 // ── Avoid `arguments` (use rest params — V8 optimizes rest better) ──
 // ❌ function f() { return Array.from(arguments); }
 // ✅ function f(...args) { return args; }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Avoid `delete` (causes hidden class transition → slow) ──
 // ❌ delete obj.prop;  (transition + deoptimization)
 // ✅ obj.prop = undefined;  (keep the hidden class, just null the value)
@@ -272,7 +350,11 @@ const floats = new Float64Array(1000);  // 8KB, contiguous, cache-friendly
 // ── Use `Object.create(null)` for hash maps (no prototype overhead) ──
 const map = Object.create(null);  // no inherited properties (toString, hasOwnProperty, etc.)
 map.key = "value";  // slightly faster than {} (no prototype chain lookup)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Batch DOM reads/writes (avoid layout thrashing) ──
 // Read all layout values first, then write all styles (minimize reflows).
 ```
@@ -333,11 +415,13 @@ The array is created with `new Array(10_000_000)` — a **sparse array with hole
 
 **Fix**: Create a packed array from the start:
 
+::code-wrapper{language="javascript"}
 ```javascript
 // ✅ Packed array (fast — V8 uses PACKED_DOUBLE_ELEMENTS)
 const bigArray = Array.from({ length: 10_000_000 }, () => Math.random());
 // or: const bigArray = new Float64Array(10_000_000);  // typed array (fastest for numbers)
 ```
+::
 
 **The lesson**: `new Array(n)` creates a sparse array with holes. V8 optimizes packed arrays (no holes, consistent element types) much better than sparse arrays. Use `Array.from()` or typed arrays for large numeric arrays.
 

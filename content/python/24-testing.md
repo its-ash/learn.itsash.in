@@ -1,4 +1,30 @@
+---
+title: "24 — Testing"
+description: "`unittest` vs `pytest`, fixtures, mocking, parametrization, coverage."
+section: "Advanced"
+tags: ["testing"]
+---
+
 # 24 — Testing
+
+**Practice goal** · Choose an absolute tolerance for a near-zero measurement.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+import math; print(math.isclose(1e-12, 0.0))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints False. Near zero choose a meaningful absolute tolerance.
+
+</details>
 
 ## `unittest`: The Standard Library's Built-In Framework
 

@@ -1,11 +1,28 @@
 ---
 title: "02 — Anatomy of a Prompt"
-description: "The structural components of a production prompt — role hierarchy, instruction/context/data separation, delimiter strategy, and output format specification — shown as real API request bodies and annotated system prompts. Code-first reference for mid-to-senior developers."
+description: "Role hierarchy, instruction/context/data separation, delimiter strategy — shown as real API request bodies."
+section: "Foundations"
+tags: ["anatomy", "of", "a", "prompt"]
 ---
 
 # 02 — Anatomy of a Prompt
 
-No prose-heavy intros. A prompt is a structured input with five anatomical parts: **roles** (system/user/assistant), **instructions** (the verb), **context** (background), **input data** (the subject), and **output format** (the shape). Most prompting bugs trace to conflating these. This chapter engineers each one with real API bodies and annotated production prompts.
+**Practice goal** · Separate date extraction rules from the quoted input.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Extract the date from “Ship on Friday.” Return null if no calendar date appears.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Return null. A weekday lacks a reference week.
+
+</details>
+
+A prompt is a structured input with five anatomical parts: **roles** (system/user/assistant), **instructions** (the verb), **context** (background), **input data** (the subject), and **output format** (the shape). Most prompting bugs trace to conflating these. This chapter engineers each one with real API bodies and annotated production prompts.
 
 ## Role Hierarchy: system, user, assistant
 
@@ -208,9 +225,9 @@ List each vulnerability as:
 Translate the following error message from Japanese to English. Provide
 only the translation, no commentary.
 
-```text
+~~~text
 エラー: ユーザーが見つかりません。コード: AUTH-404
-```
+~~~
 ```
 ::
 

@@ -1,4 +1,30 @@
+---
+title: "26 — FFI (Calling C, and Being Called From C)"
+description: "Calling C, `CString`/`CStr`, exporting Rust, panics across FFI."
+section: "Advanced"
+tags: ["ffi"]
+---
+
 # 26 — FFI (Calling C, and Being Called From C)
+
+**Practice goal** · Reject a string with an embedded zero before calling C.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{}", std::ffi::CString::new(b"a\0b".to_vec()).is_err());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true. An interior zero would terminate a C string early.
+
+</details>
 
 **FFI** (Foreign Function Interface) connects Rust with C — and anything that speaks the C ABI (C++, Python, Swift, Go…). The compiler can't check the other side, so every FFI call is `unsafe`.
 

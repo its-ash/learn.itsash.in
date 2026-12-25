@@ -1,4 +1,30 @@
+---
+title: "32 — Documentation"
+description: "`rustdoc`, doc tests, intra-doc links."
+section: "Advanced"
+tags: ["documentation"]
+---
+
 # 32 — Documentation
+
+**Practice goal** · Turn a public example into an executable documentation check.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+cargo test --doc
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Runs documentation examples separately. Ignored blocks provide no execution coverage.
+
+</details>
 
 Rust docs are written in Markdown inside special comments, built with `cargo doc`, and their code examples are **compiled and run as tests**.
 

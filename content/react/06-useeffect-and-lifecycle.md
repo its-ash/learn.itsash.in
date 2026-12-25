@@ -1,9 +1,30 @@
 ---
-title: "06 — useEffect & Lifecycle"
-description: "Effect lifecycle, dependency array mechanics, cleanup functions, async race conditions, stale closures, and production data-fetching patterns with AbortController. Code-first reference for mid-to-senior React engineers."
+title: "06 — `useEffect` & Lifecycle"
+description: "Synchronization, cleanup, dependency arrays."
+section: "Intermediate"
+tags: ["useeffect", "lifecycle"]
 ---
 
 # 06 — `useEffect` & Lifecycle
+
+**Practice goal** · Switch subscriptions twice and check cleanup counts.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+useEffect(() => subscribe(id), [id])
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Cleans up only if subscribe returns a cleanup function. Verify by switching IDs twice.
+
+</details>
 
 ## The Effect Lifecycle
 
@@ -291,6 +312,7 @@ The dependency array is `[]` (empty), meaning the effect runs **only on mount** 
 
 **Fix**: include `userId` in the dependency array:
 
+::code-wrapper{language="javascript"}
 ```javascript
 useEffect(() => {
   const controller = new AbortController()
@@ -301,6 +323,7 @@ useEffect(() => {
   return () => controller.abort()
 }, [userId])  // re-runs when userId changes, with cancellation
 ```
+::
 
 </details>
 

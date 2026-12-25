@@ -1,16 +1,13 @@
 {
-  "name": "Learn — Minimalist Monochrome",
+  "name": "Learn Programming Library",
   "short_name": "Learn",
-  "description": "Programming guides, Rust curriculum, and technical documentation.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#ffffff",
+  "background_color": "#000000",
   "theme_color": "#000000",
   "icons": [
-    {
-      "src": "/favicon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml"
-    }
+    { "src": "/book-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/book-512.png", "sizes": "512x512", "type": "image/png" }
   ]
 }

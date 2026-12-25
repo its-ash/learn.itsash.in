@@ -1,9 +1,30 @@
 ---
 title: "19 — CSS Performance: Render Path, Containment & GPU Layers"
-description: "Render-blocking CSS and critical-CSS inlining, right-to-left selector matching, layout thrashing, content-visibility:auto, contain, will-change memory cost, and the width-animation trap. Code-first reference for 60fps and fast FCP."
+description: "Critical CSS, layout thrashing, `content-visibility: auto`, `contain`, `will-change` memory cost."
+section: "Advanced"
+tags: ["performance"]
 ---
 
 # 19 — CSS Performance: Render Path, Containment & GPU Layers
+
+**Practice goal** · Measure scroll movement when a delayed section becomes visible.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+section { content-visibility: auto; contain-intrinsic-size: auto 30rem; }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Reserves an estimate while rendering is skipped. Compare scroll jumps with an inaccurate estimate.
+
+</details>
 
 CSS performance has two domains: **load** (parse, render-blocking → FCP/LCP) and **runtime** (layout, paint, composite → scroll/input smoothness). The render pipeline is: style → layout → paint → composite. Animating `transform`/`opacity` skips layout and paint (compositor-only). Everything else triggers layout or paint — the source of jank.
 

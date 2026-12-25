@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Template Syntax & Directives
-description: Production-grade template compilation — vnode diffing with keyed lists, compiler-informed patch flags, modifier chains, v-model expansion, attribute fallthrough, and the v-if/v-for precedence trap.
+title: "02 — Template Syntax & Directives"
+description: "Compiler patch flags, keyed vnode diffing, modifier chains, v-model expansion, v-if/v-for precedence."
+section: "Foundations"
+tags: ["template", "syntax", "directives"]
 ---
 
 # 02 — Template Syntax & Directives
+
+**Practice goal** · Enable a button when the underlying flag is false.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="vue"}
+```vue
+<button :disabled="'false'">Save</button>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Stays disabled because the string is truthy. Bind boolean false.
+
+</details>
 
 ## Compiler Output — What Templates Become
 

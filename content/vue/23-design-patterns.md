@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Design Patterns
-description: Store pattern, renderless components, composable composition, higher-order composables, provider/consumer DI, observer pattern with reactive state, and feature-based module organization.
+title: "23 — Design Patterns"
+description: "Store pattern, renderless components, composable composition, provider/consumer DI, observer event bus, feature modules."
+section: "Advanced"
+tags: ["design", "patterns"]
 ---
 
 # 23 — Design Patterns
+
+**Practice goal** · Share a live count while blocking child mutation.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+provide('limit', limit.value)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Passes a snapshot. Provide a readonly ref to share reactive changes without giving children write access.
+
+</details>
 
 ## Store Pattern — Module-Scoped Singleton
 
@@ -104,6 +125,7 @@ function toggle() { isOpen.value = !isOpen.value }
   />
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="RenderlessUsage.vue"}
 ```vue
@@ -330,6 +352,7 @@ src/
     ├── App.vue
     └── router.ts
 ```
+::
 
 ::code-wrapper{language="typescript" filename="features/auth/index.ts"}
 ```typescript

@@ -1,9 +1,30 @@
 ---
-title: Scala — Concurrency: Futures, ExecutionContext & Backpressure
-description: Production deep-dive into Scala's Future/Promise model, ExecutionContext tuning, backpressure, retry with exponential backoff, race conditions, and the JVM memory model implications for concurrent Scala code.
+title: "09 — Concurrency: Futures, ExecutionContext & Backpressure"
+description: "ExecutionContext tuning, parallel vs sequential, retry with backoff, race conditions, `Promise`, `Try`, atomic operations."
+section: "Advanced"
+tags: ["concurrent", "programming"]
 ---
 
 # 09 — Concurrency: Futures, ExecutionContext & Backpressure
+
+**Practice goal** · Delay a calculation until a worker schedules it.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+Future.successful(1 + 2)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Computes the argument before wrapping it. Use Future.apply to schedule work on an execution context.
+
+</details>
 
 ## `Future[T]` — The Async Computation Model
 

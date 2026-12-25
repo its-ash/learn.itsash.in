@@ -1,4 +1,30 @@
+---
+title: "18 — Troubleshooting & Recovery"
+description: "`strace`, `lsof`, REISUB, chroot, boot recovery, `fsck`."
+section: "Advanced"
+tags: ["troubleshooting", "recovery"]
+---
+
 # 18 — Troubleshooting & Recovery
+
+**Practice goal** · Explain a gap between directory usage and filesystem usage.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+df -h .; du -sh .
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can disagree because an open deleted file still consumes blocks. Check open handles before removing more files.
+
+</details>
 
 Things break. A service won't start, a disk fills up, boot fails, performance degrades. This chapter is your field guide for diagnosing and fixing Linux problems — the tools, the methodology, and the recovery procedures for when a system is truly stuck.
 

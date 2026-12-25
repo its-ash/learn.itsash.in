@@ -1,9 +1,30 @@
 ---
 title: "22 — Stored Procedures & Functions"
-description: "FUNCTION vs PROCEDURE, PL/pgSQL control flow, volatility (IMMUTABLE/STABLE/VOLATILE) and its optimizer implications, set-returning functions, exception handling as subtransactions, SECURITY DEFINER and search_path hijacking — code-first reference with a batch-processing function and anti-patterns for volatility mislabeling."
+description: "`FUNCTION` vs `PROCEDURE`, PL/pgSQL, volatility."
+section: "Advanced"
+tags: ["stored", "procedures", "functions"]
 ---
 
 # 22 — Stored Procedures & Functions
+
+**Practice goal** · Define the result for an all-null input.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT greatest(NULL::int, 2);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns 2 in PostgreSQL. Document null policy explicitly for portable routines.
+
+</details>
 
 PostgreSQL has two server-side routine types: **functions** (callable from expressions, return scalars/sets/tables, can't control transactions) and **procedures** (callable only via `CALL`, can `COMMIT`/`ROLLBACK` internally). Both are usually written in **PL/pgSQL** — a block-structured procedural language with variables, conditionals, loops, and exception handling.
 
@@ -541,7 +562,11 @@ $$ LANGUAGE plpgsql
 REVOKE ALL ON salaries FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION get_my_salary(BIGINT) TO authenticated_users;
 -- Users can't SELECT from salaries, but can call get_my_salary (which checks auth).
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── The search_path hijack attack ──────────────────────────────
 -- If a SECURITY DEFINER function doesn't set search_path, a malicious
 -- user can create a malicious function/table in a schema earlier in

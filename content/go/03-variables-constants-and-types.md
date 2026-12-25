@@ -1,9 +1,30 @@
 ---
 title: "03 — Variables, Constants & Types"
-description: "Zero-value semantics, untyped constant precision, iota bit-flag patterns, named-type safety, and the shadowing trap — with production code."
+description: "Zero-value memory layout, untyped constant precision, `iota` bit flags, named types, shadowing trap."
+section: "Foundations"
+tags: ["variables", "constants", "types"]
 ---
 
 # 03 — Variables, Constants & Types
+
+**Practice goal** · Choose a destination for a constant larger than 64 bits.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="go"}
+```go
+const limit = 1 << 80
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Is valid as an untyped constant. Assigning it to an int fails because the destination has a fixed range.
+
+</details>
 
 ## Variable Declaration — All Forms and When to Use Each
 
@@ -455,6 +476,7 @@ var w float64 = x
 
 fmt.Println(y, z, w)
 ```
+::
 
 What happens?
 ::
@@ -463,9 +485,11 @@ What happens?
 
 All three assignments compile and work:
 
-```
+::code-wrapper{language="text"}
+```text
 4611686018427387904 4611686018427387904 4.611686018427388e+18
 ```
+::
 
 `1 << 62` = 4,611,686,018,427,387,904, which fits in:
 - `int` (64-bit: max 2^63-1) ✅

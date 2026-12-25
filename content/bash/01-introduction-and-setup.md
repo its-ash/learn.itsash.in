@@ -1,9 +1,32 @@
 ---
-title: "Bash 01 — Shell Architecture, Shebang Semantics & Strict-Mode Internals"
-description: "Deep-dive into Bash interpreter resolution, shebang mechanics, strict-mode internals (set -euo pipefail), and production-grade script scaffolding. Code-first reference for mid-to-senior engineers."
+title: "01 — Shell Architecture, Shebang Semantics & Strict-Mode Internals"
+description: "Shebang mechanics (`execve`/BINPRM_BUF_SIZE), `set -euo pipefail` internals, `set -e` exceptions, production script skeleton, `trap ERR`/`trap EXIT`, CRLF detection."
+section: "Foundations"
+tags: ["introduction", "setup"]
 ---
 
 # 01 — Shell Architecture, Shebang Semantics & Strict-Mode Internals
+
+A shell runs commands and connects their inputs and outputs. Open Bash and run `printf "%s\n" "first report"`. You should see one line. Keep the quotes while you experiment with filenames that contain spaces.
+
+**Practice goal** · Pass an empty first argument and print the argument count.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+bash -c 'echo "$0"' report.csv
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints report.csv. The first argument after the script becomes $0. Supply a name before the first data argument.
+
+</details>
 
 ## How the Kernel Resolves a Shebang
 
@@ -49,7 +72,11 @@ shopt -s nullglob        # Unmatched globs expand to nothing (not the literal pa
 shopt -s globstar        # ** matches recursively (find **/*.py).
 shopt -s extglob         # Extended pattern matching: ?(), *(), +(), @(), !().
 IFS=$' \t\n'            # Explicit IFS — word-splitting on space, tab, newline only.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Constants ───────────────────────────────────────────────
 readonly SCRIPT_NAME=$(basename "${BASH_SOURCE[0]}")
 readonly SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)  # resolves symlinks? No — see 13.
@@ -68,7 +95,11 @@ cleanup() {
     [[ -n "${tmpdir:-}" && -d "$tmpdir" ]] && rm -rf -- "$tmpdir"
     exit "$exit_code"   # preserve the original exit code (trap EXIT receives it).
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Logging ─────────────────────────────────────────────────
 declare -i LOG_LEVEL=${LOG_LEVEL:-3}  # 0=trace 1=debug 2=info 3=warn 4=error 5=off
 log() {
@@ -78,7 +109,11 @@ log() {
 }
 
 die() { log ERROR "$*"; exit 1; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Main ─────────────────────────────────────────────────────
 main() {
     log INFO "Starting $SCRIPT_NAME"
@@ -119,7 +154,11 @@ false && echo "never"          # OK — false is tested by &&
 if false; then echo "never"; fi # OK — false is tested by if
 false || true                   # OK — false is tested by ||
 ! false                         # OK — negated
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Pipeline: only the LAST command's status matters (without pipefail) ──
 false | true                     # exit 0 — false is masked!
 # pipefail fixes this: set -o pipefail  → false | true exits 1.
@@ -129,7 +168,11 @@ maybe_fail() { return 1; }
 maybe_fail                       # ✗ script exits (simple command)
 maybe_fail || true               # OK — tested by ||
 if maybe_fail; then echo "ok"; fi # OK — tested by if
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Subshell vs command substitution ──
 (false)                           # ✗ subshell failure propagates with -e
 x=$(false)                       # ✗ command substitution failure propagates with -e (Bash 4.4+)
@@ -220,7 +263,11 @@ else
     # Fallback: parallel indexed arrays or a config file
     :
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Gate by feature, not version (more robust) ──
 if ! declare -A _test_map 2>/dev/null; then
     die "Associative arrays not available — need Bash 4+."
@@ -235,7 +282,11 @@ if (( SOURCED )); then
 else
     main "$@"
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Atomic script self-exec: re-exec with bash if run by sh ──
 if [ -z "${BASH_VERSION:-}" ]; then
     exec bash "$0" "$@"  # re-exec under bash if invoked by sh/dash
@@ -253,7 +304,11 @@ fi
 # ── Shebang with spaces: kernel splits on first whitespace ──
 #!/usr/bin/env bash  # "bash" is the single arg to env
 # But: #!/usr/bin/env /opt/bash  → fails (env doesn't resolve absolute paths without PATH lookup)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `set -e` is disabled inside command substitution in Bash < 4.4 ──
 # Bash 4.3: x=$(false); echo "still here"  → prints "still here" (no exit!)
 # Bash 4.4+: x=$(false); echo "still here" → exits (inherit_errexit helps too)
@@ -262,7 +317,11 @@ fi
 set -e
 (echo "subshell"; false) | cat   # subshell exits 1, but pipefail needed to catch it
 # Without pipefail: cat exits 0 → pipeline exits 0 → no failure detected.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `trap ERR` doesn't fire on `exit` ──
 # trap ERR fires on command failures. trap EXIT fires on any exit (including exit, set -e, signals).
 # For cleanup, use trap EXIT. For logging the failing command, use trap ERR.

@@ -1,4 +1,30 @@
+---
+title: "22 — Async / Await"
+description: "The event loop, coroutines vs tasks, `asyncio.gather`, pitfalls."
+section: "Advanced"
+tags: ["async", "await"]
+---
+
 # 22 — Async / Await
+
+**Practice goal** · Compare completion order with input order.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+await asyncio.gather(asyncio.sleep(.02, 'a'), asyncio.sleep(0, 'b'))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns a before b despite completion order. Use as_completed for arrival order.
+
+</details>
 
 ## Your First Coroutine
 

@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 09 — Destructuring Internals: Pattern Matching, Defaults & the `null` Trap"
-description: "Deep-dive into JavaScript destructuring: array and object pattern matching, default value semantics (undefined triggers, null doesn't), nested destructuring, rest patterns, and the `?? {}` safe destructuring pattern. Code-first reference for senior engineers."
+title: "09 — Destructuring Internals: Pattern Matching, Defaults & the `null` Trap"
+description: "Pattern matching, null trap, safe defaults — write concise and safe data extraction"
+section: "Intermediate"
+tags: ["destructuring", "spread"]
 ---
 
 # 09 — Destructuring Internals: Pattern Matching, Defaults & the `null` Trap
+
+**Practice goal** · Update one nested tag without copying unrelated objects.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+const a = { tags: [] }; const b = { ...a }; b.tags.push('new'); console.log(a.tags)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Shows new. Spread copies references. Clone the nested array before editing.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+const rename = record => ({ ...record, tags: record.tags.with(0, 'new') })
+```
+::
+
+Only the record and tag array are replaced. An empty tag array needs a separate insert because with rejects an absent index.
+
+</details>
 
 ## Array Destructuring: Positional Binding
 
@@ -16,7 +50,11 @@ console.log(a, b, c);  // 1 2 3
 // ── Skip elements (holes in the pattern) ──
 const [first, , third] = [1, 2, 3];
 console.log(first, third);  // 1 3 (second element skipped)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rest pattern (collect remaining elements) ──
 const [head, ...rest] = [1, 2, 3, 4];
 console.log(head);    // 1
@@ -25,7 +63,11 @@ console.log(rest);   // [2, 3, 4] (real Array)
 // ── Default values (used when the element is undefined) ──
 const [x = 10, y = 20] = [5];
 console.log(x, y);  // 5 20 (x got 5, y is undefined → default 20)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Swapping variables (no temp needed) ──
 let left = 1, right = 2;
 [left, right] = [right, left];  // left=2, right=1
@@ -33,7 +75,11 @@ let left = 1, right = 2;
 // ── Swapping without a temp (engine-level XOR swap is not used — JS creates a temp array) ──
 // [a, b] = [b, a] creates a temporary array [b, a], then destructures it.
 // Not as efficient as a true XOR swap, but clear and idiomatic.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Destructuring from a function return ──
 function getCoords() { return [10, 20]; }
 const [x2, y2] = getCoords();  // x2=10, y2=20
@@ -61,7 +107,11 @@ console.log(name, age);  // "Alice" 30
 const { name: userName, age: userAge } = { name: "Alice", age: 30 };
 console.log(userName, userAge);  // "Alice" 30
 // Syntax: { sourceProperty: targetVariable }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Default values (used when the property is undefined) ──
 const { port = 3000, host = "localhost" } = { port: 8080 };
 console.log(port, host);  // 8080 "localhost" (host was undefined → default)
@@ -69,7 +119,11 @@ console.log(port, host);  // 8080 "localhost" (host was undefined → default)
 // ── Rename + default ──
 const { port: p = 3000, host: h = "localhost" } = { port: 8080 };
 console.log(p, h);  // 8080 "localhost"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Nested destructuring ──
 const user = {
     name: "Alice",
@@ -81,7 +135,11 @@ const user = {
 const { profile: { email, address: { city, zip } } } = user;
 console.log(email, city, zip);  // "alice@example.com" "NYC" "10001"
 // Note: `profile` and `address` are NOT bound — only the leaf properties (email, city, zip).
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rest pattern in object destructuring (collect remaining properties) ──
 const { name: n, ...rest } = { name: "Alice", age: 30, role: "admin" };
 console.log(n);     // "Alice"
@@ -121,7 +179,11 @@ getUserInfoSafe2(null);  // ✗ still throws! The default only applies when NO a
 getUserInfoSafe2(undefined);  // ✓ uses default {} (no arg → undefined → default)
 getUserInfoSafe2();          // ✓ uses default {} (no arg → default)
 getUserInfoSafe2(null);      // ✗ TypeError (null is passed, not undefined — no default!)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── The null vs undefined distinction in defaults ──
 // Default values trigger ONLY when the value is `undefined`:
 // - undefined → uses default
@@ -159,7 +221,11 @@ parseApiResponse({});                           // { name: "Anonymous", email: "
 parseApiResponse({ data: null });               // { name: "Anonymous", email: "no-email@example.com" }
 parseApiResponse({ data: { user: null } });      // { name: "Anonymous", email: "no-email@example.com" }
 parseApiResponse({ data: { user: { name: "Alice" } } });  // { name: "Alice", email: "no-email@example.com" }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Alternative: optional chaining + nullish coalescing (no destructuring) ──
 function parseApi2(response) {
     return {
@@ -193,7 +259,11 @@ configure({ ssl: true, host: "api.example.com" });  // https://api.example.com:3
 configure(undefined);                // http://localhost:3000 (undefined → default {})
 // configure(null);  // ✗ TypeError: Cannot destructure property 'host' of null
 // (null does NOT trigger the `= {}` default — only undefined does)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Destructuring with renaming in parameters ──
 function process({ input: source, output: destination, format = "json" }) {
     console.log(`${source} → ${destination} (${format})`);
@@ -220,7 +290,11 @@ let a = 1, b = 2;
 // ── Destructuring for extracting values from regex matches ──
 const [fullMatch, year, month, day] = "2024-01-15".match(/^(\d{4})-(\d{2})-(\d{2})$/);
 console.log(year, month, day);  // "2024" "01" "15"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Destructuring Map entries ──
 const config = new Map([["host", "localhost"], ["port", "3000"]]);
 for (const [key, value] of config) {
@@ -231,7 +305,11 @@ for (const [key, value] of config) {
 const user = { id: 1, name: "Alice", email: "a@b.com", password: "secret" };
 const { password, ...safeUser } = user;  // strip password from the rest
 console.log(safeUser);  // { id: 1, name: "Alice", email: "a@b.com" }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Destructuring for multiple return values (tuple-like) ──
 function divmod(a, b) {
     return [Math.trunc(a / b), a % b];  // return [quotient, remainder]
@@ -257,7 +335,11 @@ const { y } = undefined;  // TypeError: Cannot destructure property 'y' of undef
 const { a = "default" } = { a: undefined };  // a = "default" (undefined triggers)
 const { b = "default" } = { b: null };       // b = null (null does NOT trigger default)
 const { c = "default" } = {};                 // c = "default" (missing → undefined → default)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rest must be LAST in destructuring ──
 const [first, ...rest, last] = [1, 2, 3];  // ✗ SyntaxError: Rest element must be last
 const { a, ...rest, b } = obj;  // ✗ SyntaxError: Rest element must be last
@@ -267,14 +349,22 @@ const { a, ...rest, b } = obj;  // ✗ SyntaxError: Rest element must be last
 const [a, b] = [1, 2];  // a=1, b=2 (positional — index-based)
 const { a: x, b: y } = { a: 1, b: 2 };  // x=1, y=2 (named — order doesn't matter)
 // Array patterns bind by position; object patterns bind by name.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Destructuring with computed keys requires the property to exist ──
 const key = "dynamic";
 const { [key]: val } = { dynamic: 42 };
 console.log(val);  // 42
 const { [key]: val2 = "default" } = {};
 console.log(val2);  // "default" (property missing → undefined → default)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Function param destructuring with null ──
 function f({ a = 1 } = {}) { console.log(a); }
 f();          // 1 (no arg → undefined → default {} → a defaults to 1)
@@ -299,9 +389,11 @@ console.log(a, b, c, d);
 <details>
 <summary>Answer</summary>
 
+::code-wrapper{language="javascript"}
 ```javascript
 1 "d" "d" "d"
 ```
+::
 
 - `a` = `1` — property exists with value `1` (not undefined, so no default)
 - `b` = `"d"` — property is `null`. Wait... `null` does NOT trigger defaults! So `b` should be `null`...

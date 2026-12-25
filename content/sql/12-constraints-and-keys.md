@@ -1,4 +1,30 @@
+---
+title: "12 — Constraints & Keys"
+description: "`PRIMARY KEY`, `FOREIGN KEY`, `UNIQUE`, `CHECK`, `NOT NULL`."
+section: "Intermediate"
+tags: ["constraints", "keys"]
+---
+
 # 12 — Constraints & Keys
+
+**Practice goal** · Reject both null and negative quantities.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+CREATE TEMP TABLE stock (qty int CHECK (qty >= 0));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Allows null. A check rejects false while unknown passes. Add NOT NULL for required quantities.
+
+</details>
 
 Constraints are rules the database enforces on data — the "guardrails" that keep data consistent regardless of application bugs. Constraints are the difference between a database and a spreadsheet. This chapter is a code-first reference for every constraint type, their gotchas, and production patterns for zero-downtime constraint management.
 

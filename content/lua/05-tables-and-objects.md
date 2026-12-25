@@ -1,9 +1,30 @@
 ---
-title: Lua 05 — Tables, OOP, Copy Semantics & Data Structures
-description: Deep-dive into Lua's unified table model: array/hash part internals, reference vs value semantics, shallow vs deep copy, OOP via metatables with inheritance and mixins, and production data structures (linked list, ring buffer, object pool, observer pattern).
+title: "05 — Tables, OOP, Copy Semantics & Data Structures"
+description: "Array/hash internals, reference vs value, shallow/deep copy with cycles, OOP via `__index`, mixins, linked list, ring buffer, object pool."
+section: "Foundations"
+tags: ["tables", "objects"]
 ---
 
 # 05 — Tables, OOP, Copy Semantics & Data Structures
+
+**Practice goal** · Distinguish a disabled option from a missing key.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+local t={a=false}; print(t.a == nil)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. Assign nil to remove the key.
+
+</details>
 
 Tables are Lua's **only composite data structure**. They serve as arrays, dictionaries, objects, classes, sets, and namespaces. Internally, each table has an **array part** (1..n, contiguous) and a **hash part** (all other keys). The boundary is determined by a rehash algorithm. Understanding copy semantics (reference vs value), OOP patterns via `__index`, and how to build production data structures is the core of writing non-trivial Lua.
 
@@ -33,6 +54,7 @@ local mixed = {
 local sparse = {1, 2, nil, 4}  -- literal: actually {1, 2, [4]=4} — key 3 doesn't exist
 #sparse                      -- 2 (any border 2 or 4 is valid; impl-dependent)
 ```
+::
 
 ### Edge case: rehash triggers and array part growth
 
@@ -85,6 +107,7 @@ print(t1 == t1)       -- true (same object)
 -- Strings ARE compared by content (interned)
 print("hello" == "hello")  -- true (same interned string object)
 ```
+::
 
 ## Shallow vs Deep Copy
 
@@ -124,6 +147,7 @@ cyclic.self = cyclic  -- self-referential
 local safe = deep_copy(cyclic)
 print(safe.self == safe)  -- true (cycle preserved correctly, no infinite loop)
 ```
+::
 
 ### Anti-pattern: shared default table in function parameters
 
@@ -191,6 +215,7 @@ print(cat:speak())  -- "Whiskers says meow"
 cat:speak()       -- self = cat (implicit)
 cat.speak(cat)    -- explicit self (same thing)
 ```
+::
 
 ## Inheritance via `__index` Chain
 
@@ -237,6 +262,7 @@ end
 local pup = Puppy.new("Rex", "Poodle")
 print(pup:speak())  -- "Rex barks loudly!" (inherited from Dog via chain)
 ```
+::
 
 ## Mixins: Multiple Inheritance Alternative
 
@@ -292,6 +318,7 @@ emitter:on("data", function(x) print("got:", x) end)
 emitter:emit("data", 42)  -- "got: 42"
 print(emitter:serialize().id)  -- "e1"
 ```
+::
 
 ## Production Data Structures
 
@@ -349,6 +376,7 @@ local list = List.new()
 list:push_back(1):push_front(0):push_back(2)
 for v in list:iter() do io.write(v, " ") end  -- 0 1 2
 ```
+::
 
 ### Ring buffer (fixed-size, O(1) push/pop)
 
@@ -387,6 +415,7 @@ local rb = RingBuffer.new(3)
 rb:push("a"):push("b"):push("c"):push("d")  -- overwrites "a"
 print(rb:pop())  -- "b" (oldest remaining)
 ```
+::
 
 ### Object pool (reuse allocations, reduce GC pressure)
 
@@ -427,6 +456,7 @@ buf.data[1] = 42
 -- ... use buf ...
 buffer_pool:release(buf)  -- return for reuse, no GC
 ```
+::
 
 ## Table Library: `table.move`, `table.sort`, `table.concat`
 
@@ -451,6 +481,7 @@ table.sort(users, function(a, b) return a.age < b.age end)  -- primary: age
 table.sort(users, function(a, b) return a.name < b.name end)  -- secondary: name
 -- Result: A(30), B(30), C(25) → sorted by name, then age (stable sort preserves)
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -545,6 +576,7 @@ function Derived.new() return setmetatable({y = 2}, Derived) end
 local d = Derived.new()
 print(d:get(), d.y)
 ```
+::
 
 <details>
 <summary>Answer</summary>
@@ -557,6 +589,7 @@ Actually: `Derived.new()` returns `setmetatable({y = 2}, Derived)`. The table on
 
 The output is `nil 2`. The bug: `Derived.new` doesn't call `Base.new()`, so `x` is never set. Fix:
 
+::code-wrapper{language="lua"}
 ```lua
 function Derived.new()
   local self = Base.new()  -- set x = 1
@@ -564,6 +597,7 @@ function Derived.new()
   return setmetatable(self, Derived)  -- override metatable
 end
 ```
+::
 
 Now `d:get()` returns `1` and `d.y` returns `2`.
 

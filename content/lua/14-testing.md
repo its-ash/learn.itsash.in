@@ -1,9 +1,30 @@
 ---
-title: Lua 14 — Testing, Mocking & TDD
-description: Deep-dive into testing Lua: assertion-based testing with luaunit/busted, test structure (setup/teardown/parametric), mocking via package.preload, dependency injection for testability, table-based tests, property-based testing patterns, and coverage measurement with debug hooks.
+title: "14 — Testing, Mocking & TDD"
+description: "Assertion library, parametric/table-based tests, `package.preload` mocking, dependency injection, coverage with `debug.sethook`, `busted`."
+section: "Advanced"
+tags: ["testing"]
 ---
 
 # 14 — Testing, Mocking & TDD
+
+**Practice goal** · Compare two tables with equal nested fields.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+print({id=1} == {id=1})
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints false. Tables compare by identity by default. Assert fields separately.
+
+</details>
 
 Lua has no built-in test framework, but the ecosystem provides `luaunit` (lightweight), `busted` (BDD-style), and `lustre` (minimal). The key to testable Lua: **dependency injection** over hard `require()`, **`package.preload`** for mocking modules, and **table-based tests** for parametric coverage. This chapter covers unit testing, mocking, integration testing, and coverage.
 
@@ -152,6 +173,7 @@ end
 
 return TestRunner
 ```
+::
 
 ## Table-Based Tests (Parametric)
 
@@ -308,6 +330,7 @@ assert(body == "mocked response")
 -- Production: use the real dependency
 local real_client = require("myclient").new()  -- defaults to luasocket.http
 ```
+::
 
 ## Testing Coroutines & Async
 
@@ -346,6 +369,7 @@ A.raises(function()
   end)()
 end, "boom")
 ```
+::
 
 ## Coverage Measurement with `debug.sethook`
 
@@ -415,6 +439,7 @@ end
 -- print(string.format("%s: %d/%d lines (%.1f%%)",
 --   report.file, report.covered, report.total, report.percent))
 ```
+::
 
 ## Integration Testing with `io.popen`
 
@@ -440,6 +465,7 @@ A.is_truthy(output:match('"name":'), "should output JSON")
 local output2, code2 = run_script("cli.lua", "")
 A.is_not_nil(code2 ~= 0, "should exit non-zero on missing args")
 ```
+::
 
 ## Using `busted` (BDD-style framework)
 
@@ -449,6 +475,7 @@ luarocks install busted
 busted spec/            # run all tests in spec/ directory
 busted --coverage       # with coverage
 ```
+::
 
 ::code-wrapper{language="lua" filename="spec/string_utils_spec.lua"}
 ```lua
@@ -535,6 +562,7 @@ end
 test_split()
 print("passed")
 ```
+::
 
 <details>
 <summary>Answer</summary>
@@ -543,14 +571,18 @@ The assertion `result == {"a", "b", "c"}` compares a table to a **newly construc
 
 Fix: use a deep equality check (like `Assert.deep_equals`):
 
+::code-wrapper{language="lua"}
 ```lua
 Assert.deep_equals({"a", "b", "c"}, result, "split should return array")
 ```
+::
 
 Or compare element by element:
 
+::code-wrapper{language="lua"}
 ```lua
 assert(result[1] == "a" and result[2] == "b" and result[3] == "c", "split failed")
 ```
+::
 
 </details>

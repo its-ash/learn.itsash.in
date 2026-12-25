@@ -1,4 +1,30 @@
+---
+title: "08 — Package Management"
+description: "`apt`/`dnf`/`pacman`/`apk`, dependency resolution, partial upgrades."
+section: "Intermediate"
+tags: ["package", "management"]
+---
+
 # 08 — Package Management
+
+**Practice goal** · Identify the candidate package without installing it.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+apt-cache policy bash
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can list different installed and candidate versions. Local metadata may be stale.
+
+</details>
 
 Linux distributions install, update, and remove software via **package managers**. A package is an archive (files + metadata) that the manager installs into the system's standard directories. This chapter covers the major families (`apt`/`dpkg`, `dnf`/`rpm`, `pacman`, `zypper`, `apk`), universal formats, and the pitfalls that break production systems.
 

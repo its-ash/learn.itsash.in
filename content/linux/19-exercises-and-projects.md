@@ -1,4 +1,30 @@
+---
+title: "19 — Exercises & Projects"
+description: "8 projects from a hardened web server to a capstone cluster."
+section: "Practice"
+tags: ["exercises", "projects"]
+---
+
 # 19 — Exercises & Projects
+
+**Practice goal** · Collect CPU, memory and storage observations before proposing a fix.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+uptime; nproc
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Puts load in CPU context. Blocked tasks also contribute to Linux load, so check I/O before scaling.
+
+</details>
 
 Apply everything from chapters 1–18 in real-world projects. These exercises progress from focused drills to a full capstone. Each project lists requirements, hints, and a verification checklist.
 

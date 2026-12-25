@@ -1,4 +1,30 @@
+---
+title: "06 — Control Flow"
+description: "`if`/`while`/`for`/`loop`/`match` as expressions."
+section: "Intermediate"
+tags: ["control", "flow"]
+---
+
 # 06 — Control Flow
+
+**Practice goal** · Return a value from a search loop on its first match.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let retries = loop { break 3; };
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Binds 3. A loop can deliver a value through break.
+
+</details>
 
 ## `if` — Conditions Must Be `bool`
 

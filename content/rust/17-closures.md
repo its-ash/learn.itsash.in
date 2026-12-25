@@ -1,4 +1,30 @@
+---
+title: "17 — Closures"
+description: "`Fn`/`FnMut`/`FnOnce`, capture, `move`."
+section: "Intermediate"
+tags: ["closures"]
+---
+
 # 17 — Closures
+
+**Practice goal** · Call a closure twice after moving a string into it.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let s = String::from("id"); let f = move || s.len(); println!("{}", f() + f());
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 4. Moving the capture into the closure still allows repeated reads.
+
+</details>
 
 A **closure** is an anonymous function that can use variables from the place where it was created.
 

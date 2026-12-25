@@ -1,9 +1,30 @@
 ---
-title: Lua 12 — Standard Library Deep-Dive
-description: Deep-dive into Lua's standard library: math (random/precision/integer ops), os (time/date/environment), table (sort/move/unpack internals), string (format/patterns), debug (introspection/hooks), and package (searchers/preload). Production patterns for random seeding, date math, and profiler construction.
+title: "12 — Standard Library Deep-Dive"
+description: "`math` (random/precision/integer), `os` (time/date/env), `table` (sort/move/pack), `debug` (introspection/hooks), `package` (searchers/preload)."
+section: "Advanced"
+tags: ["standard", "library"]
 ---
 
 # 12 — Standard Library Deep-Dive
+
+**Practice goal** · Compare integer parts of positive and negative fractions.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="lua"}
+```lua
+print(math.floor(-1.2), math.modf(-1.2))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Starts with -2 and -1. Floor rounds down while modf truncates toward zero.
+
+</details>
 
 Lua's standard library is deliberately small: `math`, `string`, `table`, `io`, `os`, `debug`, `coroutine`, `utf8`, `package`. Each is a single table of functions. No `array`, `json`, `re`, or `datetime` modules — those are external (luarocks). This chapter covers the non-obvious behaviors and production patterns for each library.
 
@@ -46,6 +67,7 @@ math.fmod(10, 3)     -- 1.0 (float modulo, truncates toward zero)
 math.fmod(-10, 3)   -- -1.0 (truncation: -10/3 = -3.33, trunc = -3, rem = -1)
 -10 % 3             -- 2 (Lua modulo: follows sign of divisor, -10 = -4*3 + 2)
 ```
+::
 
 ### `math.random` & Seeding
 
@@ -86,6 +108,7 @@ if seed_data then
   math.randomseed(seed)
 end
 ```
+::
 
 ### `math` utility functions
 
@@ -113,6 +136,7 @@ local nan = 0/0
 print(nan == nan)  -- false (NaN is never equal to anything, including itself)
 print(nan ~= nan)  -- true (this is the NaN check pattern)
 ```
+::
 
 ## `os` — Time, Date, Environment
 
@@ -150,6 +174,7 @@ print(ok, reason, code)  -- true "exit" 0 (success)
 os.exit(1)  -- exit with code 1
 -- In 5.4: os.exit(1, true) — close all <close> variables before exiting
 ```
+::
 
 ### Date math
 
@@ -181,6 +206,7 @@ local function safe_add_days(year, month, day, days)
   return os.date("*t", epoch + days * 24 * 60 * 60)
 end
 ```
+::
 
 ## `table` — Operations & Internals
 
@@ -216,6 +242,7 @@ local function sum(a, b, c) return a + b + c end
 local args = {1, 2, 3}
 print(sum(table.unpack(args)))  -- 6
 ```
+::
 
 ### `table.sort` — Custom Comparators
 
@@ -241,6 +268,7 @@ table.sort(data, function(a, b) return a.age < b.age end)    -- primary: age (st
 -- table.sort(t, function(a, b) return a <= b end)  -- WRONG: must be strict <
 -- This can cause: infinite loop, wrong order, or crash in some implementations
 ```
+::
 
 ## `string` — Format & Patterns
 
@@ -275,6 +303,7 @@ local packed = string.pack(">I2", 300)  -- big-endian 2-byte int: "\x01\x2C"
 local val = string.unpack(">I2", packed)  -- 300
 -- Format: > big-endian, < little-endian, I2 2-byte int, s string, b byte, f float
 ```
+::
 
 ## `debug` — Introspection & Profiling
 
@@ -334,6 +363,7 @@ local function simple_profiler(fn)
   return result, elapsed  -- return result + CPU time
 end
 ```
+::
 
 ## `package` — Module System Internals
 
@@ -366,6 +396,7 @@ end)
 local found = package.searchpath("mymod.utils", package.path)
 -- Returns "/path/to/mymod/utils.lua" or nil + "tried paths" error
 ```
+::
 
 ## 💡 Tips & Tricks
 
@@ -417,6 +448,7 @@ local b = math.random(1, 100)
 print(a, b)
 print(a == b)
 ```
+::
 
 <details>
 <summary>Answer</summary>

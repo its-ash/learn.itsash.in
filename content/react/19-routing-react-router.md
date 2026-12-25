@@ -1,9 +1,30 @@
 ---
 title: "19 — Routing with React Router"
-description: "React Router v6.4+ data-router API: createBrowserRouter, nested routes with Outlet, dynamic params, useNavigate, route protection, lazy-loaded routes with Suspense, useSearchParams, route loaders, actions, and error boundaries. Code-first reference for mid-to-senior React engineers."
+description: "Client-side navigation, dynamic routes."
+section: "Advanced"
+tags: ["routing", "react", "router"]
 ---
 
 # 19 — Routing with React Router
+
+**Practice goal** · Resolve a link under a nested settings route.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<Link to="settings">Settings</Link>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Resolves relative to the route hierarchy. Use /settings for a site-wide destination.
+
+</details>
 
 ## Router Setup — createBrowserRouter + RouterProvider
 
@@ -789,6 +810,7 @@ async function productLoader({ params }) {
 
 **Fix**: Use `useNavigation()` to detect when a loader is in-flight and show a loading indicator or disable the content:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function ProductDetail() {
   const product = useLoaderData()
@@ -798,6 +820,7 @@ function ProductDetail() {
   return <h1>{product.name}</h1>
 }
 ```
+::
 
 Alternatively, wrap the route in `<Suspense>` so React Router shows the fallback during the loader fetch instead of stale content.
 

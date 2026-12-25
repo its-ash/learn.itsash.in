@@ -1,9 +1,30 @@
 ---
-title: "Bash 13 — Production Script Architecture: Structure, Idioms & Safety"
-description: "Deep-dive into production Bash script architecture: the main function pattern, SCRIPT_DIR with symlink resolution, library sourcing, readonly/local hygiene, die/require idioms, eval avoidance, and idempotent design. Code-first reference for senior engineers."
+title: "13 — Production Script Architecture: Structure, Idioms & Safety"
+description: "Production script architecture (`main` pattern, `BASH_SOURCE[0]` + symlink resolution), library sourcing with guards, `readonly`/`local` hygiene, `eval` avoidance, idempotent design."
+section: "Advanced"
+tags: ["best", "practices"]
 ---
 
 # 13 — Production Script Architecture: Structure, Idioms & Safety
+
+**Practice goal** · Print a name containing percent signs without interpolation.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+name=-n; printf '%s\n' "$name"
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints the literal flag. A fixed format keeps input separate from options.
+
+</details>
 
 ## The Production Script Skeleton
 
@@ -18,7 +39,11 @@ set -Eeuo pipefail
 # -e: exit on error
 # -u: error on unset variable
 # -o pipefail: pipeline fails if any command fails
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 3. Defensive shopts ──
 shopt -s inherit_errexit 2>/dev/null || true  # Bash 4.4+: subshells inherit set -e
 shopt -s nullglob        # unmatched globs → empty (not literal)
@@ -30,7 +55,11 @@ readonly SCRIPT_NAME=$(basename "${BASH_SOURCE[0]}")
 readonly SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 readonly VERSION="1.0.0"
 readonly LOG_FILE="${LOG_FILE:-/var/log/myapp.log}"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 5. Global state (declare explicitly) ──
 declare -A config
 declare -a positionals=()
@@ -40,7 +69,11 @@ tmpdir=""
 log() { printf '[%s] %s\n' "$(date -Iseconds)" "$*" >&2; }
 die() { log "FATAL: $*"; exit 1; }
 require() { command -v "$1" &>/dev/null || die "missing: $1"; }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 7. Error handling ──
 on_error() {
     local exit_code=$?
@@ -61,7 +94,11 @@ cleanup() {
     exit "$exit_code"
 }
 trap cleanup EXIT INT TERM
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 8. Usage ──
 usage() {
     cat <<EOF
@@ -80,7 +117,11 @@ Commands:
   deploy   Deploy to environment
 EOF
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 9. Command functions ──
 cmd_build() {
     log "building..."
@@ -91,7 +132,11 @@ cmd_test() {
     log "testing..."
     # ... test logic ...
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 10. Main function ──
 main() {
     parse_args "$@"
@@ -124,7 +169,11 @@ shift_positionals() {
     shift "$1"
     positionals=("${positionals[@]:1}")
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── 11. Entry point (only if executed, not sourced) ──
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     main "$@"
@@ -142,7 +191,11 @@ fi
 #   bash script.sh     → $0 = "script.sh"
 #   /usr/local/bin/script  → $0 = "/usr/local/bin/script" (symlink → /opt/app/script)
 # When sourced: $0 = "bash" (the shell name)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Better: BASH_SOURCE[0] (works when sourced too) ──
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # But: if BASH_SOURCE[0] is a symlink, this gives the SYMLINK's dir, not the real script's dir.
@@ -159,14 +212,22 @@ resolve_script_dir() {
     cd "$(dirname "$source")" && pwd
 }
 readonly SCRIPT_DIR=$(resolve_script_dir)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Portable: use realpath if available ──
 if command -v realpath &>/dev/null; then
     readonly SCRIPT_DIR=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
 else
     readonly SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 fi
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Use SCRIPT_DIR for relative paths ──
 source "$SCRIPT_DIR/lib/utils.sh"
 config_file="$SCRIPT_DIR/config/app.env"
@@ -227,14 +288,22 @@ readonly VERSION=$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "unknown")
 
 # PI=3   # ✗ bash: PI: readonly variable (fatal with set -u)
 # readonly is global — survives function calls (unlike local)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── local: function-scoped variables ──
 process() {
     local count=0      # local to process() — doesn't leak to caller
     local result=""    # each call gets a fresh copy
     # ...
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── readonly + local: constant within a function ──
 parse() {
     local -r max_retries=3   # local AND readonly (can't reassign within function)
@@ -243,7 +312,11 @@ parse() {
     done
     # max_retries=5  # ✗ bash: max_retries: readonly variable
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Always use local for function variables ──
 # Without local: function variables are GLOBAL — pollute scope, clobber existing vars
 # With local: function-scoped — clean, no side effects on caller
@@ -279,7 +352,11 @@ echo "$my_var"   # hello
 # Don't store commands as strings and eval them — store as array elements:
 cmd=(docker run --rm -v "$PWD:/app" myapp)
 "${cmd[@]}"    # executes the array as a command — no eval, no word-splitting issues
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── When eval is (rarely) needed ──
 # To expand a variable containing a variable name (use ${!var} instead)
 # To build a command dynamically (use arrays instead)
@@ -300,7 +377,11 @@ mkdir -p "$dir"          # -p: no error if exists, creates parents
 # ── Idempotent file creation ──
 [[ -e "$file" ]] || touch "$file"   # create only if doesn't exist
 # Or: touch "$file"  (touch is idempotent — updates timestamp if exists)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Idempotent symlink ──
 ln -sf "$target" "$link"   # -f: force — replaces existing link (idempotent)
 
@@ -313,7 +394,11 @@ write_config() {
     printf '%s\n' "$content" > "$tmp"
     mv "$tmp" "$file"   # atomic rename — readers never see partial state
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Idempotent database migration ──
 migrate() {
     local version_file="$DB_DIR/.version"
@@ -351,7 +436,11 @@ process() {
 result=$(process)              # captures stdout (data), stderr shows on terminal
 # Capture both:
 { output=$(process 2>&1); }    # captures stdout AND stderr into output
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Anti-pattern: mixing data and messages on stdout ──
 # ❌ BAD — log message pollutes the data output
 process() {
@@ -366,7 +455,11 @@ process() {
     echo "$result"            # stdout — only data
 }
 result=$(process)   # just the data
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Progress bar to stderr ──
 for ((i = 0; i < 100; i++)); do
     printf '\r[%-50s] %d%%' "$(printf '#%.0s' {1..50} | head -c $((i/2)))" "$i" >&2
@@ -412,7 +505,11 @@ do_work() {
     # ... actual work ...
     :
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Entry point (only if executed, not sourced) ──
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     main "$@"
@@ -463,7 +560,11 @@ declare -p arr          # declare -a arr=([0]="a" [1]="b" [2]="c")
 # Can be saved and sourced to restore state:
 declare -p arr > state.sh  # save
 source state.sh            # restore
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Atomic operations with trap EXIT ──
 # If a script can be interrupted, use trap EXIT for cleanup:
 trap '[[ -f "$tmpfile" ]] && rm -f "$tmpfile"' EXIT
@@ -473,7 +574,11 @@ tmpfile=$(mktemp)
 exec 9> /tmp/myapp.lock
 flock -n 9 || { echo "already running" >&2; exit 1; }
 # Lock held until fd 9 is closed (script exits)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Check for required Bash version ──
 if ((BASH_VERSINFO[0] < 4)); then
     echo "Requires Bash 4+ (for associative arrays)" >&2
@@ -494,7 +599,11 @@ fi
 # PATH, HOME, USER, TERM are env vars. Don't use ALLCAPS for regular vars.
 # Use: file_count, output_dir (lower_case for variables)
 # Use: MAX_RETRIES, VERSION (UPPER_CASE for readonly constants)
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `set -e` in a sourced library ──
 # `set -e` applies to the current shell. If you source a library with `set -e`,
 # it enables -e in the CALLER's shell (surprising!).
@@ -503,7 +612,11 @@ fi
 # ── `return` vs `exit` in a sourced file ──
 # In a sourced file: `exit` closes the caller's shell! Use `return`.
 # In an executed script: `exit` is fine.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `trap` can be overridden ──
 # If you source a file that sets trap EXIT, it overrides your trap EXIT.
 # Always set traps AFTER sourcing libraries.
@@ -511,7 +624,11 @@ fi
 # ── `readonly` can't be unset ──
 # readonly PI=3.14  → can't unset PI, can't reassign.
 # To "reset": use a subshell: ( readonly PI=3; echo $PI )  → PI is gone after subshell.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `eval` is almost always the wrong tool ──
 # For indirect variable: use ${!var}
 # For building commands: use arrays: cmd=(cmd arg1 arg2); "${cmd[@]}"

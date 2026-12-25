@@ -1,4 +1,30 @@
+---
+title: "19 — Smart Pointers"
+description: "`Box`/`Rc`/`Cell`/`RefCell`/`Weak`, cycles."
+section: "Intermediate"
+tags: ["smart", "pointers"]
+---
+
 # 19 — Smart Pointers
+
+**Practice goal** · Observe the reference count after dropping a clone.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+let x = std::rc::Rc::new(1); let y = x.clone(); println!("{}", std::rc::Rc::strong_count(&y));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 2. Cloning increments ownership of the same allocation.
+
+</details>
 
 A **smart pointer** is a struct that acts like a reference (`Deref`) and cleans up after itself (`Drop`).
 

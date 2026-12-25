@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 15 — Event Loop Internals: Call Stack, Microtasks, Macrotasks & Rendering"
-description: "Deep-dive into the JavaScript event loop: the call stack and heap, microtask vs macrotask queues, execution order guarantees, queueMicrotask, the task pipeline, and starvation patterns. Code-first reference for senior engineers."
+title: "15 — Event Loop Internals: Call Stack, Microtasks, Macrotasks & Rendering"
+description: "Microtask/macrotask, queueMicrotask, blocking, starvation — understand execution order"
+section: "Intermediate"
+tags: ["callbacks", "the", "event", "loop"]
 ---
 
 # 15 — Event Loop Internals: Call Stack, Microtasks, Macrotasks & Rendering
+
+**Practice goal** · Queue a second microtask inside the first callback.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+setTimeout(() => console.log('timer'), 0); Promise.resolve().then(() => console.log('promise'))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Logs promise first. Microtasks drain before the next timer task.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+queueMicrotask(() => queueMicrotask(() => console.log('inner'))); queueMicrotask(() => console.log('peer'))
+```
+::
+
+The peer is already queued when the inner callback is scheduled, so the peer runs first.
+
+</details>
 
 ## The Event Loop Model
 
@@ -41,7 +75,11 @@ description: "Deep-dive into the JavaScript event loop: the call stack and heap,
 //   │                                                            │
 //   │  4. Go back to step 1 (next tick)                         │
 //   └────────────────────────────────────────────────────────────┘
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Execution order demonstration ──
 console.log("1: script start (synchronous)");
 
@@ -80,7 +118,11 @@ console.log("D");
 // A: first microtask (queued before D finished)
 // C: second microtask (queued at the same time as A)
 // B: added during A's execution → runs in the SAME drain (after C, before next macrotask)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Microtask starvation: infinite microtasks block macrotasks forever ──
 // (Don't run this — it blocks the event loop)
 // function infinite() {
@@ -88,7 +130,11 @@ console.log("D");
 // }
 // infinite();
 // setTimeout(() => console.log("never"), 0);  // never runs — microtask queue never empties
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Node.js: process.nextTick vs Promise microtask ──
 // process.nextTick has HIGHER priority than Promise microtasks:
 // Node only:
@@ -122,7 +168,11 @@ fs.readFile("config.json", "utf8", (err, data) => {
         });
     });
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Fix: named functions (flatten the pyramid) ──
 function loadConfig(cb) {
     fs.readFile("config.json", "utf8", (err, data) => {
@@ -177,14 +227,22 @@ function batchProcess(items, processor) {
     }
     processChunk();
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Use case: schedule after current synchronous work, before render ──
 queueMicrotask(() => {
     // Runs after current sync code, before the browser paints
     // Useful for updating DOM without causing a flash
     element.textContent = "updated";
 });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Comparison: queueMicrotask vs setTimeout ──
 queueMicrotask(() => console.log("microtask"));  // runs after current task, before next macrotask
 setTimeout(() => console.log("macrotask"), 0);   // runs after next macrotask
@@ -256,7 +314,11 @@ async function yieldToEventLoop() {
         await new Promise(r => setTimeout(r, 0));  // fallback
     }
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── AbortController for cancellable async operations ──
 const controller = new AbortController();
 setTimeout(() => controller.abort(), 5000);  // abort after 5s
@@ -266,7 +328,11 @@ fetch("/api/data", { signal: controller.signal })
         if (err.name === "AbortError") console.log("aborted");
         else throw err;
     });
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Measuring event loop latency (Node.js) ──
 // Node only:
 // let last = process.hrtime.bigint();
@@ -290,7 +356,11 @@ setTimeout(() => console.log("C"), 0);
 Promise.resolve().then(() => console.log("B"));
 console.log("D");
 // Output: A, D, B, C (B is microtask — runs before C which is macrotask)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── setInterval drift: timer doesn't fire at exact intervals ──
 // setInterval fires AFTER the macrotask queue processes it, not at exact intervals.
 // If the event loop is busy, intervals are delayed.
@@ -305,7 +375,11 @@ function accurateInterval(fn, delay) {
     }
     setTimeout(tick, delay);
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Microtasks can starve macrotasks (infinite loop) ──
 // A microtask that adds another microtask never lets macrotasks run.
 // Don't create infinite microtask chains.
@@ -319,7 +393,11 @@ async function f() {
 f();
 console.log("C");
 // Output: A, C, B (await suspends, C runs, then B resumes as a microtask)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `requestAnimationFrame` runs before paint, not on the event loop tick ──
 // rAF callbacks run in the render phase (after microtasks, before paint).
 // They're not macrotasks — they run at the browser's frame rate (~60fps).
@@ -343,13 +421,15 @@ queueMicrotask(() => console.log("5"));
 <details>
 <summary>Answer</summary>
 
-```
+::code-wrapper{language="text"}
+```text
 1
 4
 3
 5
 2
 ```
+::
 
 1. `1` — synchronous (script is the current macrotask)
 2. `4` — synchronous (continues)

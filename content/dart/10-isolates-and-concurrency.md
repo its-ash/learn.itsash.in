@@ -1,9 +1,30 @@
 ---
 title: "Dart — Isolates, Actor Model & Zero-Copy Transfer"
-description: "Deep-dive into Dart's isolate-based concurrency model, Isolate.run patterns, bidirectional message passing, TransferableTypedData zero-copy, worker pool architecture, and web platform limitations. Code-first engineering reference."
+description: "`Isolate.run`, worker pools, `TransferableTypedData`, when to use isolates."
+section: "Intermediate"
+tags: ["isolates", "concurrency"]
 ---
 
 # Dart — Isolates, Actor Model & Zero-Copy Transfer
+
+**Practice goal** · Return the worker result without mutating captured state.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+final ids = [1]; await Isolate.run(() => ids.add(2)); print(ids);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints [1] with dart:isolate. The worker changes its own copy. Return the updated list.
+
+</details>
 
 ## The Actor Model — No Shared Memory
 
@@ -15,7 +36,11 @@ description: "Deep-dive into Dart's isolate-based concurrency model, Isolate.run
 // - No data races — no locks, no mutexes, no atomics.
 //
 // This is the Erlang/Akka actor model, not the Java/C++ threading model.
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Isolate.run: one-shot computation in a separate isolate ──
 // Spawns an isolate, runs the function, sends the result back, kills the isolate.
 // The closure and its captured values are DEEP-COPIED to the new isolate.
@@ -55,7 +80,11 @@ import 'dart:isolate';
 Future<Map<String, dynamic>> parseHugeJson(String json) async {
   return Isolate.run(() => jsonDecode(json) as Map<String, dynamic>);
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Isolate.spawn: long-running, bidirectional communication. ──
 // Best for: worker pools, event-driven workers, persistent background tasks.
 // You manage the lifecycle (spawn, communicate, kill).
@@ -391,17 +420,21 @@ Offloading I/O to an isolate adds:
 
 The fix — do async I/O on the main isolate:
 
+::code-wrapper{language="dart"}
 ```dart
 Future<String> readFile(String path) async {
   return File(path).readAsString();  // async, event loop handles concurrency
 }
 ```
+::
 
 Use isolates for **CPU-heavy** work (parsing, compression, image processing) that blocks the event loop. For I/O, `await` on the main isolate — the event loop handles concurrency while the I/O is in progress.
 
+::code-wrapper{language="dart"}
 ```dart
 // ✓ Correct isolate use — CPU-heavy JSON parsing:
 final data = await Isolate.run(() => jsonDecode(hugeJsonString));
 ```
+::
 
 </details>

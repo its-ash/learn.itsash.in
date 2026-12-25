@@ -1,4 +1,30 @@
+---
+title: "12 — Logging & Monitoring"
+description: "journald persistence, `logrotate`, `sar`, `atop`, `dmesg`."
+section: "Advanced"
+tags: ["logging", "monitoring"]
+---
+
 # 12 — Logging & Monitoring
+
+**Practice goal** · Locate the last available boot before the current one.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+journalctl -b -1 -n 5
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Selects the previous boot. Missing persistent journals can leave no records.
+
+</details>
 
 Logs are how you know what's happening on your system. This chapter covers systemd-journald (the modern default), traditional syslog, `logrotate`, kernel logs, and real-time monitoring tools — through the lens of production diagnostics and post-incident forensics.
 

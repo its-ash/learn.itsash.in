@@ -1,9 +1,30 @@
 ---
 title: "Dart — Functions, Closures & Generator Semantics"
-description: "Deep-dive into Dart function parameter semantics, closure capture mechanics, typedef usage, sync/async generators, and callable classes. Code-first engineering reference."
+description: "Parameter semantics, closure capture, `sync*`/`async*`, callable classes."
+section: "Foundations"
+tags: ["functions", "scope"]
 ---
 
 # Dart — Functions, Closures & Generator Semantics
+
+**Practice goal** · Keep three callback indices stable after a loop.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+final readers = [for (var i = 0; i < 3; i++) () => i];
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+The first callback returns zero. A for loop captures a separate iteration binding.
+
+</details>
 
 ## Parameter Architecture — Positional, Named, Required
 
@@ -266,12 +287,14 @@ The closure `(_) => handleClick(i)` captures `i` **by reference**. Dart's `for` 
 
 The fix — capture `i` in a `final` local per iteration:
 
+::code-wrapper{language="dart"}
 ```dart
 for (var i = 0; i < buttons.length; i++) {
   final index = i;  // fresh, immutable per iteration
   buttons[i].onClick.listen((_) => handleClick(index));
 }
 ```
+::
 
 Now each closure captures its own `index`, which is immutable and holds the correct value for that iteration. `handleClick(0)`, `handleClick(1)`, etc.
 

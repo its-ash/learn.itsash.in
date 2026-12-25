@@ -1,4 +1,30 @@
+---
+title: "27 — Advanced SQL Patterns"
+description: "Pivots, gaps-and-islands, running medians, histograms."
+section: "Advanced"
+tags: ["advanced", "patterns"]
+---
+
 # 27 — Advanced SQL Patterns
+
+**Practice goal** · Select one latest dated order per customer with deterministic ties.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT DISTINCT ON (customer_id) * FROM orders ORDER BY customer_id, created_at DESC, id DESC;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Keeps one row per customer. Add NULLS LAST when missing dates must lose.
+
+</details>
 
 ## Pivot / Cross-Tabulation
 

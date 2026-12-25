@@ -1,9 +1,30 @@
 ---
-title: "Bash 14 — Testing Architecture: bats, Mocking & CI Integration"
-description: "Deep-dive into Bash testing with bats-core: test structure, run/$status/$output mechanics, bats-assert, setup/teardown lifecycle, function mocking with export -f, parameterized tests, and CI integration with ShellCheck. Code-first reference for senior engineers."
+title: "14 — Testing Architecture: bats, Mocking & CI Integration"
+description: "`bats` test structure, `run`/`$status`/`$output` mechanics, `bats-assert` assertions, function mocking with `export -f`, parameterized tests, CI integration."
+section: "Advanced"
+tags: ["testing"]
 ---
 
 # 14 — Testing Architecture: bats, Mocking & CI Integration
+
+**Practice goal** · Detect one extra trailing newline in a snapshot.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="bash"}
+```bash
+actual=$(printf 'ok\n\n'); [[ $actual == ok ]]
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Succeeds. Command substitution strips trailing newlines. Compare files for byte-exact tests.
+
+</details>
 
 ## bats Setup and Test Structure
 
@@ -16,7 +37,11 @@ apt install bats                # Debian/Ubuntu (may be older)
 # From source (latest):
 git clone https://github.com/bats-core/bats-core.git
 cd bats-core && ./install.sh "$HOME/.local"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Optional: bats-assert and bats-support (for assertion helpers) ──
 git clone https://github.com/bats-core/bats-support.git test/test_helper/bats-support
 git clone https://github.com/bats-core/bats-assert.git test/test_helper/bats-assert
@@ -24,7 +49,11 @@ git clone https://github.com/bats-core/bats-assert.git test/test_helper/bats-ass
 # ── Test file structure (.bats extension) ──
 # test/math_test.bats:
 #!/usr/bin/env bats
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Setup/teardown: run before/after EACH test ──
 setup() {
     # Create test fixtures
@@ -37,7 +66,11 @@ teardown() {
     # Clean up (runs even if the test fails)
     [[ -n "$tmpdir" && -d "$tmpdir" ]] && rm -rf -- "$tmpdir"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Test: @test "description" { body } ──
 @test "string length" {
     str="hello"
@@ -100,14 +133,22 @@ teardown() {
     run echo "2024-01-15"
     [[ "$output" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── ⚠️ `run` captures stdout AND stderr together ──
 @test "stderr is captured" {
     run bash -c 'echo "stdout"; echo "stderr" >&2'
     [[ "$output" == *stdout* ]]
     [[ "$output" == *stderr* ]]   # both captured (order may vary)
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Separate stderr (bats-core 1.5+) ──
 @test "separate stderr" {
     run --separate-stderr bash -c 'echo "out"; echo "err" >&2'
@@ -141,7 +182,11 @@ factorial() {
 validate_email() {
     [[ "$1" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── test/math_test.bats: tests for lib/math.sh ──
 #!/usr/bin/env bats
 
@@ -315,7 +360,11 @@ setup() {
     [[ -f "$BATS_TEST_TMPDIR/git_calls.log" ]]
     grep -q "git push" "$BATS_TEST_TMPDIR/git_calls.log"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Restore in teardown ──
 teardown() {
     unset -f curl git mock_curl mock_git 2>/dev/null
@@ -333,7 +382,11 @@ source "../lib/math.sh"
 
 # ── bats doesn't have built-in parameterized tests ──
 # But you can loop inside a test or generate tests with a helper.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Method 1: loop inside a test ──
 @test "is_even for multiple values" {
     for n in 2 4 6 8 10; do
@@ -345,7 +398,11 @@ source "../lib/math.sh"
         [[ "$status" -ne 0 ]] || fail "is_even $n should be odd"
     done
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Method 2: table-driven with data array ──
 @test "add table-driven" {
     # Format: "a b expected"
@@ -362,7 +419,11 @@ source "../lib/math.sh"
         [[ "$actual" == "$expected" ]] || fail "add $a $b = $actual (expected $expected)"
     done
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Method 3: generate tests with bats-loop or a generator ──
 # bats-loop: https://github.com/bats-core/bats-loop
 # Or generate .bats files from a template (for separate test per case)
@@ -387,7 +448,11 @@ teardown_file() {
     # Clean up after ALL tests
     rm -f "$TEST_DB"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── setup/teardown: run before/after EACH test ──
 setup() {
     # Per-test setup: reset state, create temp files
@@ -435,7 +500,11 @@ teardown() {
     result=$(add 2 3)
     [[ "$result" == "5" ]]
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Why double-calling is bad ──
 # 1. Wasteful: runs the function twice.
 # 2. Side effects: if the function writes to a file or modifies state,
@@ -562,7 +631,11 @@ teardown() {
 @test "TODO: implement" {
     skip "not implemented yet"
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Skip with reason ──
 @test "slow integration test" {
     [[ -n "${RUN_SLOW:-}" ]] || skip "set RUN_SLOW=1 to run"
@@ -584,7 +657,11 @@ setup() {
     }
     export -f setup_git_repo
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Capture output for debugging ──
 @test "debug output" {
     run ./my_script.sh
@@ -594,7 +671,11 @@ setup() {
     echo "DEBUG: output=$output" >&3
     assert_success
 }
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── Run a subset of tests ──
 # bats test/math_test.bats        # run one file
 # bats -f "factorial" test/       # run tests matching filter
@@ -614,7 +695,11 @@ setup() {
 # Functions/variables from the sourced file are available.
 # But `set -e` in the sourced file applies to the test shell (may cause unexpected exits).
 # Don't use `set -e` in libraries — use it only in scripts.
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── `run` captures stdout AND stderr ──
 # $output has both. Use `run --separate-stderr` (bats 1.5+) for $stderr separately.
 
@@ -624,7 +709,11 @@ setup() {
 # ── `$BATS_TEST_FILENAME` vs `$0` ──
 # $0 is the bats executable. Use $BATS_TEST_FILENAME for the test file's path.
 # source "$(dirname "$BATS_TEST_FILENAME")/../lib/utils.sh"
+```
+::
 
+::code-wrapper{language="bash"}
+```bash
 # ── bats and `set -e` ──
 # A failing `[[ ]]` in a @test causes the test to fail (good).
 # But `set -e` in a sourced file can exit the test shell. Don't source files with `set -e`.

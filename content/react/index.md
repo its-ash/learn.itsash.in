@@ -1,4 +1,8 @@
 ---
+name: React
+category: Web
+icon: "ph:atom"
+order: 4
 title: "Learn React — Engineering Reference"
 description: "A code-first, production-grade React curriculum for mid-to-senior engineers. 26 chapters covering JSX, hooks, state management, performance, concurrency, server components, TypeScript, testing, and security — through annotated code, anti-patterns, and edge cases."
 ---

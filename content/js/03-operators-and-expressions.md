@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 03 — Operator Semantics, Coercion Traps & Short-Circuit Evaluation"
-description: "Deep-dive into JavaScript operators: comparison coercion algorithm, remainder vs modulo, bitwise operations on 32-bit integers, logical short-circuiting, optional chaining, nullish coalescing, and the comma operator. Code-first reference for senior engineers."
+title: "03 — Operator Semantics, Coercion Traps & Short-Circuit Evaluation"
+description: "Coercion algorithm, bitwise 32-bit, short-circuit evaluation — master the rules that govern every expression"
+section: "Foundations"
+tags: ["operators", "expressions"]
 ---
 
 # 03 — Operator Semantics, Coercion Traps & Short-Circuit Evaluation
+
+**Practice goal** · Group both possible exponentiation orders explicitly.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+console.log(2 ** 3 ** 2)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 512. Exponentiation groups from the right. Compare with (2 ** 3) ** 2.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+[(2 ** 3) ** 2, 2 ** (3 ** 2)]
+```
+::
+
+The two results are 64 and 512. Parentheses document which formula the caller intended.
+
+</details>
 
 ## Comparison Operators: `==` Coercion Algorithm
 
@@ -18,7 +52,11 @@ description: "Deep-dive into JavaScript operators: comparison coercion algorithm
 // 3. number ↔ string → string to number (ToNumber)
 // 4. boolean → number (true→1, false→0), then re-compare
 // 5. object ↔ primitive → object to primitive (ToPrimitive: valueOf then toString)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rule 3: number ↔ string ──
 1 == "1";       // true — ToNumber("1") = 1
 0 == "";        // true — ToNumber("") = 0
@@ -30,7 +68,11 @@ description: "Deep-dive into JavaScript operators: comparison coercion algorithm
 0 == false;    // true — false→0, then 0==0
 "" == false;   // true — false→0, ToNumber("")→0, then 0==0
 "0" == false;  // true — false→0, ToNumber("0")→0, then 0==0
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Rule 5: object → primitive ──
 "[object Object]" == {};  // true — {} → toString() → "[object Object]"
 "1,2,3" == [1, 2, 3];   // true — [1,2,3] → toString() → "1,2,3"
@@ -42,7 +84,11 @@ null == undefined;  // true (special case)
 null == 0;           // false (null is NOT coerced to 0 for ==)
 null == false;       // false
 undefined == 0;      // false
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `===` never coerces (always safe) ──
 1 === "1";           // false (different types → immediate false)
 null === undefined;  // false (different types)
@@ -93,7 +139,11 @@ function mod(n, m) {
     return ((n % m) + m) % m;  // adjust negative remainder to positive
 }
 console.log(mod(-7, 3));  // 2 (true modulo)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Integer division (no truncation toward zero like C) ──
 // JS has no `//` operator. Math.trunc, Math.floor, Math.ceil differ for negatives:
 console.log(Math.trunc(-7 / 3));  // -2 (truncates toward zero)
@@ -103,14 +153,22 @@ console.log(Math.ceil(-7 / 3));   // -2 (rounds up)
 // ✅ Use Math.trunc for integer division (matches C/Java behavior):
 function intDiv(a, b) { return Math.trunc(a / b); }
 // For floor division (Python behavior): Math.floor(a / b)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `**` exponentiation (ES2016) ──
 console.log(2 ** 10);     // 1024
 console.log(2 ** -1);     // 0.5 (fractional exponent → float)
 console.log((-2) ** 2);   // 4 (parentheses needed for negative base: -2**2 → SyntaxError)
 console.log(4 ** 0.5);    // 2 (square root via fractional exponent)
 console.log(8 ** (1/3));  // 2 (cube root — but floating-point: 1.9999999999999998)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Bitwise operators work on 32-bit integers (coercion + truncation) ──
 console.log(5 | 0);      // 5 (ToInt32(5) = 5)
 console.log(5.9 | 0);    // 5 (truncated to integer)
@@ -134,7 +192,11 @@ console.log(2147483648 | 0);  // -2147483648 (overflow: 2^31 wraps to -2^31)
 // 2. If NaN/±Infinity → 0
 // 3. Take modulo 2^32
 // 4. If >= 2^31 → subtract 2^32 (wrap to negative)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ~ (NOT): two's complement negation ──
 console.log(~0);   // -1 (~0 = -(0+1) = -1)
 console.log(~1);   // -2 (~1 = -(1+1) = -2)
@@ -145,7 +207,11 @@ console.log(~-1);  // 0 (~(-1) = 0) — useful: ~x === 0 only when x is -1
 if (~"hello".indexOf("ell")) { /* found */ }  // ~2 = -3 (truthy)
 if (~"hello".indexOf("xyz")) { /* not found */ }  // ~(-1) = 0 (falsy)
 // Modern: if ("hello".includes("ell")) — cleaner
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `>>> 0` to convert to unsigned 32-bit integer ──
 console.log(-1 >>> 0);  // 4294967295 (0xFFFFFFFF as unsigned)
 console.log(3.7 >>> 0);  // 3 (truncated to integer)
@@ -159,7 +225,11 @@ perms & READ ? "readable" : "not";  // "readable" (bit is set)
 perms & EXEC ? "executable" : "not";  // "not" (bit not set)
 perms &= ~WRITE;            // clear WRITE bit → 1 (binary: 001)
 perms & WRITE ? "writable" : "not";  // "not" (cleared)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── << for fast power-of-2 multiplication ──
 console.log(1 << 10);  // 1024 (2^10 — fast, but limited to 32-bit range)
 console.log(1 << 31);  // -2147483648 (overflow: MSB is sign bit → negative)
@@ -181,7 +251,11 @@ console.log(null && 1);     // null (first falsy)
 console.log(0 || "default");   // "default" (0 is falsy → returns next)
 console.log("x" || "default"); // "x" (first truthy → returns it)
 console.log(null || 0 || "");  // "" (all falsy → returns last)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ⚠️ && and || return the OPERAND VALUE, not a boolean ──
 // They don't coerce to true/false — they return the actual value of an operand.
 const result = 1 && "hello";  // "hello" (string, not boolean true)
@@ -190,7 +264,11 @@ const result = 1 && "hello";  // "hello" (string, not boolean true)
 function sideEffect() { console.log("evaluated"); return true; }
 false && sideEffect();  // sideEffect NOT called (false short-circuits &&)
 true || sideEffect();   // sideEffect NOT called (true short-circuits ||)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ?? (nullish coalescing): returns right side ONLY if left is null/undefined ──
 console.log(0 ?? "default");    // 0 (0 is NOT null/undefined → keeps 0)
 console.log("" ?? "default");  // "" (empty string is NOT null/undefined → keeps "")
@@ -205,7 +283,11 @@ count ?? 10; // 0  — ?? only triggers on null/undefined → keeps 0
 let name = "";
 name || "Anonymous";  // "Anonymous" — || treats "" as falsy
 name ?? "Anonymous";  // "" — ?? keeps empty string
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ⚠️ Can't mix ?? with || or && without parentheses ──
 // 0 || 1 ?? 2;  // SyntaxError: mixing ?? with || requires parentheses
 (0 || 1) ?? 2;  // 1 — explicit grouping
@@ -226,7 +308,11 @@ const missing = user && user.settings && user.settings.theme;  // undefined
 // With ?. (clean — short-circuits to undefined):
 const name2 = user?.profile?.name;     // "Alice"
 const missing2 = user?.settings?.theme;  // undefined (short-circuits, no error)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Optional method call: ?.() ──
 const obj = { greet() { return "hello"; } };
 console.log(obj?.greet?.());    // "hello" — calls greet if it exists
@@ -236,14 +322,22 @@ console.log(obj?.missing?.());  // undefined — no error (method doesn't exist)
 const key = "name";
 console.log(user?.profile?.[key]);  // "Alice"
 console.log(user?.missing?.[key]);   // undefined
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── ⚠️ Optional chaining silently returns undefined (might mask bugs) ──
 const data = fetchFromAPI();  // suppose this returns null on error
 const value = data?.items?.[0]?.name;  // undefined (no error, but was it supposed to?)
 // If data is null due to a bug, you get undefined instead of an error — harder to debug.
 // Use ?? to provide a fallback or throw:
 const value2 = data?.items?.[0]?.name ?? throw new Error("no data");
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Combining ?. with ?? for safe deep access with defaults ──
 const config = {
     server: { port: 3000 }
@@ -279,7 +373,11 @@ async function getUserSafe(id) {
     }
     return body.data.user.name;
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Use ?. for genuinely optional data (not for error handling) ──
 // ✅ Good: user.profile is genuinely optional (not all users have profiles)
 const bio = user?.profile?.bio ?? "No bio available";
@@ -299,14 +397,22 @@ const mode = config.mode || "prod"; // "prod" if any falsy (0, "", null, undefin
 // ── `&&` for conditional execution (one-liner guard) ──
 isDev && initDevtools();  // only run if isDev is truthy
 // Equivalent: if (isDev) initDevtools();
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Double negate for boolean coercion: !! ──
 const isTruthy = !!value;  // true if value is truthy, false if falsy
 !!0;    // false
 !!"x";  // true
 !![];   // true (empty array is truthy)
 !!{};   // true (empty object is truthy)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Comma operator: evaluate multiple expressions, return last ──
 let result = (doSideEffect(), computeValue());  // doSideEffect runs, result = computeValue()
 // Useful in for-loops: for (let i = 0, j = arr.length - 1; i < j; i++, j--) {}
@@ -334,7 +440,11 @@ Object.is(0, -0); // false (only way to distinguish)
 NaN + 1;    // NaN
 NaN * 0;    // NaN (not 0! — NaN poisons everything)
 NaN === NaN; // false
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `++x` vs `x++` (pre-increment vs post-increment) ──
 let a = 5;
 let b = a++;  // b = 5 (post: returns OLD value, THEN increments a to 6)
@@ -345,7 +455,11 @@ let c = ++a;  // c = 7 (pre: increments FIRST, then returns new value)
 "1" + 2;    // "12" (string concatenation — if ANY operand is string, concatenate)
 1 + 2 + "3";  // "33" — (1+2)=3, then 3+"3"="33" (left-to-right)
 "1" + 2 + 3;  // "123" — "1"+2="12", then "12"+3="123" (string propagates)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Unary `+` for string-to-number coercion ──
 +"42";    // 42 (number)
 +"";      // 0 (empty string → 0)
@@ -377,6 +491,7 @@ console.log([] + {});
 <details>
 <summary>Answer</summary>
 
+::code-wrapper{language="javascript"}
 ```javascript
 1            // 1 + null → ToNumber(null)=0 → 1+0 = 1
 "1null"      // "1" + null → String(null)="null" → "1"+"null" = "1null"
@@ -384,6 +499,7 @@ console.log([] + {});
 ""           // [] + [] → [].toString()="" → ""+"" = ""
 "[object Object]"  // [] + {} → ""+"[object Object]" = "[object Object]"
 ```
+::
 
 **Key rules**:
 - `+` with a string concatenates (string propagates left-to-right)

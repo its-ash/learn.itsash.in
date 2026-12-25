@@ -1,9 +1,30 @@
 ---
 title: "03 — Components & Props"
-description: "Function component anatomy, props as read-only referential-equality contract, PropTypes vs TypeScript, children render-prop and cloneElement patterns, compound components, discriminated-union props, anti-patterns. Code-first reference for mid-to-senior React engineers."
+description: "Composition unit, prop patterns, children."
+section: "Foundations"
+tags: ["components", "props"]
 ---
 
 # 03 — Components & Props
+
+**Practice goal** · Keep a disabled button disabled after spreading props.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<Button disabled {...props} />
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Can become enabled when props contains disabled false. Put enforced props last.
+
+</details>
 
 ## Function Component Anatomy
 
@@ -728,6 +749,7 @@ function NotificationSettings({ preferences }) {
 
 **Fix**: never mutate a prop. Derive a new object and pass it up via a callback so the state owner updates immutably:
 
+::code-wrapper{language="javascript"}
 ```javascript
 function NotificationSettings({ preferences, onUpdate }) {
   return (
@@ -742,6 +764,7 @@ function NotificationSettings({ preferences, onUpdate }) {
   )
 }
 ```
+::
 
 **The lesson**: props are read-only by contract. Objects are references — in-place mutation corrupts the parent and any sibling sharing that reference, while React's referential-equality bailout may hide the change from the render cycle entirely.
 

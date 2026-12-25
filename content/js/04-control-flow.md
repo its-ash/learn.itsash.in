@@ -1,9 +1,43 @@
 ---
-title: "JavaScript 04 — Control Flow Internals: Truthiness, Switch Fall-Through & Loop Optimizations"
-description: "Deep-dive into JavaScript control flow: the ToBoolean coercion table, switch strict equality and fall-through semantics, loop types and engine optimization, labeled breaks, and the try/catch/finally interaction with return. Code-first reference for senior engineers."
+title: "04 — Control Flow Internals: Truthiness, Switch Fall-Through & Loop Optimizations"
+description: "Truthiness, switch fall-through, finally trap, retry backoff — write correct conditionals and loops"
+section: "Foundations"
+tags: ["control", "flow"]
 ---
 
 # 04 — Control Flow Internals: Truthiness, Switch Fall-Through & Loop Optimizations
+
+**Practice goal** · Keep false and remove only nullish entries.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+for (const id of [0, null, 2]) if (id != null) console.log(id)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Keeps 0 and 2. A truthiness check would discard zero.
+
+</details>
+
+<details>
+<summary>Compare your solution</summary>
+
+::code-wrapper{language="javascript"}
+```javascript
+[0, null, false, undefined].filter(value => value != null)
+```
+::
+
+The result contains zero and false. This intentional loose comparison handles both nullish values.
+
+</details>
 
 ## Truthiness: The `ToBoolean` Coercion
 
@@ -44,7 +78,11 @@ switch ("1") {
     case "1": console.log("string '1'"); break;  // matched (===)
 }
 // Output: string '1'
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Fall-through: without `break`, execution continues to the next case ──
 switch (2) {
     case 1: console.log("one");
@@ -56,7 +94,11 @@ switch (2) {
     case 4: console.log("four");  // skipped
 }
 // Output: two, three
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Intentional fall-through (grouping cases) ──
 function getDayType(day) {
     switch (day) {
@@ -74,7 +116,11 @@ function getDayType(day) {
     }
 }
 // This is the ONE acceptable use of fall-through (empty case bodies grouped together)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Anti-pattern: accidental fall-through (forgetting break) ──
 // ❌ DANGEROUS — missing break causes unintended fall-through
 function getStatus(code) {
@@ -117,7 +163,11 @@ const HTTP_STATUS = {
 const getHttpStatus2 = (code) => HTTP_STATUS[code] ?? "Unknown";
 // Object lookup: O(1) property access vs switch's sequential comparison
 // Also: easy to serialize, iterate, or generate from data
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Object lookup with function values (dispatch table / strategy pattern) ──
 const handlers = {
     create: (data) => api.post("/items", data),
@@ -144,7 +194,11 @@ for (let i = 0, len = arr.length; i < len; i++) {
 }
 // ⚠️ Cache arr.length in the init (len) — avoids re-reading .length each iteration
 // (Modern engines optimize this, but the pattern is still a good habit for hot loops)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── for...of: iterates ITERABLES (arrays, strings, Maps, Sets, generators) ──
 for (const item of arr) { console.log(item); }
 for (const [index, value] of arr.entries()) { console.log(index, value); }
@@ -171,7 +225,11 @@ for (const key in child) {
 // ⚠️ for...in on arrays: iterates INDICES (strings), not values, and includes prototype additions
 for (const i in [10, 20, 30]) { console.log(i, typeof i); }  // "0 string" "1 string" "2 string"
 // Never use for...in on arrays — use for, for...of, or forEach
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── while / do...while ──
 let i = 0;
 while (i < 3) { console.log(i++); }  // 0 1 2 (check before body)
@@ -206,7 +264,11 @@ function example() {
     }
 }
 console.log(example());  // logs "finally runs before return", then returns "try"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── finally overrides try's return ──
 function override() {
     try {
@@ -216,7 +278,11 @@ function override() {
     }
 }
 console.log(override());  // "finally" (try's "try" is discarded)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── finally runs even after throw ──
 function withThrow() {
     try {
@@ -228,7 +294,11 @@ function withThrow() {
     }
 }
 console.log(withThrow());  // logs "cleanup", returns "caught"
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Anti-pattern: finally that throws swallows the original error ──
 function badFinally() {
     try {
@@ -239,14 +309,22 @@ function badFinally() {
     }
 }
 // badFinally();  // throws "finally error" (original error lost)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Optional catch binding (ES2019) — omit the error variable ──
 try {
     JSON.parse(invalidJson);
 } catch {  // no (e) needed if you don't use the error
     console.log("invalid JSON, ignoring");
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── try/catch with await (ES2019) ──
 async function safeFetch(url) {
     try {
@@ -310,7 +388,11 @@ for (const item of items) {
     if (item === "stop") break;  // exit the loop
     console.log(item);
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Find first match with for...of (no .find() needed) ──
 function findFirst(arr, predicate) {
     for (const item of arr) {
@@ -318,7 +400,11 @@ function findFirst(arr, predicate) {
     }
     return undefined;
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Early return from a loop (cleaner than a flag variable) ──
 function contains(arr, target) {
     for (const item of arr) {
@@ -326,14 +412,22 @@ function contains(arr, target) {
     }
     return false;
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── while(true) with break for polling ──
 while (true) {
     const result = await checkCondition();
     if (result.done) break;
     await sleep(1000);
 }
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── Object lookup for O(1) dispatch (vs switch's O(n)) ──
 const operations = {
     add: (a, b) => a + b,
@@ -358,7 +452,11 @@ if ({} && "false") console.log("runs");  // prints! ("false" is a non-empty stri
 
 // ── `switch` without `break` falls through silently ──
 // ESLint rule `no-fallthrough` catches this, but it's a runtime bug if missed.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `for...in` iterates string keys (not values), includes prototype ──
 Array.prototype.extra = "oops";
 for (const i in [1, 2, 3]) { console.log(i); }
@@ -368,7 +466,11 @@ for (const i in [1, 2, 3]) { console.log(i); }
 // ── `finally` with return overrides try's return ──
 function f() { try { return 1; } finally { return 2; } }
 console.log(f());  // 2 (finally's return wins — the try's return value is lost)
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `break` in a nested loop only exits the inner loop ──
 for (let i = 0; i < 3; i++) {
     for (let j = 0; j < 3; j++) {
@@ -376,7 +478,11 @@ for (let i = 0; i < 3; i++) {
     }
 }
 // Use labeled break: `break outerLabel;` to exit multiple levels.
+```
+::
 
+::code-wrapper{language="javascript"}
+```javascript
 // ── `continue` in a while loop (must update counter BEFORE continue) ──
 let i = 0;
 while (i < 5) {

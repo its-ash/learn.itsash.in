@@ -1,4 +1,30 @@
+---
+title: "21 — Testing"
+description: "Unit/integration/doc tests, `should_panic`, parallel-test traps."
+section: "Intermediate"
+tags: ["testing"]
+---
+
 # 21 — Testing
+
+**Practice goal** · Compare two measurements with an explicit tolerance.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+assert_eq!(0.1f64 + 0.2, 0.3);
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Fails due to rounding. Compare absolute error against a domain tolerance.
+
+</details>
 
 Testing is built into Cargo. A test is a function marked `#[test]` that passes if it returns without panicking.
 

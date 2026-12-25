@@ -1,4 +1,30 @@
+---
+title: "16 — Error Handling"
+description: "`try`/`except`/`else`/`finally`, exception hierarchy, `raise ... from`."
+section: "Intermediate"
+tags: ["error", "handling"]
+---
+
 # 16 — Error Handling
+
+**Practice goal** · Handle a missing file separately from permission errors.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(issubclass(FileNotFoundError, OSError))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints True. Catch the narrower exception first or a broader handler consumes it.
+
+</details>
 
 ## `try` / `except` / `else` / `finally`
 

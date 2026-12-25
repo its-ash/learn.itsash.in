@@ -1,0 +1,1 @@
+@supports (animation-timeline:scroll()){.reading-progress[data-v-40ec3ccd]{inset:env(safe-area-inset-top) 0 auto;z-index:60;background:var(--accent);transform-origin:0;height:3px;animation:linear both progress-40ec3ccd;animation-timeline:scroll(root);position:fixed}@keyframes progress-40ec3ccd{0%{transform:scaleX(0)}to{transform:scaleX(1)}}}

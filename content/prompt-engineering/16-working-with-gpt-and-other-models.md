@@ -1,9 +1,26 @@
 ---
 title: "16 — Working with GPT & Other Models"
-description: "Prompt portability across model families — OpenAI conventions, reasoning-optimized models, open-weight chat templates, graceful degradation patterns, and migration testing. Code-first reference for mid-to-senior engineers."
+description: "Portability, OpenAI conventions, reasoning-optimized models, open-weight chat templates, and graceful degradation."
+section: "Advanced"
+tags: ["working", "with", "gpt", "other", "models"]
 ---
 
 # 16 — Working with GPT & Other Models
+
+**Practice goal** · Compare null, omitted and empty fields across outputs.
+
+## Quick prediction
+
+What would a reliable answer look like?
+
+> Run the same extraction on two models with an absent field.
+
+<details>
+<summary>Check your reasoning</summary>
+
+Compare parsed output with the schema. A missing key differs from explicit null.
+
+</details>
 
 ## The Portability Problem
 

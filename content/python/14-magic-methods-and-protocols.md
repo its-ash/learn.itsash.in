@@ -1,4 +1,30 @@
+---
+title: "14 — Magic Methods & Protocols"
+description: "`__eq__`/`__hash__`, `__getitem__`/`__iter__`, context managers."
+section: "Intermediate"
+tags: ["magic", "methods", "protocols"]
+---
+
 # 14 — Magic Methods & Protocols
+
+**Practice goal** · Check a stream for emptiness without losing its first item.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(bool(iter([])))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints True. Iterator truth does not inspect the next element. Use next with a sentinel.
+
+</details>
 
 ## What "Magic" (Dunder) Methods Are
 

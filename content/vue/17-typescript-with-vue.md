@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — TypeScript with Vue
-description: defineProps/defineEmits generics, component instance typing, defineModel type safety, provide/inject InjectionKey typing, composable generics, and type narrowing in templates.
+title: "17 — TypeScript with Vue"
+description: "`defineProps` generics, `defineEmits` signatures, `InjectionKey` typing, generic composables, template type narrowing."
+section: "Advanced"
+tags: ["typescript", "with", "vue"]
 ---
 
 # 17 — TypeScript with Vue
+
+**Practice goal** · Render a missing user without a non-null assertion.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="typescript"}
+```typescript
+const user = ref<{ id: number } | null>(null)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Requires a null check before reading id. An assertion alone cannot create loaded data.
+
+</details>
 
 ## Typed Props — defineProps with Generics
 
@@ -102,6 +123,7 @@ defineExpose({
 // childRef.value?.increment()  // ✅ typed
 // childRef.value?.count.value  // ✅ typed
 ```
+::
 
 ::code-wrapper{language="typescript" filename="typed-ref.ts"}
 ```typescript
@@ -238,6 +260,7 @@ const result = ref<Result>({ status: 'loading' })
   </div>
 </template>
 ```
+::
 
 ## Type-Safe defineModel (3.4+)
 
@@ -269,6 +292,7 @@ const text = defineModel<string>({
 // model.value = 'hello' — emits update:modelValue automatically
 </script>
 ```
+::
 
 ## 💡 Tips & Tricks
 

@@ -15,13 +15,13 @@ const resolvedHref = computed(() => {
   const base = route.path.replace(/\/$/, '')
   const stripped = href.replace(/^\.?\//, '').replace(/\.md$/, '')
   const segments = base.split('/').filter(Boolean)
-  segments.pop()
+  if (segments.length > 1) segments.pop()
   return '/' + [...segments, stripped].join('/')
 })
 </script>
 
 <template>
-  <NuxtLink :to="resolvedHref">
+  <NuxtLink :to="resolvedHref" :external="resolvedHref.startsWith('/')">
     <slot />
   </NuxtLink>
 </template>

@@ -1,9 +1,30 @@
 ---
-title: Scala — Java Interoperability: Collection Conversion, Null Safety & Bytecode Boundaries
-description: Production patterns for Scala↔Java interop — scala.jdk.CollectionConverters, Option↔Optional, checked exception handling, SAM conversion, @targetName for clean bytecode, and avoiding the common interop traps.
+title: "11 — Java Interoperability: Collection Conversion, Null Safety & Bytecode Boundaries"
+description: "Collection views vs copies, null safety bridges, SAM conversion, `@targetName`, Java-friendly API design, boxing overhead."
+section: "Advanced"
+tags: ["java", "interoperability"]
 ---
 
 # 11 — Java Interoperability: Collection Conversion, Null Safety & Bytecode Boundaries
+
+**Practice goal** · Provide a default only when a Java property is absent.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+println(Option(System.getProperty("missing.example.key")))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints None when the Java API returns null. Wrap nullable values at the boundary.
+
+</details>
 
 ## Collection Conversion — Views vs Copies
 
@@ -175,6 +196,7 @@ object Calculator:
 case class User(name: String, age: Int):
   def greet(): String = s"Hello, $name"
 ```
+::
 
 ::code-wrapper{language="java"}
 ```java
@@ -321,6 +343,7 @@ What happens when you call `javaList.asScala.toList` and then mutate `javaList`?
 
 The `List` you got is **unaffected** — `.toList` creates an immutable copy that's independent of the original `java.util.List`.
 
+::code-wrapper{language="scala"}
 ```scala
 val javaList = new java.util.ArrayList[Int]()
 javaList.add(1); javaList.add(2)
@@ -330,6 +353,7 @@ javaList.add(3)                             // mutate original
 println(snapshot)                           // → List(1, 2) — unchanged!
 println(javaList.asScala.toList)            // → List(1, 2, 3) — view reflects mutation
 ```
+::
 
 **The difference**:
 - `asScala` → a **view** (live, mutations propagate, O(1) creation)

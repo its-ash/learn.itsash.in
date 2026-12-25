@@ -1,9 +1,30 @@
 ---
 title: "02 — JSX Deep Dive"
-description: "JSX compilation to createElement, expression embedding rules, conditional rendering patterns, fragments, spread pitfalls, and the key prop's role in reconciliation. Code-first reference for mid-to-senior React engineers."
+description: "Syntax, expressions, escaping, compilation to `createElement`."
+section: "Foundations"
+tags: ["jsx", "deep", "dive"]
 ---
 
 # 02 — JSX Deep Dive
+
+**Practice goal** · Hide an empty badge without rendering a zero.
+
+## Quick prediction
+
+What happens in this component or test?
+
+::code-wrapper{language="javascript"}
+```javascript
+<div>{0 && <Badge />}</div>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Renders 0. Logical AND returns its left operand. Compare the count with zero.
+
+</details>
 
 ## JSX → React.createElement
 
@@ -281,6 +302,7 @@ function ProductList({ products }) {
 
 The fragment uses the short `<>` syntax, which **cannot accept a `key` prop**. When mapping to fragments, you must use the explicit `<Fragment key={...}>` form:
 
+::code-wrapper{language="javascript"}
 ```javascript
 import { Fragment } from 'react'
 
@@ -297,6 +319,7 @@ function ProductList({ products }) {
   )
 }
 ```
+::
 
 Without a key on the fragment, React can't track which `<h3>+<p>` pair corresponds to which product during reconciliation — adding/removing/reordering products will cause incorrect DOM updates.
 

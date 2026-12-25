@@ -1,4 +1,30 @@
+---
+title: "18 — JSON & Array Columns"
+description: "`JSONB`, indexing JSON, array operators, unnesting."
+section: "Intermediate"
+tags: ["json", "arrays"]
+---
+
 # 18 — JSON & Array Columns
+
+**Practice goal** · Distinguish missing JSON keys from explicit JSON nulls.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT jsonb_typeof('{"a":null}'::jsonb -> 'a');
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns the text null. A missing key would give SQL NULL.
+
+</details>
 
 PostgreSQL has first-class support for semi-structured data: `JSONB` (binary JSON) and array columns. This lets you store variable-structure data (event payloads, user preferences, nested objects) without a separate document database, while keeping relational power for the rest of the schema.
 

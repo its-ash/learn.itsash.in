@@ -1,4 +1,30 @@
+---
+title: "23 — Metaprogramming"
+description: "Metaclasses, `__new__`, class decorators, `__getattr__`."
+section: "Advanced"
+tags: ["metaprogramming"]
+---
+
 # 23 — Metaprogramming
+
+**Practice goal** · Move a generated default from the class to an instance.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="python"}
+```python
+print(type("Row", (), {"id": 7})().id)
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints 7. The three-argument form constructs a class with a shared attribute.
+
+</details>
 
 ## Everything Is an Object, Even Classes
 

@@ -1,9 +1,30 @@
 ---
-title: Vue 3 Engineering Reference — Security
-description: XSS prevention via auto-escaping, v-html sanitization with DOMPurify, CSP configuration, credential handling in composables, and content security patterns for user-generated content.
+title: "22 — Security"
+description: "XSS auto-escaping vs `v-html`, DOMPurify sanitization, CSP configuration, credential handling, content security."
+section: "Advanced"
+tags: ["security"]
 ---
 
 # 22 — Security
+
+**Practice goal** · Display markup characters without interpreting them.
+
+## Quick prediction
+
+What happens in this Vue example?
+
+::code-wrapper{language="vue"}
+```vue
+<p>{{ comment }}</p>
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Renders markup as text. Avoid v-html for untrusted comments.
+
+</details>
 
 ## XSS Prevention — Auto-Escaping vs v-html
 
@@ -36,6 +57,7 @@ const trustedHtml = ref('<strong>Bold text</strong>')
   <!-- Keeps: <strong>, <em>, <a href>, <p>, <br>, safe tags only -->
 </template>
 ```
+::
 
 ### Anti-Pattern: v-html with User Content
 
@@ -53,6 +75,7 @@ const comment = ref('')  // user input
   <!-- The onerror handler runs, stealing the user's cookies. -->
 </template>
 ```
+::
 
 ::code-wrapper{language="vue" filename="XSSFixed.vue"}
 ```vue

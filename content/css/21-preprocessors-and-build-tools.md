@@ -1,9 +1,30 @@
 ---
 title: "21 — Preprocessors & Build Tools: Sass, PostCSS, Vite & CSS Modules"
-description: "Sass @use vs deprecated @import, compile-time Sass variables vs runtime CSS variables, PostCSS plugin chains, CSS Modules scoping, and the Sass-variable-in-@media trap. Code-first reference for the modern build pipeline."
+description: "`@use` vs deprecated `@import`, compile-time vs runtime variables, PostCSS chains, CSS Modules."
+section: "Advanced"
+tags: ["preprocessors", "build", "tools"]
 ---
 
 # 21 — Preprocessors & Build Tools: Sass, PostCSS, Vite & CSS Modules
+
+**Practice goal** · Compare development and minified output for a mixed-unit width.
+
+## Quick prediction
+
+Which style takes effect, and why?
+
+::code-wrapper{language="css"}
+```css
+.box { width: calc(100% - 2rem); }
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Survives native CSS processing. Removing spaces around subtraction can invalidate the expression.
+
+</details>
 
 Sass extends CSS with compile-time variables, nesting, mixins, and loops. PostCSS transforms standard CSS with plugins. CSS Modules scope class names per file. The modern pipeline: CSS variables (runtime) + a build tool (Vite) + PostCSS (prefixes/minify). Add Sass only if you need mixins/loops.
 

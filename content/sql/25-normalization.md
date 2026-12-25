@@ -1,9 +1,30 @@
 ---
 title: "25 — Normalization & Data Modeling"
-description: "Why normalize (anomaly elimination), 1NF–BCNF with code examples, denormalization tradeoffs (read performance vs write complexity), surrogate vs natural keys, star schema for analytics, slowly changing dimensions — code-first reference with a normalized e-commerce schema and anti-patterns for premature denormalization and EAV."
+description: "1NF–BCNF, denormalization tradeoffs, surrogate keys."
+section: "Advanced"
+tags: ["normalization"]
 ---
 
 # 25 — Normalization & Data Modeling
+
+**Practice goal** · Check for missing and duplicate emails separately.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT count(DISTINCT email) FROM users;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Ignores nulls. Check missing email separately before relying on it as a candidate key.
+
+</details>
 
 Normalization is the process of organizing data to reduce redundancy and improve integrity. The goal: each fact is stored in exactly one place. Violating normalization causes **anomalies** — data inconsistencies that arise from updates, inserts, or deletes.
 

@@ -1,4 +1,30 @@
+---
+title: "11 — Tables, Schemas & DDL"
+description: "`CREATE`/`ALTER`/`DROP`, schemas, temporary tables."
+section: "Intermediate"
+tags: ["tables", "ddl"]
+---
+
 # 11 — Tables, Schemas & DDL
+
+**Practice goal** · Compare an omitted column with explicit null.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+CREATE TEMP TABLE tickets (id int PRIMARY KEY, note text DEFAULT 'open');
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Explicit null in note bypasses the default. Omit the column or use DEFAULT.
+
+</details>
 
 DDL defines the skeleton: tables, schemas, constraints, types. Get it wrong and every query downstream pays for it. This chapter is a code-first reference for production DDL — constraints, defaults, generated columns, temp tables, safe `ALTER` patterns, and `TRUNCATE` vs `DELETE`.
 

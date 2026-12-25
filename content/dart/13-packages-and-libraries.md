@@ -1,9 +1,30 @@
 ---
 title: "Dart — Libraries, Visibility & Package Architecture"
-description: "Deep-dive into Dart's library system, conditional imports, barrel files, deferred loading, convention-private visibility, and monorepo dependency patterns. Code-first engineering reference."
+description: "Library-private `_`, conditional imports, barrel files, deferred loading."
+section: "Advanced"
+tags: ["packages", "libraries"]
 ---
 
 # Dart — Libraries, Visibility & Package Architecture
+
+**Practice goal** · Import two packages exposing the same identifier.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="dart"}
+```dart
+import 'dart:math' show min;
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Makes min available while max stays out of scope. Add max explicitly if required.
+
+</details>
 
 ## Library Visibility — The `_` Prefix Is Library-Level
 
@@ -43,6 +64,7 @@ class CounterHelper {
   }
 }
 ```
+::
 
 ## Import Variants — `as`, `show`, `hide`
 
@@ -55,7 +77,11 @@ import 'package:http/http.dart' as http;
 // ── `show`: import only specific names ──
 import 'package:shelf/shelf.dart' show Request, Response, Pipeline;
 // Only Request, Response, Pipeline are available — no Router, no logRequests.
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── `hide`: import everything except specific names ──
 import 'package:shelf/shelf.dart' hide logRequests;
 // Everything except logRequests.
@@ -130,7 +156,11 @@ Future<List<int>> readFile(String url) async {
   final response = await HttpRequest.request(url, responseType: 'arraybuffer');
   return (response.response as ByteBuffer).asUint8List();
 }
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── Using the conditional import ──
 import 'platform.dart';  // resolves to io or web at compile time
 
@@ -192,6 +222,7 @@ dependencies:
 # melos exec -- dart test — run tests in all packages
 # melos publish — publish all packages
 ```
+::
 
 ::code-wrapper{language="bash"}
 ```bash
@@ -220,7 +251,11 @@ melos exec -- dart test
 // ── dart:async ──
 import 'dart:async';
 // Future, Stream, Completer, StreamController, runZonedGuarded, Timer
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── dart:io (native only — not web) ──
 import 'dart:io';
 // File, Directory, HttpServer, HttpClient, Platform, Process, stdin, stdout
@@ -228,7 +263,11 @@ import 'dart:io';
 // ── dart:convert ──
 import 'dart:convert';
 // jsonEncode, jsonDecode, utf8, base64, Base64Encoder/Decoder
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── dart:math ──
 import 'dart:math';
 // Random, pi, e, max, min, sqrt, pow, exp, log
@@ -236,7 +275,11 @@ import 'dart:math';
 // ── dart:collection ──
 import 'dart:collection';
 // HashMap, LinkedHashMap, LinkedList, Queue, DoubleLinkedQueue
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── dart:typed_data ──
 import 'dart:typed_data';
 // Uint8List, Int32List, Float64List, ByteBuffer, ByteData, TransferableTypedData
@@ -244,7 +287,11 @@ import 'dart:typed_data';
 // ── dart:html (web only) ──
 import 'dart:html';
 // document, window, querySelector, DivElement, HttpRequest, WebSocket
+```
+::
 
+::code-wrapper{language="dart"}
+```dart
 // ── dart:js_interop (web, modern) ──
 import 'dart:js_interop';
 // @JS(), external functions, JSObject, JSArray, extension types
@@ -301,6 +348,7 @@ Why doesn't this compile?
 
 The fix — either make the class public (remove `_`), or export a public wrapper:
 
+::code-wrapper{language="dart"}
 ```dart
 // Option 1: make it public (if it should be used by api.dart)
 // lib/src/internal.dart
@@ -322,6 +370,7 @@ class Internal {
   String get secret => _impl.secret;
 }
 ```
+::
 
 `_` privacy is **library-level** (file-level unless using `part`), not import-level. A `_`-prefixed name is invisible to all other libraries, even those that `import` the file. If you need it in another file, make it public or expose a public wrapper.
 

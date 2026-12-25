@@ -1,9 +1,30 @@
 ---
-title: Scala — Case Classes, ADTs & Advanced Pattern Matching
-description: Production patterns for algebraic data types, exhaustiveness-driven domain modeling, custom extractors, regex patterns, and the compiler's unapplySeq / productElementNames machinery.
+title: "07 — Case Classes, ADTs & Advanced Pattern Matching"
+description: "Generated code, ADT design, recursive types, regex patterns, custom extractors, `copy` and lens patterns."
+section: "Advanced"
+tags: ["case", "classes", "pattern", "matching"]
 ---
 
 # 07 — Case Classes, ADTs & Advanced Pattern Matching
+
+**Practice goal** · Match a case class by its identifier.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="scala"}
+```scala
+case class Row(id: Int); println(Row(1) == Row(1))
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Prints true. Case classes derive equality from constructor data.
+
+</details>
 
 ## Case Class Internals — What Gets Generated
 

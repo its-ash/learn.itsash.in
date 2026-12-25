@@ -1,9 +1,30 @@
 ---
 title: "21 — Triggers & Events"
-description: "Trigger anatomy (function + trigger), BEFORE/AFTER semantics, FOR EACH ROW vs STATEMENT, transition tables, WHEN clauses, firing order, recursion — code-first reference with a production audit-log system and anti-patterns for hidden side effects."
+description: "`BEFORE`/`AFTER`, statement vs row, audit tables."
+section: "Advanced"
+tags: ["triggers", "events"]
 ---
 
 # 21 — Triggers & Events
+
+**Practice goal** · Order two changes sharing a transaction timestamp.
+
+## Quick prediction
+
+What happens in PostgreSQL?
+
+::code-wrapper{language="sql"}
+```sql
+SELECT current_timestamp = transaction_timestamp();
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Returns true. Audit triggers using either can share timestamps across many rows. Add a stable ordering key.
+
+</details>
 
 A trigger is two objects: a **function** (the code) and a **trigger** (the binding to a table + event + timing + granularity). The function returns `trigger`; the trigger decides when to call it. Every trigger fires invisibly — the application's `INSERT`/`UPDATE`/`DELETE` statement doesn't reference them. That invisibility is their power and their danger.
 
@@ -208,7 +229,11 @@ CREATE TABLE audit_log (
 CREATE INDEX audit_log_txid_idx ON audit_log(txid);
 CREATE INDEX audit_log_table_row_idx ON audit_log(table_name, row_id);
 CREATE INDEX audit_log_changed_at_idx ON audit_log(changed_at DESC);
+```
+::
 
+::code-wrapper{language="sql"}
+```sql
 -- ── The trigger function (statement-level, transition tables) ───
 -- Uses REFERENCING to get the full set of changed rows as pseudo-tables.
 -- One function call per statement, regardless of row count → bulk INSERT.

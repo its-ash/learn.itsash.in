@@ -1,4 +1,32 @@
+---
+title: "01 — Introduction & Setup"
+description: "Toolchain, cargo, project layout."
+section: "Foundations"
+tags: ["introduction", "setup"]
+---
+
 # 01 — Introduction & Setup
+
+Save `fn main() { println!("{}", 2 + 3); }` in `main.rs`. Run `rustc main.rs`, then start the resulting executable. The braces reserve a place for the computed value. Change the expression and compile again.
+
+**Practice goal** · Compare debug assertions in two build profiles.
+
+## Quick prediction
+
+What happens here, and why?
+
+::code-wrapper{language="rust"}
+```rust
+println!("{}", cfg!(debug_assertions));
+```
+::
+
+<details>
+<summary>Check your reasoning</summary>
+
+Usually prints true in a development build. Profiles can override this setting.
+
+</details>
 
 Rust checks memory safety **at compile time**. There is no garbage collector, and most bugs that crash C programs (use-after-free, data races) become compile errors instead.
 
