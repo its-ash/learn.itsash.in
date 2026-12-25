@@ -140,6 +140,43 @@
   <url><loc>https://learn.itsash.in/linux/17-containers-and-namespaces</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/linux/18-troubleshooting-and-recovery</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/linux/19-exercises-and-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/01-introduction-and-the-llm-stack</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/02-math-for-language-models</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/03-neural-networks-and-backpropagation</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/04-training-loops-loss-and-stability</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/05-language-modeling-and-ngrams</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/06-embeddings-and-representation-geometry</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/07-recurrent-networks-and-bptt</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/08-lstms-grus-and-seq2seq</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/09-attention-from-first-principles</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/10-the-transformer-architecture</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/11-multi-head-attention-masks-and-kv-cache</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/12-positional-encodings</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/13-transformer-blocks-norms-residuals-ffns</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/14-tokenization</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/15-pretraining-data-pipelines</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/16-gpt-from-scratch</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/17-initialization-and-residual-scaling</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/18-optimizers-schedules-and-dynamics</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/19-mixed-precision-accumulation-checkpointing</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/20-scaling-laws-and-compute-budgets</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/21-mixture-of-experts</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/22-long-context-and-efficient-attention</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/23-encoder-decoder-families</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/24-supervised-fine-tuning-and-chat-templates</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/25-lora-qlora-and-peft</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/26-alignment-rlhf-dpo-grpo</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/27-distillation-and-synthetic-data</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/28-decoding-and-sampling</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/29-inference-systems-kv-batching-speculation</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/30-quantization-and-compression</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/31-serving-slos-and-production-inference</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/32-evaluation-benchmarks-and-contamination</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/33-hallucination-safety-and-robustness</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/34-retrieval-tools-and-agents</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/35-debugging-training-and-inference</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://learn.itsash.in/llm/36-exercises-and-capstone-projects</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/lua</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/lua/01-getting-started</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>https://learn.itsash.in/lua/02-variables-and-data-types</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
