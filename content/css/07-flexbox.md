@@ -7,168 +7,173 @@ tags: ["flexbox"]
 
 # 07 — Flexbox: One-Dimensional Layout & the flex Algorithm
 
-**Practice goal** · Fit an unbroken filename beside a fixed action button.
+Flexbox is a **one-dimensional space-distribution engine** built for laying out items along a single primary axis (a horizontal row or a vertical stack) with optional wrapping. Beginners treat `justify-content`, `align-items`, and `flex: 1` like trial-and-error switches, getting stuck whenever axes rotate in `flex-direction: column` or when a single long filename blows out a row. A pro pictures the exact two-axis coordinate system (**Main Axis** vs **Cross Axis**) and reads `flex: <grow> <shrink> <basis>` as a deterministic three-step sizing equation: **start at `basis` → distribute positive free space by `grow` → absorb overflow by `shrink` (down to `min-width`)**.
+
+**Practice goal** · Distribute space predictably across navbars, button groups, cards, and full-height app shells without overflow bugs.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+Two sibling items sit inside a `600px`-wide `display: flex` row (with `gap: 0`). Item A contains `"Hi"` (`20px` natural width) and Item B contains `"Account Settings"` (`140px` natural width). Are both items `300px` wide here, or is Item B wider?
 
 ::code-wrapper{language="css"}
 ```css
-.row > .name { min-width: 0; }
+.row  { display: flex; width: 600px; }
+.item { flex: 1; }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Allows a flex item to shrink below a long word. Add overflow-wrap for the word itself.
+**Both items are `300px` wide!** The shorthand `flex: 1` expands to `flex: 1 1 0%` — setting `flex-basis` to **`0%`**, so both items start from zero width and split the full `600px` equally (`300px` each). By contrast, `flex: auto` (`flex: 1 1 auto`) starts from each item's *content width* (`20px` and `140px`) and splits only the leftover `440px` (`220px` each → `240px` vs `360px`!).
 
 </details>
 
-Flexbox arranges items along a single axis (row or column) with a grow/shrink/basis algorithm. The engine distributes free space according to `flex-grow`, shrinks according to `flex-shrink`, and sizes from `flex-basis`. The one bug every flexbox developer hits: `min-width: auto` preventing shrink. Master that, and flexbox is predictable.
+## Two Axes: Main Axis vs Cross Axis
 
-## The Flex Container
+Everything in Flexbox rotates when `flex-direction` switches between `row` and `column`:
 
-::code-wrapper{language="css"}
-```css
-.container {
-  display: flex;              /* children become flex items. Default: row, nowrap. */
-  flex-direction: row;        /* row | row-reverse | column | column-reverse */
-  flex-wrap: wrap;             /* nowrap (default: shrink to fit) | wrap | wrap-reverse */
-  gap: 1rem;                   /* modern spacing: no margin hacks, correct on wrap (no trailing gap) */
-  justify-content: space-between; /* main-axis distribution: flex-start|end|center|space-between|around|evenly */
-  align-items: center;         /* cross-axis alignment: stretch(default)|flex-start|end|center|baseline */
-  align-content: flex-start;   /* multi-LINE cross-axis alignment (only when items wrap). Single-line: no-op. */
-}
-```
-::
-
-## The `flex` Algorithm — grow, shrink, basis
+| `flex-direction` | Main Axis (`justify-content`, `flex-basis`) | Cross Axis (`align-items`, `align-self`) |
+|---|---|---|
+| `row` *(default)* | Inline / Horizontal (`start → end`) | Block / Vertical (`top → bottom`) |
+| `column` | Block / Vertical (`top → bottom`) | Inline / Horizontal (`start → end`) |
 
 ::code-wrapper{language="css"}
 ```css
-/* flex: <grow> <shrink> <basis>. The engine: (1) sizes each item to its basis,
-   (2) if leftover space → distributes by grow ratio, (3) if overflow → shrinks by shrink ratio. */
-.item { flex: 1; }       /* = 1 1 0%   → grow equally, basis 0 → EQUAL widths regardless of content */
-.item { flex: auto; }    /* = 1 1 auto  → grow from content-sized basis → proportional to content */
-.item { flex: none; }    /* = 0 0 auto  → no grow, no shrink → uses width/height as-is */
-.item { flex: 0 0 250px; } /* fixed 250px, no grow, no shrink */
-.item { flex: 1 1 min-content; } /* grow, but never below min-content width */
-```
-::
-
-### `flex: 1` vs `flex: 1 1 auto` — the basis distinction
-
-::code-wrapper{language="css"}
-```css
-/* flex: 1 = basis 0% → all items share space EQUALLY (content doesn't affect size). */
-/* flex: 1 1 auto = basis auto → items grow from their CONTENT size → larger content = larger item. */
-/* For equal-width columns: flex: 1. For "fill remaining but respect content": flex: 1 1 auto. */
-```
-::
-
-## `min-width: auto` — the flexbox layout killer
-
-### Anti-pattern: flex items with long content overflow
-
-::code-wrapper{language="css"}
-```css
-/* ❌ min-width: auto (default) = the item's intrinsic content minimum. Long text/URLs can't shrink → overflow. */
-.row { display: flex; }
-.item { flex: 1; }  /* grow:1 shrink:1, BUT min-width:auto blocks shrinking below content */
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ min-width:0 releases the content floor → flex-shrink can actually shrink the item */
-.row { display: flex; gap: 1rem; }
-.item { flex: 1; min-width: 0; overflow-wrap: break-word; }  /* now shrinks as flex intends */
-```
-::
-
-**Why:** the default `min-width: auto` computes to the content's intrinsic minimum (longest unbreakable word). `min-width: 0` overrides this floor, letting `flex-shrink` work. This is the single most common flexbox bug.
-
-## Production Patterns
-
-### Centering (horizontal + vertical)
-
-::code-wrapper{language="css"}
-```css
-.center {
+.toolbar {
   display: flex;
-  justify-content: center;  /* main axis (horizontal in a row) */
-  align-items: center;       /* cross axis (vertical in a row) */
-  min-block-size: 100dvh;    /* needs height for vertical centering to have space */
+  flex-wrap: wrap;                /* allow items to wrap onto new lines instead of overflowing */
+  gap: 0.75rem 1rem;              /* row-gap: 0.75rem, column-gap: 1rem (zero outer-edge margin mess!) */
+  justify-content: space-between; /* distributes FREE space along the Main Axis */
+  align-items: center;            /* aligns items along the Cross Axis */
 }
 ```
 ::
 
-### App layout — fixed sidebar + fluid content
+## Decoding the `flex` Shorthand (`grow`, `shrink`, `basis`)
+
+Always write the **`flex` shorthand** on flex items instead of standalone `flex-grow` — the shorthand resets omitted values to sensible layout defaults (`flex: 1` sets `flex-basis: 0%`, whereas writing `flex-grow: 1` alone leaves `flex-basis: auto`!).
+
+| Shorthand | Expands To (`grow shrink basis`) | Exact Sizing Behavior |
+|---|---|---|
+| *(initial default)* | `0 1 auto` | Doesn't grow; shrinks if row is tight; sized by content or `width` |
+| `flex: 1` | `1 1 0%` | **Equal columns**: ignores natural content size, shares space equally |
+| `flex: auto` | `1 1 auto` | **Content-weighted**: starts at content width, shares remaining space |
+| `flex: none` | `0 0 auto` | **Rigid**: never grows, never shrinks (icons, avatars, fixed CTAs) |
+| `flex: 0 0 16rem` | `0 0 16rem` | **Locked track**: always exactly `16rem` (fixed sidebars) |
+
+## Fixing the #1 Flexbox Production Bug (`min-width: auto`)
+
+Even when `flex-shrink: 1` is active, flex items refuse to shrink narrower than their `min-width: auto` intrinsic content floor (an unbroken filename, email address, or nested `.truncate` span).
+
+### ❌ Naive: Unbroken text forces `.file-name` past the action button
 
 ::code-wrapper{language="css"}
 ```css
-.app { display: flex; min-block-size: 100dvh; }
-.sidebar { flex: 0 0 250px; }  /* fixed 250px, no grow/shrink */
-.content { flex: 1; min-width: 0; }  /* fill remaining, allow shrinking below content */
+.file-row  { display: flex; align-items: center; gap: 0.75rem; }
+.file-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.save-btn  { flex: none; } /* pushed off-screen when .file-name has a 70-char string! */
 ```
 ::
 
-### Navbar — logo left, links right
+### ✅ Pro: Set `min-inline-size: 0` (`min-width: 0`) on the flexible item
 
 ::code-wrapper{language="css"}
 ```css
-.nav { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.file-row  { display: flex; align-items: center; gap: 0.75rem; }
+.file-name { flex: 1; min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.save-btn  { flex: none; } /* always visible; .file-name shrinks and truncates cleanly! */
 ```
 ::
 
-### Responsive card grid (wrapping)
+## High-Signal Production Flexbox Patterns
+
+### 1. Sticky-Footer Vertical Card or Full-Height Page Shell
+
+Push a card footer (or page `<footer>`) to the bottom automatically regardless of how short the body text is, using `margin-block-start: auto`:
 
 ::code-wrapper{language="css"}
 ```css
-.cards { display: flex; flex-wrap: wrap; gap: 1rem; }
-.card { flex: 1 1 300px; min-width: 0; }  /* grow/shrink, base 300px, wraps when no room */
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.card-footer {
+  margin-block-start: auto; /* absorbs ALL remaining vertical free space above the footer! */
+}
 ```
 ::
 
-## `order` — visual reordering (accessibility caveat)
+### 2. Navbar with Split Action Cluster (`margin-inline-start: auto`)
+
+Instead of wrapping nav items in extra `<div>` groups just for `justify-content: space-between`, let one auto margin create the split:
 
 ::code-wrapper{language="css"}
 ```css
-.item { order: -1; }  /* moves FIRST visually. ⚠️ DOM order (tab order, screen readers) is UNCHANGED. */
-/* Never use `order` for meaningful reordering — it decouples visual from a11y order. Use the DOM. */
+.nav { display: flex; align-items: center; gap: 1.25rem; }
+.nav-cta { margin-inline-start: auto; } /* pushes .nav-cta (and anything after it) to the far end! */
+```
+::
+
+### 3. Sidebar + Fluid Main App Shell
+
+::code-wrapper{language="css"}
+```css
+.app-shell { display: flex; min-block-size: 100dvh; }
+.sidebar   { flex: 0 0 16rem; }
+.main-pane { flex: 1; min-inline-size: 0; }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: `gap` replaces every flex spacing hack — no `margin` + `:not(:last-child)`, no trailing-gap-on-wrap bug. `gap: 1rem` is correct on every line after wrapping.
-- **Idiom**: use the `flex` shorthand (`flex: 1`, `flex: 0 0 250px`, `flex: none`) — never individual `flex-grow`/`flex-shrink`/`flex-basis`. The shorthand is clearer and avoids the `flex-basis: auto` default surprise.
-- **Idiom**: `flex: 0 0 <size>` for fixed-width items + `flex: 1` for fluid content — the app-layout pattern. Fixed sidebar, fluid main area.
-- **Idiom**: `align-items: baseline` for aligning items by text baseline — buttons with different font sizes align by text, not by box edge. Better than `center` for mixed-content rows.
+- **Idiom**: Use `auto` margins inside Flexbox (`margin-inline-start: auto` or `margin-block-start: auto`) as surgical spring spacers — an `auto` margin gobbles up free space on that side *before* `justify-content` even runs!
+- **Typography Alignment**: When a row mixes a large price (`2rem`), currency symbol (`1rem`), and `/month` label (`0.875rem`), use `align-items: baseline` instead of `center` so all three text baselines sit on one crisp typographic line.
+- **Icons & Buttons**: Put `flex: none` (or `flex-shrink: 0`) on every `<svg>` icon and avatar inside a flex button or list row — otherwise a multi-line text label will squash your `20px × 20px` circular icon into a skinny `9px × 20px` oval!
+- **Flex vs Grid Rule**: Reach for **Flexbox** when content sizes should drive item widths along one axis (tags, navbars, button toolbars); reach for **CSS Grid** when you want strict 2D column alignment across rows (card grids, dashboards).
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`flex-basis: auto` uses `width`/`height`**: if you set `width: 200px` and `flex-basis: auto`, the basis is 200px. If `flex-basis: 0%`, the width is ignored (basis is 0).
-- **`align-items: stretch` (default) distorts images**: images stretch to fill the cross axis. Set `align-items: flex-start` or `align-self: start` on the image.
-- **`justify-content` is a no-op when items fill the container**: if `flex: 1` items fill the space, there's no free space to distribute. `justify-content` only matters when items are smaller than the container.
-- **`flex-wrap: nowrap` (default) overflows**: items shrink to fit, but `min-width: auto` or unbreakable content causes overflow. Use `flex-wrap: wrap` or `min-width: 0`.
-- **`gap` in flexbox needs Safari 14.1+** (2021). Modern projects can assume support; for legacy, use margins.
-- **Nested flex containers compose**: a flex item can be `display: flex` itself — flex row of flex columns is the building block for complex layouts.
+- **Accessibility Trap (`order` / `row-reverse`)**: Changing visual order with `order: -1` or `flex-direction: row-reverse` **does NOT change keyboard `Tab` order or screen-reader reading order** (which strictly follow HTML DOM order), violating WCAG 1.3.2 / 2.4.3 when interactive controls jump backwards! Reorder the HTML instead.
+- **Stretched Images**: Because `align-items` defaults to **`stretch`**, placing a raw `<img>` directly as a flex child without an explicit cross-axis size stretches the image vertically, distorting its aspect ratio! Add `align-self: center` (or `start`) on direct `<img>` flex items.
+- **`align-content` Single-Line No-Op**: `align-content` distributes space *between wrapped flex lines* — it does **zero work** on a default single-line (`flex-wrap: nowrap`) container! Use `align-items` to vertically align a single row.
+- **Centering Overflow Clip Hazard**: If a centered flex container (`justify-content: center` or `align-items: center`) holds a modal or table **larger** than the viewport, the top/left overflow shifts into negative coordinates where **scrollbars cannot scroll back to reach it**! Use `justify-content: safe center` (or `margin: auto` on the child) so oversized children fall back to `start` alignment and remain 100% scrollable.
+- **`column` Percentage Basis**: Inside `flex-direction: column`, `flex-basis` measures **height** (block size), not width! Writing `flex: 0 0 240px` on a card inside a column stack locks the card's *height* to `240px`, not its width.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+A button row displays a `20px` SVG warning icon next to a dynamic alert message. When a long two-line warning arrives on mobile, the `20px` round SVG icon gets squished into a tiny `8px`-wide sliver:
 
 ::code-wrapper{language="css"}
 ```css
-.row { display: flex; }
-.item { flex: 1; }
+.alert-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.alert-icon {
+  width: 20px;
+  height: 20px;
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Flex items have `min-width: auto` by default — they won't shrink below their content's intrinsic minimum (a long word, URL, or unbreakable string). An item with long content overflows the row even with `flex: 1`. Fix: `min-width: 0` (override the content floor) + `overflow-wrap: break-word` (let text break). This is the #1 flexbox bug — "my flex items won't shrink" is almost always `min-width: auto`.
+Every flex item starts with `flex-shrink: 1` by default (`flex: 0 1 auto`). When `.alert-banner` runs out of horizontal space for the long message text, the flex algorithm shrinks **every** child proportionally — including `.alert-icon`, overriding its `width: 20px`!
+
+**Fix**: Set `flex: none;` (which sets `flex-grow: 0; flex-shrink: 0; flex-basis: auto;`) on fixed icons and avatars so they never compress:
+
+::code-wrapper{language="css"}
+```css
+.alert-icon {
+  flex: none;
+  inline-size: 20px;
+  block-size: 20px;
+}
+```
+::
 
 </details>

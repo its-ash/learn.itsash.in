@@ -7,6 +7,8 @@ tags: ["string", "manipulation"]
 
 # 10 — String Manipulation Internals: Parameter Expansion & Regex Engine
 
+Every time you pipe a single variable into `sed`, `awk`, `tr`, or `basename`, the kernel forks a brand-new OS process just to touch a few bytes in memory. A pro handles string slicing, prefix/suffix trimming, case conversion, and regex capture directly inside the Bash process using **parameter expansion** (`${var...}`) and the built-in ERE regex engine (`[[ =~ ]]`) — making tight loops 40× faster with zero subprocess overhead.
+
 **Practice goal** · Remove only the last extension from a dotted path.
 
 ## Quick prediction
@@ -22,616 +24,259 @@ path=logs/api.old.gz; echo "${path%.*}"
 <details>
 <summary>Check your reasoning</summary>
 
-Prints logs/api.old. One percent removes the shortest matching suffix. Try two.
+Prints `logs/api.old`. A single `%` strips the **shortest** matching suffix from the right (`.gz`). Doubling it (`${path%%.*}`) strips the **longest** matching suffix from the right (`.old.gz`), leaving `logs/api`.
 
 </details>
 
-## Parameter Expansion: The Complete Operator Table
+## Parameter Expansion: The In-Process Operator Table
+
+All parameter expansions run inside the current shell process with zero `fork`/`exec` cost. Notice that pattern operators inside `${...}` use **glob syntax** (`*`, `?`, `[...]`), not regular expressions.
+
+| Expression | Operation | Result on `str="Hello World"` |
+|---|---|---|
+| `${#str}` | String length | `11` |
+| `${str:6:5}` | Substring (`offset:length`) | `World` |
+| `${str: -5}` | Last 5 chars (**space** before `-` required!) | `World` |
+| `${str/l/L}` | Replace **first** glob match | `HeLlo World` |
+| `${str//l/L}` | Replace **all** glob matches | `HeLLo WorLd` |
+| `${str/#Hello/Hi}` | Replace anchored at **start** (`#`) | `Hi World` |
+| `${str/%World/Bash}` | Replace anchored at **end** (`%`) | `Hello Bash` |
+| `${str^^}` / `${str,,}` | Uppercase all / lowercase all (Bash 4+) | `HELLO WORLD` / `hello world` |
+| `${var:-def}` | Fallback if unset or empty | `def` (does not assign) |
+| `${var:=def}` | Assign and return fallback if unset/empty | `def` (mutates `var`) |
+| `${var:?err}` | Abort with `err` on stderr if unset/empty | Exits nonzero |
+
+### Substrings & Negative Offsets
+
+When slicing from the end of a string, `${str:-5}` is parsed as the default-value operator (`:-`). Separate the colon and minus sign with a space or wrap the negative offset in parentheses:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── The full parameter expansion arsenal (all in-process, no subprocess) ──
-
 str="hello world"
-
-# ── Length ──
-echo "${#str}"            # 11 — string length
+echo "${str:0:5}"      # hello
+echo "${str: -5}"      # world — space prevents :- default expansion
+echo "${str:(-5)}"     # world — arithmetic grouping works without a space
 ```
 ::
 
+### Case Conversion (Bash 4+)
+
+`^` uppercases and `,` lowercases; a single symbol changes only the first character, while doubling changes every character:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Substring: ${var:offset:length} ──
-echo "${str:0:5}"         # hello — offset 0, 5 chars
-echo "${str:6}"           # world — offset 6 to end
-echo "${str: -5}"         # world — last 5 (SPACE before - required!)
-echo "${str:0-5}"         # world — alternative (0-5 is arithmetic offset, no space needed)
-echo "${str:1:3}"         # ell — offset 1, 3 chars
+name="hELLO wORLD"
+norm="${name,,}"       # hello world
+echo "${norm^}"        # Hello world
 ```
 ::
 
+## Prefix & Suffix Trimming: `#`, `##`, `%`, `%%`
+
+On a US keyboard, `#` sits to the **left** of `%` — remember **`#` trims from the left (prefix)** and **`%` trims from the right (suffix)**. One symbol is non-greedy (shortest match); two symbols are greedy (longest match).
+
+| Expression | Side | Greediness | Result on `/usr/local/api.tar.gz` |
+|---|---|---|---|
+| `${p#*/}` | Left (prefix) | Shortest | `usr/local/api.tar.gz` |
+| `${p##*/}` | Left (prefix) | Longest (`basename`) | `api.tar.gz` |
+| `${p%/*}` | Right (suffix) | Shortest (`dirname`) | `/usr/local` |
+| `${p%.*}` | Right (suffix) | Shortest (drop last ext) | `/usr/local/api.tar` |
+| `${p%%.*}` | Right (suffix) | Longest (drop all exts) | `/usr/local/api` |
+| `${p##*.}` | Left (prefix) | Longest (get last ext) | `gz` |
+
+Compare forking external utilities against pure parameter expansion:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Replace: ${var/pattern/replacement} (glob pattern, NOT regex) ──
-echo "${str/world/WORLD}"  # hello WORLD — first match only
-echo "${str//l/L}"         # heLLo worLd — ALL matches (//)
-echo "${str/#hello/HELLO}" # HELLO world — match at START only (#)
-echo "${str/%world/WORLD}" # hello WORLD — match at END only (%)
-echo "${str//[^l]/_}"     # _____l___l_ — replace non-l with _ ([^l] is glob "not l")
+path="/var/log/nginx/access.log.gz"
+
+# ❌ Naive: forks two external processes
+dir=$(dirname "$path"); base=$(basename "$path" .gz)
+
+# ✅ Pro: zero subprocesses, runs in-memory
+dir="${path%/*}"
+base="${path##*/}"; base="${base%.gz}"
 ```
 ::
 
+Watch the edge case when a path has **no slash** (e.g., `file.txt`): `${p%/*}` finds no match and leaves `file.txt` unchanged, whereas `dirname file.txt` outputs `.`. Normalize first (`[[ $p == */* ]] && dir="${p%/*}" || dir="."`) when paths may be bare filenames.
+
+## Anti-Pattern: Forking `sed` or `tr` for Single Strings
+
+In a 100,000-line loop, `$(echo "$s" | sed ...)` spawns 100,000 subshells and `sed` binaries (~12 seconds) instead of mutating RAM directly (~0.3 seconds).
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Delete (trim prefix/suffix): ${var#pattern} (shortest) / ${var##pattern} (longest) ──
-path="/usr/local/bin/bash"
-echo "${path#*/}"         # usr/local/bin/bash — remove SHORTEST prefix */
-echo "${path##*/}"        # bash — remove LONGEST prefix */ (basename)
-echo "${path%/*}"         # /usr/local/bin — remove SHORTEST suffix /* (dirname)
-echo "${path%%/*}"        # (empty) — remove LONGEST suffix /* (removes everything starting with /)
+# ❌ Naive: forks subshell + sed for a simple global replace
+clean=$(echo "$raw" | sed 's/foo/bar/g')
+
+# ✅ Pro: in-process glob replacement (40x faster)
+clean="${raw//foo/bar}"
 ```
 ::
 
+Reserve `sed` and `awk` for **streams and files**; use `${var...}` and `[[ =~ ]]` for individual variables in memory.
+
+### Pure-Bash Whitespace Trimming
+
+Without `extglob`, a nested expansion strips all leading and trailing whitespace in-process by finding the non-whitespace core and deleting everything before or after it:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Case conversion (Bash 4+) ──
-str="Hello World"
-echo "${str^}"            # Hello World — first char uppercase (already is)
-echo "${str^^}"           # HELLO WORLD — all uppercase
-echo "${str,}"            # hello World — first char lowercase
-echo "${str,,}"           # hello world — all lowercase
-echo "${str~~}"           # hELLO wORLD — toggle each char
-echo "${str^^[aeiou]}"   # hEllO wOrld — uppercase only vowels
-echo "${str,,[^aeiou ]}"  # hEllO wOrld — lowercase only non-vowels (and non-spaces)
+trim() {
+    local s=$1
+    s="${s#"${s%%[![:space:]]*}"}"   # strip leading whitespace
+    s="${s%"${s##*[![:space:]]}"}"   # strip trailing whitespace
+    printf '%s' "$s"
+}
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── Default values ──
-unset var
-echo "${var:-default}"    # default — if unset or empty (does NOT assign)
-echo "${var-default}"     # default — if unset only (empty passes through)
-echo "${var:=default}"   # default — if unset/empty AND assigns to var
-echo "${var:?msg}"        # error: msg — if unset/empty, print msg and EXIT
-echo "${var:+set}"        # set — if non-empty, else empty
-```
-::
+## Regex Engine: `[[ =~ ]]` and `BASH_REMATCH`
 
-## Path Manipulation: Parameter Expansion vs External Commands
+Inside `[[ ... ]]`, the `=~` operator compiles a **POSIX Extended Regular Expression (ERE)** via the system's `regcomp(3)` C library. Unlike Perl/PCRE, ERE does **not** support `\d`, `\w`, `\s`, `(?:...)`, or lookarounds — use POSIX character classes (`[0-9]` or `[[:digit:]]`, `[[:space:]]`, `[[:alnum:]_]`) instead.
+
+Always store complex regexes in a variable and reference it **unquoted** on the right-hand side. Quoting the right-hand side of `=~` disables regex evaluation and forces a literal string match!
 
 ::code-wrapper{language="bash"}
 ```bash
-path="/usr/local/bin/bash.tar.gz"
+ts="2026-04-19T08:30:00Z"
+re='^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})Z$'
 
-# ── Basename (filename) ──
-# ❌ SLOW: forks basename subprocess
-basename "$path"              # bash.tar.gz
-# ✅ FAST: parameter expansion (in-process)
-echo "${path##*/}"            # bash.tar.gz
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Dirname (directory) ──
-# ❌ SLOW: forks dirname subprocess
-dirname "$path"               # /usr/local/bin
-# ✅ FAST: parameter expansion
-echo "${path%/*}"             # /usr/local/bin
-
-# ── Extension extraction ──
-echo "${path##*.}"            # gz — last extension (longest prefix up to .)
-echo "${path#*.}"             # tar.gz — first extension onward (shortest prefix up to .)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Remove extension ──
-echo "${path%.*}"             # /usr/local/bin/bash.tar — remove LAST extension (shortest suffix from .)
-echo "${path%%.*}"            # /usr/local/bin/bash — remove ALL extensions (longest suffix from .)
-
-# ── Replace extension ──
-echo "${path%.gz}.bz2"        # /usr/local/bin/bash.tar.bz2 — replace .gz with .bz2
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Filename without any extension ──
-base="${path##*/}"            # bash.tar.gz
-echo "${base%%.*}"            # bash — filename without any extension
-
-# ── The # vs ## (shortest vs longest) distinction ──
-file="archive.tar.gz"
-echo "${file#*.}"             # tar.gz — shortest prefix up to first .
-echo "${file##*.}"            # gz — longest prefix up to last .
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── The % vs %% (shortest vs longest) distinction ──
-echo "${file%.*}"             # archive.tar — shortest suffix from last .
-echo "${file%%.*}"            # archive — longest suffix from first .
-```
-::
-
-## Anti-Pattern: Using `sed` for Simple String Ops
-
-::code-wrapper{language="bash"}
-```bash
-# ❌ SLOW — forks sed subprocess for simple replacement
-result=$(echo "$str" | sed 's/old/new/g')
-
-# ✅ FAST — parameter expansion (in-process, no subprocess)
-result="${str//old/new}"
-
-# Benchmark (100,000 iterations):
-#   sed:   ~12s (100k subprocess forks)
-#   ${//}: ~0.3s (in-process) — 40x faster
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── More examples ──
-# ❌ echo "$str" | sed 's/^/prefix: /'
-# ✅ str="prefix: $str"
-
-# ❌ echo "$str" | sed 's/  */ /g'  (collapse spaces)
-# ✅ str="${str//  / }"  (but this only replaces double spaces once — for full collapse, use a loop or tr)
-
-# ❌ echo "$str" | tr 'a-z' 'A-Z'
-# ✅ str="${str^^}"  (Bash 4+)
-
-# ❌ echo "$str" | sed 's/^\([0-9]*\).*/\1/'  (extract leading digits)
-# ✅ [[ $str =~ ^([0-9]*) ]]; echo "${BASH_REMATCH[1]}"  (regex + capture)
-
-# When to still use sed: complex regex, multi-line, in-place file editing
-# When to use parameter expansion: simple replace, trim, case, substring (single string)
-```
-::
-
-## Regex Matching: `[[ =~ ]]` and `BASH_REMATCH`
-
-::code-wrapper{language="bash"}
-```bash
-# ── [[ $str =~ regex ]] — extended regex (ERE), NOT PCRE ──
-# ERE: . * + ? ^ $ [] [^] () {} | (no \d, \w, \s — use character classes)
-
-str="user@example.com"
-re='^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
-
-if [[ $str =~ $re ]]; then
-    echo "valid email"
-fi
-# ⚠️ Store regex in a variable and reference it unquoted:
-#   re='...'; [[ $str =~ $re ]]
-# If you inline: [[ $str =~ ^[a-z]+$ ]] — works but hard to read
-# If you quote: [[ $str =~ "$re" ]] — becomes a LITERAL string match (not regex!)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Capture groups: BASH_REMATCH array ──
-date="2024-01-15"
-if [[ $date =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]]; then
-    echo "year:  ${BASH_REMATCH[0]}"   # 2024-01-15 — full match (group 0)
-    echo "year:  ${BASH_REMATCH[1]}"   # 2024 — first capture group
-    echo "month: ${BASH_REMATCH[2]}"   # 01 — second capture group
-    echo "day:   ${BASH_REMATCH[3]}"   # 15 — third capture group
+# ❌ Bug: [[ $ts =~ "$re" ]] treats ^, [, { as literal characters!
+# ✅ Pro: unquoted $re compiles as ERE and populates BASH_REMATCH
+if [[ $ts =~ $re ]]; then
+    printf 'Date: %s-%s-%s Time: %s\n' \
+        "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
 fi
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── ⚠️ BASH_REMATCH is overwritten by each [[ =~ ]] ──
-# Capture immediately after the match:
-if [[ $line =~ ^([0-9]+)\s+(.*)$ ]]; then
-    num="${BASH_REMATCH[1]}"    # capture NOW — don't reuse after another =~
-    text="${BASH_REMATCH[2]}"
-fi
-```
-::
+`BASH_REMATCH[0]` holds the entire match, and `BASH_REMATCH[1..N]` hold parenthesized capture groups. Copy captures into local variables immediately — the very next `[[ =~ ]]` test overwrites `BASH_REMATCH` globally.
+
+### Production Pattern: Structured Endpoint Parser
+
+Combine an ERE variable with a `local -n` nameref associative array to parse structured strings cleanly without subshells:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Regex features available (ERE) ──
-[[ "abc" =~ a.c ]]          # true — . matches any char
-[[ "aaab" =~ a+b ]]         # true — + one or more
-[[ "ab" =~ a?b ]]           # true — ? zero or one
-[[ "abc" =~ ^a ]]           # true — ^ start anchor
-[[ "abc" =~ c$ ]]           # true — $ end anchor
-[[ "abc" =~ [a-z]+ ]]       # true — character class
-[[ "abc" =~ [^0-9]+ ]]     # true — negated class
-[[ "abc" =~ (a|b) ]]       # true — alternation with grouping
-[[ "aaa" =~ a{3} ]]        # true — exact count
-[[ "aaa" =~ a{2,4} ]]     # true — range count
-[[ "aaa" =~ a{2,} ]]      # true — minimum count
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Regex features NOT available (use grep -P or awk for these) ──
-[[ "123" =~ \d+ ]]         # false — \d is PCRE, not ERE (use [0-9])
-[[ "abc" =~ \w+ ]]         # false — \w is PCRE (use [a-zA-Z0-9_])
-[[ "  a" =~ \s+a ]]        # false — \s is PCRE (use [[:space:]] or [ \t])
-[[ "abc" =~ (?=a) ]]       # false — lookaheads are PCRE only
-[[ "abc" =~ (?:a) ]]       # false — non-capturing groups are PCRE only
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── POSIX character classes (work in ERE) ──
-[[ "123" =~ [[:digit:]]+ ]]    # true — digits
-[[ "abc" =~ [[:alpha:]]+ ]]    # true — letters
-[[ "a b" =~ [[:space:]] ]]     # true — whitespace
-[[ "a1!" =~ [[:punct:]] ]]    # true — punctuation
-[[ "abc" =~ [[:alnum:]]+ ]]   # true — alphanumeric
-[[ "x" =~ [[:upper:]] ]]      # false — uppercase only
-[[ "X" =~ [[:upper:]] ]]      # true
-```
-::
-
-## Production Pattern: URL Parser
-
-::code-wrapper{language="bash"}
-```bash
-#!/usr/bin/env bash
-# ── Parse a URL into components using regex ──
-
-parse_url() {
-    local url=$1
-    local -n _result=$2
-
-    # RFC 3986 simplified: scheme://[user[:pass]@]host[:port]/path[?query][#fragment]
-    local re='^([a-zA-Z][a-zA-Z0-9+.-]*)://'   # scheme
-    re+='([^@:/]+(:[^@/:]+)?@)?'               # userinfo (optional)
-    re+='([^:/?#]+)'                            # host
-    re+='(:([0-9]+))?'                          # port (optional)
-    re+='(/[^?#]*)?'                            # path (optional)
-    re+='(\?([^#]*))?'                          # query (optional)
-    re+='(#(.*))?'                             # fragment (optional)
-    re+='$'
-
-    if [[ $url =~ $re ]]; then
-        _result[scheme]="${BASH_REMATCH[1]}"
-        _result[userinfo]="${BASH_REMATCH[3]:-}"
-        _result[host]="${BASH_REMATCH[6]}"
-        _result[port]="${BASH_REMATCH[8]:-}"
-        _result[path]="${BASH_REMATCH[9]:-/}"
-        _result[query]="${BASH_REMATCH[11]:-}"
-        _result[fragment]="${BASH_REMATCH[13]:-}"
-        return 0
-    else
-        return 1
-    fi
+parse_dsn() {
+    local dsn=$1
+    local -n out=$2
+    local re='^([a-z]+)://([^:/]+)(:([0-9]+))?(/.*)?$'
+    [[ $dsn =~ $re ]] || return 1
+    out=([scheme]="${BASH_REMATCH[1]}" [host]="${BASH_REMATCH[2]}"
+         [port]="${BASH_REMATCH[4]:-5432}" [path]="${BASH_REMATCH[5]:-/}")
 }
 ```
 ::
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Usage ──
-declare -A parts
-parse_url "https://user:pass@example.com:8080/api/v1?foo=bar#section" parts
-
-for key in scheme host port path query fragment; do
-    printf '%-10s %s\n' "$key" "${parts[$key]}"
-done
-# scheme     https
-# host       example.com
-# port       8080
-# path       /api/v1
-# query      foo=bar
-# fragment   section
+declare -A db
+parse_dsn "postgres://db.internal:6432/prod" db
+printf '%s -> %s:%s%s\n' "${db[scheme]}" "${db[host]}" "${db[port]}" "${db[path]}"
 ```
 ::
 
-## `printf`: Formatting Engine
+## `printf` & Zero-Subprocess Formatting (`printf -v`)
+
+Unlike `echo` (which mangles `-n`, `-e`, and backslashes inconsistently across shells), `printf` obeys strict C-style format specifiers and **reuses its format string** across every remaining argument:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── printf is C's printf — format specifiers ──
-printf '%s\n' "hello"               # hello (string + newline)
-printf '%s is %d\n' "Alice" 30      # Alice is 30 (string + integer)
-printf '%-20s %5d\n' "left" 42      # "left                42" (left-align 20, right-align 5)
-printf '%.2f\n' 3.14159             # 3.14 (2 decimal places)
-printf '%x\n' 255                    # ff (hexadecimal)
-printf '%o\n' 8                     # 10 (octal)
-printf '%05d\n' 42                  # 00042 (zero-pad to 5)
-printf '%5d\n' 42                   #    42 (space-pad to 5)
-printf '%-5d|\n' 42                 # 42   | (left-align)
-printf '%b\n' 'tab\there'            # tab    here (interpret backslash escapes)
-printf '%q\n' 'hello world'          # hello\ world (shell-quoted — safe for re-eval)
+items=("api-1" "api-2" "db-1")
+printf '  - %s\n' "${items[@]}"   # prints all elements without a for-loop
 ```
 ::
 
+Pass `-v varname` to write formatted text directly into a variable without forking `$(printf ...)`:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── printf -v: write to a variable (NO subprocess!) ──
-printf -v padded '%05d' 42           # padded="00042" — no $(printf ...) fork
-printf -v json '{"name":"%s","age":%d}' "Alice" 30  # json='{"name":"Alice","age":30}'
-printf -v header 'Host: %s\r\nUser-Agent: %s\r\n' "example.com" "myapp/1.0"
-# header="Host: example.com\r\nUser-Agent: myapp/1.0\r\n"
+# ❌ Naive: forks a subshell just to zero-pad an integer
+id=$(printf '%05d' 42)
 
-# ── printf reuses the format string for extra args ──
-printf '%s\n' a b c                  # a\n b\n c\n (format reused for each arg)
-# This is how you print each element of an array on its own line:
-arr=("one" "two" "three")
-printf '%s\n' "${arr[@]}"            # one\ntwo\nthree\n
+# ✅ Pro: writes directly into $id in the current shell
+printf -v id '%05d' 42
 ```
 ::
 
+Never pass untrusted input as the format string (`printf "$user_input"`); if the string contains `%s` or `%x`, `printf` interprets them as format directives. Always supply a constant format string first: `printf '%s\n' "$user_input"`.
+
+## String vs Numeric Comparison Semantics
+
+Inside `[[ ... ]]`, `<` and `>` compare strings **lexicographically** (byte/locale order), while `==` and `!=` treat an **unquoted** right-hand side as a glob pattern:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── printf doesn't add a trailing newline by default ──
-printf '%s' "no newline"             # no newline (no \n — same line)
-printf '%s\n' "with newline"         # with newline\n
+# ❌ Bug: lexicographic comparison ("1" comes before "9" in ASCII!)
+[[ "10" < "9" ]] && echo "wat: 10 < 9 is true!"
 
-# ── ⚠️ printf with a format string containing % in the data ──
-# ❌ Dangerous: if the data contains %, printf interprets it as a format specifier
-printf "$user_input"     # if user_input is "%s %s" — reads from args/stack!
-# ✅ Safe: always use a format string
-printf '%s' "$user_input"  # data is the ARG, format is '%s' — safe
+# ✅ Pro: use (( )) for integer comparisons
+(( 10 < 9 )) || echo "10 is not less than 9"
 ```
 ::
 
-## String Comparison Semantics
+Quote the right-hand side of `==` when checking literal equality against a variable that might contain `*`, `?`, or `[`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── String comparison in [[ ]] is LEXICOGRAPHIC (dictionary order) ──
-[[ "abc" == "abc" ]]     # true — exact equality
-[[ "abc" != "abd" ]]     # true — inequality
-[[ "abc" < "abd" ]]      # true — lexicographic (a=a, b=b, c<d)
-[[ "10" < "9" ]]         # true — STRING comparison: "1" < "9" (char-by-char)
-[[ "10" -lt "9" ]]       # ERROR — -lt is for integers, use ((...)) instead
-(( 10 < 9 ))             # false — numeric comparison
-(( 10 > 9 ))             # true — numeric
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── ⚠️ "10" < "9" is TRUE in string comparison ──
-# String comparison compares character by character: "1" (0x31) vs "9" (0x39)
-# "1" < "9" in ASCII, so "10" < "9" is true (the first char decides).
-# For numeric comparison, always use (( )).
-
-# ── Glob pattern matching (RIGHT side of ==/!=) ──
-file="report_2024.txt"
-[[ $file == *.txt ]]         # true — right side is a glob pattern
-[[ $file == report_* ]]     # true — prefix glob
-[[ $file != *.log ]]        # true — negated glob
-# ⚠️ Only the RIGHT side of ==/!= is treated as a glob. Left side is literal.
-# Quoting the right side makes it a literal:
-[[ $file == "*.txt" ]]       # false — literal comparison (file is not literally "*.txt")
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Empty string checks ──
-[[ -z "" ]]       # true — zero length
-[[ -n "x" ]]      # true — non-zero length
-[[ -z "$var" ]]   # true if var is empty or unset
-[[ -n "$var" ]]   # true if var is non-empty
-
-# ── Case statement for pattern matching ──
-case "$file" in
-    *.jpg|*.png|*.gif) echo "image" ;;
-    *.txt|*.md)        echo "text" ;;
-    *)                 echo "other" ;;
-esac
-# Case patterns are GLOBS, not regex.
-```
-::
-
-## Whitespace Trimming
-
-::code-wrapper{language="bash"}
-```bash
-# ── Trim leading whitespace ──
-str="  hello  "
-# Method 1: extglob (Bash 3+ with shopt -s extglob)
-shopt -s extglob
-trimmed="${str##+([[:space:]])}"    # remove longest leading whitespace
-trimmed="${trimmed%%+([[:space:]])}" # remove longest trailing whitespace
-echo "[$trimmed]"   # [hello]
-
-# Method 2: without extglob (complex nested expansion)
-trimmed="${str#"${str%%[![:space:]]*}"}"   # remove leading whitespace
-trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"  # remove trailing whitespace
-echo "[$trimmed]"   # [hello]
-# How it works:
-# ${str%%[![:space:]]*} — remove longest suffix starting with a non-space → "  " (leading spaces)
-# ${str#...} — remove that leading part → "hello  "
-# ${trimmed##*[![:space:]]} — remove longest prefix ending with non-space → "  " (trailing spaces)
-# ${trimmed%...} — remove that trailing part → "hello"
-
-# Method 3: read (simple but only for single-line)
-read -r trimmed <<< "  hello  "
-echo "[$trimmed]"   # [hello] — read trims leading/trailing whitespace (IFS=default)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Collapse multiple spaces to single ──
-str="hello    world"
-# Without extglob: loop or tr
-collapsed=$(echo "$str" | tr -s ' ')   # hello world (tr subprocess)
-# With extglob:
-shopt -s extglob
-collapsed="${str//+([[:space:]])/ }"    # hello world (in-process)
+needle="*.txt"
+[[ "notes.txt" == $needle ]]   # true — unquoted RHS acts as a glob!
+[[ "notes.txt" == "$needle" ]] # false — quoted RHS forces literal match
 ```
 ::
 
 ## 💡 Tips & Tricks
 
+- **Performance**: Use `printf -v out '%s' ...` inside hot loops instead of `out=$(printf ...)` to eliminate thousands of `fork()` system calls.
+- **Idiom**: Split delimited strings into variables in one shot without external commands using `IFS`:
 ::code-wrapper{language="bash"}
 ```bash
-# ── Split a version string into components ──
-version="1.2.3-beta"
-IFS='.-' read -r major minor patch pre <<< "$version"
-echo "$major.$minor.$patch ($pre)"   # 1.2.3 (beta)
-
-# ── Compare version strings ──
-ver_lt() {
-    local a=$1 b=$2
-    local a1 a2 a3 b1 b2 b3
-    IFS='.' read -r a1 a2 a3 <<< "$a"
-    IFS='.' read -r b1 b2 b3 <<< "$b"
-    # Pad with zeros for numeric comparison
-    printf -v a_padded '%03d%03d%03d' "${a1:-0}" "${a2:-0}" "${a3:-0}"
-    printf -v b_padded '%03d%03d%03d' "${b1:-0}" "${b2:-0}" "${b3:-0}"
-    (( a_padded < b_padded ))
-}
-ver_lt "1.2.3" "1.10.0" && echo "1.2.3 < 1.10.0"  # true — numeric, not string
+IFS='.-' read -r major minor patch tag <<< "2.14.3-rc1"
 ```
 ::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Generate a random hex string ──
-random_hex=$(printf '%x' $RANDOM)   # e.g. "1a2b" (4 hex chars)
-# For longer: printf '%x' $RANDOM$RANDOM  (but leading zeros may be stripped)
-# Better: head -c8 /dev/urandom | xxd -p
-
-# ── Center a string in a field ──
-center() {
-    local str=$1 width=$2
-    local len=${#str}
-    local pad=$(( (width - len) / 2 ))
-    printf '%*s%s%*s' "$pad" "" "$str" "$pad" ""
-}
-center "hello" 20   # "        hello        "
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Reverse a string ──
-reverse() {
-    local str=$1
-    local len=${#str}
-    local i result=""
-    for ((i = len - 1; i >= 0; i--)); do
-        result+="${str:i:1}"
-    done
-    printf '%s' "$result"
-}
-reverse "hello"   # olleh
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Title case ──
-title_case() {
-    local str=$1
-    local word
-    local result=""
-    for word in $str; do
-        result+="${word^} "  # ^ capitalizes first char (Bash 4+)
-    done
-    printf '%s' "${result% }"  # strip trailing space
-}
-title_case "hello world"   # Hello World
-```
-::
+- **Safety**: Use `printf '%q' "$untrusted"` when generating shell-escaped arguments for remote SSH commands; `%q` escapes spaces, quotes, `$`, and backticks automatically.
+- **Idiom**: Enable `shopt -s extglob` to unlock regex-like quantifiers (`+(pattern)`, `*(pattern)`, `!(pattern)`) inside `${var//.../}` replacements, such as collapsing runs of spaces: `${s//+([[:space:]])/ }`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="bash"}
-```bash
-# ── `${str: -5}` needs a SPACE before - (else it's :- default expansion) ──
-str="hello"
-echo "${str: -3}"   # llo — slice: last 3 chars (space before -)
-echo "${str:-3}"    # hello — default expansion: if str is unset/empty, use "3"
-# (Since str is "hello" (non-empty), ${str:-3} returns str's value, not "3")
-# But if str were empty: echo "${str:-3}" → "3" (default), not a slice!
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── `${var/pattern/repl}` patterns are GLOBS, not regex ──
-echo "${str//[0-9]/N}"   # replace digits with N (glob [0-9])
-# Cannot use regex like \d+ — use [[ =~ ]] for regex.
-
-# ── `[[ =~ ]]` regex must NOT be quoted ──
-[[ "123" =~ "^[0-9]+$" ]]   # false — quoted regex is a LITERAL string match
-[[ "123" =~ ^[0-9]+$ ]]     # true — unquoted regex (but hard to read inline)
-re='^[0-9]+$'
-[[ "123" =~ $re ]]          # true — variable reference (BEST: readable + correct)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── `BASH_REMATCH` is global and overwritten by each =~ ──
-[[ "abc" =~ (a) ]]; echo "${BASH_REMATCH[1]}"  # a
-[[ "xyz" =~ (x) ]]; echo "${BASH_REMATCH[1]}"  # x — previous "a" is GONE
-# Capture immediately after each match.
-
-# ── `printf '%s' "$var"` is safe; `printf "$var"` is dangerous ──
-# If $var contains %s, %d, etc., printf interprets them as format specifiers.
-# Always use a format string: printf '%s' "$var"  (or printf '%s\n' "$var")
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Case conversion is Bash 4+ only ──
-echo "${str^^}"   # Bash 4+: HELLO. Bash 3.2 (macOS): "bash: ${str^^}: bad substitution"
-# Portable fallback: echo "$str" | tr 'a-z' 'A-Z' (but that forks a subprocess)
-
-# ── `[[ "10" < "9" ]]` is TRUE (string comparison) ──
-# Always use (( )) for numeric comparison: (( 10 < 9 ))  → false
-```
-::
+- **Syntax Trap**: `${var:-5}` means "default to `5` if `var` is unset or empty," **not** "last 5 characters." Always write `${var: -5}` or `${var:(-5)}` for negative substring offsets.
+- **Silent Failure**: Quoting a regex variable in `[[ $s =~ "$re" ]]` silently turns regex metacharacters into literal characters. Keep `$re` unquoted on the right of `=~`.
+- **Portability**: macOS ships `/bin/bash` v3.2 (GPLv2 freeze), where `${var^^}`, `${var,,}`, and negative `${var:0:-2}` lengths throw `bad substitution`. Target `/usr/bin/env bash` with Bash 4+/5+ or fall back to `tr` when targeting stock macOS `/bin/bash`.
+- **State Clobber**: `BASH_REMATCH` is a single global array. Calling a helper function that uses `[[ =~ ]]` overwrites the caller's capture groups immediately.
+- **Locale Sorting**: `[[ "B" < "a" ]]` depends on `LC_COLLATE` (dictionary order vs ASCII byte order). Set `LC_ALL=C` (or `shopt -s globasciiranges`) when deterministic ASCII ordering is required.
 
 ## 🧠 Quick Quiz
 
-What does this print?
+What do these four lines print?
 
 ::code-wrapper{language="bash"}
 ```bash
-file="archive.tar.gz"
-echo "${file%%.*}"
-echo "${file%.*}"
-echo "${file##*.}"
-echo "${file#*.}"
+file="backup.2026.tar.zst"
+printf '1: %s\n' "${file%%.*}"
+printf '2: %s\n' "${file%.*}"
+printf '3: %s\n' "${file##*.}"
+printf '4: %s\n' "${file#*.}"
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
-archive          ← ${file%%.*}: removes LONGEST suffix from first . (removes ".tar.gz")
-archive.tar      ← ${file%.*}: removes SHORTEST suffix from last . (removes ".gz")
-gz               ← ${file##*.}: removes LONGEST prefix up to last . (leaves "gz")
-tar.gz           ← ${file#*.}: removes SHORTEST prefix up to first . (leaves "tar.gz")
+::code-wrapper{language="shell"}
+```shell
+1: backup
+2: backup.2026.tar
+3: zst
+4: 2026.tar.zst
 ```
 ::
 
-**The key insight**:
-
-| Operator | Scope | Direction | Removes |
-|---|---|---|---|
-| `#` (shortest) | prefix | left-to-right | up to FIRST `.` |
-| `##` (longest) | prefix | left-to-right | up to LAST `.` |
-| `%` (shortest) | suffix | right-to-left | from LAST `.` |
-| `%%` (longest) | suffix | right-to-left | from FIRST `.` |
+- `${file%%.*}` strips the **longest** suffix starting with `.` (`.2026.tar.zst` → `backup`).
+- `${file%.*}` strips the **shortest** suffix starting with `.` (`.zst` → `backup.2026.tar`).
+- `${file##*.}` strips the **longest** prefix ending with `.` (`backup.2026.tar.` → `zst`).
+- `${file#*.}` strips the **shortest** prefix ending with `.` (`backup.` → `2026.tar.zst`).
 
 </details>

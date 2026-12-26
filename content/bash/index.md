@@ -3,105 +3,96 @@ name: Bash
 category: Tools
 icon: "ph:terminal-window"
 order: 9
-title: "Bash — Engineering Deep-Dive: Internals, Patterns & Production Systems"
-description: "A code-first, engineering-grade Bash curriculum for mid-to-senior developers. 15 chapters covering shell architecture, expansion internals, control flow mechanics, function scope, text processing pipelines, file I/O, process management, arrays, string manipulation, CLI parsing, error handling architecture, production script patterns, testing, and capstone projects. Every chapter is dense with production-grade code, anti-patterns, edge cases, and under-the-hood commentary."
+title: "Bash — From Zero to Production Automation & Shell Internals"
+description: "An inviting, step-by-step Bash curriculum taking you from your first command to production-grade Unix automation. Learn shell internals, quoting, expansions, pipelines, process control, and testing through short, punchy examples, real edge cases, and pro mental models."
 ---
 
-# 🐚 Bash — Engineering Deep-Dive
+# 🐚 Bash — From Zero to Production Shell Mastery
 
-A code-first, engineering-grade Bash curriculum. Each chapter is a deep-dive reference — minimal prose, maximum annotated production code, anti-patterns with fixes, edge cases, and under-the-hood commentary. Designed for mid-level developers moving to senior roles who learn through rigorous, real-world code.
+## What Bash Really Is (And Who You Become)
 
-## How to Use This Reference
+Bash is the universal glue of Unix systems—a programmable command interpreter that launches processes, wires together file descriptors, and orchestrates deployments, CI/CD runners, container entrypoints, and server operations across Linux and macOS. Unlike application languages where data lives in memory objects, Bash treats **processes, byte streams, and exit codes** as its core primitives.
 
-1. **Read sequentially** for a structured path (01 → 15).
-2. **Jump to a chapter** as a reference when you hit a concept in the wild.
-3. **Run the examples** — the terminal is your REPL.
-4. **Use ShellCheck** on every script you write.
-5. **Study the anti-patterns** — the "❌ NAIVE → ✅ CORRECT" pairs are the core of this curriculum.
+By finishing this track, you become the engineer who never copy-pastes fragile StackOverflow snippets and prays. You will picture every line the way the shell parser and Unix kernel actually execute it, write crisp automation that survives filenames with spaces or newlines, and debug broken pipelines in seconds.
+
+## How Will I Learn This? (The Beginner-to-Pro Roadmap)
+
+Every chapter teaches through **short, punchy 1–12 line examples** paired with clear explanations of what happens under the hood:
+
+1. **Phase I — Shell Foundations (01–05)**: Master how the kernel launches scripts, how Bash parses and expands words, how exit codes drive control flow, and how dynamic function scope works.
+2. **Phase II — Core Unix Systems (06–10)**: Wire up `grep`/`sed`/`awk` pipelines, redirect file descriptors safely, manage background jobs and signals, and manipulate arrays and strings in-process without slow subprocess forks.
+3. **Phase III — Production Engineering (11–15)**: Build real CLI argument parsers, stack-tracing error traps, idempotent libraries, automated `bats` test suites, and complete production automation tools.
+4. **Practice in your terminal**: Every snippet is small enough to run interactively. Test predictions, break things on purpose, and lint every script with `shellcheck`.
+
+## What Separates a Beginner from a Pro in Bash
+
+| Dimension | Beginner Habit | Pro Mental Model |
+|---|---|---|
+| **Quoting & Splitting** | Writes `rm $file` and breaks on spaces or `*` globs | Quotes every expansion (`"$file"`, `"$@"`) because unquoted variables trigger `IFS` splitting + globbing |
+| **Error Handling** | Assumes scripts stop on errors (they don't—Bash keeps running!) | Enables `set -Eeuo pipefail`, knows every `set -e` blind spot, and cleans up state via `trap EXIT` |
+| **Subshells & Pipes** | Mutates variables inside `cmd \| while read` and wonders why they vanish | Knows `\|` forks a subshell; uses `while IFS= read -r ... < <(cmd)` to keep state in the main shell |
+| **Performance** | Forks `sed`, `awk`, `tr`, or `expr` inside tight loops | Uses built-in parameter expansion (`${var//a/b}`) and `$((...))` arithmetic in-process (40x faster) |
+| **Portability** | Uses `echo -e`, `sed -i`, or `/bin/bash` assuming Linux everywhere | Uses `printf`, `#!/usr/bin/env bash`, `LC_ALL=C`, and guards BSD vs GNU differences |
 
 ## Prerequisites
 
-- A Unix-like system (Linux, macOS, or WSL on Windows).
-- Bash 4+ recommended (associative arrays, `mapfile`, `${var^^}` case conversion). macOS ships 3.2 — install Bash 5 via `brew install bash`.
-- Command-line familiarity (`ls`, `cd`, `cat`, `grep`, `sed`, `awk`).
-- ShellCheck installed (`brew install shellcheck` or `apt install shellcheck`).
+- **Any Unix terminal**: Linux, macOS, or Windows WSL2.
+- **Basic CLI comfort**: Navigating folders (`cd`, `ls`) and viewing files (`cat`). No prior shell scripting experience required.
+- **Bash 4+ & ShellCheck**: macOS ships an older Bash 3.2 due to licensing; install modern Bash 5 and ShellCheck so every modern feature works out of the box.
 
-## Curriculum
-
-### Part I — Shell Internals
-
-| # | Topic | What You'll Master |
-|---|---|---|
-| 01 | [Introduction & Setup](/bash/01-introduction-and-setup) | Shebang mechanics (`execve`/BINPRM_BUF_SIZE), `set -euo pipefail` internals, `set -e` exceptions, production script skeleton, `trap ERR`/`trap EXIT`, CRLF detection. |
-| 02 | [Variables & Data Types](/bash/02-variables-and-data-types) | Expansion pipeline order (brace → tilde → param → arith → cmd → process → split → glob), word-splitting internals, IFS semantics, `declare` attributes, `${!var}` indirect expansion. |
-| 03 | [Operators & Expansions](/bash/03-operators-and-expansions) | `((...))` exit status quirk, `[[]]` vs `[]` mechanics, `BASH_REMATCH` capture groups, process substitution fds, glob mechanics (`nullglob`/`failglob`/`extglob`). |
-| 04 | [Control Flow](/bash/04-control-flow) | Exit status as control flow, `while IFS= read -r` internals, pipe-into-while subshell trap, `case` glob dispatch, `;;&`/`;&` fall-through, retry-with-backoff pattern. |
-| 05 | [Functions & Scope](/bash/05-functions-and-scope) | Dynamic scoping internals (`FUNCNAME`/`BASH_SOURCE`/`BASH_LINENO`), `local` masks `set -e`, nameref (`local -n`) mechanics, signal traps for graceful shutdown, `export -f` for child processes. |
-
-### Part II — Core Systems
-
-| # | Topic | What You'll Master |
-|---|---|---|
-| 06 | [Text Processing](/bash/06-text-processing) | `grep` BRE/ERE/PCRE modes, `sed -i` GNU vs BSD breakage, `awk` as a mini language (BEGIN/END, associative arrays), pipeline composition for log analysis, `LC_ALL=C` determinism. |
-| 07 | [File System & I/O](/bash/07-file-system-and-io) | File descriptor mechanics (fd 0-9), redirection order semantics, `find -print0` + `read -d ''`, `mktemp` race-free patterns, `flock` locking, atomic writes (temp + `mv`). |
-| 08 | [Processes & Signals](/bash/08-processes-and-signals) | `$!`/`wait` mechanics, `wait -n` job pools, signal dispatch table, `trap` for graceful shutdown, `timeout` enforcement, `xargs -P` parallelism, `nohup`/`disown`/`setsid`. |
-| 09 | [Arrays](/bash/09-arrays) | Indexed vs associative internals, `[@]` vs `[*]` word semantics, sparse arrays, `mapfile -d ''` for null-delimited I/O, nameref array passing, CSV processing. |
-| 10 | [String Manipulation](/bash/10-string-manipulation) | Parameter expansion operator table, `#`/`##`/`%`/`%%` shortest/longest semantics, `BASH_REMATCH` capture groups, `printf -v` (no subprocess), regex ERE vs PCRE. |
-
-### Part III — Production
-
-| # | Topic | What You'll Master |
-|---|---|---|
-| 11 | [Command-Line Arguments](/bash/11-command-line-arguments) | `getopts` state machine (OPTIND/OPTARG), manual long-option parsing, `--flag=value` extraction, subcommand dispatch, stdin detection (`[[ -t 0 ]]`). |
-| 12 | [Debugging & Error Handling](/bash/12-debugging-and-error-handling) | `set -e` full exception model, `local` masking, `inherit_errexit`, `trap ERR` call-stack logging, exit code conventions (128+N), structured logging, dry-run pattern. |
-| 13 | [Best Practices](/bash/13-best-practices) | Production script architecture (`main` pattern, `BASH_SOURCE[0]` + symlink resolution), library sourcing with guards, `readonly`/`local` hygiene, `eval` avoidance, idempotent design. |
-| 14 | [Testing](/bash/14-testing) | `bats` test structure, `run`/`$status`/`$output` mechanics, `bats-assert` assertions, function mocking with `export -f`, parameterized tests, CI integration. |
-| 15 | [Exercises & Projects](/bash/15-exercises-and-projects) | 7 production projects: backup with retention, log analyzer, pre-commit hook, process supervisor with backoff, parallel image resizer, dotfile manager, capstone deployment script. |
-
-## Learning Path Suggestions
-
-### If you're a developer using Bash for CI/CD
-
-Read 01 (strict mode skeleton), 06 (log analysis pipelines), 07 (file I/O, `find -print0`), 08 (processes, `timeout`, `wait`), 12 (error handling architecture), 15 (deployment capstone).
-
-### If you're a sysadmin
-
-Read 06 (text tools for log parsing), 07 (file system, permissions, locking), 08 (processes, signals, graceful shutdown), 11 (CLI parsing), 13 (production script architecture), 15 (backup, supervisor, deploy).
-
-### If you know Bash but scripts keep breaking
-
-Read 01 (`set -euo pipefail` internals — why your script silently fails), 02 (quoting/IFS/word-splitting — the #1 bug source), 05 (`local` masks `set -e` — the #2 bug source), 12 (error handling, `trap ERR`), 13 (production architecture).
-
-### If you want to write testable, maintainable Bash
-
-Read 13 (script architecture, `main` pattern, library sourcing), 14 (bats testing, mocking), 15 (production projects with tests), then apply the checklist at the end of chapter 15.
-
-## Companion Resources
-
-- [GNU Bash Manual](https://www.gnu.org/software/bash/manual/) — the definitive reference.
-- [ShellCheck](https://www.shellcheck.net) — the Bash linter. Install locally for real-time linting.
-- [Bash Hackers Wiki](https://wiki.bash-hackers.org) — idioms and gotchas.
-- [Pure Bash Bible](https://github.com/dylanaraps/pure-bash-bible) — Bash-only replacements for external tools.
-- [explainshell.com](https://explainshell.com) — paste a command, see what each part does.
-
-## Tooling
+Install modern Bash, ShellCheck, and Bats on macOS or Ubuntu/Debian:
 
 ::code-wrapper{language="bash"}
 ```bash
-# VS Code extensions:
-# - "ShellCheck" (timonwong.shellcheck) — linting
-# - "Bash IDE" (mads-hartmann.bash-ide) — language server
-# - "Shell-format" (foxundermoon.shell-format) — formatter
+# macOS (Homebrew)
+brew install bash shellcheck bats-core coreutils gnu-sed
 
-# Install ShellCheck:
-brew install shellcheck           # macOS
-apt install shellcheck            # Debian/Ubuntu
-
-# Install bats-core (testing):
-brew install bats-core            # macOS
-npm install -g bats               # npm
-
-# Install GNU coreutils (macOS — for gcp, gmv, gsed, etc.):
-brew install coreutils gnu-sed
+# Ubuntu / Debian
+sudo apt update && sudo apt install -y bash shellcheck bats
 ```
 ::
+
+## Curriculum
+
+### Phase I — Shell Internals & Foundations
+
+| # | Topic | Why It Matters |
+|---|---|---|
+| 01 | [Introduction & Setup](/bash/01-introduction-and-setup) | Learn how the kernel resolves `#!/usr/bin/env bash`, why scripts keep running after failures by default, and how `set -Eeuo pipefail` + `trap` prevent silent disasters. |
+| 02 | [Variables & Data Types](/bash/02-variables-and-data-types) | Master the 9-step expansion pipeline, why spaces around `=` fail, `"$@"` vs `"$*"`, dynamic scoping, and why unquoted variables cause 80% of shell bugs. |
+| 03 | [Operators & Expansions](/bash/03-operators-and-expansions) | Use fast in-process `$((...))` math, avoid the `((0))` exit-code trap, compare `[[ ]]` vs `[ ]`, capture regex groups with `BASH_REMATCH`, and control globs safely. |
+| 04 | [Control Flow](/bash/04-control-flow) | Understand exit codes (`0` = true!) as the heartbeat of `if`/`&&`/`\|\|`, read files safely with `while IFS= read -r`, avoid pipe subshell amnesia, and write backoff retries. |
+| 05 | [Functions & Scope](/bash/05-functions-and-scope) | Write modular functions with `local`, avoid masking exit codes on `local x=$(cmd)`, pass variables by reference (`local -n`), and inspect call stacks. |
+
+### Phase II — Core Unix Systems & Data
+
+| # | Topic | Why It Matters |
+|---|---|---|
+| 06 | [Text Processing](/bash/06-text-processing) | Compose `grep`, `sed`, and `awk` streams for high-speed log analysis while avoiding GNU vs BSD `sed -i` breakage and locale traps. |
+| 07 | [File System & I/O](/bash/07-file-system-and-io) | Wire file descriptors (`0`, `1`, `2`, and custom fds), process arbitrary filenames safely with `find -print0`, use `mktemp`, and perform atomic file writes. |
+| 08 | [Processes & Signals](/bash/08-processes-and-signals) | Orchestrate background jobs (`&`, `$!`, `wait -n`), enforce timeouts, parallelize work with `xargs -P`, and handle `SIGTERM`/`SIGINT` cleanly. |
+| 09 | [Arrays](/bash/09-arrays) | Build safe command argument lists with indexed arrays (`"${cmd[@]}"`), lookup tables with associative arrays (`declare -A`), and load streams via `mapfile`. |
+| 10 | [String Manipulation](/bash/10-string-manipulation) | Strip prefixes/suffixes (`#`, `##`, `%`, `%%`), slice, replace, and convert case purely inside Bash without spawning external processes. |
+
+### Phase III — Production Engineering
+
+| # | Topic | Why It Matters |
+|---|---|---|
+| 11 | [Command-Line Arguments](/bash/11-command-line-arguments) | Parse short flags with `getopts`, support `--long=value` options and `--` end-of-flags markers, dispatch subcommands, and detect piped `stdin`. |
+| 12 | [Debugging & Error Handling](/bash/12-debugging-and-error-handling) | Trace execution with `PS4` and `set -x`, log full stack traces on `ERR`, master exit code conventions (`128+N`), and build `--dry-run` modes. |
+| 13 | [Best Practices](/bash/13-best-practices) | Structure maintainable scripts with `main "$@"`, resolve symlinks via `BASH_SOURCE[0]`, guard sourced libraries, eliminate `eval`, and ensure idempotency. |
+| 14 | [Testing](/bash/14-testing) | Write automated unit and integration tests for shell scripts with `bats`, assert exit codes and output, and mock external binaries like `curl` or `aws`. |
+| 15 | [Exercises & Projects](/bash/15-exercises-and-projects) | Put everything together across 7 real-world builds: rotating backups, log analyzers, Git hooks, process supervisors, parallel workers, and atomic deployers. |
+
+## Targeted Shortcuts by Goal
+
+- **Building CI/CD & Docker scripts**: Focus on **01** (strict mode & traps), **02** (quoting), **04** (retries & exit codes), **08** (signals & `wait`), and **12** (error tracing).
+- **Log crunching & server triage**: Focus on **06** (`grep`/`sed`/`awk`), **07** (redirection & `find -print0`), **08** (process control), and **10** (fast string ops).
+- **Fixing flaky legacy scripts**: Start with **01** (`set -e` blind spots), **02** (word-splitting bugs), **05** (`local` exit-code masking), and **14** (wrapping legacy scripts in `bats` tests).
+
+## Companion Resources
+
+- [GNU Bash Reference Manual](https://www.gnu.org/software/bash/manual/) — The authoritative specification for every builtin and expansion rule.
+- [ShellCheck](https://www.shellcheck.net) — Static analysis linter that catches quoting, subshell, and portability bugs before runtime.
+- [Wooledge BashFAQ & Pitfalls](https://mywiki.wooledge.org/BashPitfalls) — Battle-tested catalog of real-world shell traps and clean idioms.
+- [explainshell.com](https://explainshell.com) — Visual parser that maps every flag in a complex command string to its `man` page section.

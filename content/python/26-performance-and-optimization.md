@@ -1,11 +1,13 @@
 ---
 title: "26 — Performance & Optimization"
-description: "`cProfile`, memory views, `__slots__`, when to reach for C extensions."
+description: "Profiling (`cProfile`, `py-spy`), complexity traps, vectorization, `memoryview`, `__slots__`, caching."
 section: "Advanced"
 tags: ["performance", "optimization"]
 ---
 
 # 26 — Performance & Optimization
+
+Every line inside a pure-Python `for` loop pays an interpreter tax: CPython fetches bytecode instructions, checks reference counts, unboxes `PyObject` pointers, and dynamically resolves methods like `__add__` on every single iteration. Yet Python powers high-throughput APIs and terabyte data pipelines because pros know **where** time goes before touching a line of code—measuring first, fixing $O(n^2)$ data-structure mistakes, streaming lazily with generators, and pushing tight inner loops down into C builtins, Polars, or NumPy.
 
 **Practice goal** · Measure membership without constructing a huge list.
 
@@ -15,379 +17,178 @@ What happens here, and why?
 
 ::code-wrapper{language="python"}
 ```python
-print(10**12 - 1 in range(10**12))
+r = range(10**12)
+print(10**12 - 1 in r)
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints True without building a trillion integers. Integer membership uses arithmetic.
+Prints `True` instantaneously in $O(1)$ time and $O(1)$ memory! `range` stores only `(start, stop, step)` and checks `int` membership using pure arithmetic bounds + modulo math. **Watch the trap**: `10**12 - 1.0 in r` (a `float`!) cannot use fast integer math and falls back to scanning one trillion items one by one!
 
 </details>
 
-## Measure Before Optimizing
+## Rule 0: Profile Before You Guess
 
-Guessing where code is slow is usually wrong. Measure first.
+Human intuition about bottlenecks is wrong more often than right. Measure micro-snippets with `timeit`, CPU hotspots with `cProfile` (or zero-overhead sampling profilers like `py-spy` / Python 3.15's Tachyon `profiling.sampling`), and memory allocations with `tracemalloc` or `memray`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# time a tiny snippet (runs it many times, reports the best)
-python -m timeit -s "data = list(range(1000))" "sum(data)"
-# 20000 loops, best of 5: 9.5 usec per loop
+# Micro-benchmark (disables GC noise, runs thousands of iterations automatically)
+python -m timeit -s "s = set(range(10_000))" "9_999 in s"
 
-# find which FUNCTION is slow in a whole script
-python -m cProfile -s cumulative my_script.py | head -20
+# Whole-script function hotspots sorted by cumulative time
+python -m cProfile -s cumulative app.py | head -n 20
+
+# Diagnose slow CLI cold-start imports
+python -X importtime app.py 2>&1 | tail -n 15
 ```
 ::
 
-::code-wrapper{language="python"}
-```python
-import timeit
+## Data-Structure & Algorithmic Multipliers (100x–10,000x Wins)
 
-print(timeit.timeit("x in data", "data = list(range(10_000)); x = 9_999", number=1000))  # list: slow
-print(timeit.timeit("x in data", "data = set(range(10_000)); x = 9_999", number=1000))   # set: fast
-```
-::
+Before micro-optimizing syntax, eliminate hidden $O(n^2)$ loops caused by picking the wrong container operation:
 
-## Tricky Speed Facts
+| Task | ❌ Slow ($O(n)$ per op / $O(n^2)$ in loop) | ✅ Fast ($O(1)$ amortized / $O(n)$ total) | Why |
+|---|---|---|---|
+| Membership lookup | `x in my_list` (or `x in d.values()`) | `x in my_set` (or `x in d`) | Hash table lookup vs full linear scan |
+| Queue pop/push at front | `lst.pop(0)` / `lst.insert(0, x)` | `collections.deque` `.popleft()` / `.appendleft()` | `list` shifts every pointer in memory on index `0` |
+| Building strings in loop | `out += chunk` repeated $N$ times | `"".join(chunks)` | `str` is immutable; repeated `+=` reallocates & copies |
+| Top-$K$ smallest/largest | `sorted(million_items)[:10]` | `heapq.nsmallest(10, million_items)` | $O(n \log k)$ heap pass vs $O(n \log n)$ full sort |
 
-::code-wrapper{language="python"}
-```python
-r = range(10**9)
-
-print(10**9 - 1 in r)     # instant — range checks ints with math, not a loop
-print(10**9 - 1.0 in r)   # ~30 SECONDS — a float is not an int, so range falls
-                          # back to comparing all 1,000,000,000 items one by one
-```
-::
+See how dramatic `deque` vs `list.pop(0)` is on just 100,000 items:
 
 ::code-wrapper{language="python"}
 ```python
 from collections import deque
-import timeit
 
-# insert(0, x) shifts EVERY item → O(n). deque.appendleft is O(1)
-print(timeit.timeit("lst.insert(0, 1)", "lst = []", number=50_000))                          # ~0.5s
-print(timeit.timeit("d.appendleft(1)", "from collections import deque; d = deque()", number=50_000))  # ~0.0007s
+# ❌ Naive: shifts up to 100,000 C pointers on EVERY pop → O(n²) total!
+# while items: items.pop(0)
+
+# ✅ Pro: doubly-linked block ring buffer → O(1) popleft, ~200x faster
+q = deque(range(100_000))
+while q:
+    q.popleft()
 ```
 ::
+
+## Push Loops into C: Builtins, Generators & Vectorization
+
+Inspecting `dis.dis(lambda x: x + 1)` reveals multiple bytecode dispatches per addition. Built-in functions (`sum`, `min`, `max`, `any`, `all`, `math.prod`, `itertools`) run their loop in compiled C instead of the Python bytecode eval loop—typically **5–10x faster**:
 
 ::code-wrapper{language="python"}
 ```python
-d = {i: str(i) for i in range(100_000)}
+# ❌ Naive: pure-Python loop + eager intermediate list allocating 80 MB
+# total = sum([x * x for x in range(10_000_000)])
 
-"99999" in d             # O(1) — checks KEYS with a hash lookup
-"99999" in d.values()    # O(n) — values have no hash index, it's a linear scan
+# ✅ Pro: generator expression streams lazily in O(1) RAM into C-level sum()
+total = sum(x * x for x in range(10_000_000))
 ```
 ::
 
-::code-wrapper{language="python"}
-```python
-# len() is O(1) for list/str/dict/set — no need to cache it "for speed"
-# but sum(1 for _ in gen) is O(n) and CONSUMES the generator
-```
-::
-
-## The GIL, `dis`, and Why Python Loops Are Slow
-
-::code-wrapper{language="python"}
-```python
-import dis
-
-def add_one(x):
-    return x + 1
-
-dis.dis(add_one)
-#   2           0 RESUME                   0
-#               2 LOAD_FAST                0 (x)
-#               4 LOAD_CONST               1 (1)
-#               6 BINARY_OP                0 (+)
-#              10 RETURN_VALUE
-```
-::
-
-Every Python-level operation — even `x + 1` — compiles to multiple bytecode instructions, each dispatched through the interpreter's evaluation loop, each involving type checks and dynamic dispatch (`__add__` lookup, etc.) that a compiled language resolves once at compile time. This is the fundamental reason a pure-Python `for` loop summing a million numbers is orders of magnitude slower than the equivalent C loop: not one slow operation, but millions of small dynamic-dispatch overheads compounding.
-
-::code-wrapper{language="python"}
-```python
-import time
-
-data = list(range(10_000_000))
-
-start = time.perf_counter()
-total = 0
-for x in data:
-    total += x
-print(f"pure loop: {time.perf_counter() - start:.4f}s")
-
-start = time.perf_counter()
-total = sum(data)             # sum() runs its loop in C, not in the bytecode interpreter
-print(f"builtin sum(): {time.perf_counter() - start:.4f}s")   # typically 5-10x faster
-```
-::
-
-**Best practice**: prefer built-ins (`sum`, `min`, `max`, `sorted`, `any`, `all`) and comprehensions over hand-written Python loops for anything performance-sensitive — they execute their iteration in C, sidestepping per-iteration bytecode dispatch overhead entirely, often for a 5-10x speedup with no algorithmic change at all.
-
-## `numpy`: Vectorization Over Loops
+For numerical arrays or tabular data beyond a few thousand elements, move out of Python `PyObject`s entirely into contiguous C/Rust memory via **NumPy** or **Polars** (often **20–100x faster** using SIMD vectorization):
 
 ::code-wrapper{language="python"}
 ```python
 import numpy as np
-import time
 
-size = 10_000_000
-python_list = list(range(size))
-numpy_array = np.arange(size)
+prices = np.arange(1_000_000, dtype=np.float64)
+qty = np.ones(1_000_000, dtype=np.float64)
 
-start = time.perf_counter()
-squared_list = [x * x for x in python_list]
-print(f"list comprehension: {time.perf_counter() - start:.4f}s")
-
-start = time.perf_counter()
-squared_array = numpy_array ** 2
-print(f"numpy vectorized: {time.perf_counter() - start:.4f}s")   # typically 20-50x faster
+# ❌ Naive: `sum(prices[i] * qty[i] for i in ...)` unboxes Python floats 1M times!
+# ✅ Pro: single SIMD-vectorized C dot product over contiguous float64 buffers
+revenue = float(np.dot(prices, qty))
 ```
 ::
 
-`numpy` arrays are backed by contiguous, fixed-type C memory blocks, and operations like `**`, `+`, or `np.sum()` dispatch to compiled C (or SIMD-vectorized) loops operating on that raw memory directly — no per-element Python object boxing, no per-element type dispatch. **Best practice**: any numerical workload processing more than a few thousand elements — matrix math, signal processing, statistics, image data — belongs in `numpy` (or `pandas`, built on it), not a Python list with manual loops; this single change routinely accounts for the largest performance win available in data-heavy code.
+*(When an algorithm has tight sequential state dependencies that cannot be vectorized—like custom dynamic programming or byte-stream codecs—compile that single hot function with **Cython**, **Numba** `@njit`, or **PyO3/Rust**.)*
+
+## Zero-Copy Binary Slicing with `memoryview`
+
+Slicing `bytes` or `bytearray` (`packet[8:]`) allocates and copies a brand-new byte buffer every time. Wrapping the buffer in `memoryview` makes every slice an $O(1)$ zero-copy window over the exact same RAM:
 
 ::code-wrapper{language="python"}
 ```python
-prices = np.array([19.99, 5.50, 100.00, 0.99])
-quantities = np.array([2, 10, 1, 50])
-
-# WRONG mindset (works, but throws away numpy's advantage):
-total = 0
-for i in range(len(prices)):
-    total += prices[i] * quantities[i]
-
-# RIGHT — vectorized, no Python-level loop at all:
-total = (prices * quantities).sum()
-```
-::
-
-## Cython and C Extensions: When Pure Python Isn't Enough
-
-::code-wrapper{language="python"}
-```python
-# fib.pyx — Cython source, a superset of Python with optional static typing
-def fib_cython(int n):
-    cdef int a = 0, b = 1, i
-    for i in range(n):
-        a, b = b, a + b
-    return a
-```
-::
-
-::code-wrapper{language="toml"}
-```toml
-[build-system]
-requires = ["setuptools", "Cython"]
-build-backend = "setuptools.build_meta"
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-cythonize -i fib.pyx    # compiles fib.pyx into a native .so/.pyd extension module
-```
-::
-
-Cython compiles Python-like syntax (with optional C-level type annotations via `cdef`) directly to C, then to a native shared library importable exactly like a normal Python module — the `cdef int` declarations let the generated C skip Python's dynamic type dispatch entirely for that variable, closing most of the gap to hand-written C. **When to reach for it**: after profiling identifies a specific, narrow hot loop that dominates runtime and can't be vectorized with `numpy` — Cython is a scalpel for that one function, not a wholesale rewrite strategy. Numba (`@numba.jit`) is a lighter-weight alternative for numerical code: it JIT-compiles ordinary Python/`numpy` functions at first call, no separate build step or `.pyx` file needed, at the cost of being more limited in what Python features it supports.
-
-## Memory Views: Avoiding Copies
-
-::code-wrapper{language="python"}
-```python
-data = bytearray(b"hello world" * 1000)
-
-# WRONG for large data — slicing a bytearray/bytes COPIES the sliced portion
-chunk = data[0:100]      # allocates a brand new 100-byte object
-
-# RIGHT — memoryview exposes a window into the SAME underlying buffer, zero-copy
-view = memoryview(data)
-chunk_view = view[0:100]     # no copy — just a new view object referencing the same memory
-chunk_view[0] = ord("H")     # mutates the ORIGINAL bytearray through the view
-print(data[:5])               # bytearray(b'Hello') — the underlying buffer changed
-```
-::
-
-A `memoryview` implements Python's buffer protocol, letting code operate on a slice, reshape, or cast a large binary buffer (a `bytearray`, a `numpy` array, an `array.array`) without copying the underlying bytes — critical when processing large files or network buffers where naive slicing (`data[a:b]`) would otherwise allocate a new copy for every slice operation. **Best practice**: reach for `memoryview` when repeatedly slicing large `bytes`/`bytearray` objects in a hot path (binary protocol parsers, file-chunk processing) — the memory and time savings scale directly with how large the buffer and how frequent the slicing is.
-
-::code-wrapper{language="python"}
-```python
-def parse_header_wrong(packet: bytes):
-    magic = packet[0:4]        # copies 4 bytes into a new bytes object
-    length = packet[4:8]       # copies another 4 bytes
-    payload = packet[8:]       # copies the ENTIRE remaining payload — the expensive one
-    return magic, length, payload
-
-def parse_header_fast(packet: bytes):
+def split_frame(packet: bytes) -> tuple[memoryview, memoryview]:
     view = memoryview(packet)
-    magic = view[0:4]          # zero-copy view
-    length = view[4:8]         # zero-copy view
-    payload = view[8:]          # zero-copy view, regardless of payload size
-    return magic, length, payload
+    return view[:4], view[4:]  # zero byte copies, even for a 50 MB payload!
 ```
 ::
 
-## `__slots__`: Trading Flexibility for Memory
+## Cutting Per-Object RAM with `__slots__`
+
+Every normal class instance carries a per-instance `__dict__` hash table (~100–296 bytes of overhead even for two fields). Adding `__slots__` (or `@dataclass(slots=True)`) replaces `__dict__` with a compact C struct array—slashing RAM by **40–60%** and speeding up attribute access when you instantiate millions of nodes or records:
 
 ::code-wrapper{language="python"}
 ```python
-import sys
+from dataclasses import dataclass
 
-class PointDict:
-    def __init__(self, x, y):
-        self.x = x
-        self.y = y
-
-class PointSlots:
-    __slots__ = ("x", "y")
-    def __init__(self, x, y):
-        self.x = x
-        self.y = y
-
-p1 = PointDict(1, 2)
-p2 = PointSlots(1, 2)
-print(sys.getsizeof(p1.__dict__))   # 296 bytes or more — every instance carries a full dict
-print(sys.getsizeof(p2))              # dramatically smaller — no __dict__ at all
+@dataclass(slots=True, frozen=True)
+class Tick:
+    symbol: str
+    price: float
+    volume: int
 ```
 ::
 
-Without `__slots__`, every instance carries its own `__dict__` for attribute storage — flexible (attributes can be added dynamically at any time) but memory-heavy, since a dict's hash table overhead dwarfs the space needed for just two floats. `__slots__ = ("x", "y")` tells Python to allocate fixed, dict-free storage for exactly those named attributes, cutting per-instance memory dramatically (commonly 40-50% for simple attribute-heavy classes) — the difference compounds fast when instantiating millions of objects (parsed rows, graph nodes, simulation particles).
+## Memoization with `functools.lru_cache`
 
-::code-wrapper{language="python"}
-```python
-class PointSlots:
-    __slots__ = ("x", "y")
-    def __init__(self, x, y):
-        self.x = x
-        self.y = y
-
-p = PointSlots(1, 2)
-# p.z = 3   # AttributeError: 'PointSlots' object has no attribute 'z' — no __dict__ to fall back to
-```
-::
-
-**The trade-off**: `__slots__` classes cannot have arbitrary attributes added after the fact (no `__dict__` exists to hold them, unless `__dict__` is explicitly included in `__slots__`, which defeats much of the memory benefit), and multiple inheritance between two classes that each define non-empty, non-identical `__slots__` raises `TypeError: multiple bases have instance lay-out conflict`. **Best practice**: use `__slots__` for classes instantiated in bulk (thousands to millions of instances) with a fixed, known attribute set — data records, tree/graph nodes, particle-simulation entities — and skip it for classes where dynamic attribute flexibility matters more than the memory savings.
-
-## `functools.lru_cache`: Trading Memory for Speed
+Turn repeated deterministic calls into $O(1)$ dictionary hits—and **always bound `maxsize`** in long-running web servers so distinct request arguments never grow RAM without limit:
 
 ::code-wrapper{language="python"}
 ```python
 from functools import lru_cache
-import time
 
-@lru_cache(maxsize=None)
-def expensive_lookup(user_id):
-    time.sleep(0.1)               # simulates a slow database call
-    return f"user-{user_id}"
-
-start = time.perf_counter()
-expensive_lookup(42)
-print(f"first call: {time.perf_counter() - start:.3f}s")   # ~0.100s
-
-start = time.perf_counter()
-expensive_lookup(42)                                          # cache hit — same arguments
-print(f"second call: {time.perf_counter() - start:.3f}s")    # ~0.000s
+@lru_cache(maxsize=1024)  # bounded LRU prevents unbounded memory leaks in servers!
+def parse_currency_rate(pair: str) -> float:
+    return 1.08 if pair == "EUR/USD" else 1.0
 ```
 ::
-
-`lru_cache` memoizes a pure function's return value keyed by its arguments — a one-line decorator that converts a repeatedly-called, deterministic, side-effect-free function into an O(1) lookup after the first call. **The gotcha**: `maxsize=None` means the cache grows unboundedly, which is a memory leak in long-running processes (a web server handling millions of distinct user IDs will eventually cache all of them) — set an explicit `maxsize` (e.g., `maxsize=1024`) for anything long-running and unbounded in the input space, letting Python's LRU eviction cap memory growth.
-
-## Common Performance Pitfalls
-
-::code-wrapper{language="python"}
-```python
-# WRONG — string concatenation in a loop is O(n²): each += allocates
-# an entirely new string, since str is IMMUTABLE in Python
-result = ""
-for word in ["a very", "long", "sequence", "of", "many", "words"] * 10000:
-    result += word + " "
-
-# RIGHT — join() allocates the final string ONCE, O(n) total
-words = ["a very", "long", "sequence", "of", "many", "words"] * 10000
-result = " ".join(words)
-```
-::
-
-Every `result += word` on a Python `str` creates a brand-new string object and copies the entire existing content into it (strings are immutable), turning what looks like a simple loop into quadratic behavior as `result` grows — for large inputs, this is a common, easy-to-miss source of surprisingly slow "obviously simple" code. `"".join(list_of_strings)` computes the total needed length once and allocates a single buffer, making it linear.
-
-::code-wrapper{language="python"}
-```python
-# WRONG — repeated membership testing against a list is O(n) PER CHECK
-blocked_ids = [101, 204, 305, 512, 630]  # imagine thousands of entries
-for user_id in incoming_requests:
-    if user_id in blocked_ids:            # linear scan every single time
-        reject(user_id)
-
-# RIGHT — a set gives O(1) average-case membership testing
-blocked_ids = {101, 204, 305, 512, 630}
-for user_id in incoming_requests:
-    if user_id in blocked_ids:            # O(1) hash lookup
-        reject(user_id)
-```
-::
-
-A `list`'s `in` operator is a linear scan; a `set`'s (or `dict`'s) `in` operator is a hash lookup, averaging O(1) regardless of collection size. **Best practice**: any collection used primarily for membership testing (`x in collection`), not order or duplicates, should be a `set`, not a `list` — a one-line type change with no other code changes needed, and a massive asymptotic improvement as the collection grows.
 
 ## 💡 Tips & Tricks
 
-- **Performance**: `python -X importtime myscript.py` reports how long each import took at startup — useful for diagnosing slow CLI tool startup caused by an unexpectedly heavy transitive import (importing all of `pandas` just to use one small helper function, for example).
-- **Debug**: `timeit` (`python -m timeit -s "setup code" "statement to time"`) runs a snippet many times and reports the best/average time, automatically handling GC and warm-up noise far more reliably than manually wrapping `time.perf_counter()` around a single run.
-- **Idiom**: `sys.intern()` can deduplicate memory for many repeated identical strings (e.g., column names re-parsed from millions of CSV rows) — Python already auto-interns short identifier-like string literals, but explicit interning helps for strings built dynamically at runtime that happen to repeat frequently.
-- **Performance**: generator expressions (`sum(x*x for x in data)`) avoid materializing an intermediate list entirely, unlike the equivalent list comprehension (`sum([x*x for x in data])`) — for a one-pass consumption like `sum()`/`any()`/`all()`, the generator form uses O(1) memory instead of O(n).
-- **Debug**: `tracemalloc` (standard library) snapshots memory allocations and can diff two snapshots to show exactly which lines of code are responsible for growth between them — far more precise than watching overall process RSS climb and guessing at the cause.
+- **Performance**: Pass `@dataclass(slots=True)` on domain value objects created in high volume (rows, AST nodes, events) for automatic `__slots__` memory savings with zero manual boilerplate.
+- **Performance**: Use `any(pred(x) for x in stream)` and `all(...)` instead of list comprehensions—they short-circuit on the very first decisive item without scanning the rest of the dataset.
+- **Idiom**: Deduplicate millions of repeated runtime strings (like JSON keys, status codes, or ticker symbols read from CSVs) with `sys.intern(s)` to slash heap memory and speed up equality checks to pointer comparison.
+- **Debug**: Snapshot memory leaks in standard Python without external binaries using `tracemalloc.start()` and `snapshot2.compare_to(snapshot1, "lineno")[:10]` to print the exact lines leaking objects.
+- **Performance**: Defer heavy optional imports (like `pandas` or `matplotlib` inside a CLI subcommand that rarely uses them, or use Python 3.15 lazy imports) so `--help` responds in 20ms instead of 900ms.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`cProfile`'s per-call overhead can itself distort results for functions with extremely high call counts and tiny bodies** — a function called a million times with almost no work inside it can appear disproportionately expensive purely due to profiling instrumentation overhead, not real cost; cross-check suspiciously "hot" tiny functions with `timeit` on a de-instrumented run.
-- **`lru_cache` on a method (not a plain function) keeps the cache alive as long as the *class* holds a reference to the cached wrapper, which can keep `self` (and everything it references) alive far longer than expected** — caching instance methods can silently create memory leaks by preventing garbage collection of otherwise-dead objects; prefer caching at the module level or explicitly scoping cache lifetime to the instance.
-- **`__slots__` inherited from a base class without `__slots__` on `object` itself provides no memory savings** — if any class in the MRO omits `__slots__` (defaulting to a `__dict__`), instances of subclasses still get a `__dict__` alongside the slots, silently defeating the entire optimization while making the code less flexible for no benefit.
-- **`numpy` operations on arrays of Python objects (`dtype=object`) get none of the vectorization speedup** — creating a `numpy` array from mixed-type or non-numeric Python objects falls back to storing pointers to ordinary Python objects, meaning `arr * 2` still dispatches through slow per-element Python-level multiplication; the speedup depends entirely on a genuine, uniform numeric `dtype`.
-- **Copying a large `numpy` array via slicing behaves the OPPOSITE of Python lists — basic slicing returns a VIEW, not a copy**: `sub = arr[10:20]` shares memory with `arr`, so mutating `sub` mutates `arr` too — the inverse gotcha of Python's own `list` slicing (which always copies), easy to get backwards when moving between the two.
+- **`@lru_cache` on instance methods leaks `self` forever**: Decorating `def compute(self, x):` stores `self` inside the class-level cache dictionary key, keeping dead instances (and huge attributes attached to them) pinned in RAM! Cache pure module-level helpers instead.
+- **`__slots__` silently fails if a base class lacks `__slots__`**: Inheriting from any normal Python class that omits `__slots__` still attaches a `__dict__` to every subclass instance, wiping out all memory savings while giving a false sense of optimization.
+- **NumPy `dtype=object` gets zero vectorization**: Building `np.array([Decimal("1.2"), "bad"])` creates an array of pointers to boxed Python objects—arithmetic falls right back to slow Python dispatch! Check `arr.dtype` whenever NumPy seems slow.
+- **NumPy slices are mutable views, unlike Python `list` slices**: `sub = arr[0:5]; sub[0] = 99` mutates the original `arr` in place (just like `memoryview`). Call `.copy()` explicitly when you need an independent snapshot.
+- **`cProfile` distorts tiny functions called millions of times**: Deterministic hook instrumentation adds measurable overhead per Python function call, making trivial helpers look artificially hot compared to C calls. Verify with a sampling profiler (`py-spy`) before inlining readable helpers.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A function processes a large log file and is unexpectedly slow and memory-hungry in production despite looking like idiomatic Python. Find the bug.
+This log analyzer processes a 12 GB production log file just to count `"ERROR"` lines, yet it OOM-crashes containers with 16 GB of RAM! Why?
 
 ::code-wrapper{language="python"}
 ```python
-def count_error_lines(filename):
-    with open(filename) as f:
+def count_errors(path: str) -> int:
+    with open(path, encoding="utf-8") as f:
         lines = f.readlines()
-    error_lines = [line for line in lines if "ERROR" in line]
-    return len(error_lines)
+    errors = [line for line in lines if "ERROR" in line]
+    return len(errors)
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`f.readlines()` reads the **entire file into memory at once** as a list of every line, before any filtering happens — for a multi-gigabyte log file, this allocates gigabytes of memory just to hold lines that will mostly be discarded a moment later, and the list comprehension then builds a *second* full list (`error_lines`) alongside it, doubling peak memory further. None of this is necessary: the function only needs a count, never the actual line contents held simultaneously.
+`f.readlines()` slurps the **entire 12 GB file into RAM** as millions of boxed `str` objects (easily >20 GB with Python object overhead!), and `[line for line in lines ...]` allocates a *second* in-memory list just to call `len()` and throw both away.
 
-The fix iterates the file lazily, one line at a time, and uses a generator expression with `sum()` instead of materializing any intermediate list:
+Stream the file handle directly (which yields one buffered line at a time in $O(1)$ memory) into a generator expression consumed by `sum()`:
+
 ::code-wrapper{language="python"}
 ```python
-def count_error_lines(filename):
-    with open(filename) as f:
-        return sum(1 for line in f if "ERROR" in line)
+def count_errors(path: str) -> int:
+    with open(path, encoding="utf-8") as f:
+        return sum(1 for line in f if "ERROR" in line)  # O(1) peak memory!
 ```
 ::
 
-Iterating a file object directly (`for line in f`) reads one line at a time from disk via a small internal buffer, never holding the whole file in memory — combined with a generator expression (no intermediate list bracket), peak memory becomes O(1) relative to file size instead of O(n).
-
-**The lesson**: `readlines()` (and any function that eagerly builds a full list from a large or unbounded source) trades memory for a superficially simpler-looking loop — for anything that can be processed one item at a time, iterate lazily (the file object itself, `csv.reader`, generator expressions) rather than materializing the entire dataset in memory first.
-
 </details>
-
-## Key Takeaways
-
-- Always profile before optimizing — `cProfile` for function-level hotspots, `line_profiler` for line-level detail — since intuition about bottlenecks is frequently wrong and optimizing the wrong code wastes effort.
-- Prefer built-ins (`sum`, `sorted`, comprehensions, `join`) over hand-written Python loops for hot paths — they execute their iteration in C, sidestepping per-iteration bytecode dispatch overhead.
-- `numpy` vectorization is the single biggest lever for numerical workloads, routinely delivering 20-50x speedups by operating on contiguous C memory instead of boxed Python objects; Cython/Numba are the scalpel for narrow, non-vectorizable hot loops.
-- `memoryview` avoids copying large binary buffers on every slice operation; `__slots__` trades dynamic-attribute flexibility for significant per-instance memory savings at scale — both matter most when multiplied across large amounts of data or many instances.
-- Classic pitfalls — `str` concatenation in a loop (O(n²)), `list` membership testing instead of `set` (O(n) vs O(1)), and eagerly materializing large collections (`readlines()`) instead of iterating lazily — account for a large fraction of real-world "why is this simple code so slow" bugs.
-- `lru_cache` trades memory for speed on pure, deterministic functions — always set a `maxsize` in long-running processes to avoid unbounded cache growth becoming a memory leak.

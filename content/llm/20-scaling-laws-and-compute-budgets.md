@@ -1,344 +1,204 @@
 ---
 title: "20 — Scaling Laws and Compute Budgets"
-description: "Kaplan versus Chinchilla, the C ≈ 6ND compute rule, tokens per parameter, undertrained large models, and small-run extrapolation traps."
+description: "Why Kaplan and Chinchilla disagreed, the C ≈ 6ND FLOP formula, GPU-hour sizing with MFU, why modern Llama/Qwen models deliberately 'overtrain' past 20 tokens/param for inference economics, and isoFLOP experiments."
 section: "Scale"
-tags: ["scaling-laws", "chinchilla", "kaplan", "compute", "tokens-per-parameter", "budget"]
+tags: ["scaling-laws", "chinchilla", "compute-budget", "overtraining", "mfu", "isoflop"]
 ---
 
 # 20 — Scaling Laws and Compute Budgets
 
-You have a fixed GPU week and a GPT trainer that already runs in bf16 from [chapter 19](/llm/19-mixed-precision-accumulation-checkpointing). One plan trains a wide model on a small corpus until the week ends. Another plan trains a narrower model on more tokens. Both plans spend the same wall clock. They do not produce the same loss. Scaling laws are the empirical maps that tell you which plan the published evidence favors, and where those maps stop being trustworthy.
+Before a frontier lab spends $5 million or $50 million on a pretraining cluster, the most consequential architectural decision happens on a whiteboard before a single GPU boots up: **Given a fixed budget of GPU-hours, how big should our model (`N` parameters) be, and how many tokens (`D`) should we feed it?**
 
-**Practice goal** · Given a parameter count `N` and a token count `D`, estimate training FLOPs with `C ≈ 6ND` and compare two allocations of the same `C`.
+Train a massive 70B-parameter model on too few tokens, and you waste millions of dollars pushing giant matrices that remain under-baked, hallucination-prone, and painfully expensive to serve forever. Train a tiny 500M-parameter model on 15 trillion tokens, and its narrow hidden Bottleneck saturates early, burning electricity long after it runs out of representational capacity.
 
-::request-flow{steps="Compute budget/Parameter count/Token budget/Training plan" actions="Choose,Estimate,Schedule" notes="Fix the total useful floating-point operations you can afford. Measure achieved hardware throughput on the actual workload.|Choose a dense parameter count. A first estimate for training cost is six operations per parameter per token.|With six trillion operations and one million parameters the rough allowance is one million tokens.|Compare several sizes at similar compute using validation loss. Recheck attention cost at longer sequence lengths."}
+**Scaling laws** are the empirical physics of language modeling. They reveal that cross-entropy test loss follows astonishingly smooth, predictable power-law curves across six+ orders of magnitude in compute — *if* you tune your hyperparameters properly, measure utilization honestly, and understand the crucial modern split between **training-compute-optimal (Chinchilla)** models and **inference-optimal (overtrained)** production models.
+
+::request-flow{steps="Hardware & Dollar Budget/Achievable FLOPs (C)/Train vs Serve Split (N, D)/Small-Scale IsoFLOP Fit" actions="Measure MFU,Allocate,Validate" notes="Convert cluster GPUs, days, and real measured Model FLOPs Utilization (MFU ~40–55%) into total usable FLOPs C.|Use C ≈ 6ND (plus long-context attention term) to map every feasible pair of parameters N and tokens D.|Pick ~20 tokens/param only if minimizing training cost alone; shift toward smaller N and 100–2,000+ tokens/param if serving millions of users.|Run small isoFLOP sweeps from 50M to 1B parameters on your exact data mix and tokenizer before locking the big run."}
 ::
 
-**Design experiment** · Double the context while keeping width and depth fixed. Watch the cache grow while the weight count stays constant. Reset the context, then double the width and compare the two costs.
+Try changing width, depth, and context length in the interactive lab below. Watch how parameter count `N` stays fixed when you stretch sequence length, while KV cache and attention memory climb rapidly — reminding you that training budgets and serving budgets pull in opposite directions:
 
 ::model-lab
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-What happens here, and why?
+You have a fixed cluster allocation capable of delivering **`3.6 × 10²²` useful FLOPs** (`C`). Your team proposes three competing plans that all burn the **exact same GPU-hours** (`C ≈ 6 × N × D`):
 
-::code-wrapper{language="python"}
-```python
-def flops(n_params, n_tokens):
-    return 6 * n_params * n_tokens
+- **Plan A**: A **30B-parameter** model trained on **200B tokens** (`D / N = 6.7` tokens/param).
+- **Plan B**: A **17.3B-parameter** model trained on **346B tokens** (`D / N = 20` tokens/param).
+- **Plan C**: An **8B-parameter** model trained on **750B tokens** (`D / N = 93.8` tokens/param).
 
-print(flops(1_000_000, 20_000_000) == flops(2_000_000, 10_000_000))
-print(20_000_000 / 1_000_000)
-print(10_000_000 / 2_000_000)
-```
-::
+1. Which plan achieves the **lowest final pretraining loss** at the end of the training week?
+2. If your startup expects to serve **50 billion generated tokens per day** to paying customers for the next 12 months, why might a Staff Architect reject Plan B and choose Plan C (or train an 8B model even longer)?
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints `True`, then `20.0`, then `5.0`. Under `C ≈ 6ND`, both runs cost the same compute. The first run sees 20 tokens per parameter. The second sees 5. Same FLOPs, different data-to-parameter ratios. Chinchilla-style advice treats those two points as different quality, even at equal `C`.
+1. **Lowest loss for this exact training budget (`C`)**: **Plan B** wins! Under Hoffmann et al.'s (2022) Chinchilla scaling law, minimizing validation loss for a *fixed training compute budget* requires scaling parameters `N` and dataset tokens `D` equally — landing near **`~20` tokens per parameter**. Plan A (`6.7` tokens/param) is severely **undertrained**; Plan C (`93.8` tokens/param) spends extra tokens pushing a smaller capacity ceiling.
+2. **Why startups and open-weight labs choose Plan C anyway**: Chinchilla optimizes **training cost alone**, completely ignoring **lifetime inference cost**! Serving a 17.3B model requires >2× the VRAM and >2× the memory bandwidth per generated token compared to an 8B model — on *every single user request forever*. At 50B served tokens/day (`18.25 trillion` served tokens/year!), spending slightly more compute upfront (or accepting a tiny loss gap) to pack maximum intelligence into an **8B** footprint saves millions of dollars in serving GPUs and cuts user latency in half. That is why modern open models like Llama 3 8B were trained on **15 trillion tokens** (~1,875 tokens per parameter — nearly 100× past Chinchilla!).
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
+---
 
-::code-wrapper{language="python"}
-```python
-def flops(n_params, n_tokens):
-    return 6.0 * n_params * n_tokens
+## 1. The Core Compute Equation: Where `C ≈ 6ND` Comes From — and GPU-Hour Sizing
 
-def tokens_per_param(n_params, n_tokens):
-    return n_tokens / n_params
+Why does virtually every LLM capacity spreadsheet start with **`C ≈ 6 × N × D`**? You don't need to memorize `6` as magic — you can derive it in ten seconds from one linear matrix multiplication:
 
-# Same budget C. Split A: more parameters, fewer tokens.
-# Split B: fewer parameters, more tokens.
-C = 6.0 * 1e8 * 2e9          # example budget, not a recommended size
-n_a, d_a = 2e8, C / (6.0 * 2e8)
-n_b, d_b = 5e7, C / (6.0 * 5e7)
+1. **Forward Pass (`~2ND` FLOPs)**: Suppose a weight matrix has `d_in × d_out` parameters. Multiplying a single token vector (`1 × d_in`) against that matrix performs `d_in × d_out` multiplications and `d_in × d_out` additions = **2 floating-point operations (FLOPs) per parameter per token**. Summing across all non-embedding linear matrices in the Transformer gives `2 × N × D` FLOPs for `D` tokens.
+2. **Backward Pass (`~4ND` FLOPs)**: During backpropagation, every linear layer must compute *two* matrix multiplications of equal size: one to pass gradients backward to the previous layer's activations (`dL/dx`), and a second to compute gradients for its own weights (`dL/dW`). `2ND + 2ND = 4ND` FLOPs.
+3. **Total (`2ND + 4ND = 6ND` FLOPs)** *(or `8ND` if full-block activation checkpointing from [19 — Mixed Precision, Accumulation, and Checkpointing](/llm/19-mixed-precision-accumulation-checkpointing) recomputes the forward pass once during backward!)*.
 
-print(round(flops(n_a, d_a) / C, 6), round(flops(n_b, d_b) / C, 6))
-print(tokens_per_param(n_a, d_a), tokens_per_param(n_b, d_b))
-print(d_b / d_a)  # B trains on 4x the tokens of A
-```
-::
+### Wait — Where Did Attention Go in `6ND`?
 
-Both splits consume `C`. Split A sees 10 tokens per parameter. Split B sees 40. A compute-optimal reading in the Chinchilla family prefers moving tokens and parameters together, near the published ~20 tokens-per-parameter rule of thumb, rather than spending the budget on width alone.
+Standard `6ND` counts parameter-matrix multiplications (`Q, K, V, O` and `Gate, Up, Down`), assuming the parameterless token-to-token dot products (`Q × Kᵀ` and `Weights × V`) are small by comparison. Per layer, dense feed-forward + projection parameters scale with `~12 × d_model²`, so `6ND` per layer per token is `~72 × d_model²`, whereas attention dot-product compute per layer per token scales with `~12 × seq_len × d_model` (forward + backward with causal mask accounting).
+- At **`seq_len = 2,048`** on a 7B model (`d_model = 4,096`), quadratic attention adds less than **~10%** on top of `6ND`.
+- At **`seq_len = 131,072` (128K long context)**, `seq_len` is 32× larger than `d_model`, so quadratic attention explodes to **>3×–5× larger than `6ND`**, dominating your entire cluster runtime! ([22 — Long Context and Efficient Attention](/llm/22-long-context-and-efficient-attention)).
 
-</details>
+### Worked Cluster Sizing: Turning `6ND` Into Real H100 GPU-Days
 
-## What a Scaling Law Claims
+Never divide `C` by the glossy marketing number on a GPU datasheet! An NVIDIA H100 SXM advertises **`989 TFLOPS`** (`9.89 × 10¹⁴` FLOPs/sec) of dense BF16 Tensor Core peak throughput (note: vendor sheets often headline *2× sparse* `1,979 TFLOPS`, which does not apply to dense LLM matrices!). In real distributed runs, communication collectives, memory-bandwidth stalls in RMSNorm/Softmax, and pipeline bubbles yield a **Model FLOPs Utilization (MFU)** of roughly **`40% to 55%`**.
 
-A scaling law is a fitted curve: held-out loss as a function of parameter count `N`, dataset size `D`, and training compute `C`. The claim is empirical. Loss falls smoothly as those quantities grow, over the range the authors actually trained.
+Let's size an **8B-parameter model** (`N = 8 × 10⁹`) trained on **2 Trillion tokens** (`D = 2 × 10¹²`) on a **256-GPU H100 cluster** achieving **45% MFU**:
 
-Two papers set the vocabulary used in almost every later budget discussion.
+| Calculation Step | Formula | Arithmetic Substitution | Concrete Result |
+| :--- | :--- | :--- | :--- |
+| **1. Total Training Compute `C`** | `6 × N × D` | `6 × (8 × 10⁹) × (2 × 10¹²)` | **`9.60 × 10²²` FLOPs** |
+| **2. Sustained FLOPs per H100** | `Peak_Dense_BF16 × MFU` | `(9.89 × 10¹⁴) × 0.45` | **`4.45 × 10¹⁴` FLOPs/sec** |
+| **3. Cluster FLOPs/sec (256 GPUs)** | `256 × Sustained_per_GPU` | `256 × 4.45 × 10¹⁴` | **`1.139 × 10¹⁷` FLOPs/sec** |
+| **4. Wall-Clock Seconds** | `C / Cluster_FLOPs_per_sec` | `9.60 × 10²² / 1.139 × 10¹⁷` | **`842,845` seconds** |
+| **5. Total Cluster Wall-Clock** | `Seconds / 86,400` | `842,845 / 86,400` | **`~9.76 days`** (~60,000 H100 GPU-hours) |
 
-**Kaplan et al., "Scaling Laws for Neural Language Models" (2020)** trained a family of decoder-only transformers and fit power laws. In that study, loss improved smoothly with `N`, `D`, and `C`. Their compute-optimal allocation put a large share of extra compute into **larger models**, with dataset size growing more slowly.
+*(Notice: if you enable full activation checkpointing at `8ND` instead of `6ND`, wall-clock climbs by 33% to **13.0 days**; and if an engineer accidentally quotes sparse datasheet TFLOPS with 100% MFU, they under-budget the run by **4.4×**, running out of money on Day 3!)*
 
-**Hoffmann et al., "Training Compute-Optimal Large Language Models" (2022)**, the Chinchilla paper, revisited the same question with a different experimental design. They trained many more models, including smaller models on more tokens, and concluded that compute-optimal training scales **model size and token count together**. The widely repeated rule of thumb from that work is about **20 tokens per parameter**. Treat 20 as a published rule of thumb from Chinchilla, measured on their data, tokenizer, and architecture. It is a planning prior.
+---
 
-::code-wrapper{language="python"}
-```python
-# Planning arithmetic only. 20 is the Chinchilla rule of thumb, not a law of nature.
-def chinchilla_tokens(n_params, tokens_per_param=20):
-    return n_params * tokens_per_param
+## 2. Three Eras of LLM Scaling: Kaplan vs Chinchilla vs Inference-Optimal
 
-for n in (1e8, 1e9, 7e9):
-    d = chinchilla_tokens(n)
-    print(f"N={n:.0e}  D≈{d:.0e}  C≈{6*n*d:.2e} FLOPs")
-```
-::
+Why did GPT-3 train 175B parameters on only 300B tokens (`1.7` tokens/param), Chinchilla train 70B parameters on 1.4T tokens (`20` tokens/param), and modern 8B models train on 15T tokens (`1,875` tokens/param)?
 
-Kaplan and Chinchilla can both be "right" on their own grids and still disagree on the slope of `D` versus `N`. When you cite a scaling law, name the paper, the architecture family, and the loss they measured. A curve fit on next-token loss does not automatically rank models on a downstream task. See [chapter 32](/llm/32-evaluation-benchmarks-and-contamination) before you treat a loss delta as a product win.
+Because each era solved a different optimization question — and fixed an experimental trap in the previous one!
 
-## Compute: `C ≈ 6ND`
+1. **Era 1 — Kaplan et al. (2020), *Scale Parameters Fast***: Early OpenAI experiments suggested that when compute increases 10×, you should increase model size `N` by `~5.5×` and token count `D` by only `~1.8×`. Why did their curve tilt so heavily toward giant models? Because they used a fixed cosine learning-rate decay horizon across partial runs rather than matching cosine decay length tightly to each exact token stopping point! That slightly penalized smaller models running longer. This recipe birthed giant, undertrained models like GPT-3 (175B), Gopher (280B), and MT-NLG (530B).
+2. **Era 2 — Hoffmann et al. (2022, Chinchilla), *Scale `N` and `D` Equally***: DeepMind ran over 400 carefully tuned runs where every single model decayed its cosine LR cleanly down to its exact final step. They fitted the famous parametric loss curve `L(N, D) = E + A / N^alpha + B / D^beta`, where `E ≈ 1.69` nats is the irreducible entropy of natural text, and found **`alpha ≈ 0.50, beta ≈ 0.50`**. When you increase compute `C` by **100×**, you multiply `N` by **10×** and `D` by **10×**, holding **`D / N ≈ 20` tokens per parameter**. Chinchilla (70B on 1.4T tokens) decisively beat Gopher (280B on 300B tokens) at the exact same training compute while being **4× smaller to serve**!
+3. **Era 3 — Modern Production Era (Llama 3, Qwen, Gemma), *Inference-Aware Overtraining***: Once open weights and billion-user chat products arrived, architects realized total cost is `C_total = C_train + C_inference`, where `C_inference ≈ 2 × N × D_served` over millions of daily queries. Furthermore, validation loss continues dropping smoothly along a power law well past 1,000 tokens per parameter! Today, labs deliberately spend extra training FLOPs "overtraining" compact **3B, 7B–8B, and 14B–32B** models on **10T to 18T+ tokens** (or distilling from larger teachers, [27 — Distillation and Synthetic Data](/llm/27-distillation-and-synthetic-data)) so the deployed checkpoint fits on a single GPU or consumer laptop with sub-20ms per-token latency.
 
-For a dense decoder-only transformer, a standard training-cost approximation is:
+### How Scaling Regimes Differ Today
 
-::code-wrapper{language="python"}
-```python
-def train_flops_approx(n_params, n_tokens):
-    return 6 * n_params * n_tokens  # C ≈ 6 N D
+| Scaling Regime | Typical `D / N` Ratio | Concrete Landmark Example | What It Optimizes For | What Breaks If You Pick It Wrong |
+| :--- | :--- | :--- | :--- | :--- |
+| **Kaplan / Giant Undertrained** | `1.5 – 5` tok/param | GPT-3 (`175B` on `300B` tok) | Early zero-shot capacity discovery when high-quality web tokens looked scarce | **Brutal serving cost** & worse quality than a 4× smaller Chinchilla model at equal train cost |
+| **Chinchilla Compute-Optimal** | **`~20` tok/param** | Chinchilla (`70B` on `1.4T` tok) | **Minimum possible pretraining loss** for a fixed one-off training budget `C` *(or training a massive internal Teacher model only run offline for distillation!)* | Too large/slow if served directly to millions of low-latency chat users |
+| **Moderate Overtraining** | `100 – 300` tok/param | Frontier `70B` models on `10T–15T` tok | Balancing flagship reasoning capacity against multi-GPU node serving limits (e.g., fitting FP8 on 1×H100/H200) | Diminishing returns per dollar if corpus quality drops on tail web scrapes |
+| **Extreme Inference-Optimal** | **`1,000 – 3,000+` tok/param** | `7B–8B` on `15T` tok; `1B–3B` edge models | **Lowest $/token & fastest latency at massive serving scale** or on-device deployment | Small parameter bottleneck (`N`) eventually saturates on rare encyclopedic world-knowledge tail facts |
 
-print(train_flops_approx(1_000_000, 20_000_000))
-```
-::
+---
 
-`N` is the parameter count. `D` is the number of training tokens. `C` is FLOPs. The factor 6 is a rule of thumb: about 2 FLOPs per parameter per token for the forward matmuls, and about twice that for backward, totaling about 6. Attention adds a term that grows with sequence length. For short-to-moderate context the `6ND` term dominates. For long context, read [chapter 22](/llm/22-long-context-and-efficient-attention) and add the attention cost explicitly.
+## 3. How Frontier Labs Actually Fit Scaling Laws: IsoFLOP Curves & `µP`
 
-::code-wrapper{language="python"}
-```python
-def train_flops(n_params, n_tokens, seq_len=None, n_layers=None, d_model=None):
-    dense = 6.0 * n_params * n_tokens
-    if seq_len is None:
-        return dense
-    # Extra attention FLOPs scale roughly with layers * tokens * seq_len * d_model.
-    # The constant depends on the exact accounting; keep it labeled as approximate.
-    attn = 12.0 * n_layers * n_tokens * seq_len * d_model
-    return dense, attn
+You should **never** blindly assume Chinchilla's exact `20` tokens/parameter constant applies unchanged to *your* custom architecture, *your* 128K-vocab tokenizer, or *your* heavy code+math data mix! A denser vocabulary tokenizer packs ~25% more text per token, shifting optimal `D/N`; code and math data carry higher multi-step reasoning leverage per token than noisy web forums.
 
-print(train_flops(1.24e8, 3e9))
-dense, attn = train_flops(1.24e8, 3e9, seq_len=1024, n_layers=12, d_model=768)
-print(dense, attn, attn / dense)
-```
-::
+Before launching a $10M flagship run, Staff Researchers spend **~1% of the budget** running an **IsoFLOP Sweep**:
+1. Pick 4 to 5 small compute budgets (`C_1 = 10¹⁸`, `C_2 = 3 × 10¹⁸`, `C_3 = 10¹⁹`, `C_4 = 3 × 10¹⁹`, `C_5 = 10²⁰` FLOPs).
+2. Inside *each* fixed FLOP slice `C_i`, train 5–7 models varying `N` (and setting `D = C_i / 6N`), giving each run its **full dedicated learning-rate schedule** down to its exact final step.
+3. Plot final held-out validation loss (measured in **bits-per-byte**, so tokenizer differences cancel out!) against `log(N)` for each `C_i`. Each slice forms a clean **U-shaped parabola**: too small `N` on the left (capacity-starved), too large `N` on the right (token-starved), and a crisp minimum `N*(C_i)` at the bottom.
+4. Fit a straight line through the U-curve minimums `(C_i, N*(C_i))` in log-log space to predict both the optimal `N*` and the exact expected validation loss `L*` at `C_target = 10²³` FLOPs — often matching the final flagship loss to within **`±0.02` nats**!
 
-**Tricky**: `N` in `6ND` is usually the **non-embedding** parameter count in the original scaling-law papers, or the full count in looser engineering estimates. Embedding tables can be a large fraction of a small model and a small fraction of a large one. Pick one definition, write it in the run log, and keep it fixed when you compare runs.
+**Bonus Superpower — Maximal Update Parameterization (`µP`)**: One reason naive small-scale sweeps fail is that optimal `peak_lr` shifts as model width grows. By scaling hidden-layer initialization variances and per-layer learning rates inversely with width (`1 / d_model` under `µP`, or fitted width-LR power laws as in DeepSeek), labs tune learning rate and batch schedules tightly on tiny **50M–100M proxy models** and transfer the winning hyperparameters zero-shot to **70B+** without guessing!
 
-Also convert FLOPs to GPU-hours only with a measured utilization:
+---
 
-::code-wrapper{language="python"}
-```python
-def gpu_hours(flops, peak_flops_per_gpu, mfu, n_gpus):
-    # mfu = model FLOPs utilization, a measured fraction, often well below 1.
-    achieved = peak_flops_per_gpu * mfu * n_gpus
-    return flops / achieved / 3600.0
+## 4. The Data Wall, Multi-Epoch Decay, and Synthetic Data
 
-C = 6 * 1e8 * 2e9
-print(gpu_hours(C, peak_flops_per_gpu=3e14, mfu=0.4, n_gpus=8))
-```
-::
+What happens when your compute budget demands **15 Trillion high-quality tokens**, and your filtered deduplicated web + code + book pipeline ([15 — Pretraining Data Pipelines](/llm/15-pretraining-data-pipelines)) only yields **4 Trillion clean unique tokens**? You have hit the **Data Wall**.
 
-Peak FLOPs come from the vendor sheet. MFU comes from **your** profiler. A budget that assumes MFU = 1 is a fantasy schedule.
+Muennighoff et al. ("Scaling Data-Constrained Language Models") measured what happens when you simply repeat the same tokens across multiple epochs instead of feeding fresh unique tokens:
+- **Up to ~4 epochs**: Repeating high-quality data continues lowering validation loss nearly as well as fresh data (with slight diminishing returns by epoch 4).
+- **Past 4–8+ epochs**: Marginal gains collapse rapidly toward zero! Worse, repeating tiny specialized subsets (like clean math or Wikipedia) 20+ times causes **memorization spikes** and degrades generalization while leaving overall pretraining loss flat.
 
-## Tokens per Parameter
+How do frontier labs break past the Data Wall today without poisoning the model on 15 epochs of duplicate web text or uncurated junk?
+1. **Quality-Tiered Epoching**: Run noisy general web Crawl once (1 epoch), clean technical web/code 2–3 epochs, and pristine curated math/reference corpora 3–4 epochs — especially concentrated during the final WSD cooldown phase ([18 — Optimizers, Schedules, and Training Dynamics](/llm/18-optimizers-schedules-and-dynamics)).
+2. **Rewriting & Synthetic Reasoning Traces**: Use strong existing models + code/math verifiers to rewrite messy raw web documents into textbook-grade explanations and generate novel verified problem-solution chains ([27 — Distillation and Synthetic Data](/llm/27-distillation-and-synthetic-data)), genuinely adding fresh reasoning signal rather than byte-identical memorization.
+3. **Architecture Multiplication (MoE)**: Instead of scaling dense compute endlessly on limited data, switch to sparse Mixture-of-Experts ([21 — Mixture of Experts](/llm/21-mixture-of-experts)), which extracts substantially lower perplexity from every token at the same active FLOP budget.
 
-Tokens per parameter, `D / N`, is the ratio Chinchilla made famous. Under the ~20 tokens/param rule of thumb:
+---
 
-- A model trained far **below** 20 tokens/param is **undertrained** relative to that compute-optimal point: more tokens would have bought more loss reduction than extra parameters, at the same `C`.
-- A model trained far **above** 20 tokens/param is **overtrained** relative to that point: extra tokens still help, and a larger model at the same `C` might have been the compute-optimal choice. Overtraining can still be the right product choice when inference cost matters.
+## 5. Worked End-to-End Decision Study: Chinchilla-Optimal vs Inference-Optimal Lifetime Economics
 
-::code-wrapper{language="python"}
-```python
-runs = [
-    ("undertrained", 1_000_000_000, 5_000_000_000),
-    ("chinchilla-rt", 1_000_000_000, 20_000_000_000),
-    ("overtrained",    250_000_000, 20_000_000_000),
-]
-for name, n, d in runs:
-    print(f"{name:14}  D/N={d/n:5.1f}  C≈{6*n*d:.2e}")
-```
-::
+Let's work through the exact dollar-and-FLOP spreadsheet a Staff LLM Architect presents to executive leadership when deciding between a **Chinchilla-Optimal 32B model** and an **Overtrained Inference-Optimal 8B model**.
 
-The first two rows share `N` and differ in `D`. The last two share `D` and differ in `N`. Always state whether you held `C`, `D`, or `N` fixed. Most arguments about "bigger versus longer" collapse because the speaker changed two variables.
+Suppose both candidates target roughly comparable downstream general assistant quality (a well-overtrained 8B on 12T high-quality + synthetic tokens vs a Chinchilla-style 32B on ~750B tokens — note that while 32B retains deeper raw world-knowledge memorization, 8B on 12T tokens matches or beats under/Chinchilla-trained 20B–30B baselines on many coding, instruction, and reasoning benchmarks):
 
-## Undertrained Large Models
+| Economic & Compute Metric | Plan Alpha: Chinchilla-Style `32B` (`D = 640B` tok, `20` tok/param) | Plan Beta: Inference-Optimal `8B` (`D = 12,000B` tok, `1,500` tok/param) | Winner & Operational Impact |
+| :--- | :--- | :--- | :--- |
+| **1. Pretraining FLOPs (`C_train ≈ 6ND`)** | `6 × 32B × 640B` = **`1.23 × 10²³` FLOPs** | `6 × 8B × 12,000B` = **`5.76 × 10²³` FLOPs** | **Plan Alpha is 4.7× cheaper to pretrain!** |
+| **2. Pretraining Cost** *(at ~45% MFU on H100s @ ~$2.50/GPU-hr)* | ~77,000 GPU-hrs ≈ **`$192,500`** | ~360,000 GPU-hrs ≈ **`$900,000`** | Plan Beta costs **`+$707,500` more upfront** |
+| **3. BF16 / FP8 Serving Weight Memory** | `64 GB` (BF16) / `32 GB` (FP8) | **`16 GB` (BF16) / `8 GB` (FP8)** | Plan Beta leaves **4× more VRAM for huge KV cache batches** on 1 GPU! |
+| **4. Year-1 Serving Volume (`100B` tok/day = `36.5T` tok/yr)** | `C_serve ≈ 2 × 32B × 36.5T` = **`2.34 × 10²⁴` FLOPs** | `C_serve ≈ 2 × 8B × 36.5T` = **`5.84 × 10²³` FLOPs** | **Serving FLOPs exceed training FLOPs!** Plan Beta cuts serving compute & HBM traffic by **4×+** |
+| **5. Estimated Year-1 Serving Fleet Cost** *(accounting for ~20% serving MFU & latency SLAs)* | **~$3,200,000 / year** | **~$800,000 / year** | Plan Beta saves **`$2,400,000` in Year 1 serving!** |
+| **6. Total Year-1 Cost (`Train + Serve`)** | **`~$3,392,500`** (plus 2–3× slower user TPOT latency) | **`~$1,700,000`** (with crisp single-GPU latency + local edge deployment!) | **Plan Beta saves ~$1.69M net in Year 1 alone!** |
 
-GPT-3-style training used very large `N` and a token count that, by the later Chinchilla rule of thumb, sat well below ~20 tokens per parameter. Those models worked. They were also expensive to train per unit of loss compared with a Chinchilla-style allocation of the same compute.
+Look at Line 4 and Line 6:
+- If you are an **academic research lab** publishing one paper with zero production traffic (`D_served ≈ 0`), **Plan Alpha (Chinchilla `20` tok/param)** gives you the strongest model for `$192.5K`.
+- If you are **deploying an API, mobile/laptop model, or high-volume product** (`D_served ≫ D_train`), **Plan Beta (Inference-Optimal Overtraining)** pays back its extra `$707.5K` training bill in **less than 4 months of traffic** and runs 2–4× faster for every user!
 
-The product reason to keep a large undertrained model is **inference**. A larger model costs more to serve than a smaller one, every request, for the life of the deployment. A smaller model trained on more tokens can match or beat a larger model on some losses, and still lose on tasks that need the larger model's capacity. Scaling laws speak to pretraining loss. They do not retire latency, memory, or [decoding](/llm/28-decoding-and-sampling) cost.
+### Test-Time Compute Scaling: The Second Scaling Curve
 
-::code-wrapper{language="python"}
-```python
-def describe(n, d):
-    return {
-        "N": n,
-        "D": d,
-        "D_over_N": d / n,
-        "C": 6 * n * d,
-        "vs_20": (d / n) / 20.0,  # 1.0 means on the Chinchilla rule of thumb
-    }
+Since 2024–2026 (with reasoning models trained via [26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo)), LLM architects manage **two orthogonal compute scaling curves**:
+1. **Train-Time Compute (`C_train ≈ 6ND`)**: Bakes compressed world knowledge, abstractions, and strong intuitive priors into parameter weights `N`.
+2. **Test-Time Inference Compute (`C_test ≈ 2 × N × Tokens_Thought`)**: Lets a smaller model generate 2,000 to 16,000 internal chain-of-thought verification tokens (or parallel majority/verifier search rollouts) on hard math, debugging, and planning queries while spending only 50 tokens on easy `"Summarize this email"` queries! Dynamic test-time scaling means an inference-optimal **14B–32B** reasoning model thinking for 4,000 tokens regularly outperforms a giant **400B** model answering in one immediate pass — while keeping average cost across easy + hard traffic dramatically lower.
 
-# Illustrative ratios only. These are not claims about a specific public checkpoint.
-print(describe(1e9, 2e9))        # D/N = 2 — far below 20
-print(describe(1e9, 20e9))       # D/N = 20 — on the rule of thumb
-print(describe(1e9, 200e9))      # D/N = 200 — far above 20
-```
-::
+---
 
-Label public-model token counts as reported figures from the model card, and expect missing data. Many cards omit tokenizer, exact `D`, or whether `D` counts unique tokens or tokens with repeats.
+## 6. Why Naive Small-Run Extrapolations Fail: The 5 Budget Traps
 
-## What the Curves Do Not Say
+Even experienced teams lose millions of dollars when they fit a quick power law on three toy runs (`10M`, `30M`, `100M`) and extrapolate straight out to `30B`. Guard every scaling study against these five classic traps:
 
-Scaling laws are smooth **inside the fitted range**. Several caveats belong in the same notebook as the FLOP estimate.
+| Extrapolation Trap | What Happens Mechanically | How Frontier Teams Prevent It |
+| :--- | :--- | :--- |
+| **1. Un-Annealed Intermediate Snapshots** | Reading loss at step `10k`, `30k`, and `100k` off one long run treats high-LR mid-flight points as "optimal" small budgets, tilting the slope toward huge undertrained `N`! | Give **every budget point** its own complete decay to `min_lr` (or branch dedicated WSD cooldowns at `10k`, `30k`, `100k`!). |
+| **2. Fixed Hyperparameters Across Widths** | Keeping `peak_lr = 6e-4` and `batch = 256K` tokens fixed from `50M` up to `3B` makes larger proxies diverge or underperform, falsely flattening the `N` scaling exponent! | Scale `peak_lr` and critical token batch size systematically with width/compute (via **`µP`** or fitted `LR(C)` / `Batch(C)` power laws). |
+| **3. Embedding Parameter Distortion** | With a `128K` vocab (`d = 768`), embeddings are `~100M` params (`>65%` of a `150M` model vs `<1.5%` of a `70B` model), warping `log(N)` linearity at small scale! | Fit scaling laws strictly against **non-embedding matmul parameters** (or active FFN+Attention FLOPs). |
+| **4. Evaluation Noise & Contamination** | Tiny `50M` models score near random noise on downstream Q&A, while web-scraped validation sets leak into larger models, bending the curve downward artificially. | Fit power laws on decontaminated, low-variance multi-domain **held-out Bits-Per-Byte (BPB)** over ≥10M eval tokens ([32 — Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination)). |
+| **5. Ignoring Context-Length Phase Shifts** | Fitting `6ND` at `seq_len = 2,048` and switching mid-run to `seq_len = 65,536` drops token throughput by `2.5×–4×` as quadratic attention takes over. | Budget pretraining (`4K–8K` context) and long-context extension (`32K–128K+` context) as **separate FLOP line items** ([22 — Long Context and Efficient Attention](/llm/22-long-context-and-efficient-attention)). |
 
-**Data quality is not `D`.** Two corpora with the same token count can produce different losses. Dedup, contamination, and domain mix move the intercept. [Chapter 32](/llm/32-evaluation-benchmarks-and-contamination) covers leakage that makes a scaled model look better than it is.
+---
 
-**Tokenizer changes `D`.** A tokenizer that emits more tokens per document inflates `D` without adding information. Compare tokens-per-parameter only with a fixed tokenizer, or convert to bytes.
+## 💡 Tips & Tricks
 
-**Architecture changes the constant.** Mixture-of-experts models, from [chapter 21](/llm/21-mixture-of-experts), have a large total `N` and a smaller active `N` per token. Plugging total `N` into `6ND` overstates FLOPs. Plugging active `N` into a dense scaling law ignores routing and memory.
+- **Bits-Per-Byte (BPB) Over Token Loss**: Never compare cross-entropy token loss across two runs that use different tokenizers! A 32K-vocab tokenizer breaks text into more, easier-to-predict pieces (artificially lower per-token loss) than a 128K-vocab tokenizer. Always multiply total nats by `1 / ln(2)` and divide by raw UTF-8 byte count (**BPB**) when running scaling experiments.
+- **Count Non-Embedding Parameters for Small Proxies**: In a tiny 40M proxy model with a 128K vocabulary and `d_model = 512`, embeddings alone account for `65M+` parameters that only perform a table lookup (zero forward matmul FLOPs on input!). Always define `N` as **non-embedding parameters** (or subtract input lookup embeddings) when fitting small-scale IsoFLOP curves, or your low-end slope will warp violently.
+- **Match Teacher vs Student Regimes**: If you are training an internal giant **Teacher** model purely to generate 50B synthetic distillation tokens offline, size it **near Chinchilla (~20–40 tok/param)** to get maximum intelligence per dollar of training compute. Size the deployed **Student** model **inference-optimally (500–2,000+ tok/param)**.
+- **Budget 1–2% for Scaling Sweeps**: Spending $100K on systematic small IsoFLOP + `µP` sweeps before a $10M pretraining run regularly discovers a data-mix or LR shift worth 20–30% effective compute ($2M–$3M saved!).
+- **Account for Checkpointing & Long Context in GPU-Hours**: Multiply `6ND` by **`1.33×`** (`8ND`) if using full-block activation checkpointing, and add `12 × L × D × seq_len × d_model` explicitly during any 32K–128K long-context extension phase.
 
-**Loss is not the product metric.** A lower pretraining loss can coexist with worse instruction following after [supervised fine-tuning](/llm/24-supervised-fine-tuning-and-chat-templates). Fit the curve on the metric you will ship, or keep the pretraining curve labeled as pretraining.
+---
 
-**The fit range ends.** A power law fit from 10M to 1B parameters does not license a claim at 100B. Authors extrapolate; you should still mark the extrapolation.
+## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="python"}
-```python
-import math
+- **Datasheet Sparse TFLOPS Fantasy**: GPU spec sheets routinely print **2:4 structured sparsity** TFLOPS (e.g., `1,979 TFLOPS` BF16 on H100) in large bold font. Dense LLM matrix multiplies peak at half that (`989 TFLOPS`), and real cluster MFU achieves ~40–55% of *that* (`~400–540 TFLOPS`). Sizing schedules against datasheet numbers misses delivery deadlines by **4×**.
+- **Stopping Proxy Sweeps Early off One Shared Cosine Curve**: The exact mistake that skewed early pre-Chinchilla plots! You cannot take a single 100,000-step run and read points at step `10,000`, `30,000`, and `100,000` as three optimal scaling data points — at step `10,000` the learning rate is still high and un-annealed! Every point on a valid scaling curve must reach the annealed end of its own schedule (or branch its own dedicated WSD cooldown).
+- **Plugging MoE Total Parameters Into `6ND`**: DeepSeek-V3 has **671B total parameters**, yet activates only **37B parameters** per token. Plugging `N = 671B` into `6ND` overestimates its training FLOPs by **18×**! For sparse MoE, `C ≈ 6 × N_active × D` ([21 — Mixture of Experts](/llm/21-mixture-of-experts)).
+- **"Emergent" Discontinuous Metric Traps**: Downstream multiple-choice accuracy (like MMLU 4-way A/B/C/D) often looks flat near random-chance `25%` across small models and then "jumps" steeply past a threshold scale. That discontinuity is usually an artifact of harsh exact-match scoring; underlying log-likelihood / cross-entropy loss of the correct answer token improves smoothly along the power law the whole way! Fit scaling projections on continuous **target log-loss**, not brittle accuracy thresholds ([32 — Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination)).
+- **Ignoring Post-Quantization Capacity Floors**: An aggressively overtrained 3B model might tie a moderately trained 7B model in BF16, yet suffer far worse perplexity degradation when quantized down to **INT4** ([30 — Quantization and Compression](/llm/30-quantization-and-compression)) because every parameter in the overtrained 3B model is packed to near-maximum information density!
 
-# Toy power law L(N) = a * N ** (-alpha). Coefficients here are invented for the demo.
-def loss_hat(n, a=4.0, alpha=0.07):
-    return a * (n ** (-alpha))
+---
 
-for n in (1e6, 1e7, 1e8, 1e9):
-    print(f"N={n:.0e}  L_hat={loss_hat(n):.3f}")
+## 🧠 Quick Quiz
 
-# A 0.01 drop at 1e8 is a different absolute change than a 0.01 drop at 1e6.
-print(loss_hat(1e8) - loss_hat(2e8))
-```
-::
+Your VP of Infrastructure asks you to review a proposal for a new code-assistant base model. The proposal states:
+- Model size: **15B dense parameters**
+- Dataset: **300B unique clean code tokens**, repeated for **10 epochs** so `D = 3.0 Trillion tokens` (`200` tokens/param)
+- Cluster: **128 × H100 GPUs** for **10.0 days**, calculated using `C = 6 × (15 × 10⁹) × (3 × 10¹²) = 2.7 × 10²³` FLOPs divided by `128 × 1,979 TFLOPS = 2.53 × 10¹⁷` FLOPs/sec (`≈ 12.3 days`, rounded optimistically to 10 days with full activation checkpointing turned on!).
 
-The coefficients in that snippet are **invented** so you can see the shape. Do not paste them into a real budget. Fit `a` and `alpha` on your own runs, or quote a published fit with the paper name attached.
-
-## Small-Run Extrapolation Traps
-
-The most expensive planning error is a clean plot from tiny runs.
-
-**Trap 1: too few points.** Three model sizes can fit a line in log-log space. The slope's uncertainty is large. A 2× error in the slope becomes a huge error after two orders of magnitude in `N`.
-
-**Trap 2: changing more than `N`.** If larger models also used a different learning rate, batch size, or context length, the curve mixes optimization with scale. Hold the recipe from [chapter 18](/llm/18-optimizers-schedules-and-dynamics) as fixed as you can, including warmup as a fraction of steps.
-
-**Trap 3: incomplete training.** A large model stopped at the same step count as a small model has seen the same `D` and a smaller `D/N`. You measured undertraining.
-
-**Trap 4: eval noise.** Tiny models on tiny eval sets bounce. A non-monotonic point is often variance. Repeat seeds before you declare a broken scaling law.
-
-**Trap 5: transferring Chinchilla's 20 across a new setup.** A different tokenizer, a code-heavy mix, or heavy sequence packing can move the compute-optimal ratio. Re-estimate on a small grid: a few `N`, a few `D/N`, same `C` where possible.
-
-::code-wrapper{language="python"}
-```python
-# A 3-point "fit" that looks decisive and is not.
-# Invented losses for illustration.
-points = [(1e6, 3.40), (2e6, 3.28), (4e6, 3.19)]
-
-def slope(p, q):
-    (n1, l1), (n2, l2) = p, q
-    # log-log slope of loss vs N, using natural logs
-    import math
-    return (math.log(l2) - math.log(l1)) / (math.log(n2) - math.log(n1))
-
-print(slope(points[0], points[1]))
-print(slope(points[1], points[2]))
-print(slope(points[0], points[2]))
-# Three slopes. Extrapolating any one of them to N=1e9 is a guess with a plot.
-```
-::
-
-A practical small grid for a fixed compute slice:
-
-1. Pick three `N` that you can train to completion.
-2. For each `N`, train at two token ratios, for example near 10 and near 20 tokens/param, labeled as probes around the Chinchilla rule of thumb.
-3. Measure the same held-out loss, same tokenizer, same eval set.
-4. Only then choose the `N` and `D` for the long run.
-
-## Budget Sheet You Can Defend
-
-Write the budget as a table of named quantities. A reviewer should be able to recompute `C`.
-
-::code-wrapper{language="python"}
-```python
-budget = {
-    "paper_prior": "Hoffmann et al. 2022 Chinchilla; ~20 tokens/param rule of thumb",
-    "N_def": "non-embedding parameters",
-    "N": 120_000_000,
-    "tokens_per_param": 20,
-    "D": 120_000_000 * 20,
-    "seq_len": 1024,
-    "C_approx": 6 * 120_000_000 * (120_000_000 * 20),
-    "dtype": "bf16",
-    "notes": "C ≈ 6ND ignores attention; add a long-context term if seq_len grows",
-}
-for k, v in budget.items():
-    print(f"{k}: {v}")
-```
-::
-
-If the long run cannot reach that `D`, write the shortfall as `D/N` and call the model undertrained relative to the prior. That sentence is more useful than a silent hope that width will compensate.
-
-## Tips & Tricks
-
-- Write `C ≈ 6ND` with the definition of `N` beside it. Recompute when the tokenizer or context length changes.
-- Quote **Kaplan et al. 2020** and **Hoffmann et al. 2022** by name. Their compute-optimal slopes differ.
-- Treat **~20 tokens per parameter** as the Chinchilla rule of thumb. Re-check it on your data.
-- Hold `C`, `D`, or `N` fixed on purpose, and say which one you held.
-- Convert FLOPs to hours with **measured** MFU. Vendor peak FLOPs are an upper bound.
-- For MoE, separate total parameters from active parameters before you reuse a dense formula.
-- Keep a held-out loss curve and a downstream metric. Scaling laws on pretraining loss do not rank chat quality by themselves.
-- When a small grid disagrees with a famous curve, trust the grid on your stack and keep the famous curve as a prior.
-
-## Edge Cases & Gotchas
-
-- **Repeated tokens** — training 3 epochs on a small corpus makes `D` count repeats. Scaling-law papers usually discuss unique or near-unique tokens. Repeats help less than fresh tokens.
-- **Packed sequences** — `D` should count tokens that contribute to the loss. Padding tokens inflate throughput logs and should stay out of `D`.
-- **Embedding-heavy small models** — `6ND` with full `N` overstates matmul work when the embedding table is a large share of `N`.
-- **Sequence length change** — doubling context at fixed token count changes attention FLOPs and the number of optimizer steps. The `6ND` term stays similar; wall clock does not.
-- **Loss spike recovery** — a run that spent a day recovering from a spike consumed compute that never appears in `6ND`. Log wasted steps.
-- **Eval contamination** — a scaled model that memorized the test set sits below the true curve. Check [chapter 32](/llm/32-evaluation-benchmarks-and-contamination).
-- **Inference-optimal vs train-optimal** — Chinchilla answers "best loss for this training `C`." A serving fleet may prefer a smaller model trained past 20 tokens/param.
-- **Copying a paper's `N`** — parameter counts in papers sometimes exclude embeddings, sometimes include them, and sometimes count a MoE total. Read the definition before you compare.
-
-## Quick Quiz
-
-Answer each item. Use `C ≈ 6ND`. Treat 20 tokens/param as the Chinchilla rule of thumb.
-
-::code-wrapper{language="python"}
-```python
-# Q1: N = 5e8, D = 1e10. What is C, and what is D/N?
-# Q2: You double N and keep D fixed. What happens to C and to D/N?
-# Q3: Two runs share C. Run A has D/N = 5. Run B has D/N = 20.
-#     Which run is undertrained relative to the Chinchilla rule of thumb?
-# Q4: A 3-point loss plot from N=1e6 to 4e6 is extrapolated to N=1e9.
-#     Name the main risk.
-```
-::
+Identify **three critical flaws** in this proposal before the company signs the cloud contract.
 
 <details>
 <summary>Answer</summary>
 
-1. `C ≈ 6 * 5e8 * 1e10 = 3e19` FLOPs. `D/N = 1e10 / 5e8 = 20`, on the Chinchilla rule of thumb.
-2. `C` doubles because `C` is linear in `N`. `D/N` halves. The larger model is less trained per parameter.
-3. Run A, with `D/N = 5`, is undertrained relative to ~20. Run B sits on the rule of thumb. Equal `C` does not make them equal allocations.
-4. The fit range is tiny. Slope error grows quickly under extrapolation. Optimization, data, and eval noise at small `N` need not match the 1e9 regime. Kaplan and Chinchilla themselves trained families far larger than this toy grid.
+1. **Flaw 1 — 4.5×–6× Cluster Schedule Underestimation (Sparse TFLOPS + Missing MFU + Checkpointing Tax)**: The author plugged in H100's *2:4 sparse* peak (`1,979 TFLOPS`) at **100% MFU** and forgot that full activation checkpointing raises compute from `6ND` to **`8ND`** (`3.6 × 10²³` FLOPs)! In reality, dense H100 peak is `989 TFLOPS`, and at a realistic `45%` MFU (`445 TFLOPS` sustained), 128 GPUs deliver `5.70 × 10¹⁶` FLOPs/sec. Even at `6ND`, the run takes **~54.8 days** — and with full activation checkpointing (`8ND`), **~73 days**, not 10 days!
+2. **Flaw 2 — 10-Epoch Repetition Past the Data Wall**: Repeating 300B tokens **10 times** does *not* behave like 3.0T fresh tokens. Past ~4 epochs, validation improvements stall sharply and the 15B model begins memorizing boilerplate files verbatim, wasting more than half the GPU budget.
+3. **Flaw 3 — Better Budget Reallocation**: Instead of burning 10 epochs on 300B code tokens, expand the data mix to ~1.2T+ unique tokens (mixing high-quality technical web, math, documentation, and verified synthetic code traces at ≤3–4 epochs on top-tier code) — or train a smaller **7B–8B** (or sparse MoE) footprint if cluster time is strictly capped at 10–14 days.
 
 </details>
-
-## Key Takeaways
-
-- Scaling laws are empirical curves of loss versus `N`, `D`, and `C`, valid inside the range that was actually trained.
-- Kaplan et al. 2020 and Hoffmann et al. 2022 (Chinchilla) disagree on how compute-optimal `D` grows with `N`. Name the paper when you cite a slope.
-- Use `C ≈ 6ND` as a dense-transformer training-cost rule of thumb, and state how you counted `N`.
-- The Chinchilla rule of thumb is about 20 tokens per parameter. Label it as that rule of thumb.
-- A large model with a small `D/N` can work and still be undertrained for its compute. Inference cost can still justify a different allocation.
-- Data quality, tokenizer, architecture, and metric choice move the curve. MoE totals do not plug into dense `6ND` unchanged.
-- Small-run plots with three points, mixed recipes, or unfinished training do not support a 100× extrapolation.
-- Next: [chapter 21](/llm/21-mixture-of-experts) changes what `N` means once only a few experts fire per token.

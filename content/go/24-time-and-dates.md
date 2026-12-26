@@ -7,7 +7,9 @@ tags: ["time", "dates"]
 
 # 24 — Time & Dates
 
-**Practice goal** · Clamp a leap-day anniversary to February 28.
+Time bugs break billing cycles, expire tokens prematurely, and stall timeouts whenever NTP adjusts a server clock or daylight saving shifts an hour. A `time.Time` value in Go quietly packs two distinct clocks into one 24-byte struct: a wall clock for human calendars and a monotonic stopwatch that never jumps backward. Mastering time in Go means knowing which operations read which clock—and why `==`, `time.After`, and `"EST"` are silent traps in production.
+
+**Practice goal** · Clamp a leap-day anniversary to February 28 without overflowing into March.
 
 ## Quick prediction
 
@@ -22,328 +24,206 @@ fmt.Println(time.Date(2024, 1, 31, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0))
 <details>
 <summary>Check your reasoning</summary>
 
-Lands on March 2. February 31 is normalized. Clamp explicitly for month-end billing.
+Prints `2024-03-02 00:00:00 +0000 UTC`. `AddDate(0, 1, 0)` constructs "February 31, 2024" and normalizes the overflow (2024 is a leap year with 29 days in February, so +2 days lands on March 2). Always clamp day-of-month explicitly for month-end billing!
 
 </details>
 
 ## `time.Time` — Wall Clock + Monotonic Clock
 
+Every `time.Time` returned by `time.Now()` carries both a **wall clock** (real-world date/time, subject to NTP jumps and leap seconds) and a **monotonic clock** (nanoseconds since process start, guaranteed never to move backward).
+
+| Source / Operation | Wall Clock | Monotonic Clock | Why It Matters |
+| :--- | :--- | :--- | :--- |
+| `time.Now()` | Yes | Yes | Safe for measuring elapsed latency via `time.Since(start)`. |
+| `time.Parse` / `time.Date` | Yes | **No** | Constructed from calendar text/fields; `Sub` falls back to wall clock. |
+| `t.In(loc)` / `t.UTC()` / `t.Round(0)` | Yes | **Stripped** | Location/rounding helpers strip or alter representation; `t.Round(0)` explicitly strips monotonic data. |
+| `t2.Sub(t1)` / `time.Since(t1)` | Fallback | **Preferred** | Uses monotonic delta whenever both values carry a monotonic reading. |
+
 ::code-wrapper{language="go"}
 ```go
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ time.Time contains TWO clocks:                                       │
-// │   - Wall clock: the "real world" time (can be changed by NTP/DST)  │
-// │   - Monotonic clock: never goes backward, unaffected by NTP/DST     │
-// │                                                                      │
-// │ time.Now() includes BOTH clocks.                                     │
-// │ time.Parse/time.Date include ONLY the wall clock.                    │
-// │                                                                      │
-// │ Subtraction (t2.Sub(t1)) uses the MONOTONIC clock if both times     │
-// │ have it — accurate for measuring elapsed time.                      │
-// │                                                                      │
-// │ == compares BOTH clocks → use t.Equal(t2) for instant comparison.   │
-// │ Before/After use the monotonic clock if available.                  │
-// └──────────────────────────────────────────────────────────────────────┘
-
-func clocks() {
-	t1 := time.Now()        // has wall + monotonic
-	time.Sleep(100 * time.Millisecond)
-	t2 := time.Now()        // has wall + monotonic
-
-	elapsed := t2.Sub(t1)   // uses monotonic clock — accurate even if NTP jumps
-	fmt.Println(elapsed)     // ~100ms (unaffected by wall clock changes)
-
-	// Parsed times have NO monotonic clock:
-	parsed, _ := time.Parse(time.RFC3339, "2024-03-15T14:30:00Z")
-	// parsed.Sub(t1) uses the wall clock — less reliable for elapsed time
-}
+start := time.Now() // captures both wall and monotonic clocks
+doWork()
+elapsed := time.Since(start) // monotonic delta: immune to NTP clock jumps
+fmt.Println(elapsed)
 ```
 ::
 
 ## The Reference Time — Format by Example
 
-::code-wrapper{language="go"}
-```go
-// Go formats dates by writing an EXAMPLE of the reference time:
-//   Mon Jan 2 15:04:05 MST 2006  (= 1/2 3:04:05PM '06 -0700)
-//
-// Mnemonic: 1 2 3 4 5 6 7
-//   1 = month (January)
-//   2 = day
-//   3 = hour (15 = 24h, 3 = 12h with PM)
-//   4 = minute
-//   5 = second
-//   6 = year (2006)
-//   7 = timezone (-0700)
+Instead of `%Y-%m-%d` directives, Go formats and parses dates using one specific reference moment: **`Mon Jan 2 15:04:05 MST 2006`** (mnemonic: **1/2 3:04:05PM '06 -0700**, counting `1, 2, 3, 4, 5, 6, 7`).
 
-func formatting() {
-	t := time.Date(2024, 3, 15, 14, 30, 45, 0, time.UTC)
+| Component | Reference Token | Example Output (`2024-03-15 14:30:45 UTC`) |
+| :--- | :--- | :--- |
+| ISO Date | `"2006-01-02"` | `"2024-03-15"` |
+| 24-Hour Timestamp | `"2006-01-02 15:04:05"` | `"2024-03-15 14:30:45"` |
+| 12-Hour Clock | `"01/02/2006 3:04 PM"` | `"03/15/2024 2:30 PM"` |
+| Standard RFC 3339 | `time.RFC3339` | `"2024-03-15T14:30:45Z"` |
 
-	t.Format("2006-01-02")           // "2024-03-15"
-	t.Format("2006-01-02 15:04:05")  // "2024-03-15 14:30:45"
-	t.Format(time.RFC3339)           // "2024-03-15T14:30:45Z"
-	t.Format("Mon Jan _2 15:04:05 2006")  // "Fri Mar 15 14:30:45 2024"
-	t.Format("01/02/2006 3:04 PM")  // "03/15/2024 2:30 PM"
-	t.Format("2006-01-02T15:04:05.999999-07:00")  // with microseconds
+### ❌ Naive Layout & Timezone-Blind Parsing
 
-	// Predefined formats:
-	// time.RFC3339     = "2006-01-02T15:04:05Z07:00"
-	// time.RFC1123     = "Mon, 02 Jan 2006 15:04:05 MST"
-	// time.Kitchen     = "3:04PM"
-	// time.Stamp       = "Jan _2 15:04:05"
-}
-```
-::
+Using arbitrary example digits silently scrambles output, and `time.Parse` defaults to UTC when no offset is in the string:
 
 ::code-wrapper{language="go"}
 ```go
-// ─── Parsing ───
-func parsing() {
-	t, err := time.Parse(time.RFC3339, "2024-03-15T14:30:45Z")
-	t, err = time.Parse("2006-01-02", "2024-03-15")
-	t, err = time.ParseInLocation("2006-01-02", "2024-03-15", time.UTC)
-
-	// ⚠️ Layout errors are runtime (not compile-time) — a wrong layout
-	// silently produces a wrong result or an error. Always check err.
-}
+bad := now.Format("2024-01-01")           // ❌ prints literal "2024" + month twice!
+t, err := time.Parse("2006-01-02", input) // ❌ assumes UTC, ignoring user's timezone
 ```
 ::
+
+### ✅ Pro Reference Layout & Location-Aware Parsing
+
+Use the exact `2006-01-02` reference digits, and use `time.ParseInLocation` when parsing local dates without an embedded offset:
+
+::code-wrapper{language="go"}
+```go
+loc, err := time.LoadLocation("Asia/Kolkata")
+if err != nil {
+	return err
+}
+t, err := time.ParseInLocation("2006-01-02", "2024-03-15", loc)
+```
+::
+
+**Why**: Go's layout parser scans your format string for the exact magic tokens (`2006`, `01`, `02`, `15`, `04`, `05`); any non-reference digits are printed verbatim as literal characters.
 
 ## `==` vs `Equal` — The Comparison Trap
 
-::code-wrapper{language="go"}
-```go
-// ❌ == compares wall clock AND monotonic clock AND location:
-func badCompare() {
-	t1, _ := time.Parse(time.RFC3339, "2024-03-15T14:30:00Z")        // UTC
-	t2, _ := time.Parse(time.RFC3339, "2024-03-15T09:30:00-05:00")   // EST
-	// t1 and t2 are the SAME INSTANT (14:30 UTC = 09:30 EST)
-	fmt.Println(t1 == t2)      // false — different locations
-}
+The `==` operator compares struct fields directly: wall clock, monotonic reading, **and** the `*time.Location` pointer.
 
-// ✅ Equal compares only the INSTANT (the moment in time):
-func goodCompare() {
-	t1, _ := time.Parse(time.RFC3339, "2024-03-15T14:30:00Z")
-	t2, _ := time.Parse(time.RFC3339, "2024-03-15T09:30:00-05:00")
-	fmt.Println(t1.Equal(t2))  // true — same instant, different timezones
-}
+### ❌ Naive Struct Equality (`==`)
 
-// Before/After also compare the instant:
-func beforeAfter() {
-	t1 := time.Now()
-	t2 := t1.Add(time.Hour)
-	fmt.Println(t1.Before(t2))  // true
-	fmt.Println(t2.After(t1))   // true
-}
-```
-::
-
-## Time Zones
-
-::code-wrapper{language="go"}
-```go
-func timeZones() {
-	// Load an IANA timezone (requires the tz database):
-	loc, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		// On systems without the tz database, embed it:
-		// import _ "time/tzdata"  // adds ~450KB to binary
-		panic(err)
-	}
-
-	now := time.Now().In(loc)  // display current time in NYC
-	fmt.Println(now)           // 2024-03-15 10:30:00 -0400 EDT
-
-	// UTC and Local conversions (change DISPLAY, not instant):
-	utcTime := now.UTC()       // 2024-03-15 14:30:00 +0000 UTC
-	localTime := now.Local()   // in the system's local timezone
-
-	// ⚠️ Use IANA names ("America/New_York"), NOT abbreviations ("EST"):
-	//   "EST" has no DST rules — it's always UTC-5, even in summer.
-	//   "America/New_York" handles DST automatically.
-	loc, _ = time.LoadLocation("EST")  // ❌ fixed offset, no DST
-	loc, _ = time.LoadLocation("America/New_York")  // ✅ handles DST
-}
-```
-::
-
-## `Duration` — Arithmetic
-
-::code-wrapper{language="go"}
-```go
-func durationArithmetic() {
-	// Duration is int64 nanoseconds. Constants:
-	// time.Nanosecond, Microsecond, Millisecond, Second, Minute, Hour
-
-	d := 5 * time.Second
-	d.Seconds()      // 5.0 (float64)
-	d.Milliseconds() // 5000 (int64)
-	d.String()       // "5s"
-
-	// Add/subtract durations:
-	t := time.Now()
-	t2 := t.Add(2 * time.Hour)      // 2 hours later
-	t3 := t.Add(-30 * time.Minute)  // 30 minutes earlier
-
-	// Sub gives a Duration:
-	diff := t2.Sub(t)  // 2h0m0s
-
-	// ⚠️ Don't use Add for calendar months (different number of days):
-	// t.Add(30 * 24 * time.Hour) is NOT "one month" — months vary.
-	// Use AddDate for calendar units:
-	t4 := t.AddDate(0, 1, 0)  // add 1 calendar month
-	t5 := t.AddDate(1, 0, 0)  // add 1 calendar year
-	// AddDate(0, 1, 0) on Jan 31 → Feb 28/29 (normalized)
-}
-```
-::
-
-## Tickers and Timers
-
-::code-wrapper{language="go"}
-```go
-func tickersAndTimers() {
-	// ─── Ticker — fires repeatedly at intervals ───
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()  // ⚠️ always Stop to release the goroutine
-
-	go func() {
-		for t := range ticker.C {  // channel sends a Time each tick
-			fmt.Println("tick:", t)
-		}
-	}()
-
-	// ─── Timer — fires once after a duration ───
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-
-	select {
-	case <-timer.C:
-		fmt.Println("timer fired")
-	case <-ctx.Done():
-		fmt.Println("cancelled before timer fired")
-	}
-
-	// ─── time.After — one-shot timer (leaks if not fired) ───
-	// ⚠️ time.After leaks the timer goroutine if the select takes another case.
-	// Use time.NewTimer + Stop in tight loops (see chapter 18).
-	select {
-	case v := <-ch:
-		_ = v
-	case <-time.After(5 * time.Second):
-		fmt.Println("timeout")
-	}
-
-	// ─── time.Sleep — blocks the current goroutine ───
-	time.Sleep(100 * time.Millisecond)  // no cancel, no select — rarely right
-}
-```
-::
-
-## Production Pattern — Scheduled Cleanup
-
-::code-wrapper{language="go"}
-```go
-func startCleanup(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			if err := cleanupExpiredSessions(ctx); err != nil {
-				log.Printf("cleanup error: %v", err)
-				// continue running — don't stop on error
-			}
-		case <-ctx.Done():
-			log.Println("cleanup goroutine shutting down")
-			return  // graceful exit on cancellation
-		}
-	}
-}
-
-func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(),
-		syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
-	go startCleanup(ctx, 5*time.Minute)
-
-	// ... main server loop ...
-	<-ctx.Done()
-}
-```
-::
-
-## 💡 Tips & Tricks
-
-- **Idiom**: use `t.Equal(t2)` to compare times, not `==` — `Equal` compares the instant, ignoring location and monotonic differences. `==` compares all three and gives false for the same instant in different timezones.
-- **Idiom**: use `AddDate` for calendar arithmetic (months, years) — `t.AddDate(0, 1, 0)` adds a calendar month (handles Feb 28/29). `t.Add(30 * 24 * time.Hour)` is NOT a month — months have different day counts.
-- **Idiom**: use IANA timezone names ("America/New_York"), not abbreviations ("EST") — abbreviations have no DST rules. `time.LoadLocation("America/New_York")` handles DST automatically.
-- **Idiom**: use `time.Now().Sub(t)` (monotonic clock) for measuring elapsed time — it's unaffected by NTP adjustments or DST changes. Parsed times have no monotonic clock.
-- **Idiom**: always `defer ticker.Stop()` / `defer timer.Stop()` — without Stop, the timer goroutine lingers (resource leak). In tight loops, use `time.NewTimer` + `Stop` instead of `time.After` (which leaks).
-- **Portability**: import `_ "time/tzdata"` to embed the timezone database — needed on systems without `/usr/share/zoneinfo` (some minimal Docker images, Windows). Adds ~450KB to the binary.
-
-## ⚠️ Edge Cases & Gotchas
-
-- **`==` vs `Equal`**: `==` compares wall + monotonic + location; `Equal` compares only the instant. Use `Equal` for "same moment."
-- **Parsed times have no monotonic clock**: `time.Parse` returns a time with only the wall clock. `Sub` uses the wall clock (less reliable for elapsed time).
-- **`AddDate` normalizes**: `time.Date(2024, 1, 31, 0, 0, 0, 0, UTC).AddDate(0, 1, 0)` → Feb 29 (2024 is a leap year). Adding a month to the 31st normalizes to the last day of the target month.
-- **`time.Sleep` can't be cancelled**: `time.Sleep(d)` blocks the goroutine for d, ignoring context. Use `time.NewTimer` + `select` with `ctx.Done()` for cancellable waits.
-- **`time.After` leaks**: the timer goroutine lives until the duration elapses, even if the `select` took another case. In hot loops, use `time.NewTimer` + `Stop`.
-- **`time.LoadLocation` can fail**: on systems without the tz database, it returns an error. Import `_ "time/tzdata"` to embed the database.
-- **DST changes**: adding `24 * time.Hour` across a DST boundary gives 23 or 25 hours of wall-clock time (but 24 hours of monotonic time). Use `AddDate(0, 0, 1)` for "next day at the same wall-clock time."
-- **`time.Now()` is monotonic**: `time.Now()` includes the monotonic clock. Subtracting two `Now()` values gives accurate elapsed time regardless of NTP.
-- **Timezone abbreviations are ambiguous**: "CST" can be Central Standard Time (US), China Standard Time, or Cuba Standard Time. Always use IANA names.
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="go"}
-```go
-t1, _ := time.Parse(time.RFC3339, "2024-03-15T14:30:00Z")
-t2, _ := time.Parse(time.RFC3339, "2024-03-15T14:30:00Z")
-
-fmt.Println(t1 == t2)
-fmt.Println(t1.Equal(t2))
-```
-::
-
-What's printed?
-::
-<details>
-<summary>Answer</summary>
-
-::code-wrapper{language="text"}
-```text
-true
-true
-```
-::
-
-Both `==` and `Equal` return `true` here — `t1` and `t2` are parsed from the same string, so they have the same wall clock, same location (UTC), and both lack a monotonic clock (parsed times don't have one).
-
-The difference between `==` and `Equal` appears when the times are in **different locations**:
 ::code-wrapper{language="go"}
 ```go
 t1, _ := time.Parse(time.RFC3339, "2024-03-15T14:30:00Z")
 t2, _ := time.Parse(time.RFC3339, "2024-03-15T09:30:00-05:00")
-fmt.Println(t1 == t2)      // false (different locations)
-fmt.Println(t1.Equal(t2)) // true  (same instant)
+fmt.Println(t1 == t2) // false! Same instant, different Location pointers
 ```
 ::
 
-Or when comparing `time.Now()` values (which have monotonic clocks):
+### ✅ Pro Instant Comparison (`Equal`)
+
 ::code-wrapper{language="go"}
 ```go
-t1 := time.Now()
-t2 := t1.In(time.UTC)  // same instant, different location
-fmt.Println(t1 == t2)      // false (monotonic clock is stripped by In())
-fmt.Println(t1.Equal(t2)) // true
+fmt.Println(t1.Equal(t2)) // true — compares the exact UTC instant
 ```
 ::
+
+**Why**: `t1.Equal(t2)` normalizes timezone offsets and ignores monotonic clock differences, checking only whether both values represent the exact same point in time (just like `Before` and `After`).
+
+## Time Zones & Calendar Arithmetic
+
+Always store and transmit timestamps in **UTC**, converting to an IANA location (`"America/New_York"`, not `"EST"`) only at the display or calendar-rule boundary.
+
+### ❌ Naive Fixed Offsets & 24-Hour Days
+
+::code-wrapper{language="go"}
+```go
+loc, _ := time.LoadLocation("EST") // ❌ fixed UTC-5 forever; ignores summer DST!
+nextDay := t.Add(24 * time.Hour)   // ❌ lands on 23:00 or 01:00 across DST shifts
+```
+::
+
+### ✅ Pro IANA Locations & Safe Month Clamping
+
+::code-wrapper{language="go"}
+```go
+func addMonthClamped(t time.Time) time.Time {
+	y, m, d := t.Date()
+	firstNext := time.Date(y, m+1, 1, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	lastDay := time.Date(y, m+2, 0, 0, 0, 0, 0, t.Location()).Day() // day 0 = last day of m+1
+	return firstNext.AddDate(0, 0, min(d, lastDay)-1)
+}
+```
+::
+
+**Why**: `time.Duration` is pure `int64` nanoseconds without calendar awareness, while `time.Date` normalizes day `0` of month `m+2` to the exact final day of month `m+1` (28, 29, 30, or 31).
+
+## Tickers, Timers & Cancellable Loops
+
+In hot loops, `time.After(d)` allocates a brand-new runtime timer on every iteration that stays alive in the timer heap until `d` expires, even if another `select` case wins immediately.
+
+### ❌ Leaking `time.After` in a Loop
+
+::code-wrapper{language="go"}
+```go
+for {
+	select {
+	case msg := <-ch:
+		handle(msg)
+	case <-time.After(5 * time.Minute): // ❌ leaks a 5-min timer on EVERY message!
+		return
+	}
+}
+```
+::
+
+### ✅ Reusable Timer & Cancellable Background Ticker
+
+For per-message idle timeouts, reuse a single `time.NewTimer` with `Reset` (in Go 1.23+, `Reset` and `Stop` safely drain stale ticks automatically). For periodic jobs, pair `time.NewTicker` with `ctx.Done()`:
+
+::code-wrapper{language="go"}
+```go
+func runCleanup(ctx context.Context, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop() // releases runtime timer immediately on exit
+	for {
+		select {
+		case <-ticker.C:
+			purgeExpired(ctx)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+```
+::
+
+**Why**: `defer ticker.Stop()` unregisters the timer from the Go runtime's per-P timer heap immediately instead of leaking background ticks forever.
+
+## 💡 Tips & Tricks
+
+- **Idiom**: Use `time.Since(start)` instead of `time.Now().Sub(start)` — it is cleaner and guarantees monotonic elapsed-time math.
+- **Safety**: Always compare instants with `t1.Equal(t2)` rather than `==`, especially in tests after JSON round-trips (marshaling strips monotonic clocks and can alter location pointers).
+- **Portability**: Import `_ "time/tzdata"` in `main` when deploying to `scratch` or minimal distroless containers that lack `/usr/share/zoneinfo` (~450 KB binary cost).
+- **Performance**: In Go 1.23+, `time.After` and stopped `time.Timer` channels are garbage-collected even before firing, **unless** kept reachable; reusing a single `time.NewTimer` with `timer.Reset(d)` still eliminates per-iteration heap allocations in hot loops.
+- **Operations**: Replace `time.Sleep(d)` with a `select` on `timer.C` and `ctx.Done()` in any long wait so `SIGTERM` shutdowns don't hang waiting for sleeps to finish.
+
+## ⚠️ Edge Cases & Gotchas
+
+- **`AddDate` Month-End Overflow**: `Jan 31` + `AddDate(0, 1, 0)` becomes `March 2` (leap year) or `March 3` (non-leap year), **not** `Feb 28/29`. Clamp to the target month's last day explicitly.
+- **Silent Layout Mismatches**: Writing `"2006-02-01"` swaps month (`01`) and day (`02`) with zero compile warnings; test date layouts with a day > 12 (like the 15th) so swapped tokens fail immediately.
+- **Ambiguous Zone Abbreviations**: `"CST"` means US Central, China Standard, or Cuba Standard Time, and fixed abbreviations carry zero DST rules. Always pass full IANA names like `"America/Chicago"`.
+- **JSON Round-Trip Strips Monotonic Clock**: Serializing `t := time.Now()` to JSON and unmarshaling into `t2` drops the monotonic reading, causing `reflect.DeepEqual(t, t2)` and `t == t2` to return `false`. Strip monotonic clocks with `t = t.Round(0)` or assert with `t.Equal(t2)`.
+
+## 🔍 Spot the Bug
+
+Why does this test fail intermittently or always, even though `got` represents the exact same timestamp?
+
+::code-wrapper{language="go"}
+```go
+orig := time.Now()
+raw, _ := json.Marshal(orig)
+var got time.Time
+_ = json.Unmarshal(raw, &got)
+fmt.Println(orig == got, orig.Equal(got))
+```
+::
+
+<details>
+<summary>Answer</summary>
+
+It prints:
+
+::code-wrapper{language="shell"}
+```shell
+false true
+```
+::
+
+`time.Now()` attaches a monotonic clock reading (`m=+0.000...`) and uses `time.Local`. Marshaling to RFC 3339 text and unmarshaling back into `got` drops the monotonic clock reading (and parses the offset into a fixed/UTC location). Because `==` compares the monotonic field and `*time.Location` pointer in addition to the wall clock, `orig == got` evaluates to `false`, whereas `orig.Equal(got)` compares the underlying instant and returns `true`.
 
 </details>
 
 ## 📚 What's Next
 
-→ [25 — Testing & Benchmarking](/go/25-testing-and-benchmarking) — table-driven tests, benchmarks, fuzzing, httptest, and coverage.
+→ [25 — Testing & Benchmarking](/go/25-testing-and-benchmarking) — table-driven subtests, `b.Loop` benchmarks, fuzzing, `httptest`, and deterministic concurrency tests.

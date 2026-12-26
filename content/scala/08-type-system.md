@@ -7,7 +7,9 @@ tags: ["type", "system"]
 
 # 08 — Type System: Variance, Bounds, Givens & Phantom Types
 
-**Practice goal** · Represent a missing Java string without wrapping null in Some.
+Scala 3's type system is a compile-time proof engine designed to turn runtime crashes and illegal domain states into red squiggles in your editor—with zero runtime cost. Beginners often view generic annotations like `[+T]`, `given`/`using`, and `opaque type` as academic syntax, while pros recognize them as crisp answers to concrete engineering problems: *"Can a `List[Dog]` safely substitute for a `List[Animal]`?"*, *"How do I add JSON serialization to types I don't own?"*, and *"How do I prevent mixing `UserId` and `OrderId` longs without boxing overhead?"* Under the hood, most of these guarantees erase completely before JVM bytecode runs.
+
+**Practice goal** · Encode domain invariants, zero-cost ID wrappers, and ad-hoc polymorphism so illegal states fail at compile time.
 
 ## Quick prediction
 
@@ -15,357 +17,184 @@ What happens here, and why?
 
 ::code-wrapper{language="scala"}
 ```scala
-val x: Option[String] = Option(null)
+val raw: String = null
+println(Option(raw))
+println(Some(raw))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Produces None. Explicit Some(null) retains a null payload.
+`Option(null)` inspects its argument and returns `None`, whereas `Some(null)` blindly wraps `null` inside a `Some[String]`, planting a delayed `NullPointerException` for downstream `.map` callers. Always use `Option(x)` at nullable boundaries!
 
 </details>
 
-## Variance — The Subtyping of Generics
+## Variance — Producers (`+T`), Consumers (`-T`), and Mutability (`T`)
+
+If `Dog <: Animal` (`Dog` is a subtype of `Animal`), how does a container `Box[Dog]` relate to `Box[Animal]`?
+
+| Declaration | Name | Subtyping Rule | Allowed Positions | Classic Example |
+| :--- | :--- | :--- | :--- | :--- |
+| `Box[+T]` | **Covariant** | `Box[Dog] <: Box[Animal]` | **Out** (return values, immutable reads) | `List[+A]`, `Option[+A]` |
+| `Sink[-T]` | **Contravariant** | `Sink[Animal] <: Sink[Dog]` | **In** (method parameters / consumers) | `Ordering[-A]`, `A => R` (in `A`) |
+| `Cell[T]` | **Invariant** | Unrelated | **Both** in and out (mutable read/write) | `Array[T]`, `mutable.Buffer[T]` |
+
+Why does a function `Animal => String` substitute cleanly where `Dog => String` is expected? Because any handler capable of accepting *any* `Animal` can safely accept a `Dog` (contravariant input `-A`, covariant output `+R`):
 
 ::code-wrapper{language="scala"}
 ```scala
-// Variance controls whether C[Sub] is a subtype of C[Super].
+trait Animal { def name: String }
+final case class Dog(name: String) extends Animal
 
-// INVARIANT [T] (default): C[Sub] is NOT a subtype of C[Super]
-//   Safe: can read AND write T. Used for mutable collections.
-class MutableBox[T](var value: T)
-// MutableBox[Dog] is NOT a MutableBox[Animal] — adding a Cat would corrupt it.
-
-// COVARIANT [+T]: if Sub <: Super, then C[Sub] <: C[Super]
-//   Safe: can only READ T (produce/return), never write (consume/accept).
-//   Used for immutable collections, producers, return types.
-class ImmutableList[+T]                                  // List[Dog] <: List[Animal] ✅
-// ImmutableList[Dog].head: Animal ← safe, a Dog IS an Animal
-// Cannot have def append(t: T) — would allow adding Cat to List[Dog]
-
-// CONTRAVARIANT [-T]: if Sub <: Super, then C[Super] <: C[Sub] (INVERTED)
-//   Safe: can only WRITE T (consume/accept), never read (produce/return).
-//   Used for consumers, function parameters, comparators.
-trait Comparator[-T]:
-  def compare(a: T, b: T): Int
-// Comparator[Animal] <: Comparator[Dog] ← safe, comparing Dogs as Animals is fine
-// A function Animal => String is a subtype of Dog => String:
-val f: Animal => String = a => a.name
-val g: Dog => String = f                  // OK! Function1 is contravariant in its parameter
-
-// The variance positions rule (the "in/out" rule):
-//   +T: T can appear in RETURN positions (out), never in parameter positions (in)
-//   -T: T can appear in PARAMETER positions (in), never in return positions (out)
-//    T: T can appear anywhere (both in and out)
+val describeAnimal: Animal => String = a => a.name.toUpperCase
+val describeDog: Dog => String = describeAnimal // Animal => String <: Dog => String
 ```
 ::
 
-## Variance Constraints — The Lower Bound Trick
+### The Lower-Bound Trick (`[U >: T]`)
+
+How does an immutable covariant `List[+T]` offer a `prepend` method when method parameters are contravariant ("in") positions? By widening to a supertype `U >: T`:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Problem: covariant List[+T] needs a "prepend" method, but prepend takes T as a
-// parameter (contravariant position) — conflicts with +T variance.
-//
-// Solution: lower bound on the type parameter
-class MyList[+T]:
-  // def prepend(t: T): MyList[T]  ← COMPILE ERROR: covariant T in contravariant position
-  def prepend[U >: T](u: U): MyList[U] = ???  // ✅ U is a supertype of T, T appears in covariant position
-
-// When you prepend a Cat to a MyList[Dog]:
-//   U = LUB(Cat, Dog) = Animal
-//   Result: MyList[Animal]
-// This is EXACTLY how List's :: works — it widens the element type as needed.
-
-val dogs: MyList[Dog] = MyList(dog1, dog2)
-val animals: MyList[Animal] = dogs.prepend(cat1)  // U=Animal, returns MyList[Animal]
-
-// ❌ ANTI-PATTERN: making a mutable collection covariant
-// class MutList[+T](var head: T)  ← COMPILE ERROR: covariant T in var (contravariant position)
-// Because var generates both getter (covariant) AND setter (contravariant) — conflicting.
+enum Chain[+T]:
+  case Empty
+  case Link(head: T, tail: Chain[T])
+  def prepend[U >: T](elem: U): Chain[U] = Link(elem, this) // widens Dog + Cat -> Chain[Animal]!
 ```
 ::
 
-## Type Classes with `given` / `using` — Scala 3
+## Type Classes with `given` and `using`
+
+Inheritance requires modifying a class when you define it; **type classes** let you attach new capabilities (formatting, ordering, JSON codecs) retroactively to *any* type—including `Int`, `List`, or third-party classes—resolved statically at compile time.
 
 ::code-wrapper{language="scala"}
 ```scala
-// Type class: a trait parameterized by a type, with instances provided via 'given'.
-// This is ad-hoc polymorphism — different behavior per type, without inheritance.
+trait JsonEncoder[A]:
+  extension (a: A) def toJson: String
 
-trait Show[T]:
-  extension (t: T) def show: String
+object JsonEncoder: // companion scope is searched automatically — zero imports needed!
+  given JsonEncoder[Int] with
+    extension (n: Int) def toJson: String = n.toString
 
-trait Eq[T]:
-  extension (t: T) def ===(other: T): Boolean
+  given [A: JsonEncoder]: JsonEncoder[List[A]] with
+    extension (xs: List[A]) def toJson: String = xs.map(_.toJson).mkString("[", ",", "]")
 
-// Instances — provided as 'given' values, resolved by the compiler via 'using'
-given Show[Int] with
-  extension (t: Int) def show: String = s"Int($t)"
-
-given Show[String] with
-  extension (t: String) def show: String = s""""$t""""
-
-given Show[Boolean] with
-  extension (t: Boolean) def show: String = t.toString
-
-// Usage — 'using' parameter is resolved automatically from the given scope
-def printAll[T](values: List[T])(using s: Show[T]): Unit =
-  values.foreach(v => println(s.show(v)))  // or: v.show (extension method via the given)
-
-printAll(List(1, 2, 3))                     // → Int(1), Int(2), Int(3) — Show[Int] resolved
-printAll(List("a", "b"))                    // → "a", "b" — Show[String] resolved
-
-// Context-bound sugar: [T: Show] means (using Show[T])
-def serialize[T: Show](t: T): String = summon[Show[T]].show(t)
-// summon[Show[T]] retrieves the given instance from scope
+println(List(1, 2, 3).toJson) // -> "[1,2,3]" (compiler synthesizes JsonEncoder[List[Int]])
 ```
 ::
 
-## Type Class Instance Resolution — Priority & Scope
+Note the context-bound shorthand `[A: JsonEncoder]`: it desugars to an implicit parameter `(using JsonEncoder[A])`, which you can inspect explicitly anytime via `summon[JsonEncoder[A]]`.
+
+## Higher-Kinded Types (`F[_]`)
+
+While `List[Int]` is a concrete type (`*`), `List` itself is a **type constructor** (`* -> *`) waiting for a type argument. Abstracting over `F[_]` lets you write pipeline logic once that works across `Option`, `Either`, `List`, or `Future`:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Given instances are resolved by the compiler in this priority order:
-//   1. Explicitly passed: f(using myInstance)
-//   2. Local given in the current scope
-//   3. Given in the companion object of the type class (Show)
-//   4. Given in the companion object of the type (Show[Int] in Int's companion — can't do for Int)
-//   5. Imported givings: import MyGivens.*
+trait Mappable[F[_]]:
+  extension [A](fa: F[A]) def fmap[B](f: A => B): F[B]
 
-// Ambiguous givens → compile error
-given Show[Int] with extension (t: Int) def show = t.toString
-given Show[Int] with extension (t: Int) def show = s"int=$t"
-// serialize(42) → ERROR: ambiguous givens: both Show[Int] instances match
+given Mappable[Option] with
+  extension [A](fa: Option[A]) def fmap[B](f: A => B): Option[B] = fa.map(f)
 
-// Organize givens in companion objects for automatic availability:
-object Show:
-  given Show[Int] with extension (t: Int) def show = t.toString
-  given Show[String] with extension (t: String) def show = s""""$t""""
-  given [T: Show] => Show[List[T]] with           // conditional instance — needs Show[T]
-    extension (list: List[T]) def show =
-      list.map(_.show).mkString("[", ",", "]")
-
-// Now Show[List[Int]] is auto-derived from Show[Int] — no manual instance needed
-serialize(List(1, 2, 3))                   // → "[1,2,3]"
+def shout[F[_]: Mappable](in: F[String]): F[String] = in.fmap(_.toUpperCase + "!")
+println(shout(Some("scala"))) // -> Some("SCALA!")
 ```
 ::
 
-## Higher-Kinded Types — `F[_]`
+## Opaque Types — Zero-Cost Domain Safety
+
+Wrapping `Long` inside `case class UserId(value: Long)` allocates a 16-byte JVM object header unless carefully unboxed. Scala 3 `opaque type` gives you a distinct compile-time type that erases to a raw primitive `long` at runtime:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Higher-kinded type: a type constructor that takes a type parameter.
-// List is * → * (takes one type, produces one type). List[Int] is a concrete type.
+object Ids:
+  opaque type UserId  = Long
+  opaque type OrderId = Long
+  object UserId:
+    def apply(v: Long): UserId = v
+  object OrderId:
+    def apply(v: Long): OrderId = v
 
-// Functor: a type class for things you can map over
-trait Functor[F[_]]:
-  extension [A](fa: F[A]) def map[B](f: A => B): F[B]
-
-given Functor[List] with
-  extension [A](fa: List[A]) def map[B](f: A => B): List[B] = fa.map(f)
-
-given Functor[Option] with
-  extension [A](fa: Option[A]) def map[B](f: A => B): Option[B] = fa.map(f)
-
-// Usage: works on ANY functor, regardless of concrete type
-def doubleAll[F[_]: Functor](fa: F[Int]): F[Int] = fa.map(_ * 2)
-doubleAll(List(1, 2, 3))                    // → List(2, 4, 6)
-doubleAll(Some(42))                         // → Some(84)
-doubleAll(None)                             // → None
-
-// Monad: extends Functor with flatMap (sequencing)
-trait Monad[F[_]] extends Functor[F]:
-  extension [A](fa: F[A])
-    def flatMap[B](f: A => F[B]): F[B]
-    def map[B](f: A => B): F[B] = flatMap(a => pure(f(a)))
-  def pure[A](a: A): F[A]
-
-given Monad[Option] with
-  extension [A](fa: Option[A])
-    def flatMap[B](f: A => Option[B]): Option[B] = fa.flatMap(f)
-  def pure[A](a: A): Option[A] = Some(a)
-
-// Generic monadic computation — works for Option, List, Future, IO, etc.
-def compose[F[_]: Monad, A, B, C](f: A => F[B], g: B => F[C])(a: A): F[C] =
-  f(a).flatMap(g)                           // no knowledge of F's concrete type
+import Ids.*
+val u = UserId(42L)
+val o = OrderId(42L)
+// val bug: UserId = o // COMPILE ERROR: Found OrderId, Required UserId (both raw `long` on JVM!)
 ```
 ::
 
 ## Phantom Types — Compile-Time State Machines
 
+A **phantom type** is a type parameter `[S]` that never appears in any runtime field—it exists purely to lock methods behind compile-time state proofs (`=:=` or `<:<`):
+
 ::code-wrapper{language="scala"}
 ```scala
-// Phantom types: type parameters that exist only at compile time, erased at runtime.
-// Used to encode state transitions in the type system — invalid transitions don't compile.
+sealed trait DoorState
+trait Locked extends DoorState
+trait Open   extends DoorState
 
-sealed trait ConnectionState
-object ConnectionState:
-  trait Disconnected extends ConnectionState
-  trait Connecting extends ConnectionState
-  trait Connected extends ConnectionState
-  trait Closed extends ConnectionState
+final class Door[S <: DoorState] private ():
+  def unlock(using S =:= Locked): Door[Open] = new Door[Open]
+  def enter(using S =:= Open): String        = "Welcome inside!"
 
-// The type parameter [S] is phantom — it never appears in fields.
-// It exists ONLY to track state at compile time.
-final class Connection[S <: ConnectionState] private (val host: String, val port: Int):
-  // State transitions encoded in return types
-  def connect()(using S <:< ConnectionState.Disconnected): Connection[ConnectionState.Connecting] =
-    new Connection[ConnectionState.Connecting](host, port)  // runtime: same object, new phantom type
+object Door:
+  def locked: Door[Locked] = new Door[Locked]
 
-  def waitForConnection()(using S <:< ConnectionState.Connecting): Connection[ConnectionState.Connected] =
-    new Connection[ConnectionState.Connected](host, port)
-
-  def disconnect()(using S <:< ConnectionState.Connected): Connection[ConnectionState.Disconnected] =
-    new Connection[ConnectionState.Disconnected](host, port)
-
-  def close()(using S <:< ConnectionState.Disconnected): Connection[ConnectionState.Closed] =
-    new Connection[ConnectionState.Closed](host, port)
-
-object Connection:
-  def create(host: String, port: Int): Connection[ConnectionState.Disconnected] =
-    new Connection[ConnectionState.Disconnected](host, port)
-
-// Usage — invalid transitions DON'T COMPILE:
-val conn = Connection.create("api.x.com", 443)  // Connection[Disconnected]
-// conn.disconnect()  // ERROR: not in Connected state
-val connecting = conn.connect()                   // Connection[Connecting]
-// connecting.connect()  // ERROR: not in Disconnected state
-val connected = connecting.waitForConnection()    // Connection[Connected]
-val disconnected = connected.disconnect()         // Connection[Disconnected]
-val closed = disconnected.close()                 // Connection[Closed]
-// closed.connect()  // ERROR: not in Disconnected state (it's Closed)
-
-// Runtime cost: ZERO. The type parameter [S] is erased — no field stores it.
-// The `<:<` evidence parameter is a `null` at runtime (optimized away by the compiler).
+// Door.locked.enter     // COMPILE ERROR: Cannot prove Locked =:= Open
+val msg = Door.locked.unlock.enter // compiles, zero extra bytes on the heap!
 ```
 ::
 
-## Opaque Types — Zero-Cost Type Aliases
+## Match Types — Type-Level Computation
+
+Scala 3 **match types** let the compiler compute a return type from an input type without reflection or macros:
 
 ::code-wrapper{language="scala"}
 ```scala
-// opaque type: a type alias that's ONLY visible inside its defining object.
-// Outside the object, it's a distinct type — the compiler prevents mixing it with the underlying type.
+type Elem[X] = X match
+  case String      => Char
+  case Array[t]    => t
+  case Iterable[t] => t
 
-object AccountId:
-  opaque type AccountId = Long              // outside: AccountId is its own type
-  def apply(l: Long): AccountId = l         // smart constructor
-  extension (id: AccountId) def value: Long = id  // accessor (only works if in scope)
-
-object UserId:
-  opaque type UserId = Long
-  def apply(l: Long): UserId = l
-  extension (id: UserId) def value: Long = id
-
-// At runtime: AccountId and UserId are both just `long` — zero overhead.
-// At compile time: they're distinct types.
-val acct: AccountId = AccountId(42)
-val user: UserId = UserId(42)
-// acct == user  // COMPILE ERROR: different types, even though both are Long at runtime
-// acct + 1      // COMPILE ERROR: AccountId has no + method (no extension defined)
-
-// This replaces value classes (AnyVal) for primitive wrappers — no boxing, no wrapper object.
-```
-::
-
-## Match Types — Compile-Time Type-Level Computation
-
-::code-wrapper{language="scala"}
-```scala
-// Match types: pattern match on types at the TYPE level, evaluated by the compiler.
-// This is type-level programming — the "result" is a type, computed at compile time.
-
-// Type-level boolean
-type Bool = true | false
-type Not[B <: Boolean] = B match
-  case true  => false
-  case false => true
-// Not[true] → false (computed by compiler, not runtime)
-
-// Type-level list operations
-type Size[T <: Tuple] <: Int = T match
-  case EmptyTuple => 0
-  case _ *: tail => 1 + Size[tail]          // recursive match type
-
-summon[Size[(Int, String, Boolean)] =:= 3]  // compiles: compiler computed 3
-
-// Type-level serialization — choose a representation per type
-type WireFormat[T] = T match
-  case Int       => Int
-  case Long      => Long
-  case String    => String
-  case Boolean   => Boolean
-  case Option[t] => Option[WireFormat[t]]
-  case List[t]   => Array[WireFormat[t]]    // List[Int] → Array[Int] (no boxing!)
-
-// The compiler reduces WireFormat[List[Option[Int]]] to Array[Option[Int]]
-// This is how libraries like Magnolia derive type classes generically.
-```
-::
-
-## Type Projections & Dependent Types
-
-::code-wrapper{language="scala"}
-```scala
-// Path-dependent type: a type that depends on a value (instance)
-class Repository:
-  type Entity                            // abstract type member
-  def get(id: Long): Option[Entity]
-  def save(e: Entity): Long
-
-class UserRepo extends Repository:
-  type Entity = User                     // concrete: Entity is User
-  def get(id: Long): Option[User] = ???
-  def save(e: User): Long = ???
-
-class OrderRepo extends Repository:
-  type Entity = Order                    // concrete: Entity is Order
-  def get(id: Long): Option[Order] = ???
-  def save(e: Order): Long = ???
-
-// The type repo.Entity depends on which repo instance you use
-def transfer(from: Repository, to: Repository)(e: from.Entity): to.Entity = ???
-// from.Entity and to.Entity are different types — can't mix them.
-// This prevents passing a User to an OrderRepo — type-safe at compile time.
+summon[Elem[List[Double]] =:= Double] // verified at compile time!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**`summon[T]` to verify type evidence at compile time**: `summon[T =:= U]` succeeds only if T and U are the same type — use for compile-time assertions.
-
-::code-wrapper{language="scala"}
-```scala
-summon[Int =:= Int]                        // compiles (evidence exists)
-// summon[Int =:= String]                  // compile error (no evidence)
-```
-::
-
-**`<:<` for safe downcasts**: `def f(x: Any)(using ev: x.type <:< String)` — only callable when the compiler can prove the type relationship.
-
-**Given instances in companion objects for automatic availability**: Place `given` instances in the companion of the type class — they're always in scope without imports.
+- **Performance**: Replace Scala 2 `extends AnyVal` wrappers with Scala 3 `opaque type` — `AnyVal` still boxes whenever stored in `Option[Id]` or `List[Id]`, whereas `opaque type` inside `Array[UserId]` can stay an unboxed `long[]` inside its defining scope.
+- **Idiom**: Place default `given` instances inside the **companion object** of either the type class or the target domain type so callers never need wildcard `import MyImplicits.given` statements.
+- **Debug**: Use `summon[A =:= B]` or `summon[A <:< B]` as zero-runtime-cost unit tests for your type signatures and match types.
+- **Clarity**: Prefer Scala 3 union types (`Int | String`) for closed, ad-hoc error or config unions before reaching for heavy type-class machinery.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Variance and arrays**: Scala `Array[T]` is INVARIANT (unlike Java's covariant arrays). This prevents `ArrayStoreException` at compile time — a deliberate fix.
-
-**Type erasure breaks pattern matching on generics**: `case x: List[Int]` and `case x: List[String]` match the SAME thing at runtime (both are `List`). Use `ClassTag` or `TypeTest` for reified type checks.
-
-**`given` ambiguity is a compile error, not a runtime error**: Two givens of the same type in scope → the compiler refuses to pick. Unlike implicit resolution in Scala 2 (which sometimes picked "more specific"), Scala 3 requires explicit disambiguation.
-
-**Phantom types increase type complexity**: Overuse makes signatures hard to read. Use for genuine state-machine constraints (connection states, builder phases), not for trivial distinctions.
+- **Safety — `Array[T]` is invariant for a reason**: Java made `String[]` a subtype of `Object[]`, causing runtime `ArrayStoreException`s. Scala makes `Array[T]` strictly invariant to catch bad writes at compile time.
+- **Gotcha — `opaque type` inside `List` still boxes on the JVM**: The JVM generics model (`List<Object>`) boxes *all* primitives (`List[Long]` and `List[UserId]` alike). Opaque types save the *extra* wrapper-class allocation on top of `java.lang.Long`, and eliminate boxing entirely for direct parameters and return values.
+- **Clarity — Ambiguous `given` resolution**: If two matching `given` instances have equal specificity in scope, Scala 3 refuses to guess. Pass one explicitly via `fn(x)(using customEncoder)` rather than playing import-ordering games.
+- **Safety — Type erasure with `ClassTag`**: To allocate a generic `Array[T]` at runtime, require `(using scala.reflect.ClassTag[T])` so the compiler passes the runtime JVM component class.
 
 ## 🧠 Quick Quiz
 
-Why does `List[Any]` accept `List[Int]`, `List[String]`, etc., but `Array[Any]` does NOT accept `Array[Int]`?
+Does this trait compile? If not, which exact position violates variance rules and how do you fix it?
+
+::code-wrapper{language="scala"}
+```scala
+trait Cache[+V]:
+  def get(key: String): Option[V]
+  def put(key: String, value: V): Cache[V]
+```
+::
 
 <details>
 <summary>Answer</summary>
 
-- `List` is covariant (`List[+T]`). `List[Int] <: List[Any]` because `Int <: Any`. This is safe because `List` is immutable — you can't add a `String` to a `List[Int]` (it returns a new `List`, the original is unchanged).
-- `Array` is invariant (`Array[T]`). `Array[Int]` is NOT a subtype of `Array[Any]`. This is safe because `Array` is mutable — if `Array[Int]` were a subtype of `Array[Any]`, you could do `val anyArr: Array[Any] = intArr; anyArr(0) = "string"` — a `String` in an `int[]` would be an `ArrayStoreException` at runtime.
+**It fails to compile!** `Cache[+V]` declares `V` as **covariant** (`+`), which means `V` may only appear in *output* (return) positions. In `def put(key: String, value: V)`, `value: V` sits in a *contravariant* parameter position (if `Cache[Dog]` were treated as a `Cache[Animal]`, a caller could call `.put("k", Cat())` on a dog cache!).
 
-Scala learned from Java's mistake (Java arrays are covariant and DO throw `ArrayStoreException` at runtime). Scala's invariant arrays prevent this at compile time.
+**Fixes**:
+1. If `Cache` is **immutable** (returns an updated `Cache`), widen with a lower bound: `def put[U >: V](key: String, value: U): Cache[U]`.
+2. If `Cache` is **mutable**, make it invariant: `trait Cache[V]`.
+
 </details>

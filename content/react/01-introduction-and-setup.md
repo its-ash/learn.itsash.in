@@ -7,341 +7,226 @@ tags: ["introduction", "setup"]
 
 # 01 — Introduction & Setup
 
-A component is a function that describes part of a screen. In a JSX project, try `function Total() { return <strong>{2 + 3}</strong> }` and render `<Total />`. The braces evaluate an expression, so the page shows 5.
+In plain DOM code, you manually hunt down HTML elements and mutate them step by step—a fragile approach that turns into spaghetti as soon as multiple UI parts depend on the same data. React flips this upside down with one equation: **`UI = f(state)`**, where components are pure functions that return a lightweight description of the screen. Under the hood, a pro pictures React in two distinct phases: **Render** (calling your component functions to build a virtual element tree) and **Commit** (diffing that tree against the previous one and applying only the exact DOM mutations needed).
 
-**Practice goal** · Measure an element only after it mounts.
+**Practice goal** · Understand how React mounts, compiles JSX into element objects, and enforces render purity.
 
 ## Quick prediction
 
-What happens in this component or test?
+What happens immediately on the line after `createRoot(node).render(<App />)` executes?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-createRoot(node).render(<App />)
+createRoot(document.getElementById('root')).render(<App />)
+console.log(document.querySelector('h1'))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Returns before effects necessarily run. Read mounted DOM in an effect or ref.
+`console.log` may log `null`! With React 18+'s concurrent root (`createRoot`), `.render()` schedules work and can return before child components finish rendering or effects fire. Always inspect or measure mounted DOM inside a `useEffect` or callback `ref`, never synchronously after `.render()`.
 
 </details>
 
-## What React Actually Is
+## Declarative vs. Imperative UI
 
-::code-wrapper{language="javascript" filename="react_core_model.js"}
+Imperative code tells the browser *how* to mutate existing nodes step by step. Declarative React code describes *what* the UI must look like for the current state, letting React calculate the DOM transition.
+
+| Approach | How You Update a Badge | Failure Mode at Scale |
+|---|---|---|
+| **Imperative (Vanilla / jQuery)** | Find `.badge`, set `textContent`, toggle `.hidden` class manually in every caller. | Easy to forget one caller and leave the badge out of sync with actual data. |
+| **Declarative (React)** | Return `{count > 0 && <span className="badge">{count}</span>}` from state. | Impossible for the badge text and visibility to drift out of sync with `count`. |
+
+**❌ Naive Imperative Thinking Inside React**:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// React = a declarative, component-based UI library. Not a framework.
-// No router, no data layer, no state manager. ONE job: keep the UI in sync
-// with your data via virtual DOM diffing and unidirectional data flow.
-
-// THE MENTAL MODEL:
-//   state → render → virtual DOM → diff → commit to real DOM
-//
-// You describe WHAT the UI should look like for a given state.
-// React figures out HOW to transition the real DOM to match.
-// You NEVER write: document.createElement, element.appendChild, etc.
-
-// Components are plain functions. Props are arguments. JSX is syntax sugar.
-// Logic reuse is JS composition (hooks, custom hooks), not template DSLs.
-
-// DECLARATIVE vs IMPERATIVE:
-// Imperative (jQuery): find element → update text → add class → attach listener
-// Declarative (React): set state → React re-renders → DOM is updated automatically
-```
-::
-
-## Mounting: createRoot and Concurrent Rendering
-
-::code-wrapper{language="javascript" filename="mounting.js"}
-```javascript
-import { createRoot } from 'react-dom/client'
-import App from './App'
-
-// React 18+: createRoot enables concurrent features (automatic batching,
-// transitions, Suspense for data fetching). The legacy ReactDOM.render is deprecated.
-const root = createRoot(document.getElementById('root'))
-root.render(<App />)
-
-// createRoot returns a root object with:
-//   root.render(jsx)     — re-render (usually called once; React handles the rest)
-//   root.unmount()       — tear down the entire tree, clean up all effects
-
-// If you're hydrating SSR markup:
-// import { hydrateRoot } from 'react-dom/client'
-// const root = hydrateRoot(document.getElementById('root'), <App />)
-// — must match the server-rendered HTML exactly or React warns.
-```
-::
-
-## Project Scaffolding: Vite
-
-::code-wrapper{language="bash" filename="scaffold.sh"}
-```bash
-# Vite is the standard for new React projects (CRA is deprecated).
-# Fast dev server (esbuild), optimized build (Rollup), HMR out of the box.
-
-npm create vite@latest my-app -- --template react
-cd my-app && npm install && npm run dev
-
-# For TypeScript:
-npm create vite@latest my-app -- --template react-ts
-```
-::
-
-::code-wrapper{language="json" filename="package.json"}
-```json
-{
-  "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
-  },
-  "devDependencies": {
-    "@vitejs/plugin-react": "^4.3.0",
-    "vite": "^6.0.0"
-  }
+function BadStatus({ isOnline }) {
+  useEffect(() => {
+    document.getElementById('dot').style.background = isOnline ? 'green' : 'gray'
+  }, [isOnline])
+  return <span id="dot" />
 }
 ```
 ::
 
-::code-wrapper{language="javascript" filename="vite.config.js"}
+**✅ Pro Declarative Fix**:
+
+::code-wrapper{language="javascript"}
 ```javascript
+function GoodStatus({ isOnline }) {
+  return <span style={{ background: isOnline ? 'green' : 'gray' }} />
+}
+```
+::
+
+**Why**: React owns the DOM nodes it renders. Bypassing React with `document.getElementById` breaks down when multiple `<BadStatus />` instances mount (duplicate IDs) or when React replaces the node during reconciliation and wipes your manual mutation.
+
+## Mounting: `createRoot` vs. `hydrateRoot`
+
+React 18+ mounts through `react-dom/client`, unlocking concurrent rendering, automatic state batching, and transitions.
+
+::code-wrapper{language="javascript" filename="src/main.jsx"}
+```javascript
+import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+import App from './App'
+
+const root = createRoot(document.getElementById('root'))
+root.render(<StrictMode><App /></StrictMode>)
+```
+::
+
+If your server already rendered the HTML (SSR/SSG), attach event listeners without destroying existing DOM nodes using `hydrateRoot`:
+
+::code-wrapper{language="javascript"}
+```javascript
+import { hydrateRoot } from 'react-dom/client'
+
+hydrateRoot(document.getElementById('root'), <App />)
+```
+::
+
+## Scaffolding with Vite
+
+Create React App (CRA) is deprecated. Modern single-page React projects use **Vite**, which transforms JSX rapidly via Oxc/esbuild/SWC in dev and bundles optimized chunks for production.
+
+::code-wrapper{language="bash"}
+```bash
+npm create vite@latest my-app -- --template react-ts
+cd my-app && npm install && npm run dev
+```
+::
+
+A minimal `vite.config.ts` wires up the React fast-refresh plugin:
+
+::code-wrapper{language="typescript" filename="vite.config.ts"}
+```typescript
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
 export default defineConfig({
   plugins: [react()],
-  server: {
-    port: 3000,
-    open: true,  // auto-open browser on dev start
-  },
-  build: {
-    outDir: 'dist',
-    sourcemap: true,  // production sourcemaps for debugging
-  },
+  server: { port: 3000, open: true },
 })
 ```
 ::
 
-## Production Project Structure
+Keep your `src/` folder organized around features and clear responsibilities rather than dumping 80 components into one flat directory:
 
-::code-wrapper{language="text" filename="project_structure.txt"}
-```text
-src/
-├── main.jsx               # entry — createRoot().render(<App/>)
-├── App.jsx                # root component, router setup
-├── components/
-│   ├── ui/                # generic reusable: Button, Input, Modal
-│   └── features/          # domain-specific: ProductCard, UserMenu
-├── hooks/                 # custom hooks: useDebounce, useFetch, useAuth
-├── context/               # context providers: AuthContext, ThemeContext
-├── lib/                   # third-party config: api client, analytics
-├── utils/                 # pure helpers: formatDate, parseQuery
-├── assets/                # images, fonts, icons (if not in public/)
-└── styles/                # global CSS, theme variables
-```
-::
+| Path | Responsibility |
+|---|---|
+| `src/main.tsx` | Entry point: `createRoot`, `StrictMode`, and top-level providers. |
+| `src/App.tsx` | Application shell, top-level error boundary, and router setup. |
+| `src/features/<domain>/` | Co-located feature components, hooks, API queries, and types. |
+| `src/components/ui/` | Reusable design-system primitives (`Button`, `Modal`, `Input`). |
+| `src/hooks/` & `src/utils/` | Shared cross-feature custom hooks and pure JS helper functions. |
 
-## Strict Mode: What It Catches
+## What JSX Actually Compiles To (and `$$typeof` Security)
 
-::code-wrapper{language="javascript" filename="strict_mode.js"}
+Browsers do not understand JSX. Your build tool transforms every `<Tag>` into a JSX runtime call (`_jsx` in React 17+ automatic runtime, or `React.createElement` classically) that returns a plain JavaScript object:
+
+::code-wrapper{language="javascript"}
 ```javascript
-import { StrictMode } from 'react'
+// What you write:
+const el = <h1 className="hero">Hi, {user.name}</h1>
 
-// StrictMode renders components TWICE in development (not production).
-// It also re-runs effects (mount → unmount → mount) to surface bugs.
-// This is intentional — it catches:
-//   1. Impure renders (side effects in render body)
-//   2. Missing effect cleanups
-//   3. Stale state from mutations
-// The double-invoke is DEV ONLY — production renders once.
-
-createRoot(rootEl).render(
-  <StrictMode>
-    <App />
-  </StrictMode>
-)
-
-// EXAMPLE of what StrictMode catches:
-function BuggyComponent() {
-  const [count, setCount] = useState(0)
-  // ANTI-PATTERN: side effect in render body
-  console.log('rendering')  // runs TWICE per state change in StrictMode
-  document.title = `Count: ${count}`  // mutation during render — SHOULD be in useEffect
-  return <button onClick={() => setCount(c => c + 1)}>{count}</button>
+// What React creates in memory at runtime:
+const rawObject = {
+  $$typeof: Symbol.for('react.transitional.element'), // XSS shield!
+  type: 'h1',
+  key: null,
+  props: { className: 'hero', children: ['Hi, ', user.name] },
 }
-// StrictMode makes the double-render visible so you catch the impurity in dev,
-// not in production where it causes subtle state desync.
 ```
 ::
 
-## JSX → JavaScript Compilation
+Why does `$$typeof` use a `Symbol`? Because **JSON cannot serialize Symbols**. If an attacker tricks your API into returning a malicious JSON object shaped like `{ type: 'script', props: { ... } }` and you render `{apiResponse}`, `JSON.parse` produces an object without the `Symbol`, and React refuses to render it.
 
-::code-wrapper{language="javascript" filename="jsx_compilation.js"}
+## Why `<StrictMode>` Double-Renders in Development
+
+`<StrictMode>` intentionally invokes your component functions **twice** and runs `mount → cleanup → mount` on every `useEffect` in development builds (never in production). It exists to expose impure renders early.
+
+**❌ Impure Render Exposed by `StrictMode`**:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// JSX is NOT HTML — it's syntax sugar for React.createElement calls.
-// Babel/SWC transforms it at build time.
+let guestCount = 0
 
-// WHAT YOU WRITE:
-const element = <h1 className="title">Hello, {name}</h1>
-
-// WHAT THE COMPILER PRODUCES:
-const element = React.createElement('h1', { className: 'title' }, 'Hello, ', name)
-
-// WHICH IS A PLAIN OBJECT:
-// {
-//   type: 'h1',
-//   props: { className: 'title', children: ['Hello, ', name] },
-//   key: null,
-//   ref: null,
-//   $$typeof: Symbol.for('react.element')  // security: prevents XSS via injection
-// }
-
-// THE $$typeof SYMBOL is React's XSS defense — if a malicious script injects
-// a JSON object that looks like a React element, it won't have the valid Symbol
-// and React will refuse to render it. Symbols can't be serialized in JSON.
+function GuestBadge() {
+  guestCount += 1 // Mutates external variable during render!
+  return <p>Guest #{guestCount}</p> // Shows #2, #4, #6 in StrictMode!
+}
 ```
 ::
 
-## Anti-Pattern: Direct DOM Manipulation
+**✅ Pure Component Fix**:
 
-::code-wrapper{language="javascript" filename="anti_pattern_dom.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-// ANTI-PATTERN: mixing imperative DOM manipulation with React
-function BadInput() {
-  const ref = useRef()
-  useEffect(() => {
-    // DON'T do this — React already manages this DOM node
-    ref.current.style.color = 'red'
-    ref.current.setAttribute('data-custom', 'true')
-  }, [])
-  return <input ref={ref} />
-  // If React re-renders and replaces this node, your manual attributes are lost.
-  // The DOM is React's output — don't fight it from the outside.
+function GuestBadge({ guestNumber }) {
+  return <p>Guest #{guestNumber}</p> // Same input → exact same output
 }
-
-// PRODUCTION: let React manage the DOM, use state for dynamic values
-function GoodInput({ isValid }) {
-  return <input style={{ color: isValid ? 'inherit' : 'red' }} data-custom={isValid} />
-}
-// React reconciles style and attributes — no manual DOM touches needed.
-// Use refs ONLY for: focus management, scroll position, measuring layout,
-// integrating with non-React libraries (Chapter 8).
 ```
 ::
+
+**Why**: Concurrent React may pause, discard, or restart an in-progress render before committing to the DOM. If your render function mutates outer variables or touches `document.title`, abandoned renders corrupt application state.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript" filename="tips.js"}
-```javascript
-// [Idiom] Always use createRoot (React 18+), never ReactDOM.render — it's
-// deprecated and doesn't support concurrent features, automatic batching,
-// or transitions.
-
-// [Debug] If your app renders twice on every state update in dev, check
-// StrictMode first — it's intentional, not a bug. It disappears in production.
-
-// [Performance] Vite's dev server uses esbuild (Go-based) — orders of magnitude
-// faster than Babel for JSX transformation. Only the production build uses
-// Rollup for tree-shaking and code-splitting.
-
-// [Idiom] Keep main.jsx minimal — just createRoot + render + global providers.
-// All routing, layout, and logic belongs in App.jsx or child components.
-
-// [Safety] The $$typeof Symbol.for('react.element') check is React's built-in
-// XSS defense. Never bypass it by manually constructing element objects —
-// always use JSX or React.createElement.
-```
-::
+- **Idiom**: Always mount with `createRoot` from `react-dom/client`—legacy `ReactDOM.render` was removed in React 19 and disables concurrent features.
+- **Debug**: When `console.log` inside a component fires twice locally, don't remove `<StrictMode>` to hide it—check whether your render or `useEffect` is missing a cleanup function.
+- **Architecture**: Keep `main.tsx` boring: mount the root and wrap global providers (`StrictMode`, `QueryClientProvider`, `RouterProvider`). Put real UI and layout inside `App.tsx` or routes so components stay easy to test in isolation.
+- **Safety**: Never hand-craft `{ type, props }` objects to pretend they are React elements; let JSX or `createElement` attach the genuine `$$typeof` symbol automatically.
+- **Performance**: Prefer the `react-ts` Vite template from day one—TypeScript catches mistyped prop names at zero runtime cost.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript" filename="edge_cases.js"}
+- **Gotcha**: Calling `createRoot(el)` more than once on the same DOM container throws a warning and corrupts the Fiber root. Store the returned `root` once if you ever need to call `root.render(...)` or `root.unmount()` again.
+- **Gotcha**: `"Target container is not a DOM element"` means your JS bundle executed before `<div id="root"></div>` was parsed. Use `<script type="module" src="/src/main.tsx">` (modules defer automatically) inside `index.html`.
+- **Gotcha**: In `StrictMode`, an effect that opens a `WebSocket` or `setInterval` without returning a cleanup function immediately leaks **two** active connections on mount:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Gotcha] StrictMode double-invokes effects (mount → unmount → mount) in dev.
-// If your effect creates a WebSocket connection without cleanup, you'll get
-// TWO connections in dev. Always implement cleanup in useEffect.
-
-// [Gotcha] createRoot can only be called ONCE per DOM element. Calling
-// root.render() multiple times is fine (it updates), but creating two roots
-// on the same element throws. To update, reuse the root object.
-
-// [Gotcha] ReactDOM.render (legacy) and createRoot have different batching
-// behavior — legacy doesn't batch outside React event handlers; createRoot
-// (React 18+) batches EVERYTHING (timeouts, promises, native events).
-
-// [Gotcha] If you see "Target container is not a DOM element" — your script
-// is running before the DOM is ready. Ensure the script tag has defer, or
-// your entry point runs after the #root element exists in the document.
-
-// [Gotcha] Hydration mismatch warnings occur when server-rendered HTML differs
-// from what React expects on the client. Common causes: timestamps, Math.random(),
-// browser-only APIs in the initial render, or different data between server and client.
+useEffect(() => {
+  const ws = new WebSocket('wss://example.com/live')
+  return () => ws.close() // Mandatory: closes the first dev mount cleanly
+}, [])
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha**: Hydration mismatches (`hydrateRoot`) happen whenever initial render output differs between server and browser—classic culprits are `new Date().toLocaleTimeString()`, `Math.random()`, or reading `window.innerWidth` during the first render.
 
-A developer's component shows a value in the DOM that doesn't update when state changes:
+## 🔍 Spot the Bug
 
-::code-wrapper{language="javascript" filename="spot_the_bug.js"}
+Why is writing to `document.title` directly inside the component body a subtle production bug?
+
+::code-wrapper{language="javascript"}
 ```javascript
-function Counter() {
-  const [count, setCount] = useState(0)
-  document.title = `Count: ${count}`  // ← side effect in render body
-  return <button onClick={() => setCount(c => c + 1)}>Count: {count}</button>
+function UnreadTitle({ unread }) {
+  document.title = `(${unread}) Inbox`
+  return <span>{unread} unread messages</span>
 }
 ```
 ::
-
-The button text updates, but `document.title` sometimes lags or shows the wrong value. Why?
 
 <details>
 <summary>Answer</summary>
 
-`document.title = ...` runs in the render body, not in a `useEffect`. React may render a component multiple times before committing to the DOM (especially in StrictMode, which double-invokes render). The render phase must be **pure** — no side effects, no mutations. Side effects belong in `useEffect`, which runs *after* the DOM commit:
+`document.title = ...` is an external DOM side effect executing during the **Render** phase instead of after the **Commit** phase. Under concurrent features (like `useTransition`), React may render `<UnreadTitle unread={5} />` in memory to prepare a background transition, then bail out or delay committing it—yet `document.title` has already been mutated to `(5) Inbox` while the screen still shows old UI!
+
+Move external synchronization into `useEffect`, which runs strictly *after* React commits the render to the real DOM:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-function Counter() {
-  const [count, setCount] = useState(0)
+function UnreadTitle({ unread }) {
   useEffect(() => {
-    document.title = `Count: ${count}`
-  }, [count])  // runs after commit, only when count changes
-  return <button onClick={() => setCount(c => c + 1)}>Count: {count}</button>
+    document.title = `(${unread}) Inbox`
+  }, [unread])
+  return <span>{unread} unread messages</span>
 }
 ```
 ::
 
-In StrictMode (dev), the render body runs twice per update — the `document.title` gets set twice with potentially stale values from an abandoned render. In production it usually works by accident, but the render phase is not guaranteed to be a 1:1 mapping to commits. Move side effects to `useEffect`.
-
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
-```javascript
-// 1. React = declarative UI library. You describe WHAT the UI looks like for
-//    a given state; React diffs the virtual DOM and commits minimal real-DOM changes.
-//    Never imperatively manipulate DOM that React manages.
-
-// 2. createRoot (React 18+) enables concurrent features, automatic batching,
-//    and transitions. Legacy ReactDOM.render is deprecated — don't use it.
-
-// 3. Vite is the standard scaffold (CRA is deprecated). esbuild for dev speed,
-//    Rollup for production builds. npm create vite@latest my-app -- --template react
-
-// 4. StrictMode renders twice and re-runs effects in DEV to catch impure renders
-//    and missing cleanups. This is intentional — it vanishes in production.
-
-// 5. JSX compiles to React.createElement() calls → plain objects with
-//    $$typeof: Symbol.for('react.element') as XSS defense. Never construct
-//    element objects manually — always use JSX or createElement.
-```
-::

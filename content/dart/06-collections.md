@@ -7,6 +7,8 @@ tags: ["collections"]
 
 # Dart — Collections, Iterables & Allocation Patterns
 
+Collections sit directly on the hot path of every Dart backend and 120fps Flutter frame build. Knowing when a transformation stays lazy versus allocating a backing array—and knowing the difference between an unmodifiable view, a defensive copy, and a canonical `const` literal—prevents GC churn and silent state corruption. Under the hood, a pro pictures `Iterable` pipelines (`map`, `where`, `expand`) as zero-buffer wrapper objects pulling one element at a time, and `List` / `LinkedHashMap` / `LinkedHashSet` as contiguous or compact hash-indexed buffers whose `==` checks pointer identity rather than contents.
+
 **Practice goal** · Preserve duplicate events while deduplicating their IDs.
 
 ## Quick prediction
@@ -15,276 +17,208 @@ What happens here, and why?
 
 ::code-wrapper{language="dart"}
 ```dart
-print({1, 1, 2}.length);
+final empty = {};
+print(empty.runtimeType);
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 2. Set literals collapse duplicate values.
+Prints `_Map<dynamic, dynamic>` (a `Map`, **not** a `Set`!). Because `{}` syntax existed for maps before Dart added set literals, an untyped `{}` without type context always defaults to a `Map`. Write `<int>{}` or `final Set<int> empty = {};` to create an empty `Set`.
 
 </details>
 
-## Lazy Iterable Chains — Evaluation Semantics
+## Lazy `Iterable` Chains vs Premature Allocation
+
+Methods like `.map()`, `.where()`, `.take()`, and `.expand()` return lazy `Iterable` decorators—zero elements are processed and zero lists are allocated until a terminal operation (`.toList()`, `for-in`, `.fold()`) pulls values through the chain.
+
+**❌ Naive Beginner Snippet — `.toList()` After Every Step**
 
 ::code-wrapper{language="dart"}
 ```dart
-// map/where/expand return LAZY Iterables — no computation until iterated.
-// Each `.toList()` materializes the chain (one allocation, one pass).
-
-// ❌ Anti-pattern: calling .toList() after every step (multiple allocations).
-var result = numbers
-    .map((n) => n * 2)      // lazy Iterable
-    .toList()                // ← allocates a List here (premature)
-    .where((n) => n > 5)    // lazy Iterable (on a List, re-iterates)
-    .toList()                // ← another allocation
-    .map((n) => n.toString()) // lazy
-    .toList();               // ← yet another
-
-// ✓ Correct: chain lazy operations, materialize ONCE at the end.
-var resultFixed = numbers
-    .map((n) => n * 2)       // lazy
-    .where((n) => n > 5)     // lazy
-    .map((n) => n.toString()) // lazy
-    .toList();               // single allocation, single pass
-
-// Lazy iterables re-evaluate on each iteration — no caching:
-var numbers = [1, 2, 3];
-var doubled = numbers.map((n) { print('mapping $n'); return n * 2; });
-doubled.toList();  // prints: mapping 1, mapping 2, mapping 3
-doubled.toList();  // prints again: mapping 1, mapping 2, mapping 3 (re-evaluated!)
-// If the mapping is expensive, cache with .toList() and reuse the list.
+final out = nums
+    .map((n) => n * 2).toList() // allocates List #1
+    .where((n) => n > 5).toList() // allocates List #2
+    .map((n) => '#$n').toList(); // allocates List #3
 ```
 ::
 
-## `sort` — In-Place, Returns `void`
+**✅ Pro Fix — Fuse Lazy Decorators, Materialize Once**
 
 ::code-wrapper{language="dart"}
 ```dart
-// ❌ Anti-pattern: assigning the result of sort() — it returns void.
-var sorted = [3, 1, 2].sort();  // sorted is void! sort() is in-place.
-print(sorted);  // null (or compile error in strict mode)
+final out = nums
+    .map((n) => n * 2)
+    .where((n) => n > 5)
+    .map((n) => '#$n')
+    .toList(); // 1 pass, 1 List allocation
+```
+::
 
-// ✓ Correct: sort a copy (don't mutate the original).
-var numbers = [3, 1, 2];
-var sorted = [...numbers]..sort();  // spread creates a copy, cascade sorts it
-print(sorted);   // [1, 2, 3]
-print(numbers);  // [3, 1, 2] — original unchanged
+**Why**: Chaining lazy `Iterable` adapters fuses traversal into a single `moveNext()` pull loop without intermediate heap arrays. Conversely, remember that an unmaterialized `Iterable` **does not cache**—iterating it twice runs every callback twice!
 
-// Custom comparator — for descending or multi-field sort:
-var users = [
-  (name: 'Alice', age: 30),
-  (name: 'Bob', age: 25),
-  (name: 'Alice', age: 25),
-];
+## `sort()` Mutates In-Place and Returns `void`
 
-// Sort by name (asc), then by age (desc):
-users.sort((a, b) {
-  final nameCmp = a.name.compareTo(b.name);
-  if (nameCmp != 0) return nameCmp;
-  return b.age.compareTo(a.age);  // descending age
-});
-// [(name: Alice, age: 30), (name: Alice, age: 25), (name: Bob, age: 25)]
+Dart intentionally returns `void` from mutating methods like `List.sort()` and `List.shuffle()` so callers never mistake an in-place mutation for a fresh copy.
 
-// Comparable<T> — for types with a natural ordering:
-class Priority implements Comparable<Priority> {
-  final int level;
-  const Priority(this.level);
-  @override
-  int compareTo(Priority other) => level.compareTo(other.level);
+**❌ Naive Beginner Snippet — Assigning `sort()` or Mutating Input**
+
+::code-wrapper{language="dart"}
+```dart
+List<int> rank(List<int> scores) {
+  scores.sort(); // silently mutates caller's list!
+  return scores;
 }
-var tasks = [Priority(3), Priority(1), Priority(2)];
-tasks.sort();  // uses compareTo — [1, 2, 3]
 ```
 ::
 
-## Spread & Collection-If — Conditional Construction
+**✅ Pro Fix — Spread Copy + Cascade (`..sort()`)**
 
 ::code-wrapper{language="dart"}
 ```dart
-// Spread (...) flattens another iterable into a literal.
-// Null-aware spread (...?) skips if the iterable is null.
-var base = [1, 2, 3];
-var extended = [0, ...base, 4];  // [0, 1, 2, 3, 4]
+List<int> rank(List<int> scores) => [...scores]..sort();
 
-List<int>? maybeNull;
-var safe = [0, ...?maybeNull, 4];  // [0, 4] — null spread is a no-op
+// Multi-key sort using Dart 3 records: name asc, age desc
+users.sort((a, b) {
+  final c = a.name.compareTo(b.name);
+  return c != 0 ? c : b.age.compareTo(a.age);
+});
+```
+::
 
-// Collection-if — conditional elements in a literal (Flutter widget trees):
-var widgets = <Widget>[
-  Text('Header'),
-  if (showAd) BannerAd(),           // included only if showAd is true
-  if (user != null) ...[
-    ProfilePic(user!),
-    UserName(user!),
-  ],                                 // spread a conditional group
-  if (items.isEmpty)
-    EmptyState()
-  else
-    ...items.map((i) => ItemWidget(i)),  // if-else in a collection literal
+**Why**: `[...scores]` allocates a shallow copy in one contiguous pre-sized buffer, and the cascade operator `..sort()` invokes `sort()` on that new list while evaluating to the list receiver itself rather than `sort()`'s `void` return.
+
+## Declarative Literals — Spread, `...?`, Collection-`if` & `for`
+
+Dart compiles collection-control-flow elements (`if`, `for`, `...`, `...?`) directly into fast buffer writes during literal construction, eliminating imperative `add` / `addAll` ceremony in UI trees and JSON payloads.
+
+::code-wrapper{language="dart"}
+```dart
+List<String> buildMenu({required bool isAdmin, List<String>? plugins}) => [
+  'Home',
+  if (isAdmin) ...['Users', 'Audit'],
+  ...?plugins, // null-aware spread: safe no-op when plugins == null
+  for (var i = 1; i <= 2; i++) 'Slot $i',
 ];
-
-// Collection-for — programmatic elements:
-var indices = [for (var i = 0; i < 5; i++) 'item-$i'];
-// ['item-0', 'item-1', 'item-2', 'item-3', 'item-4']
-
-// Nested — build complex structures declaratively:
-var matrix = [
-  for (var r = 0; r < 3; r++)
-    [for (var c = 0; c < 3; c++) r * 3 + c]
-];
-// [[0,1,2], [3,4,5], [6,7,8]]
 ```
 ::
 
-## Immutable Collections — Views vs Copies
+## Immutability Spectrum — `const` vs Views vs Defensive Copies
+
+Not all "read-only" collections offer the same isolation guarantee:
+
+| Mechanism | Allocated When | Reflects Source Mutations? | Mutation Attempt |
+|---|---|---|---|
+| `const [1, 2]` | Compile time (canonicalized) | Never (deeply immutable) | Throws `UnsupportedError` |
+| `UnmodifiableListView(src)` | Runtime (`O(1)` wrapper) | **Yes** — live window over `src` | Throws `UnsupportedError` |
+| `List.unmodifiable(src)` | Runtime (`O(n)` shallow copy) | **No** — copies elements into fixed buffer | Throws `UnsupportedError` |
+
+**❌ Naive Beginner Snippet — Exposing a Live View Over Mutable State**
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── const: compile-time, deeply immutable, canonicalized ──
-const colors = ['red', 'green'];  // same instance everywhere, zero allocation
-// colors.add('blue');  // ✗ UnsupportedError
+import 'dart:collection';
 
-// ── List.unmodifiable: runtime, throws on mutation, but is a VIEW ──
-var source = [1, 2, 3];
-var view = List.unmodifiable(source);
-// view.add(4);  // ✗ UnsupportedError
-source.add(4);
-print(view);  // [1, 2, 3, 4] — view reflects source mutation!
-
-// ✓ For a true immutable copy: wrap a copy, not the source.
-var immutable = List.unmodifiable([...source]);  // copy then wrap
-source.add(5);
-print(immutable);  // [1, 2, 3, 4] — unaffected by source mutation after copy
-
-// ── Set.unmodifiable / Map.unmodifiable: same semantics ──
-var setView = Set.unmodifiable({1, 2, 3});
-var mapView = Map.unmodifiable({'a': 1, 'b': 2});
-
-// For persistent (structural sharing) immutable collections, use packages:
-// - package:built_collection — persistent immutable List/Map/Set
-// - package:fast_immutable_collections — high-performance persistent collections
+final _items = [1, 2];
+List<int> get snapshot => UnmodifiableListView(_items);
+// Caller can't call snapshot.add(3), BUT _items.clear() empties snapshot!
 ```
 ::
 
-## `reduce` vs `fold` — Empty Collection Behavior
+**✅ Pro Fix — Copy with `List.unmodifiable` When True Snapshot Semantics Matter**
 
 ::code-wrapper{language="dart"}
 ```dart
-// reduce: combines elements, NO initial value — throws on empty.
-// ❌ Anti-pattern: reduce on a possibly-empty list.
-int sum(List<int> nums) => nums.reduce((a, b) => a + b);  // throws StateError on []
-sum([]);  // Uncaught Error: Bad state: no element
-
-// ✓ Correct: fold with an initial value — safe on empty.
-int sumSafe(List<int> nums) => nums.fold(0, (a, b) => a + b);  // 0 on empty
-sumSafe([]);  // 0
-
-// fold with a different initial type (e.g., building a string):
-String csv = [1, 2, 3].fold('', (acc, n) => acc.isEmpty ? '$n' : '$acc,$n');
-// '1,2,3'
-
-// reduce's return type matches the element type:
-var max = [3, 1, 4, 1, 5].reduce((a, b) => a > b ? a : b);  // 5 (int)
-
-// For first/last/single on possibly-empty: use firstWhere with orElse:
-var first = [1, 2, 3].firstWhere((n) => n > 5, orElse: () => -1);  // -1
+final _items = [1, 2];
+List<int> get snapshot => List.unmodifiable(_items); // copies elements once
 ```
 ::
 
-## Equality — Collections Are Identity
+**Why**: `UnmodifiableListView` (from `dart:collection`) wraps the existing list reference in `O(1)`—great for zero-copy read getters, dangerous if callers expect an immutable point-in-time snapshot. `List.unmodifiable` copies the elements into an internal fixed-length unmodifiable array so subsequent mutations to `_items` cannot leak into `snapshot`.
+
+## Safe Reductions & Lookups on Empty Collections
+
+Methods without a fallback (`reduce`, `first`, `last`, `single`, `firstWhere` without `orElse`) throw `StateError` on empty iterables.
+
+**❌ Naive Beginner Snippet — `reduce` on Dynamic Input**
 
 ::code-wrapper{language="dart"}
 ```dart
-// Built-in collections use IDENTITY for ==, not value equality.
-print([1, 2] == [1, 2]);  // false — different instances
-print({1, 2} == {1, 2});  // false
-print({'a': 1} == {'a': 1});  // false
-
-// ❌ Anti-pattern: using == to compare collection contents.
-bool sameContent(List<int> a, List<int> b) => a == b;  // always false for distinct lists
-
-// ✓ Correct: use listEquals / setEquals / mapEquals (Flutter) or DeepCollectionEquality.
-import 'package:flutter/foundation.dart';
-print(listEquals([1, 2], [1, 2]));  // true
-
-import 'package:collection/collection.dart';
-const deepEq = DeepCollectionEquality();
-print(deepEq.equals([1, [2, 3]], [1, [2, 3]]));  // true — nested deep equality
-print(deepEq.equals({'a': [1, 2]}, {'a': [1, 2]}));  // true
-
-// Records have structural equality built in:
-print((1, 2) == (1, 2));  // true — records compare by value, no helper needed
-print((x: 1, y: 2) == (x: 1, y: 2));  // true
+int total(List<int> prices) => prices.reduce((a, b) => a + b); // throws on []!
 ```
 ::
+
+**✅ Pro Fix — `fold` and `.firstOrNull` / `.firstWhereOrNull`**
+
+::code-wrapper{language="dart"}
+```dart
+int total(List<int> prices) => prices.fold(0, (sum, p) => sum + p);
+final head = <int>[].firstOrNull; // null (built into Dart 3 dart:core!)
+```
+::
+
+**Why**: `fold` seeds an explicit accumulator (returning `0` immediately on `[]` and allowing an output type different from the element type), while Dart 3's built-in `.firstOrNull`, `.lastOrNull`, `.singleOrNull`, and `.elementAtOrNull(i)` avoid exception-driven control flow.
+
+## Equality — Identity vs Structural Value Equality
+
+Built-in `List`, `Set`, and `Map` inherit `Object.==` (pointer identity). Two distinct lists with identical elements are **not** `==` and hash to different buckets as `Map` keys!
+
+::code-wrapper{language="dart"}
+```dart
+print([1, 2] == [1, 2]); // false (two distinct heap allocations)
+print(const [1, 2] == const [1, 2]); // true (canonicalized to same pointer!)
+print((1, 2) == (1, 2)); // true (Dart 3 Records compare structurally by value!)
+```
+::
+
+When comparing runtime collections in state management or tests, use `listEquals` / `mapEquals` (`package:flutter/foundation.dart`) or `const ListEquality().equals(a, b)` / `DeepCollectionEquality` (`package:collection`).
 
 ## 💡 Tips & Tricks
 
-- **Performance**: chain lazy `Iterable` operations (`map`/`where`/`expand`) and call `.toList()` once at the end — single allocation, single pass. Avoid `.toList()` after every step (multiple intermediate lists).
-- **Idiom**: `[...list]..sort()` for a sorted copy — spread creates a new list, cascade sorts it in-place, returns the list. Doesn't mutate the original. Prefer over `list.toList()..sort()` (clearer intent).
-- **Idiom**: use `fold` (not `reduce`) for possibly-empty collections — `fold(0, (a, b) => a + b)` returns `0` on empty; `reduce` throws `StateError`. `fold` also supports a different return type than the element type.
-- **Idiom**: use collection-if/for in widget trees — `[Text('header'), if (showAd) Ad(), for (var item in items) ItemWidget(item)]` builds lists declaratively. Eliminates `addAll` and `if-then-add` boilerplate.
-- **Idiom**: `...?` (null-aware spread) for optional nested collections — `[...?optionalList]` skips if `optionalList` is null. Cleaner than `if (list != null) [...list]`.
+- **Performance**: Prefer `for (final x in list)` over `.forEach((x) => ...)` in hot paths—it avoids closure allocation, plays cleanly with `await` / `break` / `return`, and lets the compiler promote local variables inside the loop body.
+- **Performance**: Pre-size known-capacity buffers with `List.filled(n, 0)` or `List.generate(n, fn, growable: false)` so the VM allocates a tight non-growable array without capacity-doubling copies.
+- **Idiom**: Deduplicate objects by key while preserving original order using an inline `Set` capture in `.where()`:
+::code-wrapper{language="dart"}
+```dart
+final seen = <String>{};
+final uniqueEvents = events.where((e) => seen.add(e.id)).toList();
+```
+::
+- **Safety**: Use `map.putIfAbsent(key, () => compute())` or `map.update(key, (v) => v + 1, ifAbsent: () => 1)` to perform single-lookup atomic read-modify-write updates on Dart's compact `LinkedHashMap`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`{}` is an empty `Map`, not a `Set`**: `var x = {}` infers `Map<dynamic, dynamic>`. Use `var x = <int>{}` or `Set<int>()` for an empty Set.
-- **`map`/`where` return lazy `Iterable`**: not a `List`. No `[]` indexing (well, `elementAt` works but iterates from the start). Call `.toList()` to cache and get `List` methods.
-- **`sort()` is in-place, returns `void`**: `var sorted = list.sort()` assigns `void`. Use `[...list]..sort()` for a sorted copy.
-- **`reduce` throws on empty**: `[].reduce(...)` throws `StateError`. Use `fold` with an initial value for possibly-empty collections.
-- **`List.filled(n, x)` is fixed-length by default**: can't `add`/`remove`, but can modify elements (`list[0] = ...`). Use `List.filled(n, x, growable: true)` or `<int>[]` for a growable list.
-- **`List.unmodifiable` is a view**: mutations to the source are visible through the view. Use `List.unmodifiable([...source])` for an immutable copy.
-- **`const` collections are canonicalized**: `const [1,2,3]` is the same instance everywhere (`identical` is true). Mutating throws. Zero allocation at runtime.
-- **`==` for collections is identity**: `[1,2] == [1,2]` is `false`. Use `listEquals`, `DeepCollectionEquality`, or records (structural equality).
-- **Lazy `Iterable` re-evaluates on each iteration**: `var gen = fib(); gen.take(10).toList(); gen.take(10).toList();` runs the generator twice. Cache with `.toList()` for reuse.
-- **`Set` default is `LinkedHashSet`**: preserves insertion order, but don't rely on it semantically. If order matters, use a `List`. `HashSet` (hash-based) is faster but unordered.
+- **Gotcha — `Iterable.length` Can Be `O(n)`**: On a filtered `where(...)` iterable, `.length` walks every single element to count matches, and `.isEmpty` is `O(1)` up to the first match. Never write `if (iter.length == 0)`—always use `iter.isEmpty` or `iter.isNotEmpty`!
+- **Gotcha — `List.filled` Shares Object References**: `List.filled(3, <int>[])` puts the **exact same list instance** in all 3 slots; mutating `grid[0].add(1)` mutates `grid[1]` and `grid[2]`. Use `List.generate(3, (_) => <int>[])` for independent mutable elements.
+- **Gotcha — Concurrent Modification**: Adding or removing keys from a `List`, `Set`, or `Map` while iterating it throws `ConcurrentModificationError`. Iterate over a snapshot (`for (final k in map.keys.toList())`) or use `.removeWhere(...)`.
+- **Gotcha — `const` Equality Trap**: `const [1, 2] == const [1, 2]` returns `true` only because compile-time canonicalization merged them into one address—switching either side to runtime `[1, 2]` silently flips `==` to `false`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A developer filters and maps a list, but the side effect runs more times than expected:
+A developer builds a 3×3 tic-tac-toe board and marks only the top-left cell, yet three cells change. Why?
 
 ::code-wrapper{language="dart"}
 ```dart
-var numbers = [1, 2, 3, 4, 5];
-var result = numbers
-    .map((n) { print('mapping $n'); return n * 2; })
-    .where((n) => n > 4);
-
-print(result.first);  // prints: mapping 1, mapping 2, mapping 3 → 6
-print(result.last);   // prints: mapping 1, mapping 2, mapping 3, mapping 4, mapping 5 → 10
+void main() {
+  final board = List.filled(3, List.filled(3, '.'));
+  board[0][0] = 'X';
+  print(board); // [[X, ., .], [X, ., .], [X, ., .]]
+}
 ```
 ::
-
-Why does `mapping` print for `1` and `2` even though they're filtered out?
 
 <details>
 <summary>Answer</summary>
 
-The `map` and `where` operations return **lazy `Iterable`s** — no computation happens until the iterable is actually traversed. When `.first` is called, the iterable is traversed from the beginning:
+The inner `List.filled(3, '.')` expression is evaluated **once** before calling the outer `List.filled`, so all three rows of `board` hold references to the **exact same inner `List<String>` instance**. Writing `board[0][0] = 'X'` mutates index `0` of that shared row.
 
-1. `.first` needs the first element matching `where((n) => n > 4)`.
-2. The chain is: `map` → `where`. To get the first `where` match, it pulls from `map`.
-3. `map(1)` → `print('mapping 1')` → `2`. `where(2 > 4)` → false. Continue.
-4. `map(2)` → `print('mapping 2')` → `4`. `where(4 > 4)` → false. Continue.
-5. `map(3)` → `print('mapping 3')` → `6`. `where(6 > 4)` → true. Return `6`.
-
-The map function runs for ALL elements up to the first match — even those filtered out by `where`. The `where` predicate receives the mapped result, not the original.
-
-When `.last` is called, the iterable is traversed **again from the beginning** (lazy, no caching) — all 5 elements are mapped and filtered to find the last match.
-
-The fix — materialize once if you need multiple accesses, and be aware that lazy chains process all upstream elements up to the point of the match:
+Allocate a fresh inner list per row using `List.generate`:
 
 ::code-wrapper{language="dart"}
 ```dart
-// Materialize once, reuse:
-var materialized = numbers
-    .map((n) { print('mapping $n'); return n * 2; })
-    .where((n) => n > 4)
-    .toList();  // runs once: mapping 1, 2, 3, 4, 5
-print(materialized.first);  // 6 (no re-evaluation)
-print(materialized.last);   // 10 (no re-evaluation)
+final board = List.generate(3, (_) => List.filled(3, '.'));
+board[0][0] = 'X'; // [[X, ., .], [., ., .], [., ., .]]
 ```
 ::
 

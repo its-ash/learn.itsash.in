@@ -7,11 +7,13 @@ tags: ["testing"]
 
 # 24 — Testing
 
+Component tests fail in real engineering teams not because assertions are missing, but because tests assert internal state hooks and CSS class names that break on every innocent refactor. Staff engineers picture a component test as an automated screen-reader user: it mounts the React fiber tree into a simulated DOM (`jsdom`), queries accessible ARIA roles and labels, dispatches full browser event sequences (`focus` → `keydown` → `input` → `click`), and asserts visible outcomes. Testing observable behavior gives you fearless refactoring without brittle test suites.
+
 **Practice goal** · Wait for an alert to disappear after retry.
 
 ## Quick prediction
 
-What happens in this component or test?
+What happens when this query runs on an alert that is already visible, and you want to verify it disappears after clicking "Retry"?
 
 ::code-wrapper{language="javascript"}
 ```javascript
@@ -22,11 +24,13 @@ await screen.findByRole('alert')
 <details>
 <summary>Check your reasoning</summary>
 
-Waits for appearance. Use queryByRole for immediate absence and waitForElementToBeRemoved for disappearance.
+`findByRole` resolves immediately because the alert is *already* in the DOM—it waits for appearance, not removal. To assert immediate absence use `expect(screen.queryByRole('alert')).not.toBeInTheDocument()`, and to wait for an existing element to unmount asynchronously use `await waitForElementToBeRemoved(() => screen.queryByRole('alert'))`.
 
 </details>
 
 ## Setup: Vitest + React Testing Library
+
+Install Vitest, `jsdom` for fast Node-based DOM simulation, React Testing Library for rendering and queries, `user-event` for realistic browser input sequences, and `jest-dom` for semantic DOM matchers like `toBeInTheDocument()`.
 
 ::code-wrapper{language="bash" filename="install.sh"}
 ```bash
@@ -34,12 +38,15 @@ npm install -D vitest @testing-library/react @testing-library/user-event @testin
 ```
 ::
 
+Register `jest-dom` matchers once in a setup file so every test file inherits assertions like `toHaveAccessibleName()` and `toBeDisabled()`.
+
 ::code-wrapper{language="javascript" filename="vitest.setup.js"}
 ```javascript
-// vitest.setup.js — runs before all tests
 import '@testing-library/jest-dom/vitest'
 ```
 ::
+
+Configure Vitest to mount components inside `jsdom` and skip redundant CSS parsing during unit tests.
 
 ::code-wrapper{language="javascript" filename="vitest.config.js"}
 ```javascript
@@ -49,257 +56,225 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   plugins: [react()],
   test: {
-    environment: 'jsdom',      // DOM simulation
+    environment: 'jsdom',
     setupFiles: ['./vitest.setup.js'],
-    globals: true,             // expect, describe, it available globally
-    css: false,                // don't process CSS in tests
+    globals: true,
+    css: false,
   },
 })
 ```
 ::
 
-## The Core Pattern: render → query → assert
+## The Core Pattern: Render → Interact → Assert
 
-::code-wrapper{language="javascript" filename="basic_test.js"}
+Every resilient React test follows three steps: render the component with real props, locate elements the way an assistive-technology user finds them (`getByRole`), and drive interactions asynchronously with `userEvent`.
+
+::code-wrapper{language="javascript" filename="Button.test.jsx"}
 ```javascript
 import { render, screen } from '@testing-library/react'
-import { describe, it, expect } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { expect, it, vi } from 'vitest'
 import Button from './Button'
 
-describe('Button', () => {
-  it('renders the label', () => {
-    render(<Button label="Click me" />)
-    // screen.getByRole queries the DOM by ARIA role — the most accessible query
-    expect(screen.getByRole('button', { name: 'Click me' })).toBeInTheDocument()
-  })
+it('fires onClick when activated by the user', async () => {
+  const user = userEvent.setup()
+  const handleClick = vi.fn()
+  render(<Button label="Save" onClick={handleClick} />)
 
-  it('calls onClick when clicked', async () => {
-    const user = userEvent.setup()  // simulates real browser interactions
-    const handleClick = vi.fn()     // vitest mock function
-    render(<Button label="Save" onClick={handleClick} />)
-
-    await user.click(screen.getByRole('button', { name: 'Save' }))
-    expect(handleClick).toHaveBeenCalledOnce()
-  })
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  expect(handleClick).toHaveBeenCalledOnce()
 })
 ```
 ::
 
-## Queries: Which to Use and Why
+## Query Priority & Async Variants
 
-::code-wrapper{language="javascript" filename="queries.js"}
+Choosing the right query enforces accessibility for free: if `getByRole('button', { name: 'Submit' })` cannot find your button, a real screen-reader user cannot find it either.
+
+| Priority | Query | Primary Use Case |
+| :--- | :--- | :--- |
+| **1 (Best)** | `getByRole` | Interactive controls, headings, landmarks, alerts (`{ name: '...' }`) |
+| **2** | `getByLabelText` | Form inputs, selects, and textareas bound to a `<label>` |
+| **3** | `getByPlaceholderText` | Fallback only when no visible label exists (fix the UI if possible) |
+| **4** | `getByText` | Non-interactive paragraphs, badges, and status messages |
+| **5** | `getByDisplayValue` / `getByAltText` | Pre-filled form values and `<img alt="...">` elements |
+| **6 (Last Resort)** | `getByTestId` | Canvas nodes or dynamic containers with no semantic role or text |
+
+Each query comes in three timing/cardinality variants:
+- **`getBy*` / `getAllBy*`**: Synchronous; throws immediately if `0` matches (or `>1` for `getBy*`). Use for elements already rendered.
+- **`queryBy*` / `queryAllBy*`**: Synchronous; returns `null` (or `[]`) when absent. Use **only** to assert an element is *not* in the DOM.
+- **`findBy*` / `findAllBy*`**: Asynchronous; polls with `MutationObserver` up to `1000ms` by default. Use whenever rendering waits on a `Promise` or state transition.
+
+**❌ Naive: Coupling tests to `data-testid`**
+
+::code-wrapper{language="javascript"}
 ```javascript
-// QUERY PRIORITY (from Testing Library docs — test as a user would interact):
-// 1. getByRole — most accessible, mirrors how AT users find elements
-// 2. getByLabelText — for form fields (labels are the user's way to find inputs)
-// 3. getByPlaceholderText — fallback for inputs without labels
-// 4. getByText — for non-interactive text content
-// 5. getByDisplayValue — for inputs/selects by their current value
-// 6. getByAltText — for images
-// 7. getByTitle — for elements with title attributes
-// 8. getByTestId — LAST resort: not accessible, couples to implementation
-
-// VARIANTS:
-//   getBy*     — returns 1 match, throws if 0 or >1 (use when you expect exactly 1)
-//   queryBy*   — returns 1 match or null, throws if >1 (use for "not in document" asserts)
-//   getAllBy*  — returns array, throws if 0 (use when multiple matches expected)
-//   findBy*    — async: waits up to 1000ms for element to appear (use for async renders)
-
-// ANTI-PATTERN: using getByTestId when a role query works
-screen.getByTestId('submit-button')  // ← couples to test ID, not accessible
-screen.getByRole('button', { name: 'Submit' })  // ← mirrors user experience, accessible
+expect(screen.getByTestId('submit-btn')).toBeInTheDocument()
 ```
 ::
 
-## userEvent over fireEvent
+**✅ Pro Fix: Querying by accessible role and name**
 
-::code-wrapper{language="javascript" filename="user_event.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-import userEvent from '@testing-library/user-event'
+expect(screen.getByRole('button', { name: /submit/i })).toBeEnabled()
+```
+::
 
-// userEvent simulates REAL browser interactions: focus, blur, key events,
-// input events, click events — all in the correct order, just like a real user.
-// fireEvent only dispatches the specific event you name — missing intermediate events.
+**Why**: A `<div data-testid="submit-btn">` passes the naive test even though keyboard users cannot focus or activate it; `getByRole('button')` verifies semantic HTML, accessible naming, and interactive state in one line.
 
-// ANTI-PATTERN: fireEvent for user interactions
+## `userEvent` over `fireEvent`
+
+**❌ Naive: Dispatching a synthetic `change` event directly**
+
+::code-wrapper{language="javascript"}
+```javascript
 fireEvent.change(input, { target: { value: 'hello' } })
-// Only dispatches 'change' — skips focus, keydown, input events.
-// Components that depend on those intermediate events break.
-
-// PRODUCTION: userEvent for all user interactions
-const user = userEvent.setup()
-await user.type(input, 'hello')     // dispatches focus → keydown → input → keyup per char
-await user.click(button)            // dispatches mouseover → mousemove → mousedown → focus → mouseup → click
-await user.tab()                    // simulates tab key navigation
-await user.keyboard('{Enter}')      // simulates keydown + keyup for Enter
-await user.selectOptions(select, 'option1')  // simulates selecting from a <select>
 ```
 ::
 
-## Testing Async Components
+**✅ Pro Fix: Simulating the full browser interaction pipeline**
 
-::code-wrapper{language="javascript" filename="async_test.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-import { render, screen, waitFor, within } from '@testing-library/react'
+const user = userEvent.setup()
+await user.type(input, 'hello')
+await user.keyboard('{Enter}')
+```
+::
 
-it('shows data after loading', async () => {
-  // Mock the fetch call
-  vi.spyOn(global, 'fetch').mockResolvedValue({
-    ok: true,
-    json: () => Promise.resolve({ name: 'Alice' }),
-  })
+**Why**: `fireEvent.change` dispatches a single synthetic DOM event, bypassing `focus`, `keydown`, `keyup`, and disabled/readOnly checks—so broken `onKeyDown` handlers or unfocusable inputs slip right past your test suite. `userEvent` runs the exact browser event sequence per character and respects element visibility and disabled attributes.
 
+## Testing Async Components & Removal
+
+When a component fetches data, combine `findBy*` (to await the resolved UI) with `waitForElementToBeRemoved` or `queryBy*` (to verify loading spinners or error banners clear cleanly).
+
+::code-wrapper{language="javascript" filename="UserProfile.test.jsx"}
+```javascript
+import { render, screen, waitForElementToBeRemoved } from '@testing-library/react'
+import { expect, it, vi } from 'vitest'
+import UserProfile from './UserProfile'
+
+it('replaces loading spinner with fetched user name', async () => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    Response.json({ name: 'Alice' })
+  )
   render(<UserProfile userId={1} />)
 
-  // findBy* waits up to 1000ms for the element to appear — for async renders
-  expect(await screen.findByText('Alice')).toBeInTheDocument()
-
-  // waitFor: for non-DOM assertions that need to wait
-  await waitFor(() => {
-    expect(fetch).toHaveBeenCalledWith('/api/users/1')
-  })
-
-  // Loading state should be gone
-  expect(screen.queryByText('Loading…')).not.toBeInTheDocument()
-})
-
-it('shows error on failed fetch', async () => {
-  vi.spyOn(global, 'fetch').mockRejectedValue(new Error('Network error'))
-  render(<UserProfile userId={1} />)
-  expect(await screen.findByText('Error: Network error')).toBeInTheDocument()
+  await waitForElementToBeRemoved(() => screen.queryByRole('status'))
+  expect(screen.getByRole('heading', { name: 'Alice' })).toBeInTheDocument()
 })
 ```
 ::
 
-## Testing Context Providers
+For network-layer mocking across multiple endpoints without monkey-patching `globalThis.fetch` in every test, teams use **MSW (Mock Service Worker)** to intercept requests at the Fetch/XHR boundary while keeping component code untouched.
 
-::code-wrapper{language="javascript" filename="context_test.js"}
+## Testing Context Providers & Custom Hooks
+
+Never mock `React.useContext` unless you are explicitly testing a missing-provider error boundary. Wrap the component under test in the real provider via a small helper so provider state and consumer logic run together.
+
+::code-wrapper{language="javascript" filename="renderWithTheme.jsx"}
 ```javascript
 import { render, screen } from '@testing-library/react'
 import { ThemeProvider } from './ThemeContext'
 
-// Wrap the component under test in the provider — don't mock the context
-// unless you specifically want to test behavior when the provider is absent.
 function renderWithTheme(ui, { theme = 'dark' } = {}) {
-  return render(
-    <ThemeProvider value={{ theme, toggle: vi.fn() }}>
-      {ui}
-    </ThemeProvider>
-  )
+  return render(<ThemeProvider initialTheme={theme}>{ui}</ThemeProvider>)
 }
 
-it('renders dark theme', () => {
+it('applies dark theme state from provider', () => {
   renderWithTheme(<ThemedCard />, { theme: 'dark' })
-  expect(screen.getByRole('region')).toHaveClass('card-dark')
+  expect(screen.getByRole('region')).toHaveAttribute('data-theme', 'dark')
+})
+```
+::
+
+To test a standalone custom hook that returns state and callbacks rather than JSX, use `renderHook` and wrap direct state mutations in `act`.
+
+::code-wrapper{language="javascript" filename="useCounter.test.js"}
+```javascript
+import { renderHook, act } from '@testing-library/react'
+import { useCounter } from './useCounter'
+
+it('increments count safely', () => {
+  const { result } = renderHook(() => useCounter(0))
+  act(() => result.current.increment())
+  expect(result.current.count).toBe(1)
 })
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript" filename="tips.js"}
+- **Idiom**: Assert user-visible behavior (roles, accessible names, form values, URL changes) rather than internal hook state or private helper calls so internal refactors never break green tests.
+- **Idiom**: Scope queries inside repeating rows, cards, or sidebars with `within(container)` instead of indexing fragile arrays from `getAllByRole`.
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Idiom] Test behavior, not implementation. Assert what the user sees (text,
-// roles, visibility), not internal state or method calls. Tests that check
-// "setState was called" break on refactoring without real bugs.
-
-// [Debug] Use screen.debug() to print the current DOM when a query fails:
-//   screen.debug()  // prints the full rendered HTML
-//   screen.debug(screen.getByRole('button'))  // prints just the button
-
-// [Idiom] Use within() to scope queries to a container:
-//   const { getByRole } = within(screen.getByTestId('sidebar'))
-//   getByRole('button', { name: 'Settings' })  // only searches within sidebar
-
-// [Performance] Use afterEach(() => { cleanup(); vi.restoreAllMocks() }) to
-// reset between tests. Without cleanup, rendered components persist and can
-// cause "multiple elements" errors in subsequent tests.
-
-// [Idiom] For custom hooks that don't return JSX, use @testing-library/react-hooks
-// (React 17) or render a test component that uses the hook (React 18+):
-//   function TestComponent() { const result = useMyHook(); return <div>{result}</div> }
+const row = screen.getByRole('row', { name: /invoice #104/i })
+await user.click(within(row).getByRole('button', { name: 'Delete' }))
 ```
 ::
+
+- **Debug**: Call `screen.debug()` to print the live DOM tree—or `screen.logTestingPlaygroundURL()` to inspect the exact `getByRole` query React Testing Library recommends for your markup.
+- **Safety**: Restore spies and timers after every test (`afterEach(() => vi.restoreAllMocks())`) so one test's mocked `fetch` rejection never leaks into the next test.
+- **Clarity**: Prefer explicit semantic assertions (`toHaveTextContent`, `toHaveAttribute`, `toBeDisabled`) over `toMatchSnapshot()`. Giant DOM snapshots break on every Tailwind class tweak and train developers to press `u` blindly without reading diffs.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript" filename="edge_cases.js"}
+- **Gotcha**: Calling `expect(await screen.findByRole('alert')).not.toBeInTheDocument()` always fails—`findBy*` throws a timeout error if the element is absent instead of returning `null`. Use `expect(screen.queryByRole('alert')).not.toBeInTheDocument()` for immediate absence.
+- **Gotcha**: Calling `userEvent.setup()` at the `describe` block top level shares keyboard/pointer modifier state across tests. Always call `const user = userEvent.setup()` inside each `it(...)` block (or a per-test factory).
+- **Gotcha**: `vi.mock('./api')` is hoisted by Vite's transform above all `import` statements at compile time. Referencing a local top-level variable inside the mock factory throws a `ReferenceError` unless declared with `vi.hoisted()`.
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Gotcha] getBy* throws if 0 matches OR >1 matches. Use queryBy* for "not present"
-// asserts (returns null, doesn't throw). Use getAllBy* for multiple matches.
-
-// [Gotcha] findBy* has a 1000ms default timeout. For slow operations, pass a
-// custom timeout: await screen.findByText('Loaded', {}, { timeout: 5000 })
-
-// [Gotcha] Snapshot testing (toMatchSnapshot) is tempting but fragile — any
-// minor DOM change (className, whitespace) breaks the snapshot, and developers
-// reflexively update snapshots without reviewing. Prefer explicit assertions
-// about behavior and content. If you must use snapshots, use toMatchInlineSnapshot.
-
-// [Gotcha] Mocking modules with vi.mock() is hoisted — it runs BEFORE imports.
-// The factory function can't reference variables defined in the test file
-// without vi.hoisted(). Use vi.spyOn for method-level mocking instead.
-
-// [Gotcha] userEvent.setup() must be called in the test body (not at describe
-// level) to properly reset between tests. Each test gets a fresh user instance.
+const { mockFetchUser } = vi.hoisted(() => ({ mockFetchUser: vi.fn() }))
+vi.mock('./api', () => ({ fetchUser: mockFetchUser }))
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha**: Combining `vi.useFakeTimers()` with `userEvent` deadlocks `await user.click(...)` unless you pass `advanceTimers` so `userEvent`'s internal macrotask delays advance under fake clocks.
 
-A test for a modal component fails with "Unable to find an element by role":
-
-::code-wrapper{language="javascript" filename="spot_the_bug.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-it('shows modal content', () => {
-  render(<Modal isOpen={true}>Delete this item?</Modal>)
-  expect(screen.getByText('Delete this item?')).toBeInTheDocument()
+vi.useFakeTimers()
+const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+```
+::
+
+- **Gotcha**: `findBy*` defaults to a `1000ms` timeout. When testing debounced inputs or slow transitions under real timers, pass `{ timeout: 3000 }` in the third argument: `await screen.findByText('Saved', {}, { timeout: 3000 })`.
+
+## 🔍 Spot the Bug
+
+This test renders an open `<Modal>` containing a background page button and a modal close button, yet `getByRole('button', { name: 'Delete' })` fails or matches unexpectedly when `<Modal>` sets `aria-hidden="true"` on `#root` and portals into `document.body`:
+
+::code-wrapper{language="javascript"}
+```javascript
+it('clicks Confirm inside the modal', () => {
+  const user = userEvent.setup()
+  render(<DeleteAccountPage />)
+  user.click(screen.getByRole('button', { name: 'Open Modal' }))
+  expect(screen.getByRole('dialog')).toBeInTheDocument()
 })
 ```
 ::
-
-The modal uses a portal (`createPortal`) to render into `document.body`. Why does the query fail?
 
 <details>
 <summary>Answer</summary>
 
-`render()` from Testing Library renders into a container div, and `screen` queries are scoped to that container by default. But `createPortal` renders into `document.body` — outside the Testing Library container. The query doesn't find the portal content because it's looking in the wrong part of the DOM.
+`user.click(...)` returns a **Promise** because `userEvent` dispatches pointer, focus, and click events asynchronously across microtasks. Without `await` (and an `async` test function), `expect(screen.getByRole('dialog'))` runs synchronously *before* the click finishes and before React commits the open modal state!
 
-**Fix**: use `screen.getByText` on the full `document.body`, or configure the base element:
+Fix it by making the test `async` and awaiting both the interaction and any async dialog appearance:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-import { render, screen } from '@testing-library/react'
-
-it('shows modal content', () => {
-  render(<Modal isOpen={true}>Delete this item?</Modal>, { container: document.body })
-  expect(screen.getByText('Delete this item?')).toBeInTheDocument()
+it('clicks Confirm inside the modal', async () => {
+  const user = userEvent.setup()
+  render(<DeleteAccountPage />)
+  await user.click(screen.getByRole('button', { name: 'Open Modal' }))
+  expect(screen.getByRole('dialog')).toBeInTheDocument()
 })
 ```
 ::
 
-Or query the body directly: `expect(screen.getByText('Delete this item?')).toBeInTheDocument()` — `screen` actually queries `document.body` by default in modern versions of Testing Library. If it still fails, check whether `isOpen` is actually `true` at render time (state may not have updated yet).
-
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
-```javascript
-// 1. Test BEHAVIOR, not implementation. Assert what the user sees (roles, text,
-//    visibility), not internal state or method calls. Tests survive refactoring.
-
-// 2. Query priority: getByRole > getByLabelText > getByText > getByTestId.
-//    Use getByRole with { name: '...' } — it mirrors how users find elements.
-
-// 3. Use userEvent (not fireEvent) for all user interactions — it simulates
-//    the full event sequence (focus → keydown → input → keyup) like a real user.
-
-// 4. Async: findBy* (waits for element to appear), waitFor (waits for assertion).
-//    Default timeout 1000ms — increase with { timeout: 5000 } for slow ops.
-
-// 5. Wrap components in their context providers in tests — don't mock the context
-//    unless testing the "no provider" error case. Snapshot tests are fragile —
-//    prefer explicit assertions about behavior and content.
-```
-::

@@ -7,432 +7,182 @@ tags: ["forms", "v", "model"]
 
 # 09 — Forms & v-model
 
+Forms look simple until real users type CJK characters with an IME, clear a required numeric field, paste whitespace-padded tokens, or hammer a live-search endpoint on every keystroke. Vue's `v-model` is far more than naive `:value` + `@input` sugar: under the hood, the template compiler emits specialized runtime directives (`vModelText`, `vModelCheckbox`, `vModelSelect`) that pause updates during IME composition, coerce array/Set bindings for multi-checkboxes, and wire two-way component contracts via `defineModel()`.
+
 **Practice goal** · Validate a cleared numeric input separately from zero.
 
 ## Quick prediction
 
 What happens in this Vue example?
 
-::code-wrapper{language="vue"}
-```vue
-<input v-model.number="qty">
+::code-wrapper{language="html"}
+```html
+<input v-model.number="qty" type="number" />
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Can still yield an empty string when cleared. Validate before arithmetic.
+When the user types `"42"`, `qty` becomes the number `42`. When the user **clears** the input (or types an incomplete `"1e"` that the browser reports as `""`), `parseFloat("")` returns `NaN`, and Vue falls back to assigning the raw empty string `""`! Always check `typeof qty.value === 'number' && !Number.isNaN(qty.value)` before doing arithmetic.
 
 </details>
 
-## v-model Modifier Expansion — What the Compiler Generates
+## `v-model` Modifiers — What the Compiler Actually Emits
 
-::code-wrapper{language="vue" filename="ModifierInternals.vue"}
-```vue
-<script setup>
-import { ref } from 'vue'
+Vue adapts `v-model` compilation based on both the element tag (`input`, `select`, `textarea`) and modifiers.
 
-const text = ref('')
-const age = ref(0)
-const name = ref('')
-</script>
+| Modifier / Binding | Event Listened | Transformation & Edge Behavior |
+|---|---|---|
+| `v-model="text"` | `input` (+ IME `compositionend`) | Pauses reactive writes mid-IME composition so Asian scripts don't glitch |
+| `v-model.lazy="text"` | `change` (fires on blur/Enter) | Cuts per-keystroke re-renders on heavy forms |
+| `v-model.number="n"` | `input` | Runs `looseToNumber` (`parseFloat`); returns original string (`""`) if `NaN` |
+| `v-model.trim="s"` | `input` | Calls `.trim()` on write; strips leading/trailing spaces |
+| `type="checkbox"` | `change` | Toggles `boolean`, custom `true-value`/`false-value`, or pushes into `Array`/`Set` |
 
-<template>
-  <!-- ── v-model="text" expands to: ──────────────────────── -->
-  <!-- :value="text" @input="text = $event.target.value" -->
-  <!-- Vue uses the vModelText directive, not just attr binding:
-       handles IME composition events, edge cases with type=number, etc. -->
-  <input v-model="text" />
+**❌ Naive Numeric Assumption — Treating `v-model.number` as Strictly `number`**
 
-  <!-- ── .lazy: listen to 'change' (on blur) not 'input' (every keystroke) ── -->
-  <!-- Expands to: :value="text" @change="text = $event.target.value" -->
-  <!-- Reduces re-render frequency for expensive form validation -->
-  <input v-model.lazy="text" />
-
-  <!-- ── .number: cast input string to Number ─────────────── -->
-  <!-- If input is "42", v-model stores 42 (number), not "42" (string). -->
-  <!-- Edge: empty string → "" (NOT 0), invalid → original string unchanged. -->
-  <!-- Uses parseFloat internally; NaN results keep the original string. -->
-  <input v-model.number="age" type="number" />
-
-  <!-- ── .trim: strip leading/trailing whitespace ────────── -->
-  <!-- "  hello  " → "hello". Does NOT strip internal spaces. -->
-  <input v-model.trim="name" />
-
-  <!-- ── Chained modifiers: .lazy.number.trim — applied left to right ── -->
-  <input v-model.lazy.number.trim="age" />
-</template>
-```
-::
-
-## Custom Input Component — v-model Contract
-
-::code-wrapper{language="vue" filename="BaseInput.vue"}
-```vue
-<script setup>
-import { computed } from 'vue'
-
-// ── defineModel (3.4+): declarative v-model without boilerplate ──
-// Auto-creates: modelValue prop + update:modelValue emit
-// Can be used directly in template as a writable ref.
-const model = defineModel<string>({
-  default: '',          // default value if parent doesn't pass v-model
-  required: false,
-})
-
-// ── Custom modifiers: modelModifiers prop ──────────────
-// Parent: <BaseInput v-model.capitalize="text" />
-// → modelModifiers = { capitalize: true }
-const { capitalize } = defineProps({
-  modelModifiers: { default: () => ({}) },
-})
-
-// ── Apply modifier on write ─────────────────────────────
-function onInput(e) {
-  let val = e.target.value
-  if (capitalize) val = val.charAt(0).toUpperCase() + val.slice(1)
-  model.value = val  // defineModel handles the emit automatically
-}
-</script>
-
-<template>
-  <input :value="model" @input="onInput" class="base-input" />
-</template>
-```
-::
-
-::code-wrapper{language="vue" filename="BaseInputLegacy.vue"}
-```vue
-<script setup>
-// ── Pre-3.4: manual v-model contract ──────────────────
-const props = defineProps({
-  modelValue: { type: String, default: '' },
-  modelModifiers: { default: () => ({}) },
-})
-const emit = defineEmits(['update:modelValue'])
-
-function onInput(e) {
-  let val = e.target.value
-  if (props.modelModifiers.capitalize) {
-    val = val.charAt(0).toUpperCase() + val.slice(1)
-  }
-  emit('update:modelValue', val)
-}
-</script>
-
-<template>
-  <input :value="modelValue" @input="onInput" />
-</template>
-```
-::
-
-## Production Form — Reactive Validation with Schema
-
-::code-wrapper{language="typescript" filename="useFormValidation.ts"}
+::code-wrapper{language="typescript" filename="tax-bug.ts"}
 ```typescript
-import { reactive, computed, ref, type Ref } from 'vue'
-
-// ── Type-safe form validation composable ────────────────
-// Rules: each field has an array of validator functions.
-// Validator returns: true (valid) | string (error message)
-
-type Validator<T> = (value: T) => true | string
-
-export function useForm<T extends Record<string, any>>(
-  initial: T,
-  rules: { [K in keyof T]?: Validator<T[K]>[] }
-) {
-  const form = reactive({ ...initial })
-  const touched = reactive({} as Record<keyof T, boolean>)
-  const submitting = ref(false)
-
-  // ── Errors: computed — re-evaluates when form or touched change ──
-  const errors = computed(() => {
-    const result: Partial<Record<keyof T, string>> = {}
-    for (const key in rules) {
-      // Only validate fields the user has touched (UX: no errors on load)
-      if (!touched[key]) continue
-      for (const validator of rules[key] ?? []) {
-        const res = validator(form[key])
-        if (res !== true) {
-          result[key] = res
-          break  // first error wins — don't stack messages
-        }
-      }
-    }
-    return result
-  })
-
-  const isValid = computed(() => Object.keys(errors.value).length === 0)
-
-  function touch(key: keyof T) { touched[key] = true }
-  function touchAll() {
-    (Object.keys(form) as (keyof T)[]).forEach(k => touched[k] = true)
-  }
-
-  async function submit(handler: (form: T) => Promise<void>) {
-    touchAll()  // validate all fields on submit attempt
-    if (!isValid.value) return false
-    submitting.value = true
-    try {
-      await handler(form)
-      return true
-    } finally {
-      submitting.value = false
-    }
-  }
-
-  function reset() {
-    Object.assign(form, initial)
-    Object.keys(touched).forEach(k => touched[k] = false)
-  }
-
-  return { form, errors, isValid, submitting, touch, touchAll, submit, reset }
-}
-
-// ── Usage: ──────────────────────────────────────────────
-// const { form, errors, submit } = useForm(
-//   { email: '', password: '' },
-//   {
-//     email: [v => !!v || 'Required', v => /.+@.+/.test(v) || 'Invalid email'],
-//     password: [v => v.length >= 8 || 'Min 8 characters'],
-//   }
-// )
+const qty = ref<number>(1)
+const total = computed(() => qty.value + 5) // ❌ Cleared input sets qty="" → "" + 5 === "5"!
 ```
 ::
 
-## Dynamic Form Generation — Schema-Driven
+**✅ Pro Fix — Type-Safe Nullable Number Normalization**
 
-::code-wrapper{language="vue" filename="DynamicForm.vue"}
-```vue
-<script setup>
-import { ref, computed } from 'vue'
+::code-wrapper{language="typescript" filename="tax-fix.ts"}
+```typescript
+const qty = ref<number | ''>(1)
+const total = computed(() => (qty.value === '' ? 0 : qty.value + 5)) // ✅ Always numeric
+```
+::
 
-// ── Schema-driven form: render inputs from a config array ──
-const schema = ref([
-  { name: 'email', type: 'email', label: 'Email', required: true, placeholder: 'user@example.com' },
-  { name: 'age', type: 'number', label: 'Age', min: 18, max: 120 },
-  { name: 'bio', type: 'textarea', label: 'Bio', rows: 4 },
-  { name: 'role', type: 'select', label: 'Role', options: ['admin', 'user', 'guest'] },
-  { name: 'subscribe', type: 'checkbox', label: 'Subscribe to newsletter' },
-])
+**Why**: JavaScript's `+` operator performs string concatenation when `qty.value` reverts to `""` on an emptied `<input type="number">`, silently corrupting totals (`"" + 5 === "5"`).
 
-const formData = ref({})
+## Custom Inputs & Custom Modifiers with `defineModel()`
 
-// ── Initialize form data from schema defaults ──
-schema.value.forEach(field => {
-  formData.value[field.name] = field.type === 'checkbox' ? false : ''
+Vue 3.4+ `defineModel()` replaces manual `modelValue` props and `update:modelValue` emits with a single writable ref, and its tuple return `[model, modifiers]` lets you build custom modifiers like `v-model.uppercase` or `v-model:code.alphanumeric`.
+
+::code-wrapper{language="html" filename="CouponInput.vue"}
+```html
+<script setup lang="ts">
+const [code, modifiers] = defineModel<string, 'uppercase'>({
+  default: '',
+  set(val) {
+    return modifiers.uppercase ? val.trim().toUpperCase() : val
+  },
 })
-
-// ── Computed: map schema type → component ──
-const fieldComponents = {
-  text: 'input',
-  email: 'input',
-  number: 'input',
-  textarea: 'textarea',
-  select: 'select',
-  checkbox: 'input',
-}
 </script>
-
 <template>
-  <form @submit.prevent>
-    <div v-for="field in schema" :key="field.name">
-      <label :for="field.name">{{ field.label }}</label>
-
-      <!-- Text/Email/Number inputs -->
-      <input
-        v-if="['text', 'email', 'number'].includes(field.type)"
-        :type="field.type"
-        v-model="formData[field.name]"
-        :placeholder="field.placeholder"
-        :required="field.required"
-      />
-
-      <!-- Textarea -->
-      <textarea
-        v-else-if="field.type === 'textarea'"
-        v-model="formData[field.name]"
-        :rows="field.rows || 3"
-      />
-
-      <!-- Select -->
-      <select v-else-if="field.type === 'select'" v-model="formData[field.name]">
-        <option v-for="opt in field.options" :key="opt" :value="opt">{{ opt }}</option>
-      </select>
-
-      <!-- Checkbox -->
-      <input
-        v-else-if="field.type === 'checkbox'"
-        type="checkbox"
-        v-model="formData[field.name]"
-      />
-    </div>
-
-    <button type="submit">Submit</button>
-  </form>
+  <input v-model="code" placeholder="SAVE20" />
 </template>
 ```
 ::
 
-## Debounced Search Input — Custom Modifier
+When the parent writes `<CouponInput v-model.uppercase="promo" />`, every keystroke runs through `set(val)` before emitting `update:modelValue` to `promo`.
 
-::code-wrapper{language="vue" filename="DebouncedInput.vue"}
-```vue
-<script setup>
-import { ref, watch, customRef } from 'vue'
+## Touch-Aware Reactive Form Validation
 
-// ── Debounced ref factory: delays updates until typing pauses ──
-function useDebouncedRef(initial, delay = 300) {
+Showing red "Required" banners before a user touches an input creates terrible UX; waiting until submit frustrates users who fixed a field and want instant confirmation. A pro validation pattern tracks `touched` per field on `@blur`, validates all fields on `@submit.prevent`, and derives errors purely via `computed`.
+
+::code-wrapper{language="typescript" filename="useLoginForm.ts"}
+```typescript
+import { reactive, computed } from 'vue'
+
+export function useLoginForm() {
+  const form = reactive({ email: '', age: '' as number | '' })
+  const touched = reactive({ email: false, age: false })
+  const rawErrors = computed(() => ({
+    email: /.+@.+\..+/.test(form.email) ? '' : 'Enter a valid email',
+    age: typeof form.age === 'number' && form.age >= 18 ? '' : 'Must be 18+',
+  }))
+  const visibleErrors = computed(() => ({
+    email: touched.email ? rawErrors.value.email : '',
+    age: touched.age ? rawErrors.value.age : '',
+  }))
+  const isValid = computed(() => !rawErrors.value.email && !rawErrors.value.age)
+  const touchAll = () => { touched.email = true; touched.age = true }
+  return { form, touched, visibleErrors, isValid, touchAll }
+}
+```
+::
+
+On form submission, call `touchAll()`, check `if (!isValid.value) return`, and focus the first `[aria-invalid="true"]` input for keyboard accessibility.
+
+## Rich Value Bindings — Objects, Sets, & Custom Checkboxes
+
+Unlike plain HTML forms that force every `<option>` or checkbox value to a string, Vue's `:value` binding on `<option>`, radio buttons, and checkboxes preserves full JavaScript types—including objects, numbers, and `Set` memberships.
+
+::code-wrapper{language="html" filename="RichBindings.vue"}
+```html
+<script setup lang="ts">
+import { ref } from 'vue'
+const status = ref<'active' | 'paused'>('paused')
+const selectedRoles = ref(new Set<number>())
+const plan = ref<{ id: string; seats: number } | null>(null)
+</script>
+<template>
+  <input type="checkbox" v-model="status" true-value="active" false-value="paused" />
+  <input type="checkbox" :value="101" v-model="selectedRoles" />
+  <select v-model="plan">
+    <option :value="{ id: 'pro', seats: 10 }">Pro (10 seats)</option>
+  </select>
+</template>
+```
+::
+
+## Debounced Search Without Laggy Typing (`customRef` vs Watcher)
+
+Debouncing `v-model` directly can delay input cursor rendering if bound improperly; `customRef` holds the latest value immediately for fast local reads while delaying `trigger()` so expensive downstream computed filters or API watchers wait until typing pauses.
+
+::code-wrapper{language="typescript" filename="useDebouncedRef.ts"}
+```typescript
+import { customRef, onScopeDispose } from 'vue'
+
+export function useDebouncedRef<T>(initial: T, delay = 250) {
   let value = initial
-  let timer
-  return customRef((track, trigger) => ({
+  let timer: ReturnType<typeof setTimeout>
+  onScopeDispose(() => clearTimeout(timer))
+  return customRef<T>((track, trigger) => ({
     get() { track(); return value },
-    set(newVal) {
+    set(next) {
       clearTimeout(timer)
-      timer = setTimeout(() => { value = newVal; trigger() }, delay)
+      timer = setTimeout(() => { value = next; trigger() }, delay)
     },
   }))
 }
-
-const search = useDebouncedRef('', 300)
-const results = ref([])
-
-// ── Watch fires 300ms after last keystroke, not on every keystroke ──
-watch(search, async (q) => {
-  if (!q) { results.value = []; return }
-  const res = await fetch(`/api/search?q=${q}`)
-  results.value = await res.json()
-})
-</script>
-
-<template>
-  <!-- Input updates immediately (user sees what they type),
-       but the ref (and watchers) only update 300ms after typing stops. -->
-  <input v-model="search" placeholder="Search…" />
-  <ul>
-    <li v-for="r in results" :key="r.id">{{ r.name }}</li>
-  </ul>
-</template>
-```
-::
-
-## Multiple v-model — Form Component Pattern
-
-::code-wrapper{language="vue" filename="RegistrationForm.vue"}
-```vue
-<script setup>
-import { computed } from 'vue'
-
-// ── Two named v-models: one for email, one for password ──
-// Parent: <RegistrationForm v-model:email="email" v-model:password="password" />
-const email = defineModel<string>('email')
-const password = defineModel<string>('password')
-
-// ── Computed validation on each model ──
-const emailError = computed(() => {
-  if (!email.value) return ''
-  return /.+@.+\..+/.test(email.value) ? '' : 'Invalid email'
-})
-
-const passwordError = computed(() => {
-  if (!password.value) return ''
-  return password.value.length >= 8 ? '' : 'Min 8 characters'
-})
-
-const isValid = computed(() =>
-  !emailError.value && !passwordError.value && email.value && password.value
-)
-</script>
-
-<template>
-  <div>
-    <input v-model="email" type="email" placeholder="Email" />
-    <span v-if="emailError" class="error">{{ emailError }}</span>
-
-    <input v-model="password" type="password" placeholder="Password" />
-    <span v-if="passwordError" class="error">{{ passwordError }}</span>
-
-    <button :disabled="!isValid">Register</button>
-  </div>
-</template>
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-// ── 1. .number edge case: parseFloat("abc") → NaN, keeps original string ──
-// v-model.number on "abc" → ref stays "abc" (string), NOT NaN.
-// Vue checks: if parsed is NaN, uses the original input value.
-
-// ── 2. Checkbox v-model with true-value/false-value ──
-// <input type="checkbox" v-model="agree" true-value="yes" false-value="no" />
-// agree = "yes" when checked, "no" when unchecked (not true/false)
-
-// ── 3. Radio button v-model binds to the value attribute ──
-// <input type="radio" v-model="plan" value="pro" /> → plan = "pro" when selected
-
-// ── 4. .lazy on checkboxes/selects is a no-op ──
-// Checkboxes and selects fire 'change' natively, not 'input'.
-// .lazy only matters for text inputs and textareas.
-
-// ── 5. Form reset: use the form element's reset() method or reassign ──
-// formRef.value?.reset()  → resets to initial HTML defaults
-// Object.assign(formData, initialData)  → resets to reactive initial state
-```
-::
+- **Accessibility**: Use Vue 3.5+ `useId()` to generate SSR-safe unique IDs connecting `<label :for="id">` and `<input :id="id" :aria-describedby="errId">` without client/server hydration mismatches.
+- **Performance**: Pair `v-model.lazy` with expensive regex or schema validators on long text fields so validation runs once on blur rather than 60 times per paragraph.
+- **Idiom**: Bind multi-select checkboxes to a `ref(new Set<string>())` instead of an array when toggling hundreds of permissions—Vue 3 natively mutates `Set` bindings in $O(1)$ time instead of $O(n)$ array scans.
+- **UX**: Always put `@submit.prevent="onSubmit"` on a real `<form>` element rather than `@click` on a `<button>` so pressing `Enter` in any input submits naturally and password managers work properly.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
-```typescript
-// ── 1. .number with type="number" vs type="text" ──
-// type="number": browser may return "" for invalid input, .number keeps ""
-// type="text" + .number: "42abc" → parseFloat("42abc") = 42 (partial parse!)
-// Always use type="number" with .number for proper browser validation.
+- **Gotcha — `v-model` Pauses During IME Composition**: When users type Chinese, Japanese, Korean, or mobile swipe-keyboard compositions, `v-model` intentionally waits for `compositionend` before updating the ref. If you need live per-syllable autocomplete during IME input, bind `:value="q" @input="q = ($event.target as HTMLInputElement).value"` manually.
+- **Trap — `v-model.number` on `type="text"` Truncates Partial Strings**: Because `v-model.number` uses `parseFloat()`, typing `"42px"` into `<input type="text" v-model.number="size" />` silently strips `"px"` and overwrites the field with `42`! Pair `.number` with `type="number"` or validate explicitly.
+- **Gotcha — Mutating `v-for` Loop Primitives with `v-model`**: `<input v-for="tag in tags" v-model="tag" />` fails to update the `tags` array because `tag` is a local loop variable alias. Bind by index (`v-model="tags[i]"`) or wrap items in objects (`v-model="item.label"`).
+- **Edge Case — `defineModel` Round-Trip Timing**: When a child writes `model.value = 'next'`, it emits `update:modelValue`. If the parent passed a static prop `:model-value="'locked'"` without `v-model`, Vue 3.4+'s internal local sync diverges unless the parent listens to the update—always pair `defineModel` with `v-model` or document optional controlled behavior.
 
-// ── 2. v-model on contenteditable elements is not supported ──
-// Use a manual binding: :textContent + @input handler.
-// Or use a library like vue-contenteditable.
+## 🔍 Spot the Bug
 
-// ── 3. v-model + v-for: each item needs its own model ref ──
-// ❌ <input v-for="item in items" v-model="item" /> — binds to item reference
-// ✅ <input v-for="item in items" v-model="item.value" /> — binds to a property
+A checkout form lets users enter a tip amount (`0` is valid, empty input should block checkout). Why does entering `$0` wrongly disable the "Pay Now" button?
 
-// ── 4. defineModel is writable — but parent owns the source ──
-// Writing to model.value emits update:modelValue → parent updates its ref.
-// The child's model.value reflects the parent's value after the round-trip.
-// In the same tick, model.value may show the old value until parent updates.
-
-// ── 5. .trim on number inputs strips whitespace but doesn't affect parsing ──
-// v-model.trim.number="age" → trims, then parses.
-// "  42  " → trim → "42" → number → 42. Works as expected.
-
-// ── 6. Custom component v-model: modelValue must match exactly ──
-// defineModel() → prop name is "modelValue", emit is "update:modelValue"
-// defineModel('foo') → prop name is "foo", emit is "update:foo"
-// Parent: v-model="x" → modelValue, v-model:foo="x" → foo
-```
-::
-
-## 🧠 Spot the Bug
-
-A number input always stores a string even though `.number` is applied.
-
-::code-wrapper{language="vue" filename="NumberBug.vue"}
-```vue
-<script setup>
-import { ref, watch } from 'vue'
-const age = ref(0)
-watch(age, (v) => console.log(typeof v, v))  // always logs "string"
+::code-wrapper{language="html" filename="TipCheckoutBug.vue"}
+```html
+<script setup lang="ts">
+import { ref, computed } from 'vue'
+const tip = ref<number | ''>(0)
+const canPay = computed(() => Boolean(tip.value) && tip.value >= 0)
 </script>
-
 <template>
-  <!-- Missing .number modifier — v-model stores the raw string -->
-  <input v-model="age" type="number" />
+  <input type="number" v-model.number="tip" min="0" />
+  <button :disabled="!canPay">Pay Now</button>
 </template>
 ```
 ::
@@ -440,18 +190,14 @@ watch(age, (v) => console.log(typeof v, v))  // always logs "string"
 <details>
 <summary>Answer</summary>
 
-`v-model` without `.number` stores the input's value as a string (`$event.target.value` is always a string). `type="number"` only controls the browser's input UI — it doesn't change what `v-model` stores.
+`Boolean(0)` evaluates to `false` in JavaScript! Checking truthiness (`Boolean(tip.value)` or `!!tip.value`) treats a valid `0` tip identically to an empty `""` string.
 
-**Fix** — add the `.number` modifier:
+**Fix** — validate the runtime type and `Number.isFinite` explicitly instead of truthiness:
 
-::code-wrapper{language="vue" filename="NumberFixed.vue"}
-```vue
-<template>
-  <input v-model.number="age" type="number" />
-</template>
+::code-wrapper{language="typescript"}
+```typescript
+const canPay = computed(() => typeof tip.value === 'number' && Number.isFinite(tip.value) && tip.value >= 0)
 ```
 ::
-
-Now `age` is stored as a `number` (or `""` if empty, since `parseFloat("")` is `NaN` and Vue keeps the original string for that case). **The lesson**: `type="number"` controls the UI; `.number` controls the stored type. You need both for correct behavior.
 
 </details>

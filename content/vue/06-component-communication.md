@@ -7,6 +7,8 @@ tags: ["component", "communication"]
 
 # 06 — Component Communication
 
+Components in a real application rarely work alone—they pass state down a hierarchy, bubble user actions back up, and share cross-cutting context like themes or auth sessions without prop drilling. Under the hood, Vue enforces a strict unidirectional data contract where parent state flows down as read-only props and child updates flow up as explicit emitted events or `defineModel` bindings, keeping every state mutation traceable to a single owner.
+
 **Practice goal** · Forward an event carrying zero through a wrapper.
 
 ## Quick prediction
@@ -22,392 +24,168 @@ emit('save', 0)
 <details>
 <summary>Check your reasoning</summary>
 
-Passes a valid zero to the direct parent. Component events do not bubble through ancestors.
+Passes `0` as a valid payload to the direct parent listener (`@save`). Unlike native DOM events, Vue component events do **not** bubble up to grandparents—wrappers must explicitly re-emit or forward `$attrs`.
 
 </details>
 
 ## Props Down, Events Up — The Unidirectional Contract
 
-::code-wrapper{language="vue" filename="Parent.vue"}
-```vue
+In Vue, a parent owns the reactive state and passes it down via props; a child never mutates a prop directly and instead emits an event asking the parent to update its state.
+
+| Channel | Direction | Mechanism | Mutability in Child |
+|---|---|---|---|
+| **Props** | Parent → Child | `defineProps<T>()` | Read-only (`shallowReadonly` proxy in dev) |
+| **Events** | Child → Parent | `defineEmits<T>()` | Dispatches payload to direct parent only |
+| **Two-way Sugar** | Parent ↔ Child | `v-model` / `defineModel()` | Compiles to `:modelValue` prop + `@update:modelValue` emit |
+| **Deep Context** | Ancestor → Descendant | `provide()` / `inject()` | Read-only by convention (wrap in `readonly()`) |
+
+**❌ Naive Beginner Pattern — Mutating a Prop Reference Directly**
+
+::code-wrapper{language="html" filename="UserFormBad.vue"}
+```html
 <script setup lang="ts">
-import { ref } from 'vue'
-import UserForm from './UserForm.vue'
-
-const user = ref({ name: '', email: '' })
-
-// ── One-way data flow: ────────────────────────────────
-// Parent → Child: props (read-only in child)
-// Child → Parent: events (child emits, parent handles)
-// Child never mutates props directly — emits event, parent updates state.
-// This ensures a single source of truth and traceable data flow.
+const props = defineProps<{ user: { name: string } }>()
 </script>
-
 <template>
-  <!-- Pass data down as props -->
-  <UserForm
-    :model-value="user"
-    @update:model-value="user = $event"
-    @submit="handleSubmit"
-  />
-  <!-- v-model is sugar for the above two-way binding pattern -->
-</template>
-```
-::
-
-::code-wrapper{language="vue" filename="UserForm.vue"}
-```vue
-<script setup lang="ts">
-// ── Props are READ-ONLY — mutating a prop is a dev-mode warning ──
-// Vue's one-way flow: if parent changes the prop, child re-renders with new value.
-// If child mutated it, the next parent update would overwrite the mutation.
-
-const props = defineProps<{
-  modelValue: { name: string; email: string }
-}>()
-
-const emit = defineEmits<{
-  (e: 'update:modelValue', value: { name: string; email: string }): void
-  (e: 'submit'): void
-}>()
-
-// ── Correct pattern: emit a new object, don't mutate the prop ──
-function updateField(field: 'name' | 'email', value: string) {
-  emit('update:modelValue', { ...props.modelValue, [field]: value })
-}
-</script>
-
-<template>
-  <input
-    :value="modelValue.name"
-    @input="updateField('name', $event.target.value)"
-  />
-  <button @click="emit('submit')">Submit</button>
-</template>
-```
-::
-
-### Anti-Pattern: Mutating Props Directly
-
-::code-wrapper{language="vue" filename="MutateProp.vue"}
-```vue
-<script setup>
-const props = defineProps(['user'])
-</script>
-
-<template>
-  <!-- ❌ WRONG: mutating a prop directly — Vue warns in dev mode -->
   <input v-model="props.user.name" />
-  <!-- Why it breaks: parent owns `user`. If parent re-renders with a new
-       user object, this component's mutation is lost (overwritten by new prop).
-       Also makes data flow untraceable — who changed `user.name`? -->
 </template>
 ```
 ::
 
-::code-wrapper{language="vue" filename="FixedProp.vue"}
-```vue
-<script setup>
-const props = defineProps(['user'])
-const emit = defineEmits(['update:user'])
+**✅ Pro Fix — Emit an Immutable Update or Use `defineModel`**
+
+::code-wrapper{language="html" filename="UserFormGood.vue"}
+```html
+<script setup lang="ts">
+const props = defineProps<{ user: { name: string } }>()
+const emit = defineEmits<{ 'update:user': [val: { name: string }] }>()
+const onInput = (e: Event) =>
+  emit('update:user', { ...props.user, name: (e.target as HTMLInputElement).value })
 </script>
-
 <template>
-  <!-- ✅ CORRECT: emit the update, parent owns the mutation -->
-  <input
-    :value="user.name"
-    @input="emit('update:user', { ...user, name: $event.target.value })"
-  />
+  <input :value="props.user.name" @input="onInput" />
 </template>
 ```
 ::
 
-## provide/inject — Typed Dependency Injection
+**Why**: Nested object mutation bypasses Vue's top-level prop warning, silently mutating shared memory in place. When the parent later re-fetches or replaces `user`, the child's untracked edit is overwritten and parent watchers watching the `user` reference never fire.
 
-::code-wrapper{language="typescript" filename="provide-inject.ts"}
-```typescript
-import { provide, inject, ref, type InjectionKey, type Ref } from 'vue'
+## Multi-v-model & Custom Modifiers (`defineModel`)
 
-// ── InjectionKey: typed symbol that carries the TypeScript type ──
-// Using a symbol (not a string) prevents naming collisions across libraries.
-// The type is: Ref<User | null> — injected values are typed correctly.
-export const USER_KEY: InjectionKey<Ref<User | null>> = Symbol('user')
+Vue 3.4+ `defineModel()` compiles away the manual `modelValue` prop and `update:modelValue` emit boilerplate, and destructuring it gives you instant access to custom modifiers like `v-model.trim` or `v-model:phone.digits`.
 
-// ── Provider: parent or app-level ──
-export function provideUser() {
-  const user = ref<User | null>(null)
-  provide(USER_KEY, user)  // provide the ref — child gets the ref, not just the value
-  return user
-}
-
-// ── Consumer: any descendant component ──
-export function useUser() {
-  const user = inject(USER_KEY)
-  if (!user) throw new Error('useUser() must be used within a provider for USER_KEY')
-  // ⚠️ inject() returns undefined if no provider found — always guard.
-  return user
-}
-
-// ── Without InjectionKey: string key, no type safety ──
-provide('theme', 'dark')
-const theme = inject('theme', 'light')  // second arg = default if not provided
-// String keys work but have no type inference — InjectionKey is preferred.
+::code-wrapper{language="html" filename="PhoneAndDateInput.vue"}
+```html
+<script setup lang="ts">
+const start = defineModel<string>('start', { required: true })
+const [phone, modifiers] = defineModel<string, 'digits'>('phone', {
+  set: (v) => (modifiers.digits ? v.replace(/\D/g, '').slice(0, 10) : v),
+})
+</script>
+<template>
+  <input type="date" v-model="start" />
+  <input type="tel" v-model="phone" />
+</template>
 ```
 ::
 
-## Production Pattern — Composable with provide/inject
+In the parent, `<PhoneAndDateInput v-model:start="startDate" v-model:phone.digits="rawPhone" />` binds both channels independently, running the `set` transformer automatically before emitting `update:phone`.
 
-::code-wrapper{language="typescript" filename="useTheme.ts"}
+## Typed Dependency Injection (`provide` / `inject`)
+
+When passing state across 4+ levels (such as a theme, form group context, or authenticated user), prop drilling couples intermediate layout components to data they never use. `InjectionKey<T>` binds a `Symbol` to a TypeScript interface so providers and consumers stay type-safe without string-key collisions.
+
+::code-wrapper{language="typescript" filename="useThemeContext.ts"}
 ```typescript
-import { provide, inject, ref, readonly, computed, type InjectionKey } from 'vue'
+import { provide, inject, ref, readonly, type InjectionKey, type Ref } from 'vue'
 
-// ── Full composable: provider sets up state, consumer accesses via inject ──
-// Separates "create" (provider) from "use" (consumer) for clean DI.
+interface ThemeCtx { theme: Readonly<Ref<'light' | 'dark'>>; toggle: () => void }
+const THEME_KEY: InjectionKey<ThemeCtx> = Symbol('theme')
 
-interface ThemeContext {
-  theme: Readonly<Ref<string>>
-  isDark: Readonly<Ref<boolean>>
-  setTheme: (t: string) => void
-  toggle: () => void
-}
-
-const THEME_KEY: InjectionKey<ThemeContext> = Symbol('theme')
-
-// ── Provider: called once in the root component ──
-export function provideTheme(initial = 'light') {
+export function provideTheme(initial: 'light' | 'dark' = 'light') {
   const theme = ref(initial)
-  const isDark = computed(() => theme.value === 'dark')
-
-  const context: ThemeContext = {
-    theme: readonly(theme),  // expose read-only — consumers can't mutate directly
-    isDark: readonly(isDark),
-    setTheme: (t: string) => { theme.value = t },
-    toggle: () => { theme.value = theme.value === 'dark' ? 'light' : 'dark' },
-  }
-
-  provide(THEME_KEY, context)
-  return context  // provider also gets the mutable API
+  const toggle = () => { theme.value = theme.value === 'dark' ? 'light' : 'dark' }
+  provide(THEME_KEY, { theme: readonly(theme), toggle })
 }
 
-// ── Consumer: called in any descendant ──
-export function useTheme() {
+export function useTheme(): ThemeCtx {
   const ctx = inject(THEME_KEY)
-  if (!ctx) throw new Error('useTheme() called outside of provideTheme()')
+  if (!ctx) throw new Error('useTheme() requires provideTheme()')
   return ctx
 }
-
-// ── Why readonly on injected state: ──────────────────────
-// Forces consumers to use the provided mutation functions (setTheme, toggle)
-// instead of directly writing to the ref. Centralizes mutation logic, makes
-// state changes traceable and debuggable (all mutations go through one path).
 ```
 ::
 
-## v-model on Components — Custom Modifiers
+Wrapping `theme` in `readonly()` ensures no deep descendant can accidentally write `theme.value = 'dark'`, forcing every mutation through the explicit `toggle()` action.
 
-::code-wrapper{language="vue" filename="PhoneNumberInput.vue"}
-```vue
-<script setup>
-import { computed } from 'vue'
+## Fallthrough `$attrs` Forwarding in Wrapper Components
 
-// ── v-model with built-in modifiers: modelModifiers ──
-// Parent: <PhoneInput v-model.trim="phone" />
-// → modelModifiers = { trim: true }
-const props = defineProps({
-  modelValue: String,
-  modelModifiers: { default: () => ({}) },
-})
+When a component has a single root element, undeclared props, classes, and `@click` listeners automatically fall through to that root DOM node. Multi-root (fragment) components or input wrappers must disable automatic inheritance on the outer wrapper and bind `$attrs` to the inner target element.
 
-const emit = defineEmits(['update:modelValue'])
-
-// ── Custom modifier: format phone numbers as (XXX) XXX-XXXX ──
-function formatPhone(value) {
-  const digits = value.replace(/\D/g, '').slice(0, 10)
-  if (digits.length <= 3) return digits
-  if (digits.length <= 6) return `(${digits.slice(0, 3)}) ${digits.slice(3)}`
-  return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`
-}
-
-function onInput(e) {
-  let value = e.target.value
-  // Apply custom modifier if present
-  if (props.modelModifiers.format) {
-    value = formatPhone(value)
-  }
-  emit('update:modelValue', value)
-}
+::code-wrapper{language="html" filename="LabeledInput.vue"}
+```html
+<script setup lang="ts">
+defineOptions({ inheritAttrs: false })
+defineProps<{ label: string }>()
+const model = defineModel<string>()
 </script>
-
 <template>
-  <input :value="modelValue" @input="onInput" />
+  <label class="field">
+    <span>{{ label }}</span>
+    <input v-bind="$attrs" v-model="model" />
+  </label>
 </template>
 ```
 ::
 
-## Multiple v-model with Named Bindings
-
-::code-wrapper{language="vue" filename="DateRangePicker.vue"}
-```vue
-<script setup>
-// ── Named v-models: v-model:startDate and v-model:endDate ──
-// Parent: <DateRange v-model:start="start" v-model:end="end" />
-// Each named v-model gets its own prop + modifier prop:
-//   start, startModifiers, end, endModifiers
-
-defineProps({
-  start: String,
-  end: String,
-})
-
-const emit = defineEmits(['update:start', 'update:end'])
-</script>
-
-<template>
-  <input type="date" :value="start" @input="emit('update:start', $event.target.value)" />
-  <input type="date" :value="end" @input="emit('update:end', $event.target.value)" />
-</template>
-```
-::
-
-## Event Payload Validation and v-model on Custom Components
-
-::code-wrapper{language="vue" filename="ValidatedInput.vue"}
-```vue
-<script setup>
-import { ref, computed } from 'vue'
-
-const props = defineProps({
-  modelValue: String,
-  rules: { type: Array, default: () => [] },  // validation rules array
-})
-
-const emit = defineEmits(['update:modelValue', 'validate'])
-
-const error = ref('')
-
-// ── Computed validation — re-runs when modelValue or rules change ──
-const isValid = computed(() => {
-  for (const rule of props.rules) {
-    const result = rule(props.modelValue)
-    if (typeof result === 'string') {
-      error.value = result
-      return false
-    }
-  }
-  error.value = ''
-  return true
-})
-
-function onInput(e) {
-  const value = e.target.value
-  emit('update:modelValue', value)
-  // Emit validation result after the value update — parent can react
-  emit('validate', isValid.value)
-}
-</script>
-
-<template>
-  <input :value="modelValue" @input="onInput" />
-  <span v-if="error" class="error">{{ error }}</span>
-</template>
-```
-::
+Without `inheritAttrs: false`, passing `placeholder="Email"` or `@focus="onFocus"` to `<LabeledInput>` attaches them to the outer `<label>` instead of the `<input>`.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
+- **Reactivity**: Always pass the `Ref` object itself to `provide(KEY, myRef)`, never `provide(KEY, myRef.value)`. Passing `.value` ships a dead primitive snapshot that never updates descendants.
+- **Safety**: Use the 3-argument factory overload `inject(CONFIG_KEY, () => createDefault(), true)` when a default fallback is expensive to construct so the factory runs only if no ancestor provided the key.
+- **Idiom**: Emit events in `camelCase` (`emit('updateUser', id)`) inside `<script setup>` and listen in `kebab-case` (`@update-user="onUpdate"`) in templates—Vue's template compiler normalizes event listener case automatically.
+- **TypeScript**: Prefer Vue 3.3+ call-free tuple syntax in `defineEmits` for cleaner event payload signatures:
+
+::code-wrapper{language="typescript"}
 ```typescript
-// ── 1. provide/inject with factory default ──
-const config = inject(CONFIG_KEY, () => createDefaultConfig(), true)
-// 3rd arg true: treat the 2nd arg as a factory function (like prop defaults)
-
-// ── 2. Reactive provide — pass the ref, not the value ──
-// ✅ provide(KEY, myRef) — child injects the ref, stays reactive
-// ❌ provide(KEY, myRef.value) — child gets a static value, no reactivity
-
-// ── 3. Event naming: kebab-case in template, camelCase in emit ──
-// emit('update:modelValue') → parent listens: @update:model-value
-// Vue auto-converts camelCase emits to kebab-case in templates.
-
-// ── 4. useAttrs() — access fallthrough attrs in script ──
-const attrs = useAttrs()
-// Equivalent to $attrs in template, but accessible in <script setup>.
-// Useful for forwarding attrs to specific children in wrapper components.
+const emit = defineEmits<{ save: [id: number]; cancel: [] }>()
 ```
 ::
+
+- **Encapsulation**: Keep component instances closed by default in `<script setup>`. Only expose imperative methods (like `focus()` or `reset()`) via `defineExpose({ focus })` when declarative props cannot express the action.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
+- **Gotcha — Component Events Never Bubble**: Emitting `emit('save', 0)` from a `<BaseButton>` inside `<Toolbar>` will **not** reach `@save` on `<Toolbar>`'s parent unless `<Toolbar>` explicitly re-emits `@save="$emit('save', $event)"` or forwards `v-bind="$attrs"`.
+- **Silent Failure — Missing Provider Returns `undefined`**: Calling `inject(KEY)` without a provider up the component tree returns `undefined` instead of throwing. Always wrap `inject` in a custom `useXxx()` composable that throws a descriptive setup error when `!ctx`.
+- **Trap — Sibling Components Cannot `inject` Each Other**: `provide`/`inject` walks strictly up the parent prototype chain (`instance.parent.provides`). Sibling trees must coordinate through a shared parent state or a Pinia store.
+- **Gotcha — Multi-Root Components Drop `$attrs` in Production**: If a template has two root nodes and omits `v-bind="$attrs"`, Vue logs a dev warning and silently discards `class`, `style`, and DOM listeners passed by the parent.
+- **Edge Case — Falsy Payloads (`0`, `""`, `false`)**: Guarding payload forwarding with `if (val) emit('save', val)` drops legitimate `0` or `false` values. Always check `val !== undefined` instead of truthiness.
+
+## 🔍 Spot the Bug
+
+A wrapper component passes a reactive count via `provide`, why does the child display `0` forever even when the parent increments `count`?
+
+::code-wrapper{language="typescript" filename="ParentSetup.ts"}
 ```typescript
-// ── 1. Injecting a non-provided key returns undefined, not an error ──
-const user = inject(USER_KEY)  // undefined if no provider — always guard
-if (!user) throw new Error('USER_KEY not provided')
-// Or use a default: inject(USER_KEY, ref(null))
-
-// ── 2. provide/inject is NOT reactive across component boundaries ──
-// If you provide a plain value (not a ref), changes to it in the provider
-// do NOT update consumers. Always provide refs or reactive objects.
-
-// ── 3. Prop mutation in child — silent failure in production ──
-// Dev mode: Vue warns "Avoid mutating prop directly."
-// Prod mode: mutation works... until parent re-renders and overwrites it.
-// This causes "works in dev, breaks in prod" bugs.
-
-// ── 4. Event names must match exactly (case-sensitive in emit) ──
-// emit('update:modelValue') + parent @update:model-value → ✅ (auto kebab)
-// emit('updateModelValue') + parent @update-model-value → ❌ (no match)
-
-// ── 5. provide/inject is hierarchical — not broadcast ──
-// Only DESCENDANT components can inject. Siblings cannot.
-// For cross-tree communication, use a Pinia store or event bus pattern.
-
-// ── 6. v-model modifiers prop is always an object ──
-// modelModifiers default is () => ({}) — never undefined.
-// Check with: if (props.modelModifiers.trim) { ... }
-```
-::
-
-## 🧠 Spot the Bug
-
-A child component mutates a prop object's nested property, but the parent's state doesn't update.
-
-::code-wrapper{language="vue" filename="PropMutationBug.vue"}
-```vue
-<script setup>
-const props = defineProps({ user: Object })
-</script>
-
-<template>
-  <!-- Mutating a nested property of a prop object -->
-  <input v-model="props.user.name" />
-</template>
+const count = ref(0)
+provide('counter', count.value)
+const increment = () => { count.value++ }
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Mutating a prop object's nested property *appears* to work (the object is passed by reference), but it violates Vue's one-way data flow. The parent doesn't know the object changed, so it won't trigger any watchers or re-renders in the parent. If the parent later replaces the `user` object (e.g., after a fetch), the child's mutation is silently lost.
+`provide('counter', count.value)` unwraps the ref immediately during `setup()`, passing the plain primitive number `0` into the `provides` dictionary. Primitive numbers in JavaScript are passed by value, severing all connection to `count`'s reactive `Dep` tracker.
 
-**Fix** — emit the update, parent owns the mutation:
+**Fix** — provide the `Ref` (wrapped in `readonly` if consumers shouldn't mutate it):
 
-::code-wrapper{language="vue" filename="PropMutationFixed.vue"}
-```vue
-<script setup>
-const props = defineProps({ user: Object })
-const emit = defineEmits(['update:user'])
-</script>
-
-<template>
-  <input
-    :value="user.name"
-    @input="emit('update:user', { ...user, name: $event.target.value })"
-  />
-</template>
+::code-wrapper{language="typescript"}
+```typescript
+provide('counter', readonly(count))
 ```
 ::
-
-**The lesson**: props are read-only contracts. Even nested mutations work at the JS level but break Vue's reactivity tracking. Always emit updates — the parent is the single source of truth.
 
 </details>

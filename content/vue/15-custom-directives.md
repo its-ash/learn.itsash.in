@@ -7,321 +7,166 @@ tags: ["custom", "directives"]
 
 # 15 — Custom Directives
 
+Components encapsulate UI templates and Composables encapsulate reactive state, while **Custom Directives** exist for one specific job: reusable, low-level imperative access to a real DOM element (`el.focus()`, `IntersectionObserver`, `ResizeObserver`, third-party canvas mounts). Under the hood, Vue attaches directive hooks directly to the VNode patch lifecycle—invoking your callbacks right as the renderer creates, inserts, patches, and tears down the native DOM node. A pro reaches for directives sparingly, stores browser observer/listener handles cleanly per element without leaking memory, and makes them SSR-safe.
+
 **Practice goal** · Focus a field after a hidden panel becomes visible.
 
 ## Quick prediction
 
-What happens in this Vue example?
+A modal toggles open via `v-show="isOpen"`. Does the input receive focus when the user clicks "Open"?
 
-::code-wrapper{language="typescript"}
-```typescript
-const vFocus = { mounted: el => el.focus() }
+::code-wrapper{language="html"}
+```html
+<script setup lang="ts">
+const isOpen = ref(false)
+const vFocus = { mounted: (el: HTMLInputElement) => el.focus() }
+</script>
+
+<template>
+  <div v-show="isOpen"><input v-focus /></div>
+</template>
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Runs on mount. Toggling visibility with v-show does not remount the element.
+**No.** `v-show` renders the `<div>` immediately on initial mount with `display: none`. `vFocus.mounted` runs once while the input is hidden (browsers ignore `.focus()` on `display: none` elements), and toggling `v-show` updates CSS without remounting! Either switch to `v-if="isOpen"` (which mounts on open) or pass `:v-focus="isOpen"` and check `binding.value` in `updated` too.
 
 </details>
 
-## Directive Hook Lifecycle
+## Directive Hook Lifecycle & Binding Anatomy
 
-::code-wrapper{language="typescript" filename="directive-hooks.ts"}
+Every directive hook receives `(el, binding, vnode, prevVnode)` and mirrors Vue's component DOM lifecycle:
+
+| Hook | DOM State | Primary Use Case |
+|---|---|---|
+| `created` | Element created, before attributes/listeners applied | Early listener setup before Vue's own `@event` attrs |
+| `beforeMount` | In memory, **not** in `document` yet | Non-layout DOM attributes |
+| `mounted` | Inserted into live `document` | `.focus()`, `getBoundingClientRect()`, observers |
+| `beforeUpdate` / `updated` | Before / after VNode & child DOM patch | Syncing external DOM state when `binding.value` changes |
+| `beforeUnmount` / `unmounted` | Before / after removal from `document` | Disconnecting observers & removing event listeners |
+
+For `<div v-track:impression.once="cardId">`, `binding` unpacks to:
+- `binding.value`: result of `cardId` (`binding.oldValue` available in update hooks)
+- `binding.arg`: `'impression'`
+- `binding.modifiers`: `{ once: true }`
+
+When `mounted` and `updated` share identical logic, use the **function shorthand**:
+
+::code-wrapper{language="typescript" filename="vHighlight.ts"}
 ```typescript
-import { type Directive, type DirectiveBinding } from 'vue'
+import type { Directive } from 'vue'
 
-// ── Directive hooks fire in parallel with component lifecycle ──
-// The directive object can implement any subset of these hooks.
-
-const myDirective: Directive = {
-  // ── created: before the element's attributes/event listeners are applied ──
-  // Useful for setting up something that must exist before Vue patches attrs.
-  created(el, binding, vnode, prevVnode) {
-    // el: the DOM element (always a real element, even for components)
-    // binding.value: the value passed to v-directive="value"
-    // binding.oldValue: previous value (only in beforeUpdate/updated)
-    // binding.arg: the argument (v-directive:foo → "foo")
-    // binding.modifiers: object of modifiers (v-directive.bar → { bar: true })
-    // binding.instance: the component instance using the directive
-    // vnode: the virtual node of the element
-  },
-
-  // ── beforeMount: before the element is inserted into the DOM ──
-  // Element exists in memory but not in document yet. Can't measure size.
-  beforeMount(el, binding) {},
-
-  // ── mounted: element is in the DOM ──
-  // Safe to measure (getBoundingClientRect), attach event listeners, init libraries.
-  mounted(el, binding) {},
-
-  // ── beforeUpdate: before the element's VNode updates ──
-  // binding.oldValue is available here (the value before the update).
-  beforeUpdate(el, binding, vnode, oldVnode) {},
-
-  // ── updated: after the element's VNode (and children) have updated ──
-  updated(el, binding) {},
-
-  // ── beforeUnmount: before the element is removed from DOM ──
-  // Element is still in the DOM — cleanup that needs the element can run here.
-  beforeUnmount(el) {},
-
-  // ── unmounted: element removed from DOM ──
-  // Final cleanup — remove event listeners, destroy library instances.
-  unmounted(el) {},
-}
-
-// ── Shorthand: if you only need mounted + updated, pass a function ──
-// This function runs in both mounted and updated hooks.
-const vFocus: Directive = (el, binding) => {
-  if (binding.value) el.focus()
+// Runs automatically on BOTH mounted and updated
+export const vHighlight: Directive<HTMLElement, string> = (el, { value }) => {
+  el.style.backgroundColor = value
 }
 ```
 ::
 
-## Production Directive — v-lazy with IntersectionObserver
+## Storing Per-Element Cleanup Without Global Leaks
 
-::code-wrapper{language="typescript" filename="vLazy.ts"}
+Every `IntersectionObserver` or event listener registered in `mounted` **must** be torn down in `unmounted`. Using a `WeakMap<Element, Cleanup>` avoids polluting `HTMLElement` prototypes or `declare global` types and lets garbage collection reclaim detached nodes automatically:
+
+::code-wrapper{language="typescript" filename="vLazyImage.ts"}
 ```typescript
-import { type Directive } from 'vue'
-
-// ── v-lazy: lazy-load images when they scroll into view ──
-// Usage: <img v-lazy="imageUrl" />
-// Only sets src when the element intersects the viewport, reducing initial load.
+const observers = new WeakMap<HTMLImageElement, IntersectionObserver>()
 
 export const vLazy: Directive<HTMLImageElement, string> = {
-  mounted(el, binding) {
-    // ── Store the target src, don't set it yet ──
-    el.dataset.src = binding.value
-
-    // ── IntersectionObserver: fires callback when element enters viewport ──
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            // Element is visible — set the src to trigger the image load
-            el.src = el.dataset.src!
-            // Stop observing once loaded (one-shot, not continuous)
-            observer.unobserve(el)
-          }
-        })
-      },
-      {
-        // ── rootMargin: start loading 50px before element enters viewport ──
-        // Reduces visible "pop-in" — image is loading before user sees the empty slot.
-        rootMargin: '50px',
-        threshold: 0.01,  // trigger when 1% of element is visible
-      }
-    )
-
-    observer.observe(el)
-    // ── Store observer for cleanup in unmounted ──
-    el._lazyObserver = observer
+  mounted(el, { value }) {
+    const io = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return
+      el.src = value; io.disconnect(); observers.delete(el)
+    }, { rootMargin: '80px' })
+    io.observe(el); observers.set(el, io)
   },
-
-  updated(el, binding) {
-    // ── Handle dynamic src changes ──
-    if (binding.value !== binding.oldValue) {
-      el.dataset.src = binding.value
-      el.src = binding.value  // already in view, update immediately
-    }
+  updated(el, { value, oldValue }) {
+    if (value !== oldValue && !observers.has(el)) el.src = value
   },
-
-  unmounted(el) {
-    // ── Cleanup: disconnect observer to prevent memory leaks ──
-    el._lazyObserver?.disconnect()
-  },
-}
-
-// ── Augment HTMLElement for TypeScript ──
-declare global {
-  interface HTMLElement {
-    _lazyObserver?: IntersectionObserver
-  }
+  unmounted: (el) => observers.get(el)?.disconnect(),
 }
 ```
 ::
 
-## Production Directive — v-copy Clipboard
+## Stale Closure Trap in Event-Listener Directives
+
+If a directive binds a `click` listener in `mounted` that closes over `binding.value`, later reactive updates to `binding.value` won't update what the click copies!
+
+**❌ Naive Closure (Copies Initial `binding.value` Forever)**
+
+::code-wrapper{language="typescript"}
+```typescript
+export const vCopyBad: Directive<HTMLElement, string> = {
+  mounted(el, binding) {
+    el.addEventListener('click', () => navigator.clipboard.writeText(binding.value))
+    // 1. Stale if binding object isn't updated or listener isn't removed on unmount!
+  },
+}
+```
+::
+
+**✅ Pro Fix (`WeakMap` State + Clean Teardown)**
 
 ::code-wrapper{language="typescript" filename="vCopy.ts"}
 ```typescript
-import { type Directive } from 'vue'
-
-// ── v-copy: copy text to clipboard on click ──
-// Usage: <button v-copy="textToCopy">Copy</button>
-// Supports modifier: v-copy.toast to show a toast on success.
+const copyState = new WeakMap<HTMLElement, { text: string; onClick: () => void }>()
 
 export const vCopy: Directive<HTMLElement, string> = {
-  mounted(el, binding) {
-    // ── Store the click handler so we can remove it on unmount ──
-    el._copyHandler = async () => {
-      const text = binding.value
-      try {
-        // ── Clipboard API (modern, secure context only) ──
-        await navigator.clipboard.writeText(text)
-
-        // ── Optional: emit a custom event for the component to listen to ──
-        el.dispatchEvent(new CustomEvent('copied', { detail: { text } }))
-
-        // ── Modifier: show toast if v-copy.toast ──
-        if (binding.modifiers.toast) {
-          showToast('Copied to clipboard')
-        }
-      } catch (e) {
-        // ── Fallback: execCommand (deprecated but works in non-secure contexts) ──
-        const textarea = document.createElement('textarea')
-        textarea.value = text
-        textarea.style.position = 'fixed'
-        textarea.style.opacity = '0'
-        document.body.appendChild(textarea)
-        textarea.select()
-        document.execCommand('copy')
-        document.body.removeChild(textarea)
-      }
-    }
-
-    el.addEventListener('click', el._copyHandler)
+  mounted(el, { value }) {
+    const state = { text: value, onClick: () => void navigator.clipboard.writeText(state.text) }
+    copyState.set(el, state)
+    el.addEventListener('click', state.onClick)
   },
-
-  // ── updated: handle dynamic value changes (binding.value updated) ──
-  // The click handler reads binding.value at click time, so if we re-create
-  // the handler on every update, we always have the latest value.
-  updated(el, binding) {
-    if (binding.value !== binding.oldValue) {
-      el.removeEventListener('click', el._copyHandler!)
-      el._copyHandler = createHandler(binding)
-      el.addEventListener('click', el._copyHandler)
-    }
+  updated(el, { value }) {
+    const state = copyState.get(el)
+    if (state) state.text = value // mutate stored text without re-binding listener!
   },
-
   unmounted(el) {
-    el.removeEventListener('click', el._copyHandler!)
+    const state = copyState.get(el)
+    if (state) el.removeEventListener('click', state.onClick)
   },
-}
-
-function createHandler(binding: DirectiveBinding<string>) {
-  return async () => {
-    await navigator.clipboard.writeText(binding.value)
-  }
-}
-
-declare global {
-  interface HTMLElement {
-    _copyHandler?: () => void
-  }
 }
 ```
 ::
 
-## Directive Arguments and Modifiers
-
-::code-wrapper{language="vue" filename="DirectiveArgs.vue"}
-```vue
-<script setup>
-// ── v-permission:role.admin="user" ────────────────────
-// binding.arg = "role" (the part after the colon)
-// binding.modifiers = { admin: true } (the dots)
-// binding.value = user (the expression result)
-
-const vPermission = {
-  mounted(el, binding) {
-    const { arg, modifiers, value } = binding
-    // arg = 'role', modifiers = { admin: true }, value = user object
-    if (arg === 'role' && modifiers.admin && value.role !== 'admin') {
-      el.remove()  // remove element if user is not admin
-    }
-    // Or: el.style.display = 'none' for hide instead of remove
-  },
-}
-</script>
-
-<template>
-  <div v-permission:role.admin="user">Admin only content</div>
-  <!-- arg: 'role', modifiers: { admin: true }, value: user -->
-</template>
-```
-::
+Updating `state.text` in `updated` avoids tearing down and re-adding DOM listeners on every parent re-render while keeping `unmounted` leak-free.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
+- **Naming Convention**: In `<script setup>`, any camelCase variable starting with `v` (`const vFocus = ...`, `import { vLazy } from './vLazy'`) is automatically usable in the template as `v-focus` / `v-lazy` with zero registration boilerplate.
+- **SSR Compatibility**: During Server-Side Rendering (Nuxt / Vue SSR), DOM hooks (`mounted`, `updated`) **never run** on the server. Implement `getSSRProps(binding)` on global directives when the server HTML needs initial attributes (like `style` or `aria-*`) to prevent hydration flicker:
+
+::code-wrapper{language="typescript"}
 ```typescript
-// ── 1. Directive naming: v- prefix in templates, vXxx in script ──
-// export const vFocus = { ... } → used as <input v-focus />
-// The 'v' prefix is automatic in templates; the variable must start with 'v'.
-
-// ── 2. Directives on components: applied to the root element ──
-// <MyComp v-focus /> → v-focus runs on MyComp's root DOM element.
-// With fragments (multiple roots), a warning is issued (ambiguous target).
-
-// ── 3. Function shorthand: mounted + updated only ──
-// const vColor = (el, binding) => { el.style.color = binding.value }
-// Equivalent to { mounted(el, b) {...}, updated(el, b) {...} }
-
-// ── 4. Custom events from directives ──
-// el.dispatchEvent(new CustomEvent('my-event', { detail: payload }))
-// Parent listens: <div v-my @my-event="handler" />
-
-// ── 5. Global registration: app.directive() ──
-// app.directive('lazy', vLazy) → available in ALL components without import.
-// Use for app-wide directives (v-focus, v-permission); local for one-off.
+app.directive('color', {
+  mounted(el, { value }) { el.style.color = value },
+  getSSRProps({ value }) { return { style: { color: value } } },
+})
 ```
 ::
+
+- **Architecture**: Prefer **Composables + `useTemplateRef()`** when logic needs reactive return values (`const { isIntersecting } = useIntersectionObserver(elRef)`). Use a **Directive** when pure DOM side effects apply uniformly across dozens of tags (`v-tooltip="'Save'"`, `v-lazy="url"`).
+- **Communication**: Directives don't have `defineEmits`. Dispatch a standard `CustomEvent` (`el.dispatchEvent(new CustomEvent('copied'))`) so templates can listen normally with `<button v-copy="code" @copied="notify" />`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
+- **Multi-Root Component Warning**: Placing a custom directive on a **Component** (`<MyButton v-ripple />`) only works if `MyButton` renders a **single root DOM element**. If `MyButton` is a multi-root Fragment, Vue ignores the directive and logs `[Vue warn]: Runtime directive used on component with non-element root node`.
+- **Infinite Update Loop**: Mutating reactive component state via `binding.instance` inside `updated()` schedules another component patch, which triggers `updated()` again in an infinite loop. Always guard `updated` work with `if (binding.value === binding.oldValue) return` (note: for object literals `v-dir="{ a: 1 }"`, a new object reference is created every render, so compare inner fields!).
+- **Security (Auth Directives)**: Never rely on `v-permission="'admin'"` calling `el.remove()` as a security boundary. The payload and VNode data already shipped to the client bundle—hide UI buttons ergonomically, but enforce authorization on the backend API and route guards.
+
+## 🔍 Spot the Bug
+
+Why does `<Card v-track="{ id: card.id }" />` send duplicate analytics pings every single time an unrelated counter in the parent increments?
+
+::code-wrapper{language="typescript" filename="vTrackBug.ts"}
 ```typescript
-// ── 1. Directives don't receive the component instance via `this` ──
-// Use binding.instance to access the component that uses the directive.
-// `this` inside a directive hook is undefined — not the component instance.
-
-// ── 2. Directives on components with fragments (multiple roots) warn ──
-// Vue can't know which root to apply the directive to.
-// Use a single root element, or apply the directive to a specific element inside.
-
-// ── 3. Cleanup in unmounted is MANDATORY for observers/listeners ──
-// Without cleanup: memory leaks, stale callbacks firing on detached elements.
-// Always store references (observer, handler) on el and remove in unmounted.
-
-// ── 4. binding.value can be any type — check before using ──
-// v-my="42" → binding.value = 42 (number)
-// v-my="user.name" → binding.value = string
-// v-my="{ a: 1 }" → binding.value = object
-// Validate the type inside the directive to avoid runtime errors.
-
-// ── 5. Directive hooks fire AFTER component lifecycle hooks ──
-// mounted hook: component's onMounted fires first, then directive's mounted.
-// If the directive needs component state initialized in onMounted, it's ready.
-
-// ── 6. v-bind='$attrs' can conflict with directives on the same element ──
-// If parent passes an attribute that the directive also modifies, order matters.
-// Directives run after attribute patching — directive wins.
-```
-::
-
-## 🧠 Spot the Bug
-
-A v-tooltip directive works initially but leaks memory — tooltips accumulate in the DOM.
-
-::code-wrapper{language="typescript" filename="TooltipBug.ts"}
-```typescript
-export const vTooltip = {
-  mounted(el, binding) {
-    const tooltip = document.createElement('div')
-    tooltip.textContent = binding.value
-    tooltip.className = 'tooltip'
-    document.body.appendChild(tooltip)
-
-    el.addEventListener('mouseenter', () => {
-      tooltip.style.display = 'block'
-    })
-    el.addEventListener('mouseleave', () => {
-      tooltip.style.display = 'none'
-    })
-    // ❌ No cleanup — tooltip div and event listeners persist after unmount
+export const vTrack: Directive<HTMLElement, { id: string }> = {
+  mounted(el, { value }) {
+    sendAnalytics('view', value.id)
+  },
+  updated(el, { value, oldValue }) {
+    if (value !== oldValue) sendAnalytics('view', value.id)
   },
 }
 ```
@@ -330,40 +175,16 @@ export const vTooltip = {
 <details>
 <summary>Answer</summary>
 
-The `tooltip` div is appended to `document.body` and never removed. Event listeners are added but never removed. When the element unmounts, the tooltip div and listeners persist — a memory leak that accumulates across navigations.
+Inline object literals in templates (`v-track="{ id: card.id }"`) allocate a **brand-new object reference** on every parent render! Even when `card.id` hasn't changed, `value !== oldValue` is always `true` because `{ id: '1' } !== { id: '1' }`.
 
-**Fix** — store references and clean up in `unmounted`:
+**Pro Fix** — compare the semantic primitive key (`value.id !== oldValue?.id`):
 
-::code-wrapper{language="typescript" filename="TooltipFixed.ts"}
+::code-wrapper{language="typescript"}
 ```typescript
-export const vTooltip = {
-  mounted(el, binding) {
-    const tooltip = document.createElement('div')
-    tooltip.textContent = binding.value
-    tooltip.className = 'tooltip'
-    tooltip.style.display = 'none'
-    document.body.appendChild(tooltip)
-
-    const show = () => { tooltip.style.display = 'block' }
-    const hide = () => { tooltip.style.display = 'none' }
-
-    el.addEventListener('mouseenter', show)
-    el.addEventListener('mouseleave', hide)
-
-    // Store for cleanup
-    el._tooltip = { tooltip, show, hide }
-  },
-
-  unmounted(el) {
-    const { tooltip, show, hide } = el._tooltip
-    el.removeEventListener('mouseenter', show)
-    el.removeEventListener('mouseleave', hide)
-    document.body.removeChild(tooltip)  // remove the DOM element
-  },
+updated(el, { value, oldValue }) {
+  if (value.id !== oldValue?.id) sendAnalytics('view', value.id)
 }
 ```
 ::
-
-**The lesson**: every DOM element created, event listener added, or observer created in a directive must be cleaned up in `unmounted`. Without cleanup, the resources outlive the element, causing memory leaks.
 
 </details>

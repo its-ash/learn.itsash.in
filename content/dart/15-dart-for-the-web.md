@@ -7,6 +7,8 @@ tags: ["dart", "for", "the", "web"]
 
 # Dart — Web Compilation, JS Interop & Cross-Platform Patterns
 
+Running Dart in a browser means trading the Dart VM for JavaScript V8 engines or WebAssembly GC modules. In production web apps, ignoring that compiler boundary causes silent 64-bit integer truncation, broken `dart:io` builds, and runtime `NoSuchMethodError` crashes across JS boundaries. A pro treats web targets as distinct runtime representations—using zero-cost extension types (`dart:js_interop`), `package:web` for typed DOM APIs, and compile-time conditional exports to bridge platforms cleanly.
+
 **Practice goal** · Round-trip a 17-digit account identifier as text.
 
 ## Quick prediction
@@ -22,373 +24,256 @@ print(9007199254740992 + 1 == 9007199254740992);
 <details>
 <summary>Check your reasoning</summary>
 
-Can print true when compiled to JavaScript. Keep large external identifiers as strings.
+Prints `true` when compiled to JavaScript (`dart2js` / DDC), and `false` on native or WebAssembly. In JavaScript, every Dart `int` is represented as an IEEE-754 64-bit `double`, losing integer precision above $2^{53}$ (`9007199254740992`). Always transport large external IDs (Snowflake IDs, 64-bit database keys) as `String` or `BigInt`.
 
 </details>
 
-## Compilation Targets — dart2js, DDC, Wasm
+## Compilation Targets — DDC, `dart2js`, and `dart2wasm`
+
+Dart compiles to the browser through three distinct pipelines depending on whether you optimize for sub-second reload or production throughput:
+
+| Compiler | Target Output | `int` Representation | Asserts & Tree-Shaking | Best Use Case |
+| :--- | :--- | :--- | :--- | :--- |
+| **DDC (`dartdevc`)** | Modular ES6 JS | JS `Number` (53-bit exact) | Asserts ON, no tree-shaking | Local development & fast hot-restart |
+| **`dart2js`** | Minified single-bundle JS | JS `Number` (53-bit exact) | Asserts OFF (`-O2`), aggressive whole-program tree-shaking | Universal browser compatibility |
+| **`dart2wasm`** | WebAssembly GC (`.wasm`) | True 64-bit `i64` | Asserts OFF, Wasm-GC static typing | High-frame-rate Flutter Web (`Skwasm`) & compute |
+
+Compile production bundles explicitly to verify optimizations that DDC skips in local development:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── DDC (Dart Development Compiler) — dev mode ──
-# Fast compilation, readable JS, hot reload. Used by `webdev serve`.
-# Produces per-library modules (good for debugging).
 dart run build_runner serve web:8080
-
-# ── dart2js — production ──
-# AOT-like, slow compilation, minified + optimized JS. Fast runtime.
-# Tree-shaken, dead-code-eliminated. Single JS file + source map.
 dart compile js -O2 -o build/web/main.js lib/main.dart
-# -O0: no optimization (debugging)
-# -O2: recommended for production (small, fast)
-# -O4: aggressive (may break some patterns — test thoroughly)
-
-# ── Wasm (experimental) ──
-# Compiles to WebAssembly. Better type fidelity (Dart types → Wasm types),
-# potentially faster execution. Still maturing.
 dart compile wasm -o build/web/main.wasm lib/main.dart
-
-# ── Verify behavior differs between DDC and dart2js ──
-# DDC: readable JS, runtime type checks, asserts enabled.
-# dart2js: minified, asserts stripped, aggressive optimizations.
-# Test production with dart2js, not just DDC in dev.
 ```
 ::
 
+> **Compiler caveat**: Avoid `-O4` in `dart2js` unless you audit every cast—`-O4` strips implicit array bounds checks and runtime type assertions, turning safe `TypeError` failures into corrupted JS object state.
+
 ## JS Interop — `dart:js_interop` & Extension Types (Dart 3.3+)
+
+Legacy `dart:js` and `dart:html` relied on dynamic wrapper objects with heavy boxing overhead and incompatible Wasm semantics. Modern Dart uses `dart:js_interop` with **extension types**—zero-cost compile-time views erased directly to the underlying JS reference (`JSObject`, `JSString`, `JSNumber`).
+
+**❌ Naive dynamic JS call (compiles cleanly, crashes at runtime, incompatible with Wasm)**
+
+::code-wrapper{language="dart"}
+```dart
+void logChart(dynamic chart) {
+  chart.drawNow(); // No static check; crashes if JS method is actually draw()
+}
+```
+::
+
+**✅ Pro static interop with `@JS()` and zero-cost `extension type`**
 
 ::code-wrapper{language="dart"}
 ```dart
 import 'dart:js_interop';
 
-// ── Declaring JS functions with @JS() ──
-@JS('Math.random')
-external double random();
-
 @JS('console.log')
-external void log(String message);
+external void jsLog(JSString message);
 
-void main() {
-  log('Hello from Dart');  // calls JS console.log
-  print(random());  // calls JS Math.random()
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Wrapping JS objects with extension types (Dart 3.3+) ──
-// Extension types provide a typed Dart interface over a JS object.
-// Zero runtime overhead — the type is erased, the JS object is used directly.
-
-extension type JSPromise<T>._(JSObject _) implements JSObject {
-  external static JSPromise<T> resolve(T value);
-  external JSPromise<T> then(JSFunction onFulfilled);
-  external JSPromise<T> catch_(JSFunction onRejected);
-}
-
-extension type JSArray<T>._(JSObject _) implements JSObject {
-  external T operator [](int index);
-  external int get length;
-  external void push(T value);
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Calling a JS library (e.g., a charting library) ──
 @JS('Chart')
 extension type JSChart._(JSObject _) implements JSObject {
-  external factory JSChart(String selector, JSChartConfig config);
+  external factory JSChart(JSString selector, JSChartConfig config);
   external void draw();
 }
 
 extension type JSChartConfig._(JSObject _) implements JSObject {
-  external factory JSChartConfig({
-    String type,
-    JSArray<JSChartDataset> datasets,
-  });
-}
-
-extension type JSChartDataset._(JSObject _) implements JSObject {
-  external factory JSChartDataset({
-    String label,
-    JSArray<double> data,
-  });
+  external factory JSChartConfig({JSString type});
 }
 ```
 ::
 
-### JS Interop — Conversion Between Dart and JS
+**Why**: The `extension type` exists purely in the Dart analyzer and front-end (`CFE`). At runtime in `dart2js` or `dart2wasm`, no Dart wrapper object is allocated—method calls emit direct property accesses on the host JS object.
+
+### Explicit Dart ↔ JS Type Conversions
+
+Primitive and collection types require explicit `.toJS` and `.toDart` boundary conversions so you know exactly where copying or boxing occurs:
 
 ::code-wrapper{language="dart"}
 ```dart
 import 'dart:js_interop';
 
-// Dart ↔ JS type conversions (extension types handle the bridging):
+void bridgeValues() {
+  final JSString jsText = 'hello'.toJS;
+  final String dartText = jsText.toDart;
 
-void main() {
-  // String → JSString and back
-  JSString jsStr = 'hello'.toJS;
-  String dartStr = jsStr.toDart;
+  final JSArray<JSNumber> jsNums = [1, 2, 3].map((n) => n.toJS).toList().toJS;
+  final List<int> dartNums = jsNums.toDart.map((n) => n.toDartInt).toList();
 
-  // List → JSArray and back
-  JSArray<JSNumber> jsArr = [1, 2, 3].map((n) => n.toJS).toList().toJS;
-  List<int> dartList = jsArr.toDart.map((js) => js.toDartInt).toList();
-
-  // Map → JSObject and back
-  final jsObj = {'name': 'Alice', 'age': 30}.jsify() as JSObject;
-  final dartMap = jsObj.dartify() as Map<String, dynamic>;
-
-  // Number → JSNumber and back
-  JSNumber jsNum = 42.toJS;
-  int dartInt = jsNum.toDartInt;
-  double dartDouble = jsNum.toDartDouble;
-
-  // bool → JSBoolean and back
-  JSBoolean jsBool = true.toJS;
-  bool dartBool = jsBool.toDart;
+  final JSObject jsMap = {'id': '9007199254740993'}.jsify()! as JSObject;
+  final Object? dartMap = jsMap.dartify();
 }
-
-// ❌ Anti-pattern: using `dynamic` for JS interop (no type safety).
-// dynamic x = someJsObject;
-// x.anything();  // compiles, throws at runtime if method doesn't exist
-
-// ✓ Correct: use extension types for typed JS interop.
 ```
 ::
 
-## Conditional Imports — Platform Abstraction
+## Typed DOM Access with `package:web`
+
+Instead of the deprecated `dart:html` library (which blocks `dart2wasm` compilation), `package:web` exposes browser IDL APIs built directly atop `dart:js_interop`:
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── The pattern: a public file that conditionally re-exports ──
-// storage.dart (public API)
-export 'storage_io.dart'       // native
-    if (dart.library.html) 'storage_web.dart';  // web
+import 'dart:js_interop';
+import 'package:web/web.dart' as web;
 
-// storage_io.dart (native — uses dart:io File)
+void mountBanner() {
+  final btn = web.document.querySelector('#save-btn') as web.HTMLButtonElement?;
+  if (btn == null) return;
+
+  final div = web.HTMLDivElement()
+    ..textContent = 'Saved!'
+    ..classList.add('toast');
+  btn.addEventListener('click', ((web.MouseEvent e) {
+    web.document.body?.append(div);
+  }).toJS);
+}
+```
+::
+
+Notice `.toJS` on the Dart closure: Dart functions cannot be handed directly to browser APIs without converting them into a `JSFunction` trampoline.
+
+## Conditional Exports — Zero-Cost Platform Abstraction
+
+Importing `dart:io` anywhere in a transitive dependency graph breaks web builds immediately. Isolate platform-specific implementations behind a shared barrel file using conditional exports.
+
+**1. Shared public barrel (`lib/storage.dart`)**
+
+::code-wrapper{language="dart" filename="lib/storage.dart"}
+```dart
+export 'storage_stub.dart'
+    if (dart.library.io) 'storage_io.dart'
+    if (dart.library.js_interop) 'storage_web.dart';
+```
+::
+
+**2. Native `dart:io` implementation (`lib/storage_io.dart`)**
+
+::code-wrapper{language="dart" filename="lib/storage_io.dart"}
+```dart
 import 'dart:io';
 
 class Storage {
-  final File _file;
-  Storage(this._file);
-
-  Future<String> read() => _file.readAsString();
-  Future<void> write(String data) => _file.writeAsString(data);
+  final String name;
+  Storage(this.name);
+  Future<String> read() => File(name).readAsString();
+  Future<void> write(String data) => File(name).writeAsString(data);
 }
+```
+::
 
-// storage_web.dart (web — uses localStorage via dart:html)
-import 'dart:html';
+**3. Browser `localStorage` implementation (`lib/storage_web.dart`)**
+
+::code-wrapper{language="dart" filename="lib/storage_web.dart"}
+```dart
+import 'package:web/web.dart' as web;
 
 class Storage {
-  final String _key;
-  Storage(this._key);
-
-  Future<String> read() async => window.localStorage[_key] ?? '';
-  Future<void> write(String data) async {
-    window.localStorage[_key] = data;
-  }
+  final String name;
+  Storage(this.name);
+  Future<String> read() async => web.window.localStorage.getItem(name) ?? '';
+  Future<void> write(String data) async => web.window.localStorage.setItem(name, data);
 }
 ```
 ::
 
-::code-wrapper{language="dart"}
-```dart
-// ── Both implementations must export the SAME public API ──
-// (Same class names, method signatures, return types.)
-// The compiler picks the right one at compile time — zero runtime cost.
-```
-::
+Both files expose the exact same `Storage` class signature. The compiler tree-shakes the unselected branch at compile time with zero runtime overhead—and prefers `dart.library.js_interop` over legacy `dart.library.html` so both JS and Wasm targets resolve the web branch!
 
-### Cross-Platform HTTP
+### Cross-Platform HTTP Without Boilerplate
+
+For standard networking, `package:http` already wraps `HttpClient` on native and `fetch` / `XMLHttpRequest` on web behind conditional exports:
 
 ::code-wrapper{language="dart"}
 ```dart
-// The `http` package abstracts the platform — uses fetch on web,
-// HttpClient on native. No conditional imports needed for basic HTTP.
-
+import 'dart:convert';
 import 'package:http/http.dart' as http;
 
-Future<Map<String, dynamic>> fetchJson(String url) async {
-  final response = await http.get(Uri.parse(url));
-  if (response.statusCode != 200) {
-    throw HttpException('HTTP ${response.statusCode}', uri: Uri.parse(url));
-  }
-  return jsonDecode(response.body) as Map<String, dynamic>;
+Future<Map<String, Object?>> fetchProfile(Uri url) async {
+  final res = await http.get(url);
+  if (res.statusCode != 200) throw StateError('HTTP ${res.statusCode}');
+  return jsonDecode(res.body) as Map<String, Object?>;
 }
-
-// This works on BOTH web and native — the `http` package handles it.
-// For advanced features (interceptors, cancellation), use `dio`.
 ```
 ::
 
-## Web Platform Limitations
+## Web Platform Semantics & Runtime Differences
+
+Even when code compiles across targets, four core runtime differences separate browser builds from native VM/AOT builds:
+
+| Mechanism | Native VM / AOT | JS (`dart2js` / DDC) | Wasm (`dart2wasm`) | Pro Mitigation |
+| :--- | :--- | :--- | :--- | :--- |
+| **`int` & `double`** | Separate 64-bit `int` & IEEE `double` | Unified JS `Number` (`1 is double` is `true`!) | True 64-bit `i64` & `f64` | Use `String` or `BigInt` for $>53$-bit IDs |
+| **Concurrency** | Multi-heap `Isolate.run` threads | Single-threaded (`Isolate` unsupported) | Single-threaded main module | Offload heavy web compute via Web Workers |
+| **Filesystem / Sockets** | Full `dart:io` access | Compile error on `dart:io` | Compile error on `dart:io` | Use `package:http` or conditional exports |
+| **Reflection** | `dart:mirrors` (JIT only, not AOT) | Unsupported | Unsupported | Use `build_runner` codegen (`json_serializable`) |
+
+**❌ Naive 64-bit Snowflake ID parsing on JS web**
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── 1. `int` is a JS double on web ──
-// Native: int is 64-bit. Web: int is IEEE 754 double — precision lost above 2^53.
-// On native:
-print(9007199254740993);  // 9007199254740993 (exact)
-// On web:
-print(9007199254740993);  // 9007199254740992 (rounded — can't represent 2^53+1)
-
-// Fix: use BigInt for large integers on web.
-final big = BigInt.parse('9007199254740993');
-print(big);  // exact on all platforms
+final accountId = int.parse('9007199254740993'); // Rounds to 9007199254740992 in JS!
 ```
 ::
 
-::code-wrapper{language="dart"}
-```dart
-// ── 2. No `dart:io` on web ──
-// File, HttpClient (server), Platform.exit, Process — all native-only.
-// import 'dart:io';  // ✗ compile error on web
-// Use dart:html, fetch, or the http package instead.
-
-// ── 3. No isolates on web ──
-// Dart on web is single-threaded. Isolate.run throws or runs on main thread.
-// For CPU-heavy work on web, use Web Workers (via JS interop).
-// await Isolate.run(() => heavy());  // ✗ may throw on web
-```
-::
+**✅ Pro cross-platform identifier handling**
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── 4. No `dart:mirrors` on web/AOT ──
-// Runtime reflection is unsupported in dart2js and AOT.
-// import 'dart:mirrors';  // ✗ compile error on web
-// Use code generation (json_serializable, freezed) instead of reflection.
-```
-::
-
-## DOM Access — `dart:html`
-
-::code-wrapper{language="dart"}
-```dart
-import 'dart:html';
-
-void main() {
-  // ── Querying the DOM ──
-  final button = querySelector('#myButton')!;  // null if not found — use `!` or check
-  final items = querySelectorAll('.item');  // ElementList (iterable)
-
-  // ── Creating elements ──
-  final div = DivElement()
-    ..text = 'Hello, Dart!'  // set text
-    ..classes.add('greeting')  // add CSS class
-    ..style.color = 'blue';  // inline style
-  document.body!.append(div);
-
-  // ── Events are Streams ──
-  button.onClick.listen((MouseEvent e) {
-    print('Button clicked at (${e.clientX}, ${e.clientY})');
-  });
-
-  input.onInput.listen((Event e) {
-    print('Input changed: ${input.value}');
-  });
-
-  window.onResize.listen((_) {
-    print('Window resized to ${window.innerWidth}x${window.innerHeight}');
-  });
-
-  // ── Cancel subscriptions to avoid memory leaks ──
-  final sub = button.onClick.listen((_) => handleClick());
-  // Later (cleanup):
-  sub.cancel();  // ← MUST cancel, or the listener leaks
-
-  // ── HTTP on web (low-level) ──
-  final response = await HttpRequest.getString('https://api.example.com/data');
-  print(response);
-}
+final accountId = BigInt.parse('9007199254740993'); // Exact across VM, JS, and Wasm
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use the `http` package (not `dart:io`'s `HttpClient`) for cross-platform HTTP — `http.get` works on both web (`fetch`) and native (`HttpClient`). Avoids platform conditionals for HTTP.
-- **Idiom**: use conditional imports for platform-specific code — `export 'web.dart' if (dart.library.io) 'io.dart';` chooses the web or native implementation. The exported API must match. Clean for cross-platform packages.
-- **Idiom**: use `dart:js_interop` + extension types (Dart 3.3+) for JS interop — `@JS()` declares JS functions, extension types wrap JS objects with typed interfaces. Safer than `dynamic` interop. Use for calling JS libraries.
-- **Idiom**: use `jsonDecode`/`jsonEncode` (from `dart:convert`) for JSON — returns `dynamic`/`Map<String, dynamic>`. Cast carefully (`as Type?` then handle null). For typed JSON, use `json_serializable` (code generation).
-- **Portability**: use `BigInt` for integers above 2^53 that must work on web — `int` on web is a JS double and loses precision. On native, `int` is 64-bit and safe up to 2^63-1.
+- **Portability**: Condition on `if (dart.library.js_interop)` rather than `if (dart.library.html)`—`dart2wasm` does not expose `dart:html`, so `dart.library.html` silently falls back to your stub or native branch on Wasm builds!
+- **Performance**: Prefer `dart2wasm` (with Flutter's `Skwasm` renderer) for modern browsers supporting WasmGC; it restores true 64-bit `int` math and eliminates JS boxing overhead.
+- **Idiom**: Use `package:web` + `dart:js_interop` for all new browser code; `dart:html`, `dart:js`, and `package:js` are deprecated and block Wasm migration.
+- **Safety**: Decode untrusted JSON payloads into `Map<String, Object?>` instead of `Map<String, dynamic>` so the analyzer forces explicit narrowing before field use.
+- **Performance**: Use `deferred as` imports (`import 'heavy_chart.dart' deferred as chart;`) on large web features so `dart2js` splits them into lazy-loaded `.part.js` chunks.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`dart:io` doesn't work on web**: `File`, `HttpClient` (server), `Platform.exit` are native-only. Use conditional imports (`if (dart.library.html)`) for cross-platform code.
-- **`int` on web is a JS double**: `int` values above 2^53 lose precision on web. For large integers, use `BigInt` or accept the limitation. On native, `int` is 64-bit.
-- **No isolates on web**: `Isolate.run` throws or runs on the main thread. The web is single-threaded. Use Web Workers (via JS interop) for parallelism.
-- **No `dart:mirrors` on web/AOT**: `dart2js` and AOT don't support runtime reflection. Use code generation (`json_serializable`, `freezed`) instead of reflection.
-- **DDC vs dart2js output differs**: DDC (dev) produces readable JS with runtime checks; dart2js (prod) produces minified JS with asserts stripped. Test with dart2js, not just DDC.
-- **`jsonDecode` returns `dynamic`**: `jsonDecode('{"a":1}')` is `Map<String, dynamic>` but statically `dynamic`. Cast: `jsonDecode(s) as Map<String, dynamic>`, then access.
-- **Event listeners are `Stream`s**: `button.onClick` is `Stream<MouseEvent>`. Cancel subscriptions (`sub.cancel()`) to avoid memory leaks, especially in single-page apps.
-- **`querySelector` returns `Element?`**: null if not found. Use `!` (if certain) or check for null. Forgetting the null check is a common web bug.
-- **Web Workers for parallelism**: Dart on web is single-threaded. For CPU-heavy work, use Web Workers (via JS interop) — not Dart isolates (which don't exist on web).
-- **Flutter Web uses CanvasKit or HTML**: CanvasKit (Skia/Wasm) has better fidelity but larger bundle (~2MB). HTML renderer is smaller but less precise. Choose based on needs.
-
-## 🧠 Spot the Bug
-
-A developer's cross-platform package uses `dart:io` directly for file storage. It works in dev but crashes in the web build:
+- **Gotcha (`1.0 is int` on JS)**: Because JavaScript represents all numbers as IEEE-754 floats, `1.0 is int` and `1 is double` both evaluate to `true` in `dart2js`! Never rely on `x is int` vs `x is double` branches to distinguish JSON numeric types on the web.
 
 ::code-wrapper{language="dart"}
 ```dart
-import 'dart:io';
-
-class FileStorage {
-  final String path;
-  FileStorage(this.path);
-
-  Future<String> read() => File(path).readAsString();
-  Future<void> write(String data) => File(path).writeAsString(data);
-}
+Object n = 1.0;
+print(n is int); // false on Native/Wasm, TRUE on dart2js!
 ```
 ::
 
-How to make this cross-platform?
+- **Gotcha (`Isolate.run` crashes on web)**: Calling `Isolate.run` in a browser throws an `UnsupportedError` because JS/Wasm targets lack shared-nothing Dart isolates. Guard background compute behind a conditional export that dispatches to a JS Web Worker on web.
+- **Memory Leak (DOM Listeners)**: Browser event listeners attached via `addEventListener` stay alive until explicitly removed with the *exact same* `JSFunction` reference, or until the node is detached. Store the `.toJS` closure reference if you need to call `removeEventListener` later.
+- **Gotcha (DDC hides production failures)**: DDC runs with `assert()` enabled and loose module boundaries, whereas `dart2js -O2` strips `assert()` side effects and minifies class names (`obj.runtimeType.toString()` becomes mangled like `'minified:aB'`). Never use `.runtimeType.toString()` as a serialization key!
+
+## 🔍 Spot the Bug
+
+A cross-platform package conditionally exports a web storage adapter, and works in Chrome via `dart2js`—but fails to compile when targeting `dart2wasm`:
+
+::code-wrapper{language="dart"}
+```dart
+// storage.dart
+export 'storage_io.dart'
+    if (dart.library.html) 'storage_web.dart';
+```
+::
+
+Why does `dart2wasm` break here, and what is the 1-line fix?
 
 <details>
 <summary>Answer</summary>
 
-`dart:io` is native-only. Importing it in a web project fails at compile time (or the `File` usage fails at runtime). The code can't run on the web as-is.
+`dart2wasm` does **not** support the legacy `dart:html` library, so `dart.library.html` evaluates to `false` during Wasm compilation! The compiler falls back to `storage_io.dart`, pulls in `dart:io`, and aborts the Wasm build.
 
-The fix — use conditional imports to provide a web-specific implementation:
+Switch the conditional guard to `dart.library.js_interop` (and migrate `storage_web.dart` from `dart:html` to `package:web`):
 
 ::code-wrapper{language="dart"}
 ```dart
-// storage.dart (public API — conditional export)
 export 'storage_io.dart'
-    if (dart.library.html) 'storage_web.dart';
-
-// storage_io.dart (native — uses dart:io)
-import 'dart:io';
-
-class FileStorage {
-  final String path;
-  FileStorage(this.path);
-
-  Future<String> read() => File(path).readAsString();
-  Future<void> write(String data) => File(path).writeAsString(data);
-}
-
-// storage_web.dart (web — uses localStorage)
-import 'dart:html';
-
-class FileStorage {
-  final String key;
-  FileStorage(this.key);
-
-  Future<String> read() async => window.localStorage[key] ?? '';
-  Future<void> write(String data) async {
-    window.localStorage[key] = data;
-  }
-}
+    if (dart.library.js_interop) 'storage_web.dart';
 ```
 ::
 
-The conditional import `if (dart.library.html) 'storage_web.dart'` chooses the web implementation when `dart:html` is available, else the native (`dart:io`) implementation. Both export the same `FileStorage` class with the same API. The compiler includes only the matching file — zero runtime cost.
-
-Or, use the `http` package if the "file" is a URL (it abstracts the platform).
+`dart.library.js_interop` is `true` on **both** `dart2js`/DDC and `dart2wasm`, ensuring every browser target selects the web implementation cleanly.
 
 </details>

@@ -7,351 +7,210 @@ tags: ["components", "basics"]
 
 # 05 — Components Basics
 
-**Practice goal** · Distinguish an omitted flag from explicit false.
+Components are Vue's boundary of state isolation, reuse, and Virtual DOM update scoping: when a child component's own reactive state changes, Vue re-renders **only that child** without re-running the parent unless emitted events mutate parent state. Inside `<script setup lang="ts">`, compiler macros like `defineProps`, `defineEmits`, `defineModel`, and `defineExpose` vanish at build time into zero-overhead runtime component definitions while keeping the component's internal variables **closed and private by default**. Mastering prop contracts, one-way data flow, and `$attrs` fallthrough lets you design components that compose cleanly without surprising cross-instance leaks.
+
+**Practice goal** · Distinguish an omitted boolean prop (`undefined`) from an explicit `:enabled="false"` instead of falling into Vue's default boolean `false` coercion.
 
 ## Quick prediction
 
-What happens in this Vue example?
+If a parent renders `<FeatureFlag />` without passing `enabled` at all, what is `props.enabled`?
 
 ::code-wrapper{language="typescript"}
 ```typescript
-const props = defineProps({ enabled: Boolean })
+const props = defineProps<{ enabled?: boolean }>()
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-An absent Boolean prop defaults to false. Declare a default of undefined for a third state.
+`props.enabled` evaluates to **`false`**, **not** `undefined`! To mimic native HTML boolean attributes (`<input disabled>` vs `<input>`), Vue's compiler automatically casts any absent `boolean` prop to `false` unless you explicitly declare `undefined` as the default (`const { enabled = undefined } = defineProps<{ enabled?: boolean }>()` or `withDefaults(..., { enabled: undefined })`).
 
 </details>
 
-## SFC Compilation — script setup Macros
+## `<script setup>` Compiler Macros (`defineProps` & `defineEmits`)
 
-::code-wrapper{language="vue" filename="UserProfile.vue"}
-```vue
+`defineProps` and `defineEmits` are **compile-time macros** — you never import them, and they must live at the top level of `<script setup>`. In Vue 3.5+, destructuring `defineProps` directly preserves full reactivity because the compiler rewrites reads of `role` to `__props.role` under the hood!
+
+::code-wrapper{language="html" filename="UserBadge.vue"}
+```html
 <script setup lang="ts">
-// ── defineProps, defineEmits, defineExpose are COMPILER MACROS ──
-// They look like functions but are resolved at BUILD time by the Vue SFC compiler.
-// No runtime import needed — they're not real functions, they're compiler directives.
-// The compiler transforms them into setup() return values.
-
-// ── 1. defineProps — typed props via generic ──
-const props = defineProps<{
+const { userId, role = 'member', tags = () => [] } = defineProps<{
   userId: number
-  role?: 'admin' | 'user' | 'guest'  // optional union
+  role?: 'admin' | 'member' | 'guest'
   tags?: string[]
 }>()
 
-// ── withDefaults: provide defaults for optional props (TS-only) ──
-// Required because TS interface defaults don't exist at runtime.
-const { role = 'user', tags = [] } = withDefaults(props, {
-  role: 'user',
-  tags: () => [],  // factory function for non-primitive defaults (fresh per instance)
-})
-
-// ── 2. defineEmits — typed events ──
 const emit = defineEmits<{
-  (e: 'update', userId: number): void           // named event with payload
-  (e: 'delete', payload: { id: number; soft: boolean }): void
-  (e: 'cancel'): void                            // event with no payload
+  promote: [userId: number, nextRole: 'admin' | 'member']
 }>()
-
-// ── 3. defineExpose — explicitly expose internals to parent via template refs ──
-// <script setup> components are CLOSED by default — parent ref only gets the DOM.
-// defineExpose opens a controlled API surface.
-function save() { /* ... */ }
-function reset() { /* ... */ }
-defineExpose({ save, reset })
-// Parent: const childRef = ref(); childRef.value?.save()
 </script>
 
 <template>
-  <div>
-    <p>User: {{ userId }}</p>
-    <p>Role: {{ role }}</p>
-    <button @click="emit('update', userId)">Update</button>
-  </div>
+  <button @click="emit('promote', userId, 'admin')">{{ role }} ({{ tags.length }})</button>
 </template>
 ```
 ::
 
-## Prop Validation and Default Factories
+*(Note: In Vue 3.3–3.4 before reactive prop destructure, use `withDefaults(defineProps<{...}>(), { role: 'member', tags: () => [] })` and read `props.role` so reactivity is preserved.)*
 
-::code-wrapper{language="javascript" filename="prop-validation.js"}
+## One-Way Data Flow & `defineModel()` (Vue 3.4+)
+
+Props flow **strictly one-way down** (parent → child). Mutating a prop directly inside a child violates ownership and triggers a Vue readonly warning.
+
+**❌ Naive — Mutating a prop directly on input:**
+
+::code-wrapper{language="html"}
+```html
+<script setup lang="ts">
+const props = defineProps<{ query: string }>()
+</script>
+<template>
+  <!-- ❌ Mutates parent prop directly — runtime warning & broken state flow! -->
+  <input v-model="props.query" />
+</template>
+```
+::
+
+**✅ Pro Fix — Use `defineModel()` for clean two-way `v-model` component contracts:**
+
+::code-wrapper{language="html" filename="SearchBox.vue"}
+```html
+<script setup lang="ts">
+// Compiles to a `modelValue` prop + `update:modelValue` emit automatically!
+const query = defineModel<string>({ required: true })
+</script>
+
+<template>
+  <input v-model="query" placeholder="Search..." />
+</template>
+```
+::
+
+**Why:** Writing to `query.value` (or binding `v-model="query"` inside the child) never mutates the prop in place — it emits `update:modelValue` up to the parent (`<SearchBox v-model="searchText" />`), letting the parent stay the single source of truth. You can even declare named models like `const title = defineModel<string>('title')` for `<Editor v-model:title="docTitle" />`.
+
+## Runtime Prop Validation & Factory Defaults
+
+When authoring shared JavaScript libraries (or validating untrusted runtime props), runtime `defineProps({...})` checks constructors in development. Any `Object` or `Array` default **must** use a factory function `() => ...`:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// ── Runtime prop validation (Options API style, still works in <script setup>) ──
-// Use when you need runtime validation (not just TS types).
 const props = defineProps({
-  // type: constructor — Vue checks instanceof at runtime
-  userId: Number,                    // must be a number
-
-  // type + required + default
-  role: {
+  status: {
     type: String,
-    required: false,
-    default: 'user',
-    // validator runs AFTER type check; receives the raw value (not default)
-    validator: (v) => ['admin', 'user', 'guest'].includes(v),
+    default: 'draft',
+    validator: (v) => ['draft', 'published', 'archived'].includes(v),
   },
-
-  // ── Object/array defaults MUST be factory functions ──
-  // ❌ WRONG: default: [] — shared by reference across all instances (like data() bug)
-  // ✅ CORRECT: factory returns a fresh copy per instance
-  tags: {
+  items: {
     type: Array,
-    default: () => [],               // fresh array per instance
+    default: () => [], // ✅ fresh array per component instance!
   },
-
-  config: {
-    type: Object,
-    default: () => ({ theme: 'dark', lang: 'en' }),  // fresh object per instance
-  },
-
-  // ── Multiple types: type can be an array of constructors ──
-  id: [Number, String],              // accepts 42 or "42"
-
-  // ── Boolean has special casting rules ──
-  disabled: Boolean,
-  // <MyComp disabled />         → true (attribute present)
-  // <MyComp :disabled="false" /> → false (explicit binding)
-  // <MyComp />                  → false (absent, uses default if set)
 })
 ```
 ::
 
-## Attribute Fallthrough — $attrs on Fragments
+## Fallthrough Attributes (`$attrs` & `inheritAttrs: false`)
 
-::code-wrapper{language="vue" filename="Fallthrough.vue"}
-```vue
-<script setup>
-// ── $attrs: non-prop attributes passed from parent ──
-// Includes: class, style, id, data-*, aria-*, custom attributes
-// Excludes: props declared in defineProps, emits declared in defineEmits
+Any attribute passed to a component that is **not** declared in `defineProps` or `defineEmits` (such as `class`, `style`, `data-testid`, `aria-label`, `placeholder`, or native `@focus`) lands in `$attrs`:
 
-// ── Single root node: $attrs auto-applied to the root element ──
-</script>
+- **Single root element**: Vue merges `class` and `style` and forwards `$attrs` onto the root element automatically.
+- **Wrapper around an inner `<input>`**: You usually want `class` on the outer `<div>` wrapper or `placeholder`/`disabled` on the inner `<input>`, not the outer `<div>`! Disable automatic root inheritance with `defineOptions({ inheritAttrs: false })` and bind `$attrs` explicitly:
 
-<template>
-  <!-- Parent: <MyInput class="big" data-test="email" placeholder="Email" />
-       If `placeholder` is NOT a declared prop, it lands in $attrs.
-       Vue auto-applies $attrs to this <input> (the single root). -->
-  <input class="base-input" />
-  <!-- Result: <input class="base-input big" data-test="email" placeholder="Email" /> -->
-</template>
-```
-::
-
-::code-wrapper{language="vue" filename="FragmentFallthrough.vue"}
-```vue
-<script setup>
-import { useAttrs } from 'vue'
-const attrs = useAttrs()  // access $attrs in script (equivalent to $attrs in template)
-</script>
-
-<template>
-  <!-- ── Fragment (multiple roots): $attrs does NOT auto-apply ── -->
-  <!-- Vue can't know which root to put attrs on → must bind manually -->
-  <div class="wrapper">
-    <label>{{ attrs.label || 'Input' }}</label>
-    <!-- Explicitly forward $attrs to the input -->
-    <input v-bind="$attrs" class="base-input" />
-  </div>
-
-  <!-- ── Disable inheritance entirely with inheritAttrs: false ── -->
-  <!-- Useful when you want full control over where attrs go -->
-</template>
-```
-::
-
-::code-wrapper{language="vue" filename="NoInherit.vue"}
-```vue
-<script setup>
-// ── inheritAttrs: false — disable auto-fallthrough ──
-// $attrs still exists in the object, just not auto-applied to root.
+::code-wrapper{language="html" filename="TextField.vue"}
+```html
+<script setup lang="ts">
 defineOptions({ inheritAttrs: false })
-// Now the parent's class/style/data-* go NOWHERE unless you bind $attrs explicitly.
-// Useful: wrapper components that split attrs across multiple children.
+defineProps<{ label: string }>()
+const model = defineModel<string>()
 </script>
 
 <template>
-  <div class="outer">
-    <input v-bind="$attrs" />  <!-- only the input gets parent attrs -->
-    <span class="hint">{{ $attrs.hint }}</span>  <!-- read individual attr -->
-  </div>
+  <label class="field-wrap">
+    <span>{{ label }}</span>
+    <input v-model="model" v-bind="$attrs" class="field-input" />
+  </label>
 </template>
 ```
 ::
 
-## Dynamic Components — :is with KeepAlive Caching
+## Closed Encapsulation (`defineExpose`) & Async Components
 
-::code-wrapper{language="vue" filename="DynamicTabs.vue"}
-```vue
-<script setup>
-import { ref, shallowRef, markRaw, defineAsyncComponent } from 'vue'
-import Overview from './Overview.vue'
-import Settings from './Settings.vue'
+Unlike Options API (where parent template refs could poke at every internal method and variable on a child), `<script setup>` components are **closed by default**. Expose only a minimal, intentional imperative handle (such as `focus()` or `reset()`) with `defineExpose`:
 
-// ── shallowRef for component refs — avoid deep reactivity on component objects ──
-// Components are complex objects with internal state — reactive() wrapping them
-// is wasteful and can break internal Vue mechanisms. Use shallowRef or markRaw.
-const tabs = shallowRef({
-  overview: markRaw(Overview),
-  settings: markRaw(Settings),
-  // ── Async component: loaded on demand, code-split into separate chunk ──
-  reports: defineAsyncComponent(() => import('./Reports.vue')),
+::code-wrapper{language="typescript"}
+```typescript
+import { useTemplateRef } from 'vue'
+const inputEl = useTemplateRef<HTMLInputElement>('inputEl')
+
+defineExpose({
+  focus: () => inputEl.value?.focus(),
 })
-
-const activeTab = ref('overview')
-</script>
-
-<template>
-  <!-- :is binds to a component definition (object, string name, or async) -->
-  <!-- KeepAlive caches the component instance when it's toggled out →
-       state (form inputs, scroll position) preserved on return -->
-  <KeepAlive :max="3">
-    <component :is="tabs[activeTab]" />
-  </KeepAlive>
-  <!-- :max="3": LRU cache — keeps last 3 instances, destroys older ones -->
-
-  <button v-for="(comp, name) in tabs" :key="name" @click="activeTab = name">
-    {{ name }}
-  </button>
-</template>
 ```
 ::
 
-## Component v-model — The Contract
+For heavy tabs, modals, or charts not visible on initial page load, wrap imports in `defineAsyncComponent` so Vite splits them into separate on-demand JS chunks:
 
-::code-wrapper{language="vue" filename="CustomInput.vue"}
-```vue
-<script setup>
-// ── v-model on a component expands to: ──
-//   :modelValue="value" @update:modelValue="value = $event"
-// Vue 3 renamed: value→modelValue, input→update:modelValue (breaking from Vue 2)
+::code-wrapper{language="typescript"}
+```typescript
+import { defineAsyncComponent } from 'vue'
 
-defineProps<{
-  modelValue: string  // the bound value
-}>()
-
-const emit = defineEmits<{
-  (e: 'update:modelValue', value: string): void  // must emit this to update
-}>()
-
-function onInput(e) {
-  emit('update:modelValue', e.target.value)  // notify parent of new value
-}
-</script>
-
-<template>
-  <input :value="modelValue" @input="onInput" />
-</template>
-```
-::
-
-::code-wrapper{language="vue" filename="MultiVModel.vue"}
-```vue
-<script setup>
-// ── Multiple v-models on one component ──
-// Parent: <UserForm v-model:firstName="fn" v-model:lastName="ln" />
-defineProps<{
-  firstName: string
-  lastName: string
-}>()
-const emit = defineEmits(['update:firstName', 'update:lastName'])
-</script>
-
-<template>
-  <input :value="firstName" @input="emit('update:firstName', $event.target.value)" />
-  <input :value="lastName" @input="emit('update:lastName', $event.target.value)" />
-</template>
+const AsyncReportModal = defineAsyncComponent({
+  loader: () => import('./ReportModal.vue'),
+  loadingComponent: ModalSkeleton,
+  delay: 200, // prevents spinner flash on fast >200ms networks
+})
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="vue" filename="TipsTricks.vue"}
-```vue
-<script setup>
-import { ref, useTemplateRef, defineAsyncComponent } from 'vue'
+- **Idiom (`useTemplateRef` in Vue 3.5+)**: Prefer `const el = useTemplateRef<HTMLInputElement>('myInput')` with `<input ref="myInput" />` over the older magic variable-name matching `const myInput = ref(null)` — it separates script variable names cleanly from template `ref` strings.
+- **Performance (`shallowRef` for dynamic `:is` components)**: Never store Vue component definitions inside `reactive()` or `ref()`. Wrap dynamic component maps in `shallowRef` (or `markRaw`) so Vue skips proxying internal component metadata:
 
-// ── 1. useTemplateRef (3.5+) — typed template ref without ref(null) boilerplate ──
-const inputEl = useTemplateRef<HTMLInputElement>('inputEl')
-// Template: <input ref="inputEl" /> — inputEl.value is HTMLInputElement | null
-
-// ── 2. Async component with loading/error states ──
-const AsyncChart = defineAsyncComponent({
-  loader: () => import('./Chart.vue'),
-  loadingComponent: LoadingSpinner,
-  errorComponent: ErrorDisplay,
-  delay: 200,       // show loading after 200ms (avoid flicker for fast loads)
-  timeout: 8000,    // show error after 8s
-  // suspensible: true → works with <Suspense> (defer to nearest boundary)
-})
-
-// ── 3. defineOptions — set Options API options inside script setup ──
-defineOptions({
-  name: 'UserCard',        // named for DevTools + keep-alive include/exclude
-  inheritAttrs: false,
-})
-
-// ── 4. defineModel (3.4+) — declarative v-model without boilerplate ──
-const model = defineModel<string>()  // auto-creates modelValue prop + emit
-// <input v-model="model" /> — writes go through the parent binding automatically
-</script>
+::code-wrapper{language="typescript"}
+```typescript
+const activeView = shallowRef(OverviewTab) // <component :is="activeView" />
 ```
 ::
+
+- **Clarity (Template kebab-case vs Script camelCase)**: Declare props in `camelCase` (`userId`) and pass them as `<UserCard :user-id="42" />` or `<UserCard :userId="42" />`; declare emits in `camelCase` (`updateItem`) and listen via `@update-item` or `@updateItem`. Vue normalizes casing seamlessly.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
+- **Gotcha (Watching destructured props in Vue 3.5+)**: With Vue 3.5 reactive prop destructuring (`const { userId } = defineProps<{ userId: number }>()`), `userId` compiles to a property access (`__props.userId`), **not** a `Ref`. Passing `watch(userId, ...)` passes a primitive value and fails — always wrap destructured props in a getter:
+
+::code-wrapper{language="typescript"}
 ```typescript
-// ── 1. Object/array prop defaults must be factory functions ──
-// default: [] or default: {} → shared across ALL instances (reference bug)
-// default: () => [] or () => ({}) → fresh copy per instance (correct)
-
-// ── 2. Boolean prop casting — empty string is NOT false ──
-// <Comp disabled />    → disabled = true (attribute present = true)
-// <Comp disabled="" /> → disabled = true (empty string still means present)
-// <Comp :disabled="false" /> → disabled = false (explicit boolean binding)
-
-// ── 3. defineProps is a compile-time macro — can't be inside functions ──
-// ❌ function setup() { const props = defineProps() } — only works in <script setup> top level
-// ✅ const props = defineProps() — must be top-level in <script setup>
-
-// ── 4. defineExpose is opt-in — <script setup> is closed by default ──
-// Parent template refs on a <script setup> child get null for everything
-// unless the child calls defineExpose(). Options API exposes all data/methods.
-
-// ── 5. Async components need shallowRef/markRaw, not reactive ──
-// reactive() on a component definition breaks internal Vue compilation caches.
-// Store component refs in shallowRef or markRaw them before assignment.
-
-// ── 6. Prop type checks are dev-only — stripped in production ──
-// defineProps<{ x: number }>() → pure TS, zero runtime check in prod.
-// defineProps({ x: Number }) → runtime instanceof check, dev warning only.
-// Always validate at the boundary if type safety is critical in production.
+const { userId } = defineProps<{ userId: number }>()
+watch(() => userId, (nextId) => loadUser(nextId)) // ✅ getter required!
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha (Mutating nested fields on an Object prop)**: While `props` itself is `shallowReadonly`, nested objects inside an object/array prop (`props.user.name = 'X'`) are **not** deeply locked for performance reasons — mutating them silently corrupts parent state in place! Treat all props as deeply immutable.
+- **Gotcha (`defineModel` local divergence when parent omits `v-model`)**: If a child uses `const open = defineModel<boolean>({ default: false })` and a parent passes *neither* `v-model` nor `:model-value`, `defineModel` maintains an internal fallback ref so clicking inside the child still works standalone. However, if a parent passes static `:model-value="false"` *without* `@update:model-value`, parent re-renders will snap the child back to `false`.
+- **Safety (TypeScript prop checks are compile-time only)**: `defineProps<{ amount: number }>()` compiles down to `{ amount: { type: Number } }`, which only logs a dev-mode console warning if a malformed backend JSON response passes `"100"` in production. Validate external API payloads at the network boundary (e.g., Zod) before passing into components.
 
-A custom checkbox component always shows the same checked state across all instances.
+## 🔍 Spot the Bug
 
-::code-wrapper{language="vue" filename="CheckboxBug.vue"}
-```vue
-<script setup>
-defineProps({
-  checked: {
+Every `<TagSelector>` widget on the dashboard starts empty, *but adding a tag inside Widget A mysteriously adds the same tag inside Widget B whenever neither parent passed `:selected`!*
+
+::code-wrapper{language="html" filename="TagSelector.vue"}
+```html
+<script setup lang="ts">
+const props = defineProps({
+  selected: {
     type: Array,
-    default: [],  // ← shared reference across all instances
+    default: [],
   },
 })
-const emit = defineEmits(['update:checked'])
+
+function addTag(tag: string) {
+  props.selected.push(tag)
+}
 </script>
 
 <template>
-  <input type="checkbox" :checked="checked.includes('x')" />
+  <button @click="addTag('urgent')">Tags: {{ selected.join(', ') }}</button>
 </template>
 ```
 ::
@@ -359,21 +218,26 @@ const emit = defineEmits(['update:checked'])
 <details>
 <summary>Answer</summary>
 
-`default: []` creates one array at module evaluation time and shares it across every component instance that uses the default. When one instance pushes to it, all others see the mutation.
+There are **two compounding bugs** here:
+1. **Shared mutable default reference**: `default: []` allocates a **single array** when the module loads and hands that exact same array reference to every `<TagSelector>` instance using the default.
+2. **Direct prop mutation**: `props.selected.push(tag)` mutates the prop array in place instead of emitting an update to the parent!
 
-**Fix** — use a factory function:
+**Fix** — always use a factory function `() => []` for array/object defaults, and clone + emit via `defineModel`:
 
-::code-wrapper{language="javascript" filename="checkbox-fix.js"}
-```javascript
-defineProps({
-  checked: {
-    type: Array,
-    default: () => [],  // fresh array per instance — no shared reference
-  },
-})
+::code-wrapper{language="html" filename="TagSelector.vue"}
+```html
+<script setup lang="ts">
+const selected = defineModel<string[]>('selected', { default: () => [] })
+
+function addTag(tag: string) {
+  selected.value = [...selected.value, tag]
+}
+</script>
+
+<template>
+  <button @click="addTag('urgent')">Tags: {{ selected.join(', ') }}</button>
+</template>
 ```
 ::
-
-**The lesson**: object/array prop defaults must be factory functions returning a fresh copy. Static defaults share one reference across all instances, causing cross-instance state leaks identical to the Vue 2 `data: {}` bug.
 
 </details>

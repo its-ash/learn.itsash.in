@@ -7,6 +7,8 @@ tags: ["structs"]
 
 # 09 — Structs
 
+Structs are Go's concrete building blocks for memory layout, domain modeling, and composition—with zero hidden object headers, vtables, or inheritance hierarchies. How you order fields, embed types, and design zero values directly dictates CPU cache utilization, allocation size, and API ergonomics. A staff Go engineer looks at a `struct` and immediately calculates its byte alignment, checks whether its zero value works without a constructor, and verifies whether any slice or map field breaks `==` comparability.
+
 **Practice goal** · Design a comparable key for a record with tags.
 
 ## Quick prediction
@@ -22,422 +24,215 @@ type Record struct{ Tags []string }
 <details>
 <summary>Check your reasoning</summary>
 
-Cannot be a map key because a slice field makes the entire struct incomparable.
+`Record` cannot be compared with `==` or used as a `map` key. A struct is comparable if and only if **every** field is comparable, and `[]string` (a slice) is not comparable.
 
 </details>
 
-## Field Layout and Memory Alignment
+## Field Layout, Alignment & Padding
+
+The Go compiler lays out struct fields sequentially in declaration order, inserting invisible **padding bytes** so 2-, 4-, and 8-byte fields start at aligned memory addresses. Ordering fields from largest to smallest eliminates wasted padding.
+
+❌ **Naive (Alternating 1-byte and 8-byte fields — 24 bytes total)**:
 
 ::code-wrapper{language="go"}
 ```go
-// The Go compiler lays out struct fields in declaration order, adding
-// PADDING for alignment. The field order affects memory usage.
-
-// ┌─────────────────────────────────────────────────────────────────┐
-// │ struct { a bool; b int64; c bool }                             │
-// │   a (1 byte) + 7 padding + b (8 bytes) + c (1 byte) + 7 pad = 24 │
-// │                                                                 │
-// │ struct { b int64; a bool; c bool }                             │
-// │   b (8 bytes) + a (1 byte) + c (1 byte) + 6 padding = 16        │
-// │                                                                 │
-// │ Reordering fields from largest to smallest eliminates padding. │
-// │ The `fieldalignment` linter (go vet -vettool) detects this.     │
-// └─────────────────────────────────────────────────────────────────┘
-
-// ❌ Poorly aligned — 24 bytes (8 bytes wasted as padding):
-type Bad struct {
-	a bool    // 1 byte + 7 padding
-	b int64   // 8 bytes
-	c bool    // 1 byte + 7 padding
-}
-
-// ✅ Well aligned — 16 bytes (fields ordered by size):
-type Good struct {
-	b int64   // 8 bytes
-	a bool    // 1 byte
-	c bool    // 1 byte
-	// 6 bytes padding (to align to 8-byte boundary)
-}
-
-// Check alignment in practice:
-// go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@latest
-// fieldalignment -fix ./...
+type MetricBad struct {
+	Active bool  // 1 byte + 7 bytes padding
+	Count  int64 // 8 bytes
+	Pinned bool  // 1 byte + 7 bytes padding
+} // unsafe.Sizeof(MetricBad{}) == 24
 ```
 ::
 
-## Struct Literals — Named vs Positional
+✅ **Pro Fix (Group fields largest-to-smallest — 16 bytes total, 33% smaller)**:
+
+::code-wrapper{language="go"}
+```go
+type MetricGood struct {
+	Count  int64 // 8 bytes
+	Active bool  // 1 byte
+	Pinned bool  // 1 byte + 6 bytes trailing padding
+} // unsafe.Sizeof(MetricGood{}) == 16
+```
+::
+
+**Why**: On 64-bit architectures, `int64` requires an 8-byte boundary; packing both `bool` fields after `Count` shares a single 8-byte word instead of burning two separate padded words.
+
+## Struct Literals — Always Name Your Fields
+
+Positional literals (`User{1, "Ada", true}`) silently break or misassign values whenever someone inserts or reorders a field. Named literals are order-independent and default omitted fields to their zero values:
 
 ::code-wrapper{language="go"}
 ```go
 type User struct {
 	ID       int64
 	Name     string
-	Email    string
 	IsActive bool
 }
 
-// ✅ Named fields — order-independent, survives field additions:
-u := User{
-	ID:       1,
-	Name:     "Alice",
-	Email:    "alice@example.com",
-	IsActive: true,
-}
-
-// ❌ Positional — fragile: adding a field breaks ALL literals:
-// u := User{1, "Alice", "alice@example.com", true}
-
-// ✅ Partial — omitted fields get their zero value:
-u2 := User{Name: "Bob"}  // ID=0, Email="", IsActive=false
-
-// ✅ Zero value — all fields zero:
-var u3 User  // User{ID:0, Name:"", Email:"", IsActive:false}
+u := User{ID: 42, Name: "Ada"} // IsActive defaults cleanly to false
 ```
 ::
 
 ## Embedding — Composition, Not Inheritance
 
+Go has no subclassing. Embedding an unnamed field inside a struct **promotes** the inner type's fields and methods onto the outer struct while keeping the inner receiver completely independent (no virtual dispatch!).
+
 ::code-wrapper{language="go"}
 ```go
-// Go has NO inheritance. Embedding is COMPOSITION with method promotion.
-// The embedded type's fields and methods are "promoted" to the outer struct.
+type AuditMeta struct{ CreatedBy string }
+func (a AuditMeta) Author() string { return a.CreatedBy }
 
-type Repository struct {
-	db *sql.DB
+type Invoice struct {
+	AuditMeta // embedded value: promotes CreatedBy and Author()
+	AmountCents int64
 }
 
-func (r *Repository) Save(ctx context.Context, entity any) error {
-	return r.db.QueryRowContext(ctx, "INSERT ...", entity).Err()
+inv := Invoice{AuditMeta: AuditMeta{CreatedBy: "billing-svc"}, AmountCents: 9900}
+fmt.Println(inv.CreatedBy, inv.Author()) // promoted access!
+```
+::
+
+### Embedding Interfaces — The Decorator Pattern
+
+Embedding an interface inside a struct lets you intercept one method while automatically delegating every other interface method to an inner implementation:
+
+::code-wrapper{language="go"}
+```go
+type ReadOnlyWriter struct {
+	http.ResponseWriter // promotes Header() and WriteHeader() automatically
 }
 
-func (r *Repository) FindByID(ctx context.Context, id int64) (any, error) {
-	return nil, nil
-}
-
-// Embed Repository — UserService gets Save and FindByID promoted:
-type UserService struct {
-	*Repository          // embedded POINTER — must be initialized
-	cache     redis.Cache
-}
-
-// UserService can override (shadow) promoted methods:
-func (s *UserService) FindByID(ctx context.Context, id int64) (any, error) {
-	// Check cache first, fall back to repo:
-	if v, ok := s.cache.Get(ctx, fmt.Sprintf("user:%d", id)); ok {
-		return v, nil
-	}
-	return s.Repository.FindByID(ctx, id)  // explicit access to the embedded method
-}
-
-// Usage:
-func newUserService(db *sql.DB, cache redis.Cache) *UserService {
-	return &UserService{
-		Repository: &Repository{db: db},  // must initialize embedded pointer
-		cache:      cache,
-	}
+func (w ReadOnlyWriter) Write(b []byte) (int, error) {
+	return len(b), nil // intercepts Write(), drops body bytes (e.g., for HEAD)
 }
 ```
 ::
 
-### Embedding an interface — the decorator pattern
+### Ambiguous Selectors (Diamond Embedding)
+
+If two embedded types at the same depth both define a field or method `X`, accessing `outer.X` fails at compile time (`ambiguous selector`) unless you disambiguate explicitly (`outer.TypeA.X` or shadow `X` on `outer`).
+
+## Struct Tags — Reflection Metadata
+
+Struct tags are raw backtick string literals parsed at runtime by `encoding/json`, ORMs, and validators. Note that **only exported (Capitalized) fields** are visible to reflection packages!
+
+| JSON Tag Option | Effect During `json.Marshal` |
+| :--- | :--- |
+| `` `json:"user_id"` `` | Renames JSON key to `"user_id"` |
+| `` `json:"bio,omitempty"` `` | Omits key if value is empty (`""`, `0`, `false`, `nil`, empty slice/map) |
+| `` `json:"born_at,omitzero"` `` | Go 1.24+: omits key if value is zero **or** `v.IsZero() == true` (fixes `time.Time{}!`) |
+| `` `json:"-"` `` | Never marshals or unmarshals (use for secrets/passwords) |
+| `` `json:"id,string"` `` | Wraps numbers/booleans in JSON quotes (`"9007199254740993"` for JS `int64` safety) |
 
 ::code-wrapper{language="go"}
 ```go
-// Embedding an interface lets you wrap/decorate any implementation:
-type Logger interface {
-	Log(msg string)
+type Account struct {
+	ID           int64     `json:"id,string"`
+	Email        string    `json:"email"`
+	PasswordHash string    `json:"-"`
+	LastLoginAt  time.Time `json:"last_login_at,omitzero"` // Go 1.24+: omits zero time.Time!
 }
-
-type LoggingService struct {
-	Logger               // embedded interface — accepts any Logger
-	inner Service
-}
-
-func (l *LoggingService) DoWork(ctx context.Context) error {
-	l.Log("starting work")
-	err := l.inner.DoWork(ctx)
-	if err != nil {
-		l.Log(fmt.Sprintf("work failed: %v", err))
-	}
-	return err
-}
-
-// Usage — inject any Logger:
-svc := &LoggingService{
-	Logger: log.New(os.Stderr, "", 0),
-	inner:  realService{},
-}
-```
-::
-
-### The embedding ambiguity trap
-
-::code-wrapper{language="go"}
-```go
-type A struct{ X int }
-type B struct{ X int }
-
-// ❌ Ambiguous — which X is promoted?
-type C struct {
-	A
-	B
-}
-// c.X   // compile error: ambiguous selector c.X
-// c.A.X // ok — explicit disambiguation
-// c.B.X // ok
-
-// This is the "diamond" problem — Go handles it by requiring explicit
-// disambiguation. There's no virtual inheritance to resolve it automatically.
-```
-::
-
-## Struct Tags — Serialization Metadata
-
-::code-wrapper{language="go"}
-```go
-// Tags are raw strings read by reflection (encoding/json, database/sql, etc.)
-// Format: `key:"value" key2:"value2"` (space-separated, double-quoted)
-
-type User struct {
-	// JSON tags:
-	ID       int64  `json:"id"`                          // serialize as "id"
-	Name     string `json:"name" validate:"required"`    // multiple tags
-	Email    string `json:"email,omitempty"`             // omit if zero value
-	Password string `json:"-"`                           // never serialize
-	Age      int    `json:"age,string"`                  // serialize as string "25"
-
-	// DB tags:
-	CreatedAt time.Time `json:"created_at" db:"created_at"`
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── JSON tag options ───
-//   json:"name"            — field name in JSON
-//   json:"name,omitempty"  — omit if zero value (0, "", false, nil)
-//   json:"-"               — never serialize
-//   json:"-,omitempty"      — field literally named "-" (edge case)
-//   json:"name,string"      — serialize as a JSON string ("42" not 42)
-//   json:"name,omitempty,omitempty"  — last wins (just omitempty)
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── Validation tags (go-playground/validator) ───
-//   validate:"required"        — must be non-zero
-//   validate:"min=1,max=100"  — numeric range
-//   validate:"email"          — must be a valid email
-//   validate:"oneof=active inactive suspended"
-
-// go vet checks json tag syntax:
-//   go vet ./...
-//   // "struct field tag X not compatible with reflect.StructTag.Get"
 ```
 ::
 
 ## The Zero-Value-Is-Useful Idiom
 
+In idiomatic Go, declaring `var x T` without calling a constructor should yield a valid, ready-to-use value whenever possible (just like `sync.Mutex`, `bytes.Buffer`, and `strings.Builder`).
+
 ::code-wrapper{language="go"}
 ```go
-// Go idiom: design structs so the zero value is immediately usable.
-// This eliminates the need for constructors in the common case.
-
-// ✅ Standard library examples:
-//   sync.Mutex{}     — zero value is an unlocked mutex, ready to use
-//   bytes.Buffer{}   — zero value is an empty buffer, ready to use
-//   http.Server{}    — zero value is a server with sensible defaults
-
-type Counter struct {
-	mu    sync.Mutex
-	count int
+type HitCounter struct {
+	mu   sync.Mutex // zero value is an unlocked mutex!
+	hits int        // zero value is 0
 }
 
-// Zero value is a usable counter (unlocked, count=0):
-var c Counter
-c.Inc()
-fmt.Println(c.Value())  // 1
-
-func (c *Counter) Inc() {
+func (c *HitCounter) Add() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.count++
-}
-
-func (c *Counter) Value() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.count
-}
-
-// ❌ ANTI-PATTERN: struct where zero value panics:
-type BadConfig struct {
-	dsn string  // zero value is "" → sql.Open("", "") panics
-}
-// User writes `var cfg BadConfig; db, _ := sql.Open(cfg.dsn)` → runtime panic
-
-// ✅ Fix: provide a constructor for required fields:
-func NewConfig(dsn string) *Config {
-	return &Config{dsn: dsn, timeout: 30 * time.Second}
+	c.hits++
 }
 ```
 ::
 
-## Empty Struct — The Zero-Byte Type
+Reserve `NewT(...)` constructors for types requiring external resources, background goroutines, mandatory credentials, or initialized maps/channels.
+
+## `struct{}` — Zero-Byte Sets & Signal Channels
+
+An empty struct `struct{}` occupies **0 bytes** of RAM (`unsafe.Sizeof(struct{}{}) == 0`). That makes `map[T]struct{}` Go's zero-overhead hash set and `chan struct{}` the standard zero-payload broadcast channel:
 
 ::code-wrapper{language="go"}
 ```go
-// struct{} occupies 0 bytes. Use as a set value or a signal channel.
-
-// ─── Set implementation (map[string]struct{} is Go's set) ───
-type Set[T comparable] struct {
-	m map[T]struct{}
-}
-
-func NewSet[T comparable]() *Set[T] {
-	return &Set[T]{m: make(map[T]struct{})}
-}
-
-func (s *Set[T]) Add(v T) {
-	s.m[v] = struct{}{}  // struct{}{} is the zero-byte value
-}
-
-func (s *Set[T]) Contains(v T) bool {
-	_, ok := s.m[v]
-	return ok
-}
-
-func (s *Set[T]) Remove(v T) {
-	delete(s.m, v)
-}
-
-func (s *Set[T]) Len() int {
-	return len(s.m)
+seen := make(map[string]struct{}, 128)
+seen["req-42"] = struct{}{} // 0 bytes stored for the value slot
+if _, ok := seen["req-42"]; ok {
+	// duplicate request detected
 }
 ```
 ::
 
-::code-wrapper{language="go"}
-```go
-// ─── Signal channel (chan struct{} carries no data, zero-size) ───
-done := make(chan struct{})
-go func() {
-	// work
-	close(done)  // signal completion — all receivers unblock
-}()
-<-done  // wait for completion
+## Struct Comparability vs Custom `Equal`
 
-// ┌───────────────────────────────────────────────┐
-// │ Why struct{} is 0 bytes:                      │
-// │  It has no fields, so no data to store.       │
-// │  The compiler knows it's zero-width, so       │
-// │  all struct{}{} values share the same         │
-// │  address (or no address at all).              │
-// │  This makes map[T]struct{} more memory-      │
-// │  efficient than map[T]bool (bool is 1 byte). │
-// └───────────────────────────────────────────────┘
-```
-::
-
-## Struct Comparison and `reflect.DeepEqual`
+Comparable structs work directly with `==` and as `map` keys. Once a struct contains a slice, map, or function field, `==` fails to compile. Avoid `reflect.DeepEqual` in production hot paths—it is ~50× slower and inspects unexported internal fields!
 
 ::code-wrapper{language="go"}
 ```go
-// Structs are comparable with == ONLY if all fields are comparable.
-// Slices, maps, and functions are NOT comparable — a struct containing
-// them can't use ==.
-
-type Point struct{ X, Y int }
-p1 := Point{1, 2}
-p2 := Point{1, 2}
-fmt.Println(p1 == p2)  // true — all fields comparable
-
-type WithSlice struct {
+type TagGroup struct {
 	Name string
-	Tags []string  // slice — not comparable
-}
-// w1 == w2  // compile error: struct containing []string cannot be compared
-
-// ✅ Use reflect.DeepEqual for structs with non-comparable fields:
-import "reflect"
-w1 := WithSlice{Name: "a", Tags: []string{"x"}}
-w2 := WithSlice{Name: "a", Tags: []string{"x"}}
-fmt.Println(reflect.DeepEqual(w1, w2))  // true
-
-// ⚠️ reflect.DeepEqual is slow (reflection + recursion). For hot paths,
-// implement a custom Equals method:
-func (w WithSlice) Equals(other WithSlice) bool {
-	if w.Name != other.Name { return false }
-	return slices.Equal(w.Tags, other.Tags)
+	Tags []string
 }
 
-// Comparable structs can be MAP KEYS:
-m := map[Point]string{{0, 0}: "origin", {1, 1}: "diagonal"}
+func (g TagGroup) Equal(other TagGroup) bool {
+	return g.Name == other.Name && slices.Equal(g.Tags, other.Tags)
+}
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Performance**: order struct fields from largest to smallest (int64 before bool) to minimize padding. Use the `fieldalignment` linter to detect wasted space. For hot-path structs (one per request), saving 8-16 bytes × millions of requests = significant memory.
-- **Idiom**: design zero values to be usable (`sync.Mutex{}`, `bytes.Buffer{}`, `Counter{}`) — eliminates constructor boilerplate. Reserve constructors for required fields that have no sensible zero value (DSN, API keys).
-- **Idiom**: use named-field literals (`User{ID: 1, Name: "Alice"}`) — they're robust to field additions and self-documenting. Positional literals break silently when a field is inserted in the middle.
-- **Idiom**: embed interfaces for decoration (`type LoggingService struct { Logger; inner Service }`) — the embedded interface promotes its methods, letting the outer struct delegate or wrap.
-- **Idiom**: use `struct{}` as the map value for sets — `map[string]struct{}` uses 0 bytes per entry (vs 1 byte for `bool`). For large sets, this saves meaningful memory.
-- **Safety**: `reflect.DeepEqual` is slow and can be surprising (it compares unexported fields too). For production code, implement a custom `Equals` method using `slices.Equal` for slice fields.
+- **Performance**: Run `fieldalignment ./…` on high-allocation request/row structs to pack fields and shrink heap footprint automatically.
+- **Idiom (Go 1.24+ `omitzero`)**: Prefer `json:"ts,omitzero"` over `omitempty` for `time.Time` and custom value structs—`omitempty` historically failed to omit `time.Time{}` because structs had no "empty" definition in `encoding/json`!
+- **Safety (No-Copy Guard)**: Embed `_ [0]sync.Mutex` (or a `noCopy` marker) in structs containing mutexes or state handles so `go vet -copylocks` flags accidental pass-by-value copies at compile time.
+- **Idiom**: Use `map[T]struct{}` instead of `map[T]bool` for large sets—it saves 1 byte + alignment per bucket and clearly communicates "membership only, boolean value has no meaning."
+- **Security**: Always tag credential/token fields with `` `json:"-"` `` and implement `LogValue() slog.Value` so accidental struct logging never leaks secrets.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Field order affects struct size**: padding between misaligned fields wastes memory. `struct{ a bool; b int64 }` = 16 bytes; `struct{ b int64; a bool }` = 12 bytes (with 4 trailing padding to align to 8). Use `fieldalignment` to optimize.
-- **Embedding promotes fields AND methods**: `d.X` and `d.Speak()` both work. If the outer struct defines a method with the same name, it shadows (not overrides) — no virtual dispatch.
-- **Embedding a pointer**: `type S struct { *T }` leaves the field as `nil` unless initialized. Promoted method calls on a nil embedded pointer panic. Initialize in the literal or constructor.
-- **Ambiguous embedding**: embedding two types with the same field/method name → `c.X` is a compile error. Disambiguate with `c.A.X` / `c.B.X`.
-- **Embedding is not inheritance**: a `Dog` embedding `Animal` is not an `Animal` for interface purposes. Embedding is composition; interfaces provide polymorphism.
-- **Positional literals break on field insertion**: `Point{1, 2}` still compiles if you add `Z int` (it gets 0), but the intent is lost. Named literals survive.
-- **Struct with non-comparable fields can't use `==`**: a struct with a slice/map/func field can't be compared with `==` (compile error). Use `reflect.DeepEqual` or a custom method.
-- **`struct{}` is 0 bytes**: all `struct{}{}` values may share the same address. Don't take `&struct{}{}` and compare addresses — they may be equal even for "different" values.
-- **Struct tags are raw strings**: the `json:"x" db:"y"` format is a convention. `go vet` checks `json` tag syntax but not custom tags. Malformed tags are silently ignored by the consuming package.
-- **`omitempty` checks for zero value**: `json:"x,omitempty"` omits the field if it's 0, "", false, or nil. For a field where 0 is a valid value, `omitempty` will incorrectly omit it — use a `*int` (nil = omit, 0 = include).
+- **Trap (Unexported fields silently vanish in `encoding/json`)**: `type Resp struct { status int }` marshals to `{}` with zero compiler warnings! Struct fields read via reflection (`json`, `yaml`, `sqlx`) **must** start with an uppercase letter.
+- **Trap (Embedding `sync.Mutex` exposes `.Lock()` on your public API!)**: Writing `type Cache struct { sync.Mutex; ... }` promotes `Lock()` and `Unlock()` as exported methods on `Cache`. Always make mutexes named unexported fields (`mu sync.Mutex`).
+- **Trap (Embedded `*T` pointer defaults to `nil`)**: `type Service struct { *Logger }` leaves `Service{}.Logger == nil`, causing promoted method calls to panic unless `Logger` is initialized or nil-safe.
+- **Trap (Embedding a type with `MarshalJSON` hijacks the outer struct's JSON!)**: If you embed `time.Time` (or any type implementing `json.Marshaler`) directly inside an outer struct, `time.Time.MarshalJSON` is **promoted**, so `json.Marshal(outer)` serializes *only* the timestamp string and drops all your outer fields! Make `CreatedAt time.Time` a named field.
+- **Trap (Zero-sized `struct{}` field at the END of a struct costs padding!)**: Placing `_ struct{}` as the **last** field of a non-empty struct adds 1–8 bytes of trailing padding so `&s.lastField` doesn't point past the allocation boundary! Place zero-sized marker fields **first** in the struct (`_ [0]sync.Mutex`).
+- **Trap (`omitempty` drops valid `0` or `false` inputs)**: In PATCH/update payloads, `Count int `json:"count,omitempty"`` drops `count: 0`. Use `*int` (`nil` = omitted, `&0` = explicit zero).
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+Why does marshaling `OrderEvent` discard both `OrderID` and `Amount` and output only `"2026-05-01T12:00:00Z"`?
 
 ::code-wrapper{language="go"}
 ```go
-type S struct {
-	A int64
-	B bool
-	C int64
-	D bool
+type OrderEvent struct {
+	OrderID string `json:"order_id"`
+	Amount  int64  `json:"amount"`
+	time.Time
 }
-type T struct {
-	A int64
-	C int64
-	B bool
-	D bool
+
+func main() {
+	ev := OrderEvent{OrderID: "ord_1", Amount: 500, Time: time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)}
+	b, _ := json.Marshal(ev)
+	fmt.Println(string(b))
 }
-fmt.Println(unsafe.Sizeof(S{}), unsafe.Sizeof(T{}))
 ```
 ::
 
-What's printed (on a 64-bit system)?
-::
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
-32 24
-```
-::
+Embedding `time.Time` anonymously **promotes `time.Time.MarshalJSON()`** onto `OrderEvent`!
 
-**`S`** (poorly ordered): A(8) + B(1) + 7 padding + C(8) + D(1) + 7 padding = 32 bytes
+When `json.Marshal(ev)` checks whether `OrderEvent` implements `json.Marshaler`, it finds the promoted `MarshalJSON` method from `time.Time` and calls it—which serializes only the embedded `time.Time` as an RFC-3339 string and completely ignores `OrderID` and `Amount`.
 
-**`T`** (well ordered): A(8) + C(8) + B(1) + D(1) + 6 padding = 24 bytes
-
-The same fields, different order, 8 bytes saved (25% smaller). For a struct allocated millions of times (one per request, one per row), this is significant — 8 bytes × 1M = 8MB saved.
-
-This is why the `fieldalignment` linter exists — it detects and can auto-fix (`-fix`) field ordering.
+**Fix**: Give `time.Time` an explicit field name (`Timestamp time.Time `json:"timestamp"``) instead of embedding it anonymously.
 
 </details>
 

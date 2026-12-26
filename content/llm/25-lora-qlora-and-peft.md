@@ -1,422 +1,241 @@
 ---
 title: "25 — LoRA, QLoRA, and PEFT"
-description: "Low-rank adapters, rank and alpha, target modules, merge vs serve, QLoRA NF4, and eval after merge."
+description: "Low-rank weight decomposition, exact VRAM math for Full SFT vs LoRA vs QLoRA, rank/alpha/rsLoRA scaling, target modules, NF4 quantization, DoRA, and merge-vs-serve trade-offs."
 section: "Post-Training"
-tags: ["lora", "qlora", "peft", "adapters", "fine-tuning"]
+tags: ["lora", "qlora", "peft", "dora", "nf4", "adapters", "post-training"]
 ---
 
 # 25 — LoRA, QLoRA, and PEFT
 
-You fine-tune a 7B chat model on 8k support tickets. Full SFT needs optimizer state for every weight and still overwrites general chat skill. You freeze the base, train two small matrices per linear layer, and ship either a merged checkpoint or the adapter files. The quality you measure after merge is the quality you actually serve.
+Suppose you want to fine-tune an **8B-parameter base model** on 15,000 specialized legal contract reviews using the chat template and completion masks from [Chapter 24](/llm/24-supervised-fine-tuning-and-chat-templates). You spin up a single 24 GB or 48 GB GPU, launch full-parameter SFT, and crash instantly before step 1 finishes. Even though the 8B weights in BF16 occupy only **16 GB**, full fine-tuning demands **16 GB of gradients** plus **64 GB of FP32 AdamW master weights, momentum, and variance states**—**96 GB of static model memory** before counting a single byte of token activations! Worse, if you serve 50 enterprise clients who each want a custom fine-tuned model, full SFT forces you to store and host **50 separate 16 GB checkpoints (800 GB of weights)**.
 
-**Practice goal** · Implement `W + (alpha/r) * B @ A` and show that rank-1 cannot fit an arbitrary 4×4 update.
+**Parameter-Efficient Fine-Tuning (PEFT)**—led by **LoRA (Low-Rank Adaptation)** and **QLoRA**—changed the economics of post-training forever. Instead of modifying all 8 billion pretrained weights, LoRA freezes the base model completely and injects tiny, trainable low-rank bypass matrices alongside linear projections. With QLoRA compressing the frozen base into 4-bit NormalFloat (`NF4`), that same 96 GB full-SFT job drops below **10–14 GB of total VRAM**, trains on a single consumer GPU, resists catastrophic forgetting, and produces a **150 MB adapter file** that can either merge cleanly into the base weights with **zero inference latency penalty** or hot-swap across hundreds of tenants on a single shared vLLM server!
 
-::request-flow{steps="Frozen layer/Low-rank update/Combined output/Adapter save" actions="Adapt,Add,Export" notes="Keep the original projection fixed. A square width-512 matrix contains 262,144 weights.|Two rank-eight factors add 512 × 8 plus 8 × 512 trainable weights, or 8,192.|Add the scaled adapter result to the base output. QLoRA stores the frozen base in a quantized form.|Save the factors, target layer names and compatible base revision. Test reload on the same prompt."}
+::request-flow{steps="Frozen Base Weight W/Low-Rank Bypass (A then B)/Scaled Sum Output/Merge or Multi-LoRA Serve" actions="Project Down to Rank r,Project Up & Scale (α/r),Export or Fuse" notes="Keep the pretrained d_out × d_in matrix completely frozen (in BF16 for LoRA, or 4-bit NF4 blocks for QLoRA) so zero base optimizer states exist.|Matrix A compresses d_in channels into a tiny r-dimensional bottleneck (e.g., r = 16); matrix B expands r back to d_out. B initializes to all zeros.|Add (α / r) · B(Ax) to the frozen base output Wx. At step 0, B = 0 guarantees the model behaves 100% identically to the untouched base LLM.|Either fuse W' = W + (α / r)BA into one zero-overhead dense checkpoint, or keep tiny (A, B) files separate to serve dozens of adapters concurrently."}
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-What happens here, and why?
+Consider a single square attention projection matrix $W$ of size **$4,096 \times 4,096$** inside an 8B LLM, wrapped with a LoRA adapter of rank **$r = 16$** and scaling factor **$\alpha = 32$**.
 
-::code-wrapper{language="python"}
-```python
-import torch
-W = torch.eye(4)
-A = torch.randn(1, 4)
-B = torch.zeros(4, 1)
-print(torch.equal(W, W + B @ A))
-```
-::
+1. How many parameters live in frozen $W$ versus trainable LoRA matrices $A$ ($16 \times 4,096$) and $B$ ($4,096 \times 16$), and what percentage of the layer's parameters are you training?
+2. Why does LoRA initialize **$A$ with random Gaussian/Kaiming values and $B$ with exact zeros**, rather than initializing *both* $A$ and $B$ with small random noise (or *both* with exact zeros)?
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints True. `B` is zeros, so `B @ A` is the zero matrix. LoRA starts as a no-op: `A` is random, `B` is zero, and the frozen `W` is unchanged until training moves `B`.
+1. **Parameter reduction of 99.22% (128× smaller!):**
+   - Frozen $W$: $4,096 \times 4,096 = \mathbf{16,777,216}$ parameters.
+   - Trainable $A + B$: $(16 \times 4,096) + (4,096 \times 16) = 65,536 + 65,536 = \mathbf{131,072}$ parameters.
+   - Ratio: $\frac{131,072}{16,777,216} = \frac{1}{128} \approx \mathbf{0.78\%}$ of the original matrix!
+2. **Why $A = \text{random}$ and $B = 0$ is mathematically essential:**
+   - **If both $A$ and $B$ were random at step 0**, then $\Delta W = \frac{\alpha}{r} B A \neq 0$. Adding random noise into 32 layers of finely calibrated pretrained projections immediately scrambles activations and causes a massive step-0 loss spike that destroys pretrained features!
+   - **If both $A$ and $B$ were zero at step 0**, then hits a **dead-gradient saddle point**: the gradient with respect to $A$ multiplies by $B^T$ ($= 0$), and the gradient with respect to $B$ multiplies by $A^T$ ($= 0$). Both gradients equal exact zero forever, and nothing ever learns!
+   - Setting **$A = \text{random}, B = 0$** makes $\Delta W = 0$ at step 0 (preserving 100% exact base model outputs!), while giving $B$ a **non-zero gradient** on step 1 (since $A x \neq 0$), breaking symmetry cleanly on the first backward pass.
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
-
-::code-wrapper{language="python"}
-```python
-import torch
-
-def lora_forward(x, W, A, B, alpha, r):
-    scale = alpha / r
-    return x @ W.T + scale * (x @ A.T) @ B.T
-
-torch.manual_seed(0)
-x = torch.randn(2, 4)
-W = torch.randn(4, 4)
-A = torch.randn(1, 4)
-B = torch.zeros(4, 1)
-print(torch.allclose(lora_forward(x, W, A, B, alpha=8, r=1), x @ W.T))
-
-target = torch.arange(16, dtype=torch.float32).reshape(4, 4)
-u, s, vh = torch.linalg.svd(target, full_matrices=False)
-rank1 = s[0] * torch.outer(u[:, 0], vh[0])
-print(torch.linalg.matrix_rank(target).item(), round((target - rank1).norm().item(), 3))
-```
-::
-
-The first print is True because `B` is zero. `target` has rank 2, so the best rank-1 matrix still leaves a nonzero residual. A rank-1 adapter cannot represent that update.
-
-</details>
-
-## LoRA Math: `W + BA`
-
-A linear layer computes `y = x W^T` (or `W x`, depending on layout). LoRA keeps `W` frozen and adds a low-rank residual:
-
-`W' = W + (α / r) · B A`
-
-- `A` has shape `(r, d_in)` — projects the input down to rank `r`.
-- `B` has shape `(d_out, r)` — projects back up.
-- `r` is the rank. `α` is the LoRA alpha. The scale `α / r` keeps the update magnitude stable when you change rank.
-
-Parameter count for one layer drops from `d_in · d_out` to `r · (d_in + d_out)`. For a 4096×4096 projection and `r = 16`, that is 131k trainable weights instead of 16.8M.
-
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn as nn
-
-class LoRALinear(nn.Module):
-    def __init__(self, in_f, out_f, r=8, alpha=16):
-        super().__init__()
-        self.base = nn.Linear(in_f, out_f, bias=False)
-        self.base.weight.requires_grad_(False)
-        self.A = nn.Parameter(torch.empty(r, in_f))
-        self.B = nn.Parameter(torch.zeros(out_f, r))
-        nn.init.kaiming_uniform_(self.A, a=5 ** 0.5)
-        self.scale = alpha / r
-
-    def forward(self, x):
-        return self.base(x) + self.scale * (x @ self.A.T) @ self.B.T
-
-layer = LoRALinear(16, 16, r=4, alpha=8)
-x = torch.randn(3, 16)
-print(layer(x).shape)
-print(sum(p.numel() for p in layer.parameters() if p.requires_grad))
-```
-::
-
-**Tricky**: if you initialize both `A` and `B` randomly, the residual is nonzero at step 0 and the model is no longer the base model. Standard LoRA zeros `B` (or sometimes `A`) so training starts from the pretrained function.
-
-::code-wrapper{language="python"}
-```python
-import torch
-A = torch.randn(4, 8)
-B = torch.randn(8, 4)
-print((B @ A).abs().mean().item() > 0)  # True — random B breaks the no-op start
-B.zero_()
-print((B @ A).abs().max().item())       # 0.0
-```
-::
-
-The GPT you trained in [16 — GPT from Scratch](/llm/16-gpt-from-scratch) uses the same linear maps. LoRA wraps those maps; it does not change attention math from [11 — Multi-Head Attention, Masks, and KV Cache](/llm/11-multi-head-attention-masks-and-kv-cache).
-
-## Rank and Alpha
-
-Rank `r` is the capacity of the adapter. Alpha `α` is a gain on that adapter. People often set `α = 2r` or `α = r`. The ratio `α / r` is what multiplies `B A`. Doubling `r` and doubling `α` together keeps the scale constant and adds capacity.
-
-::code-wrapper{language="python"}
-```python
-import torch
-
-def effective_update(B, A, alpha, r):
-    return (alpha / r) * (B @ A)
-
-torch.manual_seed(1)
-A = torch.randn(8, 16)
-B = torch.randn(16, 8)
-u_r8 = effective_update(B, A, alpha=16, r=8)
-u_r8_same_scale = effective_update(B, A, alpha=8, r=8)
-print(torch.allclose(u_r8, 2 * u_r8_same_scale))
-```
-::
-
-Too small a rank underfits the task. Too large a rank approaches full fine-tuning cost and can forget more of the base skill. Start at `r = 8` or `16` for instruction SFT on a 7B model. Raise rank only after eval shows the adapter cannot fit the target format.
-
-**Tricky**: some libraries store `lora_alpha` and apply `α / r` at forward time. If you merge with the wrong scale, the served model is a different function from the one you trained.
-
-::code-wrapper{language="python"}
-```python
-import torch
-W = torch.zeros(2, 2)
-A = torch.tensor([[1.0, 0.0]])
-B = torch.tensor([[2.0], [0.0]])
-trained = W + (16 / 8) * (B @ A)   # scale 2
-wrong_merge = W + (B @ A)          # forgot alpha/r
-print(trained[0, 0].item(), wrong_merge[0, 0].item())  # 4.0  2.0
-```
-::
-
-## Which Modules to Target
-
-Attention has `q_proj`, `k_proj`, `v_proj`, `o_proj`. The MLP has `gate_proj`, `up_proj`, `down_proj` (names vary). Early LoRA papers often adapted only `q` and `v`. Modern SFT usually targets all attention projections, and often the MLP as well.
-
-::code-wrapper{language="python"}
-```python
-targets_qv = ["q_proj", "v_proj"]
-targets_attn = ["q_proj", "k_proj", "v_proj", "o_proj"]
-targets_all = targets_attn + ["gate_proj", "up_proj", "down_proj"]
+---
 
-def trainable(d_model, d_ff, r, names):
-    sizes = {
-        "q_proj": (d_model, d_model),
-        "k_proj": (d_model, d_model),
-        "v_proj": (d_model, d_model),
-        "o_proj": (d_model, d_model),
-        "gate_proj": (d_model, d_ff),
-        "up_proj": (d_model, d_ff),
-        "down_proj": (d_ff, d_model),
-    }
-    n = 0
-    for name in names:
-        din, dout = sizes[name]
-        n += r * (din + dout)
-    return n
-
-print(trainable(4096, 11008, 16, targets_qv))
-print(trainable(4096, 11008, 16, targets_all))
-```
-::
-
-Targeting only `q` and `v` is cheaper and sometimes enough for style. Format-heavy tasks (JSON, tool calls, a new chat template) usually need more modules. Embeddings and the LM head are optional: adapting them helps a new tokenizer vocabulary and hurts if you only have a few thousand examples.
-
-Do not adapt LayerNorm / RMSNorm scales unless you know why. Those tensors are tiny, and changing them shifts every residual stream.
+## 1. The Intrinsic Low-Rank Intuition & Exact Math
 
-## Merge vs Unmerged Serve
+Why can adjusting less than **1% of an LLM's parameters** teach a model new output schemas, domain expertise, or preference alignment nearly as effectively as modifying 100% of its weights?
 
-After training you have two serving options:
+During pretraining on trillions of tokens, an LLM builds a massive library of linguistic, logical, and factual circuits across high-dimensional 4,096-wide matrices. When you fine-tune that model on a downstream task (*"Extract ICD-10 medical codes into strict JSON"*), you are **not** teaching it English grammar or medicine from scratch—you are steering and recombining existing internal features along a low-dimensional subspace (**intrinsic dimensionality**, Hu et al., 2021).
 
-1. **Unmerged**: keep `W` and the adapter `(A, B)`. Forward is `W x + scale · B (A x)`. You can swap adapters per request. Extra matmuls add latency.
-2. **Merged**: write `W ← W + scale · B A` into the base weights. Serve one dense model. You lose cheap adapter swapping.
+### How the Forward Pass and Parameter Math Work
 
-::code-wrapper{language="python"}
-```python
-import torch
-
-def unmerged(x, W, A, B, scale):
-    return x @ W.T + scale * (x @ A.T) @ B.T
-
-def merge(W, A, B, scale):
-    return W + scale * (B @ A)
+Instead of updating a dense weight matrix $W_0 \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ directly ($W = W_0 + \Delta W$), LoRA constrains the weight change $\Delta W$ to a low-rank product of two skinny matrices:
 
-torch.manual_seed(0)
-x = torch.randn(5, 8)
-W = torch.randn(6, 8)
-A = torch.randn(2, 8)
-B = torch.randn(6, 2)
-scale = 16 / 2
-y1 = unmerged(x, W, A, B, scale)
-y2 = x @ merge(W, A, B, scale).T
-print(torch.allclose(y1, y2, atol=1e-5))
-```
-::
-
-**Tricky**: merge in the same dtype you will serve. Merging in fp32 and then casting to bf16 is fine. Merging after the base is already INT4 is a different pipeline — QLoRA merge usually dequantizes, adds `BA`, then optionally requantizes. See [30 — Quantization and Compression](/llm/30-quantization-and-compression).
-
-Unmerged serve is the right default when you host many task adapters on one base. Merged serve is the right default when you have one production model and want the simplest kernel path. Production latency details live in [31 — Serving, SLOs, and Production Inference](/llm/31-serving-slos-and-production-inference).
-
-## QLoRA and NF4
-
-QLoRA freezes the base in 4-bit NormalFloat (NF4), keeps LoRA adapters in bf16/fp16, and backpropagates through the dequantized weights into `A` and `B`. Memory drops because the frozen 7B weights occupy ~0.5 bytes per parameter instead of 2.
-
-NF4 is a 4-bit codebook whose 16 levels follow a normal distribution, which matches typical weight histograms better than uniform INT4. Each block of weights also stores a scale (and sometimes a second-level scale).
-
-::code-wrapper{language="python"}
-```python
-import torch
-
-# Toy NF4-like quant: map a block onto 16 normal-quantile levels
-NF4 = torch.tensor([
-    -1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
-     0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0,
-])
-
-def nf4_quantize(w):
-    scale = w.abs().max().clamp_min(1e-8)
-    z = (w / scale).clamp(-1, 1)
-    idx = (z.unsqueeze(-1) - NF4).abs().argmin(dim=-1)
-    return idx, scale
-
-def nf4_dequantize(idx, scale):
-    return NF4[idx] * scale
-
-w = torch.tensor([0.02, -0.51, 0.88, -0.11, 0.33])
-idx, scale = nf4_quantize(w)
-w_hat = nf4_dequantize(idx, scale)
-print(idx.tolist())
-print(torch.round(w_hat, decimals=3).tolist())
-```
-::
-
-QLoRA does **not** train the 4-bit codes. Gradients flow through the dequantized `W` into the adapters only. Paged optimizers and double quantization (quantizing the scale factors) are memory tricks on top of the same idea.
-
-**Tricky**: QLoRA quality is close to 16-bit LoRA on many SFT tasks, but it is not identical. Always compare against a 16-bit LoRA run on a held-out set before you declare QLoRA "the same."
-
-## DoRA and Other Adapters, Briefly
-
-**Adapters** (Houlsby-style) insert small bottleneck MLPs between transformer sublayers. They add serial depth and extra latency at serve time unless you merge a redesigned graph.
-
-**DoRA** (Weight-Decomposed Low-Rank Adaptation) splits a weight into magnitude and direction. It trains a magnitude vector plus a LoRA update on the direction. The extra magnitude parameters are few; the claim is closer behavior to full fine-tuning at similar rank.
-
-::code-wrapper{language="python"}
-```python
-import torch
-
-def dora_weight(W, A, B, m, scale):
-    # direction from W + scale*BA, then rescale rows by learned magnitude m
-    V = W + scale * (B @ A)
-    direction = V / V.norm(dim=1, keepdim=True).clamp_min(1e-8)
-    return m.unsqueeze(1) * direction
-
-W = torch.randn(4, 6)
-A = torch.randn(2, 6)
-B = torch.zeros(4, 2)
-m = W.norm(dim=1)
-W_dora = dora_weight(W, A, B, m, scale=1.0)
-print(torch.allclose(W_dora, W, atol=1e-5))  # B=0 and m=||W_row|| recovers W
-```
-::
-
-Use plain LoRA first. Reach for DoRA or IA3 when LoRA eval plateaus and you still cannot afford full SFT. Prompt tuning and prefix tuning train even fewer parameters and usually lose on hard format tasks.
-
-## Catastrophic Forgetting vs Full SFT
-
-Full SFT updates every weight. It can fit a narrow dataset and erase pretraining skills: arithmetic, other languages, refusal style, or the chat template from [24 — Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates). LoRA limits the update to a low-rank subspace, which reduces forgetting but does not remove it.
-
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
-
-# Shared inputs, conflicting targets. Full SFT on B overwrites A.
-torch.manual_seed(0)
-W = torch.eye(2)
-x = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.5, -0.5]])
-y_a, y_b = x.clone(), -x
-
-def loss(W, x, y):
-    return F.mse_loss(x @ W.T, y)
-
-W_full = W.clone().requires_grad_(True)
-opt = torch.optim.SGD([W_full], lr=0.3)
-for _ in range(40):
-    opt.zero_grad()
-    loss(W_full, x, y_b).backward()
-    opt.step()
-print("full task A", round(loss(W_full, x, y_a).item(), 4))
-
-A = torch.randn(1, 2, requires_grad=True)  # LoRA: random A, zero B
-B = torch.zeros(2, 1, requires_grad=True)
-opt = torch.optim.SGD([A, B], lr=0.5)
-for _ in range(80):
-    opt.zero_grad()
-    loss(W + B @ A, x, y_b).backward()
-    opt.step()
-print("lora task A", round(loss(W + B @ A, x, y_a).item(), 4))
-```
-::
-
-Mitigations that still matter with LoRA: mix a slice of general instruction data, keep learning rate modest, stop on held-out general eval, and do not train for dozens of epochs on a tiny set. Alignment after SFT is a separate stage — [26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo).
-
-## Eval After Merge
-
-Train-time loss on the adapter is not serve-time quality. After merge (or after you load unmerged adapters into the inference stack), rerun:
-
-- The task metric on a held-out split.
-- A general capability slice (the same prompts you used before SFT).
-- Format checks: EOS, stop strings, chat template tokens.
-- A bitwise or numeric check that merged forward matches unmerged forward within dtype tolerance.
-
-::code-wrapper{language="python"}
-```python
-import torch
-
-def max_abs_diff(y_unmerged, y_merged):
-    return (y_unmerged - y_merged).abs().max().item()
-
-torch.manual_seed(0)
-x = torch.randn(4, 8)
-W = torch.randn(8, 8)
-A = torch.randn(4, 8)
-B = torch.randn(8, 4)
-scale = 2.0
-y_u = x @ W.T + scale * (x @ A.T) @ B.T
-W_m = (W + scale * (B @ A)).to(torch.bfloat16).to(torch.float32)
-y_m = x @ W_m.T
-print(max_abs_diff(y_u, y_m) < 0.05)  # bf16 merge is close, not exact
-```
-::
-
-If merged and unmerged disagree beyond dtype noise, the scale, transpose, or target-module list is wrong. If they agree and task quality dropped, the adapter overfit or the merge dtype clipped the update. Benchmark hygiene is [32 — Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination).
-
-## Tips & Tricks
-
-- Zero `B`, not both matrices. Confirm step-0 logits match the base model on a fixed prompt.
-- Log trainable parameter count and the exact target module list in the run config.
-- Keep `α / r` consistent between training, merge, and the inference loader.
-- Prefer bf16 adapters even when the base is NF4. fp16 adapters need loss scaling more often.
-- Save adapter-only checkpoints during training. Merge only the candidate you will ship.
-- For multi-adapter serving, measure the extra GEMM cost; merge the hottest adapter if it dominates traffic.
-- After any merge, regenerate a few greedy completions and compare them to the unmerged path. Sampling details are in [28 — Decoding and Sampling](/llm/28-decoding-and-sampling).
-
-## Edge Cases & Gotchas
-
-- **Tied embeddings** — if `lm_head` shares weights with `embed_tokens`, adapting one without the other splits the tie and changes both logits and inputs.
-- **`fan_in_fan_out`** — some GPT-2-style layers store `W` as `(d_in, d_out)`. A LoRA merge that assumes `(d_out, d_in)` silently transposes the update.
-- **Dropout on LoRA** — adapter dropout is a train-time regularizer. Leaving it on at eval adds noise that looks like a quality regression.
-- **Gradient checkpointing + LoRA** — works, but the frozen base still stores activations unless you checkpoint. QLoRA memory wins come from 4-bit weights, not from LoRA alone.
-- **rsLoRA** — scales by `α / sqrt(r)` instead of `α / r`. Mixing the two conventions changes the effective learning rate.
-- **Partial load** — loading an adapter trained on `q,v` into a model configured for all linear layers leaves missing keys. Fail the load; do not skip silently.
-- **Continued pretraining vs SFT** — LoRA on raw next-token data is a different objective from chat SFT. Loss masks still matter.
-
-## Quick Quiz
-
-What does each line print?
-
-::code-wrapper{language="python"}
-```python
-import torch
-r, alpha = 4, 8
-print(alpha / r)
-A = torch.ones(2, 3)
-B = torch.zeros(3, 2)
-print((B @ A).sum().item())
-W = torch.eye(3)
-print(torch.linalg.matrix_rank(W + B @ A).item())
-print(2 * (3 + 5))  # LoRA params for r=2, d_in=3, d_out=5
-```
-::
+$$h = W_0 x + \frac{\alpha}{r} B (A x)$$
+
+- **$A \in \mathbb{R}^{r \times d_{\text{in}}}$**: Compresses the $d_{\text{in}}$-dimensional input vector down into $r$ bottleneck coordinates ($r \ll \min(d_{\text{in}}, d_{\text{out}})$, typically $r \in \{8, 16, 32, 64\}$).
+- **$B \in \mathbb{R}^{d_{\text{out}} \times r}$**: Expands those $r$ bottleneck coordinates back out to $d_{\text{out}}$ output channels.
+- **Trainable count per linear layer**: $r \times (d_{\text{in}} + d_{\text{out}})$ instead of $d_{\text{in}} \times d_{\text{out}}$.
+
+### Concrete 8B Model VRAM Breakdown: Full SFT vs. LoRA vs. QLoRA
+
+Let's run the exact memory ledger for a **Llama-3-8B-class model** (8.03B total parameters; 32 layers; $d_{\text{model}} = 4,096$; GQA with $d_{kv} = 1,024$; SwiGLU MLP $d_{ff} = 14,336$) targeting **all 7 linear projections per layer** (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`) at rank **$r = 16$**:
+
+- **Per-layer LoRA parameters ($r = 16$)**:
+  - `q_proj` ($4096 \rightarrow 4096$) + `o_proj` ($4096 \rightarrow 4096$): $2 \times 16 \times (4096 + 4096) = 262,144$
+  - `k_proj` ($4096 \rightarrow 1024$) + `v_proj` ($4096 \rightarrow 1024$): $2 \times 16 \times (4096 + 1024) = 163,840$
+  - `gate`, `up`, `down` ($4096 \leftrightarrow 14336$): $3 \times 16 \times (4096 + 14336) = 884,736$
+  - **Layer total** = $1,310,720$ params $\rightarrow$ **All 32 layers = 41.94M trainable parameters** (**0.52%** of 8.03B!).
+
+Now compare static GPU VRAM required before activations (and with activation checkpointing at batch size 1, 4,096 sequence length):
+
+| Memory Component (8B Model) | Full-Parameter SFT (BF16 Mixed Precision) | 16-Bit LoRA ($r=16$, All 7 Linear Modules) | 4-Bit QLoRA (NF4 Base + BF16 LoRA $r=16$) |
+| :--- | :--- | :--- | :--- |
+| **Base Model Weights** | 16.06 GB (BF16, trainable) | 16.06 GB (BF16, frozen) | **~4.65 GB** (4-bit NF4 + double-quant scales + BF16 norms/embed) |
+| **Trainable Adapter Weights** | *(Included above)* | 0.084 GB (41.9M in BF16) | 0.084 GB (41.9M in BF16) |
+| **Gradients (BF16)** | 16.06 GB (all 8.03B params) | **0.084 GB** (adapters only!) | **0.084 GB** (adapters only!) |
+| **AdamW States** (FP32 master + $m$ + $v$ = 12 B/param) | **96.36 GB** (or 64.2 GB w/o master copy) | **0.50 GB** (41.9M × 12 bytes) | **0.50 GB** (paged AdamW) |
+| **Static Subtotal (Before Activations)** | **~96.3 – 128.5 GB** | **~16.73 GB** | **~5.32 GB** |
+| **Checkpointed Activations + CUDA Buffers (4k seq)** | ~6 – 10 GB | ~4 – 7 GB | ~4 – 7 GB |
+| **Total Peak Training VRAM** | **~105 – 138 GB** (Needs multi-GPU ZeRO/FSDP) | **~21 – 24 GB** (Fits 1× A10G / RTX 4090 / L4) | **~9.5 – 12.5 GB** (Fits 1× 16 GB GPU!) |
+| **Saved Artifact Size on Disk** | **16.1 GB per task** | **84 MB per task** | **84 MB per task** |
+
+> **Critical Insight on Activations:** Notice that LoRA slashes **optimizer and gradient** memory by **190×** (from 80+ GB down to 0.58 GB), yet **activation memory barely shrinks** compared to full SFT! Why? Because computing the gradient for Layer 1's LoRA matrix $A_1$ still requires storing the input activation $x_1$ from the forward pass and backpropagating gradients all the way backward through Layers 32 down to 1! Always keep **gradient/activation checkpointing** ([Chapter 19](/llm/19-mixed-precision-accumulation-checkpointing)) enabled on long-context LoRA and QLoRA runs.
+
+---
+
+## 2. Rank ($r$), Alpha ($\alpha$), rsLoRA, Learning Rate, and Target Modules
+
+Beginners treat LoRA hyperparameters like black-magic lottery tickets. Understanding three mechanical rules makes tuning predictable:
+
+### 1. Why Target All 7 Linear Layers Beats `q_proj, v_proj` Alone
+
+The original 2021 LoRA paper tested GPT-3 adaptation only on attention `q_proj` and `v_proj`. Modern systematic ablations (Dettmers et al., QLoRA; Biderman et al., *LoRA Learns Less and Forgets Less*) proved a decisive rule: **targeting all 7 linear layers (Attention `q, k, v, o` + SwiGLU MLP `gate, up, down`) at rank $r = 8$ beats targeting `q, v` alone at rank $r = 64$**, even when total trainable parameters match! Why? Because Transformer MLPs store factual associations and output formatting templates—freezing MLPs forces attention heads to awkwardly twist routing without being able to edit nonlinear feature transformations.
+
+- **When to include `embed_tokens` and `lm_head` (`modules_to_save`)**: Keep embeddings and `lm_head` **frozen** on standard domain/chat SFT (adapting them adds 1B+ parameters on 128k vocabularies and overfits small datasets). Unfreeze or adapt them **only** if you added brand-new special tokens or are running continued pretraining on a low-resource script/language under-represented in the base tokenizer.
+
+### 2. Rank ($r$), Alpha ($\alpha$), and Why `rsLoRA` Exists
+
+- **Rank $r$** controls **expressive subspace capacity**:
+  - $r = 8$ or $16$: Sweet spot for style, tone, single-task JSON extraction, and cleanly formatted chat SFT (5k–50k examples).
+  - $r = 32$ or $64$: Multi-task instruction tuning, complex tool/reasoning trajectories, or dense domain knowledge injection (50k–500k examples).
+  - $r = 128+$: Rarely worthwhile for standard SFT; approaches dense compute overhead— only used for heavy continued pretraining when full weights cannot fit.
+- **Alpha $\alpha$ & Scaling ($\frac{\alpha}{r}$ vs. $\frac{\alpha}{\sqrt{r}}$)**: Standard LoRA multiplies $B A$ by $\frac{\alpha}{r}$ (commonly fixed at $\alpha = 2r$ or $\alpha = r$ so you don't have to retune learning rate when testing $r = 8$ vs. $r = 16$). However, when raising rank higher ($r = 64$ or $128$), dividing by $r$ shrinks each individual rank column too aggressively, starving high-rank updates! **rsLoRA (Rank-Stabilized LoRA)** divides by **$\frac{\alpha}{\sqrt{r}}$** instead of $\frac{\alpha}{r}$, keeping forward activation variance mathematically constant across all ranks from $r=8$ to $r=256$.
+- **LoRA Learning Rate Rule (`~10× Full SFT`)**: Full SFT on an 8B model typically uses `lr = 1e-5` to `2e-5`. LoRA consistently requires a **~5×–10× higher learning rate (`1e-4` to `2e-4`)** because $B$ starts from zero and updates pass through a narrow low-rank bottleneck rather than shifting full-rank rows simultaneously.
+
+---
+
+## 3. Inside QLoRA: How 4-Bit NF4 Works Without Training 4-Bit Weights
+
+A widespread misconception is that QLoRA "quantizes gradients into 4-bit integers." **Nothing in QLoRA trains in 4-bit!** Here is the exact data-type choreography on every step:
+
+1. **Storage Dtype (4-Bit NF4 + Double Quantization)**: Frozen base weights $W_0$ sit permanently in VRAM compressed into 4-bit **NormalFloat (`NF4`)** blocks of 64 weights. Why `NF4` instead of standard uniform `INT4` (`-8..+7`)? Pretrained neural network weights follow a tight bell-shaped **zero-centered Gaussian distribution**: 70% of weights cluster densely near `0.0`, while very few sit near the extremes `±1.0`. Uniform `INT4` wastes half its 16 buckets out in the empty tails! `NF4` places its 16 lookup-table quantiles at **equal-area slices of a standard normal bell curve**—packing dense resolution near zero and wide steps in the tails, cutting quantization error dramatically.
+   - *Double Quantization* goes one step further: each 64-weight block needs one FP32 normalization scale factor (adding $32 / 64 = 0.5$ bits per weight overhead). Quantizing those scale factors themselves into FP8 blocks of 256 trims overhead from `0.5` bits/weight down to `0.127` bits/weight (~0.4 GB saved on a 70B model).
+2. **Compute Dtype (On-the-Fly BF16 Dequantization)**: During the forward *and* backward pass of layer $\ell$, the CUDA kernel streams layer $\ell$'s 4-bit NF4 blocks into SRAM/registers, **dequantizes them transiently to BF16**, multiplies by activations $x$ in BF16, and immediately discards the BF16 expansion!
+3. **Adapter Dtype (Full BF16 + FP32 AdamW)**: The tiny LoRA matrices $A$ and $B$ remain in **high-precision BF16** with full **FP32 AdamW optimizer states** (using *Paged Optimizers* that automatically spill optimizer pages to CPU RAM via unified memory if a single ultra-long sequence causes a transient VRAM spike, preventing sudden OOM crashes).
+
+### Worked Walkthrough: Uniform INT4 vs. NormalFloat-4 (NF4) Quantization Error
+
+To see *why* QLoRA invented `NF4` instead of using standard uniform 4-bit integers, suppose a tiny block of 5 pretrained weights drawn from a bell curve equals:
+
+> `[-0.80, -0.09, -0.02, +0.04, +0.11]`
+
+First, both methods normalize the block by its absolute maximum (`absmax = 0.80`) into $[-1.0, +1.0]$:
+
+> `[-1.000, -0.1125, -0.0250, +0.0500, +0.1375]`
+
+Notice that **4 out of the 5 weights** sit tightly inside $[-0.14, +0.14]$! Now map them onto 16 levels:
+
+| Original Weight | Normalized ($w / 0.80$) | **Uniform INT4** Nearest Bucket (step $\approx 0.133$) | Uniform Reconstructed ($\times 0.80$) | **NF4** Nearest Bell-Curve Quantile | NF4 Reconstructed ($\times 0.80$) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`-0.800`** | `-1.0000` | `-1.000` | `-0.800` (err `0.000`) | `-1.0000` | `-0.800` (err `0.000`) |
+| **`-0.090`** | `-0.1125` | `-0.133` | `-0.107` (err `0.017`) | `-0.0911` | **`-0.073`** *(or `-0.148` at `-0.1848`; exact quantile `-0.0911` → **`-0.073`**, err `0.017`)* |
+| **`-0.020`** | `-0.0250` | `0.000` | **`0.000`** *(wiped to zero! err `0.020`)* | `0.0000` / `-0.0911` | Dense center spacing (`-0.091, 0.0, +0.080`) preserves small-weight rank ordering |
+| **`+0.040`** | `+0.0500` | `0.000` | **`0.000`** *(wiped to zero! err `0.040`)* | `+0.0796` | **`+0.064`** *(preserved non-zero sign! err `0.024`)* |
+| **`+0.110`** | `+0.1375` | `+0.133` | `+0.107` (err `0.003`) | `+0.1609` | `+0.129` (err `0.019`) |
+
+Look at `-0.020` and `+0.040`: under uniform 4-bit spacing when a single outlier (`-0.80`) stretches the block scale, **both small weights collapse identically to `0.000`**, erasing subtle sign differences across thousands of channels! Because `NF4` crowds 8 of its 16 levels inside $[-0.28, +0.25]$ (where 68%+ of Gaussian weights actually live) and uses small **64-weight block sizes** to isolate outliers locally, information-theoretic quantization distortion drops to the minimum possible for normal distributions—allowing 4-bit QLoRA to match 16-bit LoRA within <0.3 points across MMLU and chat benchmarks!
+
+---
+
+## 4. Comparing Modern PEFT Techniques Today
+
+| Technique | How It Works | Memory / Compute Tradeoff | When Pros Use It Today | Failure Mode if Misused |
+| :--- | :--- | :--- | :--- | :--- |
+| **Full-Parameter SFT** | Updates 100% of dense weights in BF16 with FP32 AdamW states across FSDP/ZeRO GPUs. | Highest VRAM (~12–16× byte count of params in FP32/mixed states); zero serve overhead. | Heavy continued pretraining (10B+ new domain/language tokens) or frontier lab flagship post-training. | Highest catastrophic forgetting ("LoRA learns less, forgets less"); ships massive 16–140 GB artifacts per variant. |
+| **16-Bit LoRA** | Freezes BF16 base $W_0$; trains BF16 low-rank $A, B$ on all 7 linear projections. | ~4× less training VRAM than Full SFT; ~15% faster steps; fuses cleanly into BF16 base with zero loss. | **Default production standard** for domain SFT, DPO, and tool-use tuning when 1–8 GPUs hold BF16 weights. | Low rank ($r \le 4$) or `q,v`-only underfits dense new knowledge; wrong LR (`1e-5` instead of `1e-4`) stalls learning. |
+| **QLoRA (4-Bit NF4)** | Freezes NF4-quantized base $W_0$; dequantizes on-the-fly to BF16; trains BF16 LoRA adapters. | **~8–10× less VRAM** than Full SFT (70B tunes on 1–2× 48/80 GB GPUs); ~20–30% slower steps due to dequant overhead. | Single-GPU fine-tuning of 8B–70B models when VRAM is constrained. | Merging back into unquantized BF16 base introduces **quantization-mismatch drift** (see Edge Cases below!). |
+| **DoRA (Weight-Decomposed LoRA)** | Decomposes $W' = m \frac{W_0 + \frac{\alpha}{r}BA}{\|W_0 + \frac{\alpha}{r}BA\|_c}$ into a trainable 1D column **magnitude** vector $m$ plus LoRA directional updates. | Negligible extra params (+0.01%); ~15–25% slower training steps from per-step column norm math; merges to zero serve overhead. | Squeezing closer-to-full-SFT accuracy out of low ranks ($r=8, 16$) on hard reasoning or commonsense benchmarks. | Higher activation/norm compute cost during training; verify inference merge formula includes column rescaling $m$. |
+| **PiSSA / LoRA+** | **PiSSA** initializes $A, B$ from top-$r$ SVD singular vectors of $W_0$ (subtracting them from residual $W_{\text{res}}$); **LoRA+** sets $\text{lr}_B = 16 \times \text{lr}_A$. | Same VRAM as LoRA; faster early convergence over steps 1–500. | Short-budget fine-tuning where rapid convergence on principal directions matters. | PiSSA alters $W_{\text{res}}$ per run—meaning you **cannot** share one unmodified frozen base across multiple PiSSA adapters at serve time! |
+
+---
+
+## 5. Serving Architecture: Merged Dense Checkpoint vs. Unmerged Multi-LoRA
+
+Once your adapter finishes training, how should it reach production?
+
+### Option A: Fuse Into a Single Dense Checkpoint (`W_merged = W_0 + (α/r) B A`)
+Because matrix multiplication is distributive—$W_0 x + \frac{\alpha}{r} B A x = \left(W_0 + \frac{\alpha}{r} B A\right) x$—you can pre-multiply $\frac{\alpha}{r} B A$ once offline, add it into $W_0$, and save a standard dense model.
+- **Pros**: **Zero runtime latency overhead**, compatible with every quantization pipeline (FP8, AWQ, GGUF, covered in [Chapter 30](/llm/30-quantization-and-compression)) and every inference engine without adapter logic.
+- **When to choose**: You serve **1 to 2 primary models** powering high-throughput traffic.
+
+### Option B: Unmerged Multi-LoRA Dynamic Serving (S-LoRA / Punica Kernels in vLLM & SGLang)
+What if you run a B2B platform with **200 customers**, each owning a custom 84 MB LoRA adapter (`adapter_legal_A`, `adapter_medical_B`, `adapter_sql_C`) on top of `Qwen-2.5-32B`? Merging 200 checkpoints would require **200 × 64 GB = 12.8 TB of GPU VRAM** (~160 H100 GPUs sitting mostly idle!).
+- With **Unmerged Multi-LoRA Serving**, you load **one single shared 32B base model** into GPU VRAM alongside dozens of 84 MB adapters (and page cold adapters from CPU RAM in milliseconds).
+- Inside a single continuous batch of 32 concurrent requests ([Chapter 29](/llm/29-inference-systems-kv-batching-speculation)), Request #1 uses `Adapter_7`, Request #2 uses `Adapter_42`, and Request #3 uses the raw base model (`no adapter`). All 32 requests execute the heavy $W_0 X$ dense GEMM **together in one fused batch**, and a specialized segmented gather-GEMM kernel (`Punica / S-LoRA`) adds each request's tiny $\frac{\alpha}{r} B_i (A_i x_i)$ side branch—adding only **~5–12% latency overhead** while cutting GPU fleet cost by **50×–100×**!
+
+### Concrete Fleet Economics: 100 Tenant Models on `32B` Base (BF16 = 64 GB)
+
+Look at the real infrastructure numbers when serving 100 enterprise tenants at moderate concurrency (32 active requests across mixed tenants at 4k context):
+
+| Serving Strategy | Total Model Weights Stored on Disk | Active GPU VRAM Needed for Weights | Minimum 80 GB H100 GPUs Required | Adapter Hot-Swap Latency | Best Production Fit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **100 Full-SFT / Merged Checkpoints** | $100 \times 64\text{ GB} = \mathbf{6,400\text{ GB}}$ | 6,400 GB (if all warm) | **100+ H100 GPUs** (~$200k+/mo) | Seconds to minutes (64 GB PCIe load) | ❌ Economically impossible for multi-tenant SaaS |
+| **1 Merged Production Model** | **64 GB** | 64 GB (+16 GB KV cache) | **1 H100 GPU** | N/A (single model) | ✅ **Best for 1 flagship unified assistant** (zero extra GEMM latency, easy FP8/AWQ quant) |
+| **1 Shared Base + 100 Unmerged LoRAs ($r=16 \approx 160\text{ MB}$ each)** | $64\text{ GB} + 16\text{ GB} = \mathbf{80\text{ GB}}$ | 64 GB base + **3.2 GB** (top 20 warm LoRAs in VRAM; 80 in CPU RAM) | **1–2 H100 GPUs** | **< 2–5 ms** over PCIe for cold 160 MB adapter | 🏆 **Unbeatable for multi-tenant B2B, A/B testing 20 variants, or per-agent skill routing** |
+
+---
+
+## 6. When LoRA Is Enough vs. When You Still Need Full Fine-Tuning
+
+A common debate on LLM teams is: *"If LoRA saves 4×–10× VRAM and forgets less, why does anyone ever pay for Full-Parameter SFT?"*
+
+The answer comes down to **singular-value update rank versus new token entropy** (Biderman et al., *LoRA Learns Less and Forgets Less*):
+
+1. **Where LoRA Matches Full SFT (95% of Post-Training Jobs)**:
+   - **Instruction & Chat SFT** (1k–200k conversations): Teaching formatting, schemas, tool calling, persona, refusal boundaries, or domain Q&A over facts the base model already saw during pretraining.
+   - **Preference Alignment (DPO / GRPO, [Chapter 26](/llm/26-alignment-rlhf-dpo-grpo))**: Policy updates in alignment intentionally stay close to the reference model ($\pi_{\theta} \approx \pi_{\text{ref}}$ via KL penalties), which naturally lies inside a very low-rank subspace! Plus, **in DPO/GRPO with LoRA, you get the frozen reference model $\pi_{\text{ref}}$ for FREE (0 extra GB of VRAM!)** simply by disabling the LoRA adapter pass during the reference forward call—whereas Full-Parameter DPO has to hold **two complete 16 GB–140 GB copies** of the LLM in GPU memory simultaneously!
+2. **Where Full Fine-Tuning Beats LoRA**:
+   - **Heavy Continued Pretraining (CPT)** on **10B–100B+ tokens** of genuinely novel factual or syntactic structure (e.g., teaching an English-centric base model fluent Amharic, Rust compiler internals, or proprietary genomic sequences). At 50 billion tokens, an $r = 16$ or $r = 64$ bottleneck saturates its $42\text{M}$ parameters while a dense 8B matrix continues absorbing high-rank factual associations across all 8,030M parameters.
+   - **Extreme Reasoning Distillation at Massive Scale** (e.g., 1M+ long chain-of-thought math/code traces), where high-rank ($r \ge 128$) or full-weight updates capture subtle multi-layer circuit reorganizations slightly better (+1–3 points on Olympiad math/coding).
+
+### Mandatory Pre-Launch Merge Verification Checklist
+
+Before shipping any merged LoRA or QLoRA checkpoint to production, run these four automated assertions:
+1. **Logit Equivalence Check**: On 10 fixed validation prompts in `eval()` mode, compare top-10 token log-probabilities of the **unmerged PEFT model** against the **merged dense model** in BF16. Maximum absolute logit drift should stay within standard BF16 rounding tolerance (`< 0.02`–`0.05`); larger jumps immediately flag a broken $\alpha/r$ vs. $\alpha/\sqrt{r}$ scale, a transposed `Conv1D` matrix, or QLoRA NF4-vs-BF16 base mismatch!
+2. **Special-Token & Tie Integrity**: Verify `tokenizer` length matches `model.config.vocab_size` and check whether `embed_tokens` and `lm_head` preserved expected tying.
+3. **Held-Out Task + General Retention Eval**: Run both your target domain eval and a quick general sanity slice (e.g., IFEval + GSM8K/HumanEval subset) on the **final served artifact** (especially after post-merge FP8 or AWQ quantization!).
+4. **Stop-Token Generation Smoke Test**: Run 20 multi-turn completions through the actual serving engine (vLLM / SGLang) and confirm clean `<|eot_id|>` / `<|im_end|>` termination with zero infinite generation loops.
+
+---
+
+## 💡 Tips & Tricks
+
+- **Default Recipe That Works 90% of the Time**: Start with **16-bit BF16 LoRA** (use QLoRA only when BF16 base weights don't fit VRAM), target **all 7 attention + MLP linear layers**, set **$r = 16, \alpha = 32$** (or `rsLoRA` if $r \ge 32$), `lora_dropout = 0.0`–`0.05`, and cosine learning rate **`1e-4` to `2e-4`** with 3–5% warmup.
+- **Assert Zero-Change Step-0 Parity**: On step 0 before `optimizer.step()`, verify that logits from your LoRA-wrapped model match the raw base model identically. This confirms $B = 0$ initialization and catches broken base quantization or wrapper bugs immediately.
+- **Keep LoRA Weights in BF16/FP32, Never Quantized**: Even in QLoRA, ensure adapter parameters `A` and `B` stay in `bfloat16` (with FP32 master states in AdamW) and compute dtype is `bfloat16` (not `float16`, which overflows easily on SwiGLU activations without dynamic loss scaling).
+- **Remember "LoRA Learns Less and Forgets Less"**: When teaching genuinely massive volumes of brand-new factual text (e.g., 20B tokens of a new programming language), low-rank LoRA hits a capacity ceiling below Full SFT. Conversely, for post-training SFT, DPO, and domain adaptation, that exact bottleneck acts as an implicit regularizer that preserves general MMLU/coding capability far better than Full SFT!
+- **Pin Exact Base Revision SHA**: An 84 MB LoRA file is mathematically meaningless without the **exact base checkpoint commit hash** it trained against. Applying a LoRA trained on `Base-v1.0` onto silently updated `Base-v1.1` weights produces subtle coherent hallucinations.
+
+---
+
+## ⚠️ Edge Cases & Gotchas
+
+- **The QLoRA Merge Skew Trap (Merging Into Clean BF16 Base!)**: During QLoRA training, the adapter $B A$ explicitly learned to compensate for the 4-bit NF4 quantization rounding errors of $W_{\text{NF4}}$, optimizing $f(W_{\text{dequant}(\text{NF4})} + \Delta W)$. If you later load the **original unquantized BF16 base $W_{\text{BF16}}$** and add $\Delta W$ (`W_BF16 + ΔW`), those compensation offsets push clean weights *out* of alignment, causing a surprise 1–4 point eval drop! **Fix:** Dequantize the exact `NF4` base weights to BF16 first (`dequantize(W_NF4) + ΔW`), then save (or calibrate AWQ/FP8 post-training quantization on that dequantized-and-merged tensor!).
+- **Merging Directly Into 4-Bit Integer Weights**: Never attempt to add tiny `0.002` LoRA updates directly into coarse 4-bit quantized buckets—nearly 100% of the fine-tuned signal rounds back to zero and vanishes! Always merge in FP32/BF16 precision first, then re-quantize for serving if needed.
+- **Tied Input/Output Embeddings Split Failure**: Many 1B–8B models tie `embed_tokens.weight` and `lm_head.weight` to the exact same memory pointer. Wrapping `lm_head` with LoRA (or adding `embed_tokens` to `modules_to_save` without `lm_head`) silently **unties** them or fails state-dict reload during merge! If you touch vocabulary weights, handle tied weights explicitly and verify merged output logits numerically against unmerged outputs (`max_abs_diff < 1e-3` in BF16).
+- **Transposed Weight Layout (`Conv1D` / `fan_in_fan_out`)**: Standard `nn.Linear` stores weights as `(d_out, d_in)`, whereas older GPT-2-style `Conv1D` layers store `(d_in, d_out)`. Applying a custom merge script without checking `fan_in_fan_out` adds $(B A)^T$ transposed on square matrices—producing zero shape errors and completely destroying the layer!
+- **rsLoRA vs. Standard Scaling Mismatch at Serve Time**: If you trained with `use_rslora = True` (scaling by $\frac{\alpha}{\sqrt{r}}$, e.g., $32 / \sqrt{64} = 4.0$) and load the adapter into a custom server that ignores `use_rslora` and scales by $\frac{\alpha}{r}$ ($32 / 64 = 0.5$), your adapter updates are **8× too weak** at serve time, making the model act almost un-fine-tuned!
+- **Leaving `lora_dropout > 0` Active During Evaluation**: Custom loops that forget `model.eval()` drop random columns of $A x$ on every token generation step, injecting stochastic jitter that degrades math and code accuracy.
+
+---
+
+## 🧠 Quick Quiz
+
+**Scenario:** An engineer fine-tunes a **70B model** (80 layers, $d = 8,192$) on 30,000 structured tool-calling examples using **QLoRA** ($r = 64, \alpha = 64$, `use_rslora = True`, all 7 linear layers) on a single 80 GB H100 GPU.
+At the end of training, validation tool-call accuracy on the unmerged QLoRA model in the trainer is a stellar **94.2%**.
+
+To deploy fast on vLLM, the engineer writes a 10-line merge script:
+1. Loads the **original BF16 70B base checkpoint** from Hugging Face.
+2. Computes `W_new = W_bf16 + (alpha / r) * (B @ A)` for every layer.
+3. Saves the BF16 checkpoint, launches vLLM, reruns the exact same validation suite, and watches accuracy crash from **94.2% down to 78.5%**!
+
+Identify **both distinct mathematical bugs** in the engineer's 10-line merge script that combined to destroy accuracy.
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="python"}
-```python
-print(2.0)
-print(0.0)
-print(3)
-print(16)
-```
-::
-
-1. Scale is `α / r = 8 / 4 = 2`.
-2. Zero `B` makes `BA` the zero matrix, so the sum is 0.
-3. `W` is identity rank 3; adding zero does not change rank.
-4. LoRA stores `A` (`r × d_in`) and `B` (`d_out × r`): `2 * (3 + 5) = 16`.
+1. **Bug #1 — Missing `rsLoRA` Scaling Factor (8× Under-Scaled Update!):** The run trained with `use_rslora = True` at $r = 64, \alpha = 64$. During training, every adapter output was multiplied by $\frac{\alpha}{\sqrt{r}} = \frac{64}{\sqrt{64}} = \frac{64}{8} = \mathbf{8.0}$. The custom merge script used standard LoRA scaling $\frac{\alpha}{r} = \frac{64}{64} = \mathbf{1.0}$—shrinking the learned tool-calling weights to **one-eighth (12.5%) of their trained strength**!
+2. **Bug #2 — QLoRA NF4-to-BF16 Base Mismatch:** During QLoRA training, the adapters trained on top of the **dequantized 4-bit NF4 weights** ($W_{\text{dequant(NF4)}}$), absorbing NF4 block rounding residuals. Merging onto the clean untouched $W_{\text{BF16}}$ base introduced quantization mismatch across all 80 layers. The proper merge pipeline must dequantize the 4-bit `NF4` base weights to BF16/FP32 and add $\frac{\alpha}{\sqrt{r}} (B A)$ (followed by a quick logit parity check asserting `unmerged_qlora_logits ≈ merged_logits` before shipping!).
 
 </details>
 
-## Key Takeaways
+---
 
-- LoRA freezes `W` and learns `W + (α / r) BA` with rank `r`. Zero-init `B` so training starts at the base model.
-- Rank is capacity; `α / r` is gain. Changing one without the other changes the effective step size.
-- Target modules decide what the adapter can rewrite. `q,v` is a floor, not a law.
-- Unmerged serve swaps adapters. Merged serve is one dense model. Check they match after merge.
-- QLoRA keeps the base in NF4 and trains bf16 adapters. Re-eval; 4-bit is not free.
-- LoRA reduces forgetting versus full SFT. It does not replace held-out eval, mixed data, or a correct chat template.
-- Next: preference optimization in [26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo). Course map: [LLM from Scratch](/llm).
+SFT and LoRA/QLoRA teach an LLM *how to speak like an assistant* by imitating single reference answers. Yet imitation alone cannot teach a model why a subtle hallucination is worse than admitting uncertainty, or how to discover multi-step reasoning strategies beyond human demonstrations. Next, in [Chapter 26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo), we explore preference alignment and reinforcement learning with verifiable rewards.

@@ -7,6 +7,8 @@ tags: ["lifetimes"]
 
 # 10 — Lifetimes
 
+A **lifetime** (`'a`) is the compile-time region of code during which a reference is guaranteed to point to live memory. In C or C++, returning a pointer to a freed stack variable or mutated buffer silently corrupts memory; in Rust, lifetimes let the compiler prove across function and struct boundaries that no reference ever outlives its owner. Under the hood, lifetimes erase completely before code generation — they add zero bytes and zero runtime instructions.
+
 **Practice goal** · Allow a temporary second argument without shortening the result lifetime.
 
 ## Quick prediction
@@ -22,213 +24,153 @@ fn first<'a>(x: &'a str, _: &str) -> &'a str { x }
 <details>
 <summary>Check your reasoning</summary>
 
-Ties the result only to x. Giving both inputs the same lifetime unnecessarily limits the caller.
+Ties the returned `&str` **only** to `x`'s lifetime. Leaving the second parameter with its own independent (elided) lifetime lets callers pass a short-lived temporary as the second argument while keeping the return value alive as long as `x`.
 
 </details>
 
-A **lifetime** is the stretch of code where a reference is valid. The compiler checks that no reference outlives the data it points to. Lifetimes are compile-time only — they cost nothing at run time.
+## Dangling References & Lifetime Annotations
 
-## The Problem Lifetimes Solve
+Every borrow has a lifetime, even when you don't write it. If data dies before its reference is used, compilation stops:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let r;
-    {
-        let x = 5;
-        r = &x;
-    }                   // x is dropped here
-    // println!("{r}"); // error[E0597]: `x` does not live long enough
-}
+let r;
+{
+    let x = 5;
+    r = &x;
+} // `x` is dropped here
+// println!("{r}"); // error[E0597]: `x` does not live long enough
 ```
 ::
 
-`r` would point at memory that no longer exists. In C this compiles; in Rust it doesn't.
-
-## When You Must Write Lifetimes
-
-Most of the time the compiler figures them out ("elision"). You must write them when a function returns a reference and the compiler can't tell **which input** it comes from:
+Inside a single function, the compiler sees every scope directly. Across function signatures, however, Rust checks callers and callees **independently** using only the signature. When a returned reference could come from multiple inputs, you must state the contract with `'a`:
 
 ::code-wrapper{language="rust"}
 ```rust
-// fn longest(x: &str, y: &str) -> &str { ... }
-// error[E0106]: missing lifetime specifier
-// help: the signature does not say whether it is borrowed from `x` or `y`
-
 fn longest<'a>(x: &'a str, y: &'a str) -> &'a str {
     if x.len() > y.len() { x } else { y }
 }
 
-fn main() {
-    let a = String::from("apple");
-    let b = String::from("fig");
-    println!("{}", longest(&a, &b));   // apple
-}
+let (a, b) = (String::from("rustacean"), String::from(" crab"));
+println!("{}", longest(&a, &b)); // rustacean
 ```
 ::
 
-Read `'a` as: "the result is valid as long as **both** inputs are valid".
+Read `<'a>` as: *"for any lifetime `'a` where **both** `x` and `y` are alive, the returned slice is also alive for `'a`."*
 
-### The elision rules (when you can skip writing them)
+### The Three Elision Rules
 
-| Signature | What the compiler assumes |
+You omit `'a` in ~90% of Rust functions because the compiler applies three deterministic elision rules:
+
+| Signature | Compiler Elision Rule Applied |
 |---|---|
-| `fn f(x: &str) -> &str` | output borrows from `x` (only one input) |
-| `fn f(&self, x: &str) -> &str` | output borrows from `self` |
-| `fn f(x: &str, y: &str) -> &str` | **can't decide** → you must annotate |
-| `fn f() -> &str` | **can't decide** → usually you want `&'static str` or an owned `String` |
+| `fn trim(x: &str) -> &str` | **Rule 1 & 2**: One input reference → output borrows `'a` from `x`. |
+| `fn name(&self, prefix: &str) -> &str` | **Rule 3**: Method with `&self` / `&mut self` → output borrows from `self`. |
+| `fn pick(x: &str, y: &str) -> &str` | **Ambiguous**: Two inputs, no `self` → compile error `E0106` until annotated. |
+| `fn empty() -> &str` | **No input**: Cannot invent a borrow → must return `&'static str` or owned `String`. |
 
-## Lifetimes Describe, They Don't Extend
+## Lifetimes Describe Contracts — They Never Extend Memory
 
-**Tricky**: `'a` is chosen as the **shorter** of the two inputs — even if the function always returns the longer-lived one:
+**❌ Naive** — Sharing `'a` across inputs that don't actually flow into the return value artificially shrinks `'a` to the **shortest** input's scope:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn longest<'a>(x: &'a str, y: &'a str) -> &'a str {
-    if x.len() > y.len() { x } else { y }
-}
+fn header<'a>(doc: &'a str, _delim: &'a str) -> &'a str { doc }
 
-fn main() {
-    let s1 = String::from("long string");
-    let result;
-    {
-        let s2 = String::from("short");
-        result = longest(&s1, &s2);    // returns s1 at run time...
-    }
-    // println!("{result}");           // ...but error[E0597]: `s2` does not live long enough
+let doc = String::from("Title\nBody");
+let out;
+{
+    let delim = String::from("\n");
+    out = header(&doc, &delim); // `'a` shrinks to `delim`'s inner block!
+}
+// println!("{out}"); // error[E0597]: `delim` does not live long enough
+```
+::
+
+**✅ Pro** — Only bind `'a` to parameters that can actually be returned:
+
+::code-wrapper{language="rust"}
+```rust
+fn header<'a>(doc: &'a str, delim: &str) -> &'a str {
+    doc.split(delim).next().unwrap_or(doc)
 }
 ```
 ::
 
-The compiler checks the **signature**, not what happens at run time. If the result only ever comes from `x`, say so:
+Because `delim` has an independent lifetime, `delim` can be dropped right after `header` returns while the returned slice into `doc` stays valid!
+
+## Zero-Copy Structs Holding References
+
+When a struct stores a reference instead of owning a `String` or `Vec`, it must declare `<'a>` so the compiler can prevent the struct from outliving its backing buffer:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn first<'a>(x: &'a str, _y: &str) -> &'a str {   // y gets its own, unrelated lifetime
-    x
-}
-
-fn main() {
-    let a = String::from("long");
-    let res;
-    {
-        let b = String::from("b");
-        res = first(&a, &b);
-    }
-    println!("{res}");   // long — compiles now
-}
-```
-::
-
-## Structs That Hold References
-
-::code-wrapper{language="rust"}
-```rust
-// struct Excerpt { part: &str }   // error[E0106]: missing lifetime specifier
-
 struct Excerpt<'a> {
-    part: &'a str,     // an Excerpt cannot outlive the text it points into
+    part: &'a str,
 }
 
-impl<'a> Excerpt<'a> {
-    fn part(&self) -> &str {        // elided: tied to self
-        self.part
-    }
+impl Excerpt<'_> {
+    fn first_char(&self) -> Option<char> { self.part.chars().next() }
 }
 
-fn main() {
-    let novel = String::from("Call me Ishmael. Some years ago...");
-    let first = novel.split('.').next().unwrap();
-    let e = Excerpt { part: first };
-    println!("{}", e.part());       // Call me Ishmael
-}
+let novel = String::from("Call me Ishmael. Some years ago...");
+let e = Excerpt { part: novel.split('.').next().unwrap() };
+println!("{:?}", e.first_char()); // Some('C')
 ```
 ::
 
-**Tricky**: the struct really is stuck to its source:
+Notice `impl Excerpt<'_>`: the anonymous lifetime `'_` tells Rust *"keep the struct's lifetime parameter without making me invent a unused name."* If zero-copy borrowing infects too many parent structs, switch to owned data (`part: String`) until profiling proves the allocation matters.
+
+## `'static` Reference vs `T: 'static` Bound
+
+Beginners constantly confuse `&'static T` (a reference) with `T: 'static` (a trait bound):
+
+| Syntax | Exact Meaning | Qualifies? |
+|---|---|---|
+| `x: &'static str` | A **reference** pointing to data valid for the rest of the process (e.g., string literals in binary `rodata` or leaked heap memory). | `"literal"` ✅, `&local_string` ❌ |
+| `T: 'static` | The type `T` **contains no non-`'static` borrows** — owned heap types qualify even if dropped 1 millisecond later! | `String`, `Vec<u8>`, `i32`, `&'static str` ✅; `&'a str` ❌ |
 
 ::code-wrapper{language="rust"}
 ```rust
-struct Excerpt<'a> { part: &'a str }
-
-fn main() {
-    let e;
-    {
-        let s = String::from("x");
-        e = Excerpt { part: &s };
-    }
-    // println!("{}", e.part);   // error[E0597]: `s` does not live long enough
+fn spawn_printable<T: 'static + Send + std::fmt::Display>(val: T) {
+    std::thread::spawn(move || println!("{val}")).join().unwrap();
 }
+
+spawn_printable(String::from("owned heap string")); // OK: String owns its buffer (T: 'static)
+spawn_printable("rodata literal");                  // OK: &'static str
 ```
 ::
 
-Often the simplest fix is to **own** the data: `struct Excerpt { part: String }`. One small allocation, no lifetime parameter, no restrictions.
-
-## `'static`
-
-`'static` means "valid for the whole program". String literals are `&'static str`:
-
-::code-wrapper{language="rust"}
-```rust
-fn greeting() -> &'static str {
-    "hi"            // stored in the binary — never freed
-}
-
-fn main() {
-    println!("{}", greeting());
-}
-```
-::
-
-**Tricky**: the bound `T: 'static` does **not** mean "lives forever". It means "contains no short-lived borrows". Owned values qualify:
-
-::code-wrapper{language="rust"}
-```rust
-fn needs_static<T: 'static + std::fmt::Debug>(t: T) {
-    println!("{t:?}");
-}
-
-fn main() {
-    needs_static(String::from("owned"));   // OK — a String borrows nothing
-    needs_static(5);                       // OK
-    needs_static("literal");               // OK — &'static str
-
-    let s = String::from("local");
-    // needs_static(&s);                   // error[E0597]: `s` does not live long enough
-}
-```
-::
-
-This is why `std::thread::spawn` wants owned data moved into the closure (`move ||`) — a thread may outlive the function that started it.
+`std::thread::spawn` requires `F: 'static` because a spawned OS thread could outlive the stack frame that launched it, making stack borrows unsafe.
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — if a lifetime error fights you, try returning an owned value (`String`, `Vec<T>`) first. Borrowing is an optimization.
-- **Idiom** — give each input its own lifetime unless the output really can come from several of them.
-- **Debug** — write the elided lifetimes out by hand (`fn f<'a>(x: &'a str) -> &'a str`) to see what the compiler assumed.
-- **Idiom** — `'_` means "the obvious lifetime here": `impl Excerpt<'_> { ... }`.
-- **Warning sign** — when the compiler suggests adding `'static`, it is usually telling you to own the data instead.
+- **Idiom**: When lifetime annotations start cascading across your domain models, store owned types (`String`, `Vec<T>`, `Arc<str>`) first; introduce `Struct<'a>` specifically for zero-copy parsers and short-lived views.
+- **Clarity**: Use the anonymous lifetime `'_` in signatures like `fn parse(input: &str) -> Parser<'_>` so readers immediately see `Parser` borrows from `input` without visual `<'a>` noise.
+- **Idiom**: Give each input reference its own lifetime unless the return value genuinely might alias either input.
+- **Debug**: When `rustc` suggests `help: consider changing this to &'static`, treat it as a red flag — it almost always means you are trying to return a reference to a local variable that should be returned as an owned `String` or `T` instead.
+- **Performance**: Need conditional borrowing (borrow when unchanged, own when modified)? Return `std::borrow::Cow<'a, str>`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Shared `'a`** — ties the result to the **shortest** input, regardless of which one is returned.
-- **No inputs** — `fn f() -> &str` can only return `&'static str` (or should return `String`).
-- **Structs** — a struct with a `&'a` field can never outlive that borrow; this spreads to every struct that contains it.
-- **`T: 'static`** — `String` satisfies it; `&local_string` does not.
-- **`Box<dyn Trait>`** — means `Box<dyn Trait + 'static>` by default; holding a borrow needs `Box<dyn Trait + 'a>`.
-- **Run time** — lifetimes never change when memory is freed; they only check that your code is correct.
+- **Signature is law**: The borrow checker never peeks inside a callee's body to forgive an overly strict signature. If `fn f<'a>(x: &'a str, y: &'a str) -> &'a str` always returns `x`, callers are still penalized by `y`'s lifetime.
+- **Self-referential structs**: A safe Rust struct cannot hold both an owned `String` and a `&'a str` pointing into that *same* struct's field, because moving the struct would invalidate the pointer. Store byte offsets (`Range<usize>`) instead.
+- **`&mut T` invariance**: Mutable references `&'a mut T` are *invariant* over `T`, meaning the compiler cannot shrink `T`'s inner lifetimes — a common surprise when writing mutable iterators or arenas.
+- **Default `'static` on trait objects**: `Box<dyn Trait>` silently defaults to `Box<dyn Trait + 'static>`. To box a trait implementation that holds a temporary borrow, write `Box<dyn Trait + 'a>` (or `'_`).
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does adding `'static` fail to rescue this config loader, and what is the idiomatic fix?
 
 ::code-wrapper{language="rust"}
 ```rust
 struct Config<'a> {
-    name: &'a str,
+    host: &'a str,
 }
 
-fn load() -> Config<'static> {
-    let text = std::fs::read_to_string("app.conf").unwrap_or_default();
-    Config { name: text.trim() }
+fn load_config() -> Config<'static> {
+    let raw = String::from("  127.0.0.1:8080  ");
+    Config { host: raw.trim() }
 }
 ```
 ::
@@ -236,60 +178,21 @@ fn load() -> Config<'static> {
 <details>
 <summary>Answer</summary>
 
-`text` is a local `String`, freed when `load` returns. `text.trim()` borrows from it, so `Config` would point at freed memory:
+`raw` is a local `String` dropped at the closing brace of `load_config`. `raw.trim()` borrows a `&str` slice inside `raw`'s heap buffer, triggering `error[E0515]: cannot return value referencing local variable raw`. Writing `'static` never extends when values are freed — it just makes an impossible promise.
 
-::code-wrapper{language="bash"}
-```bash
-error[E0515]: cannot return value referencing local variable `text`
-```
-::
-
-Writing `'static` didn't make the data live longer — it only made the promise impossible to keep. Own the data:
+Own the trimmed string inside `Config` (or pass `&raw` in from the caller):
 
 ::code-wrapper{language="rust"}
 ```rust
 struct Config {
-    name: String,
+    host: String,
 }
 
-fn load() -> Config {
-    let text = std::fs::read_to_string("app.conf").unwrap_or_default();
-    Config { name: text.trim().to_string() }
+fn load_config() -> Config {
+    let raw = String::from("  127.0.0.1:8080  ");
+    Config { host: raw.trim().to_owned() }
 }
 ```
 ::
 
 </details>
-
-## 🧠 Quick Quiz
-
-Does this compile?
-
-::code-wrapper{language="rust"}
-```rust
-fn pick<'a>(x: &'a str, y: &'a str) -> &'a str { x }
-
-fn main() {
-    let a = "static literal";
-    let r;
-    {
-        let b = String::from("temp");
-        r = pick(a, &b);
-    }
-    println!("{r}");
-}
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-**No** — `error[E0597]: b does not live long enough`. `a` is `'static`, but the shared `'a` shrinks to `b`'s scope. The body returning `x` doesn't matter; only the signature does.
-
-</details>
-
-## Summary
-
-Lifetimes are labels that let the compiler prove references never outlive their data. Write them when a function returns a reference from several inputs, or when a struct stores a reference. When in doubt, own the data.
-
-Next: Structs.

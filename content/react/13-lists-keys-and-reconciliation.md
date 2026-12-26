@@ -7,6 +7,8 @@ tags: ["lists", "keys", "reconciliation"]
 
 # 13 — Lists, Keys & Reconciliation
 
+Whenever you sort a table, filter search results, or delete a message, React has to figure out which existing DOM nodes and component instances correspond to which items in the new array. Under the hood, React's Fiber reconciler runs an O(n) heuristic pass: without stable `key` props, it pairs old and new children purely by array index. A pro treats `key` not as a warning silencer, but as an explicit **identity contract** telling React whether to preserve, move, or destroy state.
+
 **Practice goal** · Reorder rows while retaining each input draft.
 
 ## Quick prediction
@@ -22,312 +24,97 @@ What happens in this component or test?
 <details>
 <summary>Check your reasoning</summary>
 
-Can transfer draft text to a different row after sorting. Use a stable record ID.
+Transfers local state or draft input text to the wrong item after sorting or deleting from the top/middle, because `key={index}` binds component identity to array position rather than the data record. Use a stable record ID (`key={item.id}`).
 
 </details>
 
-## The Reconciliation Algorithm
+## How O(n) Reconciliation Works
 
-::code-wrapper{language="javascript" filename="reconciliation_overview.js"}
-```javascript
-// When a component re-renders, React does NOT diff real DOM nodes.
-// It diffs the NEW React element tree against the PREVIOUS render's element tree,
-// then computes the minimal set of real DOM mutations to apply.
+A general tree-diff algorithm takes O(n³) operations — unusable at 60fps. React reduces diffing to **O(n)** using two rules:
 
-// This process is called RECONCILIATION. It uses a heuristic algorithm, NOT
-// a general tree-diff (a general tree-diff is O(n³) — far too slow for UIs).
+1. **Different element type → full teardown**: Switching `<div>` to `<section>` or `<TabA />` to `<TabB />` destroys the entire old Fiber subtree (unmounting DOM + state + effects) and mounts a fresh tree.
+2. **Same element type → reuse Fiber & update props**: If type and identity match, React keeps the DOM node and local `useState` alive, mutating only changed props.
 
-// React's heuristic runs in O(n) via TWO assumptions:
-//
-// 1. DIFFERENT element types → different trees
-//    <div> → <span> : React tears down the entire old subtree, builds a new one.
-//    No reuse, no diffing of children. Full unmount + remount.
-//
-// 2. SAME element type + SAME position → same underlying thing
-//    <div className="a"> → <div className="b"> : React keeps the DOM node,
-//    just updates changed attributes (className, style, etc.) in place.
-//    Children are then diffed recursively.
+For arrays of siblings, position becomes ambiguous the moment items insert, delete, or reorder:
 
-// The "position" assumption is where lists get dangerous:
-// In an array of siblings, "position" is ambiguous without keys.
-// That ambiguity is what the `key` prop exists to resolve.
-
-// ── Annotated diffing pseudocode (what React does internally) ──
-
-function reconcileChildren(prevChildren, nextChildren) {
-  // prevChildren: [elementA, elementB, elementC]  (from last render)
-  // nextChildren: [elementB, elementC, elementD]  (from this render, A removed, D added)
-
-  // STEP 1: If nextChildren has keys, match by key first
-  const prevByKey = new Map(prevChildren.map(c => [c.key, c]))
-  const matched = []
-  const toCreate = []
-
-  for (const nextChild of nextChildren) {
-    if (nextChild.key !== null && prevByKey.has(nextChild.key)) {
-      // Key match: reuse the previous element's DOM node + state
-      matched.push(reuseAndUpdate(prevByKey.get(nextChild.key), nextChild))
-      prevByKey.delete(nextChild.key)
-    } else {
-      // No key match: this is a new element → create from scratch
-      toCreate.push(nextChild)
-    }
-  }
-
-  // STEP 2: Any prev elements not matched by key → unmount (destroy DOM + state)
-  for (const [, unmatched] of prevByKey) {
-    unmount(unmatched)  // cleanup effects, remove DOM nodes, destroy state
-  }
-
-  // STEP 3: Create DOM for new elements
-  for (const newChild of toCreate) {
-    mount(newChild)
-  }
-
-  // STEP 4: Reorder matched DOM nodes into the correct positions
-  reorder(matched, nextChildren)
-}
-```
-::
-
-## Why Keys Exist: The Identity Problem
-
-::code-wrapper{language="javascript" filename="identity_problem.js"}
-```javascript
-import { useState } from 'react'
-
-// Without keys, React's default matching strategy for array children is POSITIONAL:
-// new index-0 matches old index-0, new index-1 matches old index-1, etc.
-// regardless of what the items actually represent.
-
-// ANTI-PATTERN: no key prop (React warns in dev, falls back to positional matching)
-function TodoListNoKey({ todos }) {
-  return (
-    <ul>
-      {todos.map(todo => <li>{todo.text}</li>)}
-      {/* React console warning: "Each child in a list should have a unique key prop" */}
-    </ul>
-  )
-}
-
-// THE BUG this causes:
-// todos = [{ id: 1, text: 'Buy milk' }, { id: 2, text: 'Walk dog' }]
-// User deletes "Buy milk" → todos = [{ id: 2, text: 'Walk dog' }]
-//
-// Positional matching:
-//   old index-0 = "Buy milk"  →  new index-0 = "Walk dog"
-//   React sees: same type (li), same position (0) → "same thing, update in place"
-//   React reuses the old <li> DOM node and just updates its text content.
-//   It does NOT realize "Buy milk" was removed and "Walk dog" shifted up.
-//
-// Any per-item state (uncontrolled inputs, local useState, CSS transitions) attached
-// to that <li>'s subtree stays attached to the POSITION, not the ITEM.
-// Result: state ends up displaying against the wrong data.
-
-// CORRECT: stable unique key from the data
-function TodoListKeyed({ todos }) {
-  return (
-    <ul>
-      {todos.map(todo => (
-        <li key={todo.id}>{todo.text}</li>
-      ))}
-    </ul>
-  )
-}
-// Now deleting id:1 is unambiguous:
-//   React sees key "1" is gone → removes exactly that <li> DOM node.
-//   Key "2" is still present → its <li> is left completely untouched.
-//   No update, no re-render, any state inside survives intact.
-```
-::
+| Scenario (`[A, B]` → `[B]`) | Positional Matching (No Key or `key={index}`) | Stable Key Matching (`key={item.id}`) |
+| --- | --- | --- |
+| **Index 0 check** | Old `0` (`A`) paired with New `0` (`B`) — mutated in place! | Key `"a"` missing → unmounted cleanly |
+| **Remaining item `B`** | Inherits `A`'s old DOM node & `useState` | Key `"b"` matched → moved intact with its own state |
+| **Trailing node** | Old index `1` (`B`'s old Fiber) unmounted | Nothing extra touched |
 
 ## The Index-as-Key Trap
 
-::code-wrapper{language="javascript" filename="index_key_trap.js"}
+When list items hold local `useState`, uncontrolled inputs (`defaultValue`, `defaultChecked`), or CSS transitions, `key={index}` silently attaches old state to new records.
+
+**❌ Naive Index Key**
+
+::code-wrapper{language="javascript"}
 ```javascript
-import { useState } from 'react'
-
-// ANTI-PATTERN: using array index as key for a mutable list
-function EditableTodoListBad({ todos, onRemove }) {
-  return (
-    <ul>
-      {todos.map((todo, index) => (
-        <li key={index}>
-          {/* Uncontrolled checkbox — its checked state lives in the DOM, not React */}
-          <input type="checkbox" defaultChecked={todo.done} />
-          <span>{todo.text}</span>
-          <button onClick={() => onRemove(todo.id)}>Delete</button>
-        </li>
-      ))}
-    </ul>
-  )
-}
-// THE BUG:
-// todos = [
-//   { id: 1, text: 'Task A', done: true },   ← index 0, checkbox CHECKED
-//   { id: 2, text: 'Task B', done: false },  ← index 1, checkbox UNCHECKED
-// ]
-// User deletes Task A → todos = [{ id: 2, text: 'Task B', done: false }]
-//
-// React matches by key=index:
-//   old key=0 (Task A, checkbox checked) → new key=0 (Task B, done: false)
-//   React: "same key, same type → reuse DOM node, update props"
-//   The <li> DOM node is reused. The checkbox DOM node is reused.
-//   defaultChecked={todo.done} = false is set, BUT defaultChecked only applies
-//   on initial mount — it does NOT re-apply on reuse. The checkbox stays CHECKED
-//   (from Task A) even though Task B's done is false.
-//
-// The checkbox visually shows the WRONG state for Task B.
-
-// CORRECT: key by stable identity
-function EditableTodoListGood({ todos, onRemove }) {
-  return (
-    <ul>
-      {todos.map(todo => (
-        <li key={todo.id}>
-          <input type="checkbox" defaultChecked={todo.done} />
-          <span>{todo.text}</span>
-          <button onClick={() => onRemove(todo.id)}>Delete</button>
-        </li>
-      ))}
-    </ul>
-  )
-}
-// Deleting Task A (id:1):
-//   React sees key "1" is gone → removes that <li> entirely (including its checkbox).
-//   Key "2" is still present → its <li> + checkbox are untouched.
-//   Checkbox state stays correctly paired with its todo. ✓
+{todos.map((todo, index) => (
+  <li key={index}>
+    <input type="checkbox" defaultChecked={todo.done} /> {todo.text}
+  </li>
+))}
 ```
 ::
 
-## When Index-as-Key Is Actually Safe
+**✅ Pro Fix**
 
-::code-wrapper{language="javascript" filename="index_key_safe.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-// Index-as-key is safe when ALL of these hold:
-// 1. The list is never reordered (no sort, no drag-and-drop)
-// 2. Items are never inserted/removed except at the END
-// 3. List items have NO per-item state (no uncontrolled inputs, no local useState,
-//    no CSS transitions keyed to identity)
-
-// SAFE: static navigation — never changes, no per-item state
-const NAV_ITEMS = ['Home', 'About', 'Products', 'Contact']
-
-function NavBar() {
-  return (
-    <nav>
-      {NAV_ITEMS.map((label, index) => (
-        <a key={index} href={`/${label.toLowerCase()}`}>{label}</a>
-      ))}
-    </nav>
-  )
-}
-
-// SAFE: rendering a fixed set of columns from a static schema
-function DataTable({ row, columns }) {
-  return (
-    <tr>
-      {columns.map((col, index) => (
-        <td key={index}>{row[col.field]}</td>
-      ))}
-    </tr>
-  )
-  // columns is a fixed schema that never reorders — index is stable.
-}
-
-// NEVER SAFE: any list that can be filtered, sorted, prepended, or
-// have items removed from anywhere but the end.
+{todos.map(todo => (
+  <li key={todo.id}>
+    <input type="checkbox" defaultChecked={todo.done} /> {todo.text}
+  </li>
+))}
 ```
 ::
 
-## Key Requirements: Stable, Unique Among Siblings
+**Why**: If item 0 is checked and deleted, item 1 shifts to index `0`. With `key={index}`, React sees `key={0}` before and after, reuses item 0's `<input>` DOM node, and skips `defaultChecked` (which only applies on initial mount) — leaving item 1 falsely checked!
 
-::code-wrapper{language="javascript" filename="key_requirements.js"}
+### When `key={index}` Is Actually Safe
+
+Index keys are valid **only** when all three invariants hold simultaneously:
+1. The list is static or append-only (never sorted, filtered, or deleted from the start/middle).
+2. Items have no natural ID.
+3. Rows hold zero local state, refs, uncontrolled inputs, or exit animations.
+
+## Key Rules: Stable, Sibling-Unique, Outermost
+
+Keys must come from the data (`item.id`, SKU, slug) — never generated on the fly during render.
+
+**❌ Render-Time Random Key (Worst Performance Bug)**
+
+::code-wrapper{language="javascript"}
+```javascript
+{items.map(item => <Row key={crypto.randomUUID()} item={item} />)}
+```
+::
+
+**✅ Stable Key on the Direct `.map()` Element**
+
+::code-wrapper{language="javascript"}
+```javascript
+{items.map(item => <Row key={item.id} item={item} />)}
+```
+::
+
+**Why**: Calling `Math.random()` or `crypto.randomUUID()` during render produces a brand-new key on every parent render. React unmounts and remounts every single row on every keystroke, destroying input focus, scroll position, and performance.
+
+When a single mapped item returns multiple sibling elements without a wrapper `<div>`, use an explicit `<Fragment key={...}>` (the `<>` shorthand cannot accept attributes):
+
+::code-wrapper{language="javascript"}
 ```javascript
 import { Fragment } from 'react'
 
-// Keys must be:
-// 1. STABLE across renders — the same item must get the same key every render
-// 2. UNIQUE among siblings in the same array — NOT globally unique
-// 3. From the data itself (database id, UUID) — not derived at render time
-
-// ── Sibling uniqueness, not global ──
-function Dashboard({ recentOrders, recentUsers }) {
-  return (
-    <>
-      <ul>
-        {recentOrders.map(o => <li key={o.id}>Order #{o.id}</li>)}
-      </ul>
-      <ul>
-        {recentUsers.map(u => <li key={u.id}>User #{u.id}</li>)}
-      </ul>
-      {/* order.id === 7 and user.id === 7 can coexist — different lists,
-          independently keyed. No conflict. */}
-    </>
-  )
-}
-
-// ── ANTI-PATTERN: Math.random() or Date.now() as key ──
-function BrokenList({ items }) {
-  return (
-    <ul>
-      {items.map(item => (
-        <li key={Math.random()}>{item.text}</li>
-      ))}
-    </ul>
-  )
-  // Every render generates entirely new keys.
-  // React thinks EVERY item is brand new on EVERY render.
-  // → Full unmount + remount of the entire list every single render.
-  // → All per-item state destroyed (focus, scroll position, form input, transitions).
-  // → Actively WORSE than no key at all.
-}
-
-// ── ANTI-PATTERN: index in the key string with sortable data ──
-function UnstableKeyList({ items }) {
-  return (
-    <ul>
-      {items.map((item, index) => (
-        <li key={`${item.name}-${index}`}>{item.name}</li>
-      ))}
-    </ul>
-  )
-  // The index component makes this key unstable on reorder — same as bare index.
-  // If two items share a name, the key isn't even unique. Use item.id only.
-}
-
-// ── CORRECT: key on the outermost element produced by .map() ──
-function UserTable({ users }) {
-  return (
-    <table><tbody>
-      {users.map(user => (
-        <UserRow key={user.id} user={user} />
-        // key goes on the element directly produced by .map() — UserRow.
-      ))}
-    </tbody></table>
-  )
-}
-
-// ANTI-PATTERN: key on a nested element — does nothing for the list
-function UserRowBad({ user }) {
-  return (
-    <tr>
-      <td key={user.id}>{user.name}</td>
-      {/* WRONG: key here does nothing for reconciliation — this <tr> is unkeyed. */}
-    </tr>
-  )
-}
-
-// ── Fragments with keys: multiple sibling elements per list item ──
-function DefinitionList({ terms }) {
+function Glossary({ terms }) {
   return (
     <dl>
-      {terms.map(term => (
-        // The shorthand <>...</> CANNOT accept a key prop — syntax error.
-        // Must use the explicit <Fragment key={...}> form.
-        <Fragment key={term.id}>
-          <dt>{term.word}</dt>
-          <dd>{term.definition}</dd>
+      {terms.map(t => (
+        <Fragment key={t.id}>
+          <dt>{t.word}</dt>
+          <dd>{t.meaning}</dd>
         </Fragment>
       ))}
     </dl>
@@ -336,317 +123,72 @@ function DefinitionList({ terms }) {
 ```
 ::
 
-## Reordering Bugs: A Deep Dive
+## Deliberately Forcing a Remount with `key`
 
-::code-wrapper{language="javascript" filename="reordering_bugs.js"}
+Because changing an element's `key` instructs React that it is a **completely different component instance**, `key` doubles as the cleanest state-reset primitive in React.
+
+::code-wrapper{language="javascript"}
 ```javascript
-import { useState } from 'react'
-
-// A list where each item has local state (an expanding/collapsing detail panel).
-// The bug: index keys cause state to "jump" to the wrong row after a sort.
-
-function SortableListBad({ items }) {
-  const [sortAsc, setSortAsc] = useState(true)
-  const sorted = [...items].sort((a, b) => sortAsc ? a.name.localeCompare(b.name) : b.name.localeCompare(a.name))
-
-  return (
-    <div>
-      <button onClick={() => setSortAsc(s => !s)}>Toggle Sort</button>
-      <ul>
-        {sorted.map((item, index) => (
-          <ExpandableRow key={index} item={item} />
-        ))}
-      </ul>
-    </div>
-  )
-  // After sorting, React matches by index:
-  //   old index-0 (was "Alice", expanded) → new index-0 (now "Bob")
-  //   React reuses Alice's ExpandableRow instance — including its expanded state.
-  //   Bob now appears expanded even though the user never expanded Bob.
-  //   Alice's expanded state has "jumped" to Bob's row.
-}
-
-function SortableListGood({ items }) {
-  const [sortAsc, setSortAsc] = useState(true)
-  const sorted = [...items].sort((a, b) => sortAsc ? a.name.localeCompare(b.name) : b.name.localeCompare(a.name))
-
-  return (
-    <div>
-      <button onClick={() => setSortAsc(s => !s)}>Toggle Sort</button>
-      <ul>
-        {sorted.map(item => (
-          <ExpandableRow key={item.id} item={item} />
-        ))}
-      </ul>
-    </div>
-  )
-  // After sorting, React matches by item.id:
-  //   key "alice-1" still exists → Alice's ExpandableRow (with its expanded state)
-  //   is preserved and moved to its new position in the DOM.
-  //   key "bob-2" still exists → Bob's ExpandableRow (collapsed) moves to its position.
-  //   No state jumps. Each item's state follows the item, not the position. ✓
-}
-
-function ExpandableRow({ item }) {
-  const [expanded, setExpanded] = useState(false)
-  return (
-    <li>
-      <button onClick={() => setExpanded(e => !e)}>
-        {item.name} {expanded ? '▼' : '▶'}
-      </button>
-      {expanded && <div className="details">{item.details}</div>}
-    </li>
-  )
+function UserWorkspace({ selectedUserId }) {
+  // Switching selectedUserId unmounts the old draft editor and mounts a clean one
+  return <ProfileDraftEditor key={selectedUserId} userId={selectedUserId} />
 }
 ```
 ::
 
-## Forcing a Remount with `key`
+No `useEffect` syncing props into state is required — React tears down the old user's Fiber and initializes fresh `useState` hooks for the new `selectedUserId` in a single render pass.
 
-::code-wrapper{language="javascript" filename="force_remount.js"}
+## Assigning Keys When External Data Lacks IDs
+
+If third-party data (such as parsed CSV rows) arrives without IDs, assign IDs **once at ingestion time** — never inside JSX:
+
+::code-wrapper{language="javascript"}
 ```javascript
-import { useState, useEffect } from 'react'
-
-// Deliberately CHANGING a key forces React to unmount the old instance
-// and mount a brand-new one — discarding all internal state, refs, and effects.
-// This is a legitimate technique when a prop change should reset component state.
-
-// USE CASE: a profile editor that should reset its form when switching users
-function ProfileManager({ userId }) {
-  return (
-    <ProfileForm key={userId} userId={userId} />
-    // Without key: switching userId updates the SAME instance's props.
-    //   → Any local draft-form state from the PREVIOUS user lingers.
-    //   → useEffect dependencies fire, but useState values don't reset.
-    // With key: switching userId changes the key → React unmounts the old
-    //   ProfileForm entirely and mounts a fresh one → all state reset. ✓
-  )
+function ingestRows(rawRows) {
+  return rawRows.map(data => ({ id: crypto.randomUUID(), data }))
 }
-
-// USE CASE: resetting a form without clearing field-by-field
-function FormResetter() {
-  const [formKey, setFormKey] = useState(0)
-  return (
-    <div>
-      <ComplexForm key={formKey} />
-      <button onClick={() => setFormKey(k => k + 1)}>Reset Form</button>
-      {/* Incrementing formKey remounts ComplexForm → all fields, errors,
-          touched states, etc. are reset to initial values in one line. */}
-    </div>
-  )
-}
-
-// ANTI-PATTERN: using key change as a general-purpose "force update"
-function BadForceUpdate({ data }) {
-  const [renderKey, setRenderKey] = useState(0)
-  // Don't do this to force a re-render when data prop changes —
-  // it discards the ENTIRE subtree (DOM, state, effects) unnecessarily.
-  // If a component isn't updating when props change, the real fix is usually
-  // a missing/incorrect dependency array or a stale closure, not a remount.
-}
-```
-::
-
-## Production Patterns for Dynamic Lists
-
-::code-wrapper{language="javascript" filename="production_patterns.js"}
-```javascript
-import { useState, useMemo, useCallback, useRef } from 'react'
-
-// ── 1. Stable key generation when data lacks a natural id ──
-function useStableKeys(items) {
-  const keyMapRef = useRef(new Map())
-
-  return useMemo(() => {
-    const keyMap = keyMapRef.current
-    const keys = items.map(item => {
-      // Reuse existing key if we've seen this item reference before
-      if (keyMap.has(item)) return keyMap.get(item)
-      // Generate a new stable key for new items
-      const key = crypto.randomUUID ? crypto.randomUUID() : `key-${keyMap.size}`
-      keyMap.set(item, key)
-      return key
-    })
-    // Clean up keys for items no longer present
-    const currentSet = new Set(items)
-    for (const [item] of keyMap) {
-      if (!currentSet.has(item)) keyMap.delete(item)
-    }
-    return keys
-  }, [items])
-}
-// Use case: items come from an external source without ids (e.g., parsed CSV rows).
-// The ref-based map ensures each item reference gets a stable key across renders.
-
-// ── 2. Virtualized list for large datasets (conceptual) ──
-// Rendering 10,000 <li> elements simultaneously will freeze the browser.
-// Virtualization renders only the visible window + a small overscan buffer.
-// Libraries: react-window, react-virtual, @tanstack/react-virtual.
-
-function useVirtualizedList({ itemCount, itemHeight, viewportHeight, scrollTop }) {
-  const startIndex = Math.max(0, Math.floor(scrollTop / itemHeight) - 5)  // 5 items overscan
-  const visibleCount = Math.ceil(viewportHeight / itemHeight) + 10         // 10 items overscan
-  const endIndex = Math.min(itemCount, startIndex + visibleCount)
-
-  return useMemo(() => ({
-    startIndex,
-    endIndex,
-    visibleItems: Array.from({ length: endIndex - startIndex }, (_, i) => ({
-      index: startIndex + i,
-      offsetTop: (startIndex + i) * itemHeight,
-    })),
-    totalHeight: itemCount * itemHeight,
-  }), [startIndex, endIndex, itemCount, itemHeight])
-}
-// Keys remain critical in virtualized lists — the visible window changes as the user
-// scrolls, and stable keys ensure React reuses (not remounts) items that scroll
-// back into view after scrolling out and back.
-
-// ── 3. Optimistic list updates (add/remove before server confirms) ──
-function useOptimisticList(fetchItems, createItem, deleteItem) {
-  const [items, setItems] = useState([])
-  const [pendingOps, setPendingOps] = useState(new Set())
-
-  const refresh = useCallback(async () => {
-    setItems(await fetchItems())
-  }, [fetchItems])
-
-  const optimisticAdd = useCallback(async (newItemData) => {
-    const tempId = `temp-${Date.now()}`
-    const optimisticItem = { ...newItemData, id: tempId, _pending: true }
-    setItems(prev => [...prev, optimisticItem])
-    setPendingOps(prev => new Set([...prev, tempId]))
-    try {
-      const realItem = await createItem(newItemData)
-      setItems(prev => prev.map(item => item.id === tempId ? realItem : item))
-    } catch (err) {
-      setItems(prev => prev.filter(item => item.id !== tempId))  // rollback
-      throw err
-    } finally {
-      setPendingOps(prev => { const next = new Set(prev); next.delete(tempId); return next })
-    }
-  }, [createItem])
-
-  const optimisticRemove = useCallback(async (id) => {
-    const snapshot = items.find(item => item.id === id)
-    setItems(prev => prev.filter(item => item.id !== id))
-    try {
-      await deleteItem(id)
-    } catch (err) {
-      if (snapshot) setItems(prev => { const next = [...prev, snapshot]; next.sort((a,b) => a.id - b.id); return next })
-      throw err
-    }
-  }, [deleteItem, items])
-
-  return { items, pendingOps, refresh, optimisticAdd, optimisticRemove }
-}
-// The tempId key ensures the optimistic item is uniquely keyed. When the server
-// responds with a real id, the key changes → React unmounts the temp item and
-// mounts the real one. This is the one case where a key change on the same logical
-// item is intentional and correct.
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript" filename="tips.js"}
-```javascript
-// [Debug] "Each child in a list should have a unique key prop" warning = fix it NOW.
-// It fires precisely in the scenario most likely to cause positional-identity bugs.
-
-// [Idiom] Prefer a stable field from the data (database id, UUID) over anything
-// derived at render time. `${item.name}-${index}` reintroduces instability the
-// moment two items share a name or the list reorders.
-
-// [Performance] Changing a key to force remount is cheap for small components but
-// discards the ENTIRE subtree (DOM, state, effects). Use it for genuine resets,
-// not as a "force update" hammer.
-
-// [Debug] If a list item's local state "jumps" to the wrong row after delete/sort,
-// suspect index-as-key before anything else. This symptom is the signature of
-// positional identity mismatched against reordered data.
-
-// [Idiom] Use <Fragment key={id}> for multiple sibling elements per list item —
-// keeps DOM flat while giving reconciliation the identity it needs. The shorthand
-// <>...</> cannot take a key prop.
-
-// [Performance] For lists > 100 items, use virtualization (react-window, @tanstack/react-virtual).
-// Keys remain critical — stable keys ensure scrolled-out items reuse, not remount,
-// when they scroll back into view.
-
-// [Idiom] When data lacks natural ids, use a ref-based Map to assign stable keys
-// per item reference — never Math.random() or Date.now() per render.
-```
-::
+- **Idiom**: Key on the **outermost** element returned inside `.map()` (`<UserRow key={u.id} />`), never on the `<tr>` hidden inside `UserRow`.
+- **Debug**: Whenever local state, input focus, or animations "jump" to a neighbor row after sorting or deleting, search for `key={index}` or duplicate keys first.
+- **Idiom**: Keys only need to be unique **among direct siblings in the same array** — `orders.map(o => <Order key={o.id} />)` and `users.map(u => <User key={u.id} />)` can safely share numeric IDs in adjacent lists.
+- **Performance**: For lists exceeding ~200 rows, combine stable data keys with window virtualization (`@tanstack/react-virtual`) so offscreen DOM nodes aren't mounted simultaneously.
+- **Clarity**: Use `<Form key={version} />` (incrementing `version` on reset) to reset complex multi-component forms to initial defaults in one line.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript" filename="edge_cases.js"}
+- **Gotcha (Composite Keys Containing `index`)**: Writing ``key={`${item.name}-${index}`}`` does **not** fix index instability — when the list reorders, `index` changes, changing the string and breaking identity anyway.
+- **Gotcha (Duplicate Keys Corrupt Lists)**: If two siblings share `key="42"`, React logs a dev warning and can leave ghost DOM nodes behind on deletion because its internal `Map(key → Fiber)` overwrites the earlier entry.
+- **Gotcha (`key` Is Stripped from `props`)**: Components cannot read `props.key` (it evaluates to `undefined`). Pass an explicit prop if the child needs the ID:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Gotcha] Index-as-key silently corrupts per-item state on reorder, insert-at-start,
-// or delete-from-middle. No error, no warning — uncontrolled inputs, local useState,
-// and CSS transitions end up attached to the wrong data row. The hardest bug to trace
-// because nothing throws — the UI just looks wrong.
-
-// [Gotcha] key={Math.random()} is worse than no key at all. It guarantees every item
-// looks brand-new on every render → full unmount/remount → loses focus, scroll position,
-// all per-item state, every CSS transition restarts. A performance and UX disaster.
-
-// [Gotcha] The shorthand <>...</> Fragment syntax CANNOT take a key prop.
-// <key={id}>...</> is a syntax error. Must use <Fragment key={id}> (imported from 'react').
-
-// [Gotcha] A key placed on an element NESTED inside a list item's returned JSX has
-// NO effect on reconciliation. React only reads key off elements that are direct
-// children of the array/iterable being rendered.
-//   <li><span key={id}>...</span></li>  ← key on <span> is useless if <li> is the mapped element.
-
-// [Gotcha] Keys are NOT required to be globally unique across the app — only among
-// siblings in the same array. Two independent lists reusing the same key values is safe.
-// Reusing the same key WITHIN one list is a bug (duplicate keys → React warns + keeps only one).
-
-// [Gotcha] Changing a key on an item that should be preserved (e.g., keying by a value
-// that changes on every update) causes unnecessary remounts. Keys should be stable for
-// the lifetime of the item in the list — only change when the item's identity truly changes.
-
-// [Gotcha] defaultChecked/defaultValue on uncontrolled inputs inside list items with
-// index keys: these props only apply on MOUNT, not on reuse. After a reorder, React
-// reuses the DOM node but does NOT re-apply defaultChecked → stale checkbox state.
+<InvoiceRow key={inv.id} invoiceId={inv.id} />
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha (Optimistic Temp ID → Real Server ID)**: Replacing `id: "temp-1"` with `id: 984` after a `POST` response changes `key`, remounting that row (losing input focus or restarting entry animations). Keep a stable client-generated `clientKey` on optimistic items if the row remains editable during save.
+- **Gotcha (Inline Component Definition Inside Render)**: Defining `const Row = () => <li />` inside a parent component creates a new function reference every render — rule #1 of reconciliation sees a "new element type" and remounts every row even when keys are 100% stable!
 
-A "recently viewed products" carousel lets users remove an item. After removing the first product, the wrong product's "Remove" button ends up disabled mid-animation:
+## 🔍 Spot the Bug
 
-::code-wrapper{language="javascript" filename="spot_the_bug.js"}
+Users type notes into a sortable candidate list, click "Sort A–Z", and watch their typed drafts end up attached to the wrong candidates:
+
+::code-wrapper{language="javascript"}
 ```javascript
-function RecentlyViewed({ products, onRemove }) {
-  return (
-    <div className="carousel">
-      {products.map((product, index) => (
-        <ProductCard
-          key={index}
-          product={product}
-          onRemove={() => onRemove(product.id)}
-        />
-      ))}
-    </div>
+function CandidateList({ candidates }) {
+  const [asc, setAsc] = useState(true)
+  const sorted = [...candidates].sort((a, b) =>
+    asc ? a.name.localeCompare(b.name) : b.name.localeCompare(a.name)
   )
-}
-
-function ProductCard({ product, onRemove }) {
-  const [removing, setRemoving] = useState(false)
-
-  function handleClick() {
-    setRemoving(true)
-    setTimeout(() => onRemove(), 300)  // 300ms fade-out animation before removal
-  }
-
   return (
-    <div className={removing ? 'fading-out' : ''}>
-      <span>{product.name}</span>
-      <button disabled={removing} onClick={handleClick}>Remove</button>
-    </div>
+    <>
+      <button onClick={() => setAsc(a => !a)}>Flip Sort</button>
+      {sorted.map((c, i) => <CandidateRow key={`${i}`} candidate={c} />)}
+    </>
   )
 }
 ```
@@ -655,44 +197,16 @@ function ProductCard({ product, onRemove }) {
 <details>
 <summary>Answer</summary>
 
-`ProductCard` holds local `removing` state, and the list is keyed by array `index` instead of `product.id`. Clicking "Remove" on the first product sets that instance's `removing` to `true` and starts the 300ms fade. The parent's `products` array only updates after the timeout fires. On a second quick removal before the first timeout completes: removing an earlier item shifts every subsequent item's index down by one. React matches the new index-0 element against the old index-0 `ProductCard` instance — which has `removing: true` mid-animation — and hands it the next product's data while keeping its old `removing` state. The fade-out and disabled button end up on the wrong product.
+`key={`${i}`}` keys each `CandidateRow` by its post-sort array position (`"0"`, `"1"`, ...). When `Flip Sort` reverses `sorted`, React pairs the new index `0` candidate with the old `key="0"` `CandidateRow` Fiber — keeping whatever local draft state was typed at row 0 while swapping `candidate` props underneath it.
 
-**Fix**: key by `product.id` so each `ProductCard` instance's state follows the product, not the position:
+**Fix**: key by the candidate's stable record identifier:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-<ProductCard key={product.id} product={product} onRemove={() => onRemove(product.id)} />
+{sorted.map(c => <CandidateRow key={c.id} candidate={c} />)}
 ```
 ::
 
-With stable keys, React matches by product identity — the instance with `removing: true` is correctly removed when its timeout fires, and no other product's state is affected.
+Now each `CandidateRow` Fiber moves across the DOM alongside its matching candidate record, keeping every draft paired with the right person.
 
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
-```javascript
-// 1. Reconciliation diffs React element trees (not real DOM) using an O(n) heuristic:
-//    different types → full teardown; same type + same position → update in place.
-//    Keys correct the "same position" assumption for lists.
-
-// 2. Without keys, React matches array children POSITIONALLY — index-0 to index-0.
-//    This silently misattributes per-item DOM/state on reorder, filter, or delete-from-middle.
-
-// 3. Index-as-key is safe ONLY for: never-reordered, only-appended/removed-from-end,
-//    no-per-item-state lists (e.g., static nav). Everything else needs stable data keys.
-
-// 4. Keys must be STABLE (same item → same key every render) and UNIQUE among siblings
-//    (not globally). Source: database id, UUID. NEVER Math.random() or Date.now() per render.
-
-// 5. Key goes on the OUTERMOST element from .map(). For multiple siblings per item,
-//    use <Fragment key={id}> (not the <> shorthand, which can't take a key).
-
-// 6. Deliberately changing a key forces a full remount + state reset — useful for
-//    resetting forms on prop change, actively harmful as a "force update" hammer.
-
-// 7. For large lists (>100 items), use virtualization. Keys remain critical —
-//    stable keys ensure scrolled-out items reuse (not remount) when they return to view.
-```
-::

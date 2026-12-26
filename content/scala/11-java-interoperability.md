@@ -7,7 +7,9 @@ tags: ["java", "interoperability"]
 
 # 11 — Java Interoperability: Collection Conversion, Null Safety & Bytecode Boundaries
 
-**Practice goal** · Provide a default only when a Java property is absent.
+One of Scala's biggest superpowers is running directly on the JVM with zero-FFI access to the entire Java ecosystem—Netty, JDBC, Kafka, Jackson, AWS SDKs, and JDK virtual threads. Yet crossing the Scala/Java boundary hides subtle semantic mismatches: Java collections are mutable and nullable, Java generics erase primitives into boxed heap objects (`Integer`), Java enforces checked exceptions in `javac` that Scala ignores, and Scala operator names or default parameters compile into synthetic bytecode symbols (`$colon$plus`, `$default$2`) that look alien to Java callers. Mastering interop means building clean, zero-surprise **anti-corruption layers** right at the boundary.
+
+**Practice goal** · Convert collections, nulls, lambdas, and primitives cleanly across Scala/Java boundaries without hidden mutations, `NullPointerException`s, or boxing storms.
 
 ## Quick prediction
 
@@ -15,349 +17,167 @@ What happens here, and why?
 
 ::code-wrapper{language="scala"}
 ```scala
-println(Option(System.getProperty("missing.example.key")))
+println(Option(System.getProperty("missing.example.key")).getOrElse("fallback"))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints None when the Java API returns null. Wrap nullable values at the boundary.
+Prints `"fallback"`. `System.getProperty` returns raw Java `null` when a property is unset; wrapping it immediately in `Option(...)` turns `null` into `None` before it can leak into pure Scala code.
 
 </details>
 
-## Collection Conversion — Views vs Copies
+## Collection Converters — Live O(1) Views vs Immutable Copies
+
+`scala.jdk.CollectionConverters.*` provides `.asScala` and `.asJava`. Crucially, **these return O(1) wrapper views, NOT copies**—mutating one side immediately mutates the other, and wrapping an immutable Scala `List` with `.asJava` produces a `java.util.List` whose `.add()` throws `UnsupportedOperationException` at runtime!
+
+| Expression | Allocation Cost | Mutation Behavior |
+| :--- | :--- | :--- |
+| `javaList.asScala` | O(1) wrapper view | **Live two-way mutation** (`mutable.Buffer`) — unsafe across threads! |
+| `javaList.asScala.toVector` | O(n) copy | **Isolated immutable snapshot** — safe from concurrent Java writes |
+| `scalaList.asJava` | O(1) unmodifiable view | `.add()` / `.set()` from Java throws `UnsupportedOperationException` |
+
+**❌ Naive — assuming `.asScala` freezes a Java list handed across threads**
 
 ::code-wrapper{language="scala"}
 ```scala
 import scala.jdk.CollectionConverters.*
 
-// asScala / asJava create VIEWS, not copies — mutations propagate both directions!
-val javaList = new java.util.ArrayList[Int]()
-javaList.add(1); javaList.add(2)
-
-val scalaView = javaList.asScala             // mutable.Buffer[Int] — a VIEW over javaList
-scalaView(0) = 99                            // MUTATES the original javaList!
-println(javaList.get(0))                     // → 99 — the Java list is modified
-
-javaList.add(3)
-println(scalaView.toList)                    // → List(99, 2, 3) — view sees Java's additions
-
-// ❌ ANTI-PATTERN: assuming asScala gives an immutable snapshot
-def process(items: java.util.List[Int]): List[Int] =
-  items.asScala.map(_ * 2).toList            // if items is mutated during map, results are wrong
-  // The view reflects live mutations — race condition if another thread modifies items
-
-// ✅ CORRECT: materialize to immutable copy if you need isolation
-def processSafe(items: java.util.List[Int]): List[Int] =
-  val snapshot = items.asScala.toVector      // copy — now independent of original
-  snapshot.map(_ * 2)                        // safe even if items is mutated concurrently
-
-// Direction-specific conversion:
-//   java.util.List    → asScala → scala.collection.mutable.Buffer  (view, mutable)
-//   scala List/Vector → asJava  → java.util.List                   (view, immutable backing)
-//   scala mutable.Map → asJava  → java.util.Map                    (view, mutable)
-val sList = List(1, 2, 3)
-val jView = sList.asJava                     // java.util.List — backed by the immutable List
-// jView.add(4)  // UnsupportedOperationException — can't modify immutable backing!
+def unsafeRead(jList: java.util.List[String]): scala.collection.Seq[String] =
+  jList.asScala // still backed by jList! Concurrent Java .add() causes ConcurrentModificationException
 ```
 ::
 
-## Null Handling — `Option` ↔ Java `Optional`
+**✅ Pro — copy to an immutable Scala collection at the boundary**
+
+::code-wrapper{language="scala"}
+```scala
+import scala.jdk.CollectionConverters.*
+
+def safeSnapshot(jList: java.util.List[String]): Vector[String] =
+  if jList == null then Vector.empty else jList.asScala.toVector
+```
+::
+
+## Nulls, `Optional`, and Scala 3 Explicit Nulls
+
+Java APIs return `null` or `java.util.Optional[T]`. Bridge `null` with `Option(x)` and bridge `Optional` with `scala.jdk.OptionConverters.*`—watching out for **unboxing a `null` `java.lang.Integer`**, which silently unboxes to `0` in Scala `Option(jInt)` or throws `NullPointerException` on direct assignment!
 
 ::code-wrapper{language="scala"}
 ```scala
 import scala.jdk.OptionConverters.*
 
-// Java methods return null — wrap with Option for null-safety
-def findJavaUser(id: Long): String = userDao.findById(id)  // may return null
-
-val safe: Option[String] = Option(findJavaUser(42))
-//   null → None
-//   "Alice" → Some("Alice")
-// Option(null) == None — the constructor handles null automatically
-
-// Java Optional → Scala Option
-val javaOpt: java.util.Optional[String] = javaService.findName(42)
-val scalaOpt: Option[String] = javaOpt.toScala  // Optional.empty → None, Optional.of → Some
-
-// Scala Option → Java Optional
-val sOpt: Option[String] = Some("hello")
-val jOpt: java.util.Optional[String] = sOpt.toJava  // Some → Optional.of, None → Optional.empty
-
-// ❌ ANTI-PATTERN: calling .get() on Java Optional (throws NoSuchElementException)
-// ✅ CORRECT: convert to Scala Option and use functional combinators
-javaService.findName(42).toScala
-  .map(_.toUpperCase)
-  .getOrElse("UNKNOWN")
+val jOpt: java.util.Optional[String] = java.util.Optional.ofNullable(System.getenv("APP_ENV"))
+val env: String = jOpt.toScala.map(_.trim).filter(_.nonEmpty).getOrElse("dev")
+val backToJava: java.util.Optional[String] = Some(env).toJava
 ```
 ::
 
-## Checked Exceptions — Scala Doesn't Have Them
+For nullable boxed Java primitives (`java.lang.Integer`, `java.lang.Long`), check `null` *before* unboxing:
 
 ::code-wrapper{language="scala"}
 ```scala
-import java.io.{IOException, FileReader}
-
-// Java: methods must declare `throws IOException` — compiler-enforced.
-// Scala: NO checked exceptions. You can throw any exception without declaring it.
-
-// ❌ DANGEROUS: calling Java code that throws checked exceptions without handling
-def readConfig(path: String): String =
-  val reader = new FileReader(path)         // throws IOException — but Scala doesn't force handling
-  reader.read().toString                    // if file missing → IOException at runtime, uncaught
-
-// ✅ CORRECT: wrap in Try for compositional error handling
-import scala.util.Try
-def readConfigSafe(path: String): Try[String] = Try {
-  val reader = new FileReader(path)
-  try reader.read().toString finally reader.close()
-}
-
-readConfigSafe("missing.conf") match
-  case Success(content) => parseConfig(content)
-  case Failure(e: IOException) => println(s"File not found: ${e.getMessage}")
-  case Failure(e) => println(s"Unexpected: $e")
-
-// ✅ CORRECT: Using.resource for automatic cleanup (Scala 2.13+ / 3.x)
-def readConfigUsing(path: String): Try[String] = Try {
-  scala.util.Using.resource(new FileReader(path)) { reader =>
-    reader.read().toString                  // reader.close() called automatically
-  }
-}
+def toScalaInt(jInt: java.lang.Integer): Option[Int] =
+  if jInt == null then None else Some(jInt.intValue()) // Option(jInt: Int) would coerce null -> Some(0)!
 ```
 ::
 
-## SAM Conversion — Java Functional Interfaces from Scala
+## Checked Exceptions & Resource Cleanup (`Using`)
+
+Scala does not enforce Java's checked exceptions (`throws IOException`), so uncaught checked exceptions propagate straight up the JVM call stack. Wrap Java `AutoCloseable` resources in `scala.util.Using` (Scala's functional `try-with-resources`), which returns a `Try[A]` and guarantees `.close()` even if both body and close throw:
 
 ::code-wrapper{language="scala"}
 ```scala
-import java.util.function.{Function => JFunction, Predicate => JPredicate, Consumer => JConsumer}
-import java.util.{List => JList, Map => JMap}
+import java.io.{BufferedReader, FileReader}
+import scala.util.{Try, Using}
 
-// Java functional interfaces (Single Abstract Method) accept Scala lambdas directly
-val javaFunction: JFunction[Int, String] = (i: Int) => s"num=$i"  // SAM conversion
-val javaPredicate: JPredicate[String] = _.length > 3
-
-// Using Java Streams from Scala
-val javaList: JList[Int] = ???  // from Java API
-val result = javaList.stream()
-  .filter((_: Int) > 5)                     // Scala lambda → JPredicate (SAM)
-  .map((i: Int) => i * 2)                   // Scala lambda → JFunction (SAM)
-  .collect(java.util.stream.Collectors.toList())
-// Result: java.util.List[Int]
-
-// ❌ ANTI-PATTERN: converting to Scala, processing, converting back
-//   javaList.asScala.filter(_ > 5).map(_ * 2).asJava
-//   → 3 collection conversions. Just use the Java Stream API directly.
-
-// ✅ CORRECT: use Java Streams for Java collections, Scala collections for Scala
-// Mixing is fine — just avoid unnecessary conversions (each is a copy/view overhead)
+def firstLine(path: String): Try[String] =
+  Using(new BufferedReader(new FileReader(path))) { reader =>
+    Option(reader.readLine()).getOrElse("")
+  } // closes reader automatically, captures IOException inside Failure(...)
 ```
 ::
 
-## `@targetName` — Clean JVM-Level Names
+*(Tip: If you implement a Java interface method in Scala that Java callers expect to declare `throws IOException` in bytecode, annotate your Scala method with `@throws[java.io.IOException]`.)*
+
+## SAM Conversion — Passing Scala Lambdas to Java APIs
+
+Scala automatically converts any Scala function literal into a Java **Single Abstract Method (SAM)** `@FunctionalInterface` (`Predicate`, `Function`, `Callable`, `Comparator`) with zero wrapper overhead:
 
 ::code-wrapper{language="scala"}
 ```scala
-import scala.annotation.targetName
-
-// Scala method names can conflict with Java conventions or create ugly bytecode.
-// @targetName controls the JVM-level method name seen by Java and reflection.
-
-class StringUtils:
-  @targetName("toSnakeCase")
-  extension (s: String) def `snake-case`: String =  // backtick names are legal in Scala
-    s.replaceAll("([A-Z])", "_$1").toLowerCase
-
-// From Java: StringUtils.snake_case$extension("HelloWorld") — hard to call
-// With @targetName: StringUtils.toSnakeCase$extension("HelloWorld") — cleaner
-
-// Critical for overloaded extension methods with same erasure:
-extension (s: String)
-  @targetName("repeatN") def *(n: Int): String = s * n     // String * Int
-  @targetName("repeatChar") def *(c: Char): String = s * c  // String * Char
-// Without @targetName, both erase to *(String, int) and *(String, char) — no clash
-// But with generics, erasure can clash. @targetName disambiguates.
+val map = new java.util.concurrent.ConcurrentHashMap[String, Int]()
+map.computeIfAbsent("port", key => key.length * 1000) // Scala lambda -> java.util.function.Function
 ```
 ::
 
-## Calling Scala from Java — The Rough Edges
+## Designing Java-Friendly Scala APIs (`@targetName` & Overloads)
+
+When Java code calls your Scala library, remember how `scalac` emits JVM bytecode:
+
+1. **Symbolic names & extension clashes**: Annotate operators with `@targetName("plus")` so Java sees `a.plus(b)` instead of `$plus`.
+2. **Default arguments & `using` clauses**: Java doesn't understand Scala's `$default$1` helpers or implicit context parameters—provide clean explicit overloads.
+3. **Top-level `object` methods**: A standalone `object MathOps` gets static forwarder methods (`MathOps.clamp(...)`) automatically, **unless** a companion `class MathOps` exists with a conflicting signature (forcing Java onto `MathOps$.MODULE$`).
 
 ::code-wrapper{language="scala"}
 ```scala
-// Scala code (in com/example/Models.scala)
-package com.example
+import scala.annotation.{ targetName, throws }
 
-object Calculator:
-  def add(a: Int, b: Int): Int = a + b
-  @targetName("multiply") def *(a: Int, b: Int): Int = a * b  // operator name
+final class Money(val cents: Long):
+  @targetName("plus")
+  def +(other: Money): Money = Money(this.cents + other.cents) // Java calls: m1.plus(m2)
 
-case class User(name: String, age: Int):
-  def greet(): String = s"Hello, $name"
+  def format(): String = format("$") // explicit overload for Java callers!
+  def format(symbol: String): String = s"$symbol${cents / 100}.${f"${cents % 100}%02d"}"
 ```
 ::
 
-::code-wrapper{language="java"}
-```java
-// Java code calling the Scala above
-import com.example.Calculator;
-import com.example.User;
-import com.example.Calculator$;  // the object's JVM class name
+## Primitive Boxing Across Generic Java APIs
 
-public class JavaCaller {
-    public static void main(String[] args) {
-        // Scala object → accessed via MODULE$ singleton
-        int sum = Calculator$.MODULE$.add(2, 3);    // ugly but works
-        // OR via the static forwarder (if no class with same name):
-        int sum2 = Calculator.add(2, 3);             // static forwarder — cleaner
-
-        // Scala case class → Java sees it as a regular class with apply/unapply
-        User alice = new User("Alice", 30);          // constructor
-        // User.apply("Alice", 30) also works via the companion's MODULE$
-        String greeting = alice.greet();
-        String name = alice.name();                  // Scala 3: name() not name — it's a getter method
-
-        // Scala * operator → can't call as infix from Java
-        // int product = Calculator.*(2, 3);          // illegal Java identifier
-        // With @targetName: Calculator.multiply(2, 3)  — works!
-    }
-}
-```
-::
-
-## Java-Friendly Scala API Design — Rules
+Java generics don't specialize primitives: `java.util.ArrayList[Int]` is actually `ArrayList<java.lang.Integer>` in bytecode. Appending 1,000,000 `Int`s allocates a million 16-byte `Integer` objects on the heap (outside the tiny `-128..127` JLS cache).
 
 ::code-wrapper{language="scala"}
 ```scala
-// Rules for Scala APIs consumed by Java:
-// 1. Avoid default parameters — Java can't omit them (must pass full signature)
-//    ✅ Provide overloaded methods instead
-class JavaFriendlyRepo:
-  def find(id: Long): Option[User] = find(id, defaultTimeout)  // calls the full version
-  def find(id: Long, timeoutMs: Long): Option[User] = ???      // Java can call either
-
-// 2. Avoid implicit parameters — Java has no equivalent
-//    ✅ Create an overload that takes the parameter explicitly
-def query[T](sql: String)(using parser: Parser[T]): Result[T] = ???
-def queryWithParser[T](sql: String, parser: Parser[T]): Result[T] = query(sql)(using parser)
-
-// 3. Return Java collections from Java-facing methods — don't force Scala collections on Java
-def getUsersJava: java.util.List[User] =
-  getUsers.toJava                                // convert for Java caller
-
-// 4. Avoid Option in Java-facing APIs — Java doesn't understand it
-//    Return nullable with @Nullable annotation, or return java.util.Optional
-def findUserJava(id: Long): java.util.Optional[User] =
-  findUser(id).toJava
-
-// 5. Case classes work from Java — but use new, not apply
-//   new User("Alice", 30) — Java can do this
-//   User.apply("Alice", 30) — only via MODULE$, ugly
-
-// 6. Sealed traits → Java can't pattern match. Provide a visitor or enum-like API.
-```
-::
-
-## Primitive Boxing — Auto-Conversion
-
-::code-wrapper{language="scala"}
-```scala
-// Scala primitives (Int, Long, Double) ↔ Java boxed types (Integer, Long, Double)
-// Auto-boxing and unboxing happen automatically, but have performance implications:
-
-val scalaInt: Int = 42
-val javaInteger: java.lang.Integer = scalaInt    // auto-box: int → Integer (heap allocation)
-val backToInt: Int = javaInteger                 // auto-unbox: Integer → int (may NPE if null!)
-
-// ❌ ANTI-PATTERN: storing Scala Ints in Java collections → boxing per element
-val javaList = new java.util.ArrayList[Int]()    // actually ArrayList[Integer]
-javaList.add(1)                                  // box: 1 → Integer.valueOf(1)
-javaList.add(2)                                  // box: 2 → Integer.valueOf(2)
-// Each add boxes. Each get unboxes. For 1M elements: 1M Integer allocations.
-
-// ✅ CORRECT: use Scala Array for primitive storage, convert to Java only at boundary
-val scalaArr = Array[Int](1, 2, 3)              // int[] — no boxing
-val javaArr = scalaArr.map(Integer.valueOf)      // explicit box at boundary only
-
-// ⚠️ Java Integer caching: Integer.valueOf(-128..127) returns cached objects (JLS requirement)
-//   Integer.valueOf(127) == Integer.valueOf(127)  → true (same cached object)
-//   Integer.valueOf(128) == Integer.valueOf(128)  → MAYBE false (new objects)
-//   Always use .equals() for Integer comparison, never ==
-```
-::
-
-## Performance — Interop Overhead
-
-::code-wrapper{language="scala"}
-```scala
-// Interop conversion costs (per element):
-//   asScala / asJava view:   O(1) — no copy, just wrapper
-//   toList / toVector:       O(n) — full copy
-//   Option(javaValue):       O(1) — wrapper
-//   toJava / toJavaOptional: O(1) — wrapper
-
-// ❌ ANTI-PATTERN: converting back and forth in a hot loop
-for item <- scalaList do
-  javaApi.process(scalaList.asJava)          // converts entire list each iteration!
-// O(n * iterations) conversions — catastrophic for large lists + many iterations
-
-// ✅ CORRECT: convert once at the boundary, reuse
-val javaList = scalaList.asJava              // convert once
-for _ <- 1 to 1000 do
-  javaApi.process(javaList)                  // reuse the same view — O(1) per call
-
-// Boxing in generic Java APIs:
-// java.util.HashMap[Int, String] → HashMap[Integer, String]
-// Every put/get boxes/unboxes → 2 allocations per operation
-// For high-throughput: use primitive-specialized Java libs (Trove, fastutil, HPPC)
+// Zero-boxing primitive storage on the JVM:
+val rawScores: Array[Int] = Array(10, 20, 30)          // JVM `int[]` — contiguous unboxed ints!
+val streamSum: Int = java.util.Arrays.stream(rawScores).sum() // IntStream — zero Integer boxing!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**`scala.jdk.CollectionConverters` (Scala 2.13+ / 3.x)**: Replaces the old `JavaConverters` (deprecated). Always import from the new package — the old one has subtle bugs with mutability.
-
-**`Option(null)` is the null-safe bridge**: The `Option.apply` factory handles null → None automatically. Use it to wrap any Java return value.
-
-**`@tailrec` + Java recursion**: If you're calling a recursive Java method from Scala, `@tailrec` doesn't apply — it only works on Scala-compiled methods. The JVM doesn't guarantee tail-call optimization for Java bytecode.
+- **Performance**: Hoist `.asJava` / `.asScala` outside hot loops — even though creating a view is O(1), allocating a fresh wrapper object on every loop iteration creates avoidable young-gen GC churn.
+- **Safety**: Turn on Scala 3 **Explicit Nulls** (`-Yexplicit-nulls`) in interop-heavy modules so Java return types become `String | Null`, forcing you to handle `null` before calling `.length`.
+- **Portability**: Annotate Scala `var` fields exposed to Java reflection frameworks (Jackson, Spring, Hibernate) with `@scala.beans.BeanProperty` if the framework requires classic `getX()` / `setX()` JavaBeans getters.
+- **Idiom**: Use `java.util.Arrays.stream(intArray)` or `IntStream` / `LongStream` when interoperating with numeric Java APIs to dodge `Integer` / `Long` boxing completely.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`asScala` on `java.util.Map` returns `mutable.Map`**: The view IS mutable — mutations go through to the Java map. If you need immutability, call `.toMap` to copy.
+- **Safety — `Option(nullInteger: Int)` yields `Some(0)`!**: Because `scala.Predef.Integer2int` unboxes `null.asInstanceOf[java.lang.Integer]` to primitive `0` *before* `Option.apply` runs, passing a `java.lang.Integer` where a Scala `Int` is expected silently turns `null` into `0`! Keep the static type as `java.lang.Integer` until null-checked.
+- **Safety — `scalaMap.asJava` throws on `.put()`**: Converting an immutable Scala `Map` via `.asJava` implements `java.util.Map` (because Java lacks a separate read-only `Map` interface) and throws `UnsupportedOperationException` if a Java library attempts to mutate it.
+- **Gotcha — `Future[Unit]` in Java sees `BoxedUnit.INSTANCE`**: In generic positions (`CompletableFuture<BoxedUnit>` via `scala.jdk.FutureConverters`), Scala's `Unit` becomes `scala.runtime.BoxedUnit`, not `java.lang.Void`. Map `.map(_ => null: Void)` when handing a `CompletableFuture<Void>` to Java callers.
 
-**Scala `String` = Java `String`**: They're the exact same type (`java.lang.String`). No conversion needed. But Scala adds extension methods (`"hello".stripMargin`) via `StringOps` — these don't exist in Java.
+## 🔍 Spot the Bug
 
-**`java.lang.Object` vs `scala.AnyRef`**: They're the same type. `AnyRef` is Scala's name for `Object`. `eq` (reference equality) works on both.
+A Java DAO method `Integer findAge(long id)` returns `null` when a user hasn't set their age. Why does `ageOpt` below evaluate to **`Some(0)`** instead of **`None`**, corrupting analytics?
 
-**Default parameter values are erased from Java's perspective**: Java sees the full signature with all parameters. Scala generates a `$default$N` method to retrieve defaults, but Java doesn't know to call it. Provide explicit overloads for Java callers.
+::code-wrapper{language="scala"}
+```scala
+def findAgeFromJava(): java.lang.Integer = null
 
-**Scala `Unit` ≠ Java `void`**: `Unit` is a type with one value (`()`). In bytecode, methods returning `Unit` return `void`. But `Unit` as a type parameter boxes to `BoxedUnit.INSTANCE` — avoid `Future[Unit]` in Java-facing APIs.
-
-## 🧠 Quick Quiz
-
-What happens when you call `javaList.asScala.toList` and then mutate `javaList`?
+val age: Int = findAgeFromJava()
+val ageOpt: Option[Int] = Option(age)
+println(ageOpt)
+```
+::
 
 <details>
 <summary>Answer</summary>
 
-The `List` you got is **unaffected** — `.toList` creates an immutable copy that's independent of the original `java.util.List`.
+Assigning `java.lang.Integer` to a Scala primitive `Int` triggers Scala's implicit unboxing conversion `Integer2int(x)`, which translates `if (x == null) 0 else x.intValue()`! By the time `Option(age)` runs, `age` is already primitive `0` (non-null), so `Option(0)` produces **`Some(0)`**!
 
-::code-wrapper{language="scala"}
-```scala
-val javaList = new java.util.ArrayList[Int]()
-javaList.add(1); javaList.add(2)
+**Fix**: Check for `null` on the boxed reference *before* converting to primitive `Int`:
+`val ageOpt: Option[Int] = Option(findAgeFromJava()).map(_.intValue())` — here `Option[java.lang.Integer](null)` evaluates cleanly to `None`.
 
-val snapshot = javaList.asScala.toList      // List(1, 2) — immutable COPY
-javaList.add(3)                             // mutate original
-println(snapshot)                           // → List(1, 2) — unchanged!
-println(javaList.asScala.toList)            // → List(1, 2, 3) — view reflects mutation
-```
-::
-
-**The difference**:
-- `asScala` → a **view** (live, mutations propagate, O(1) creation)
-- `asScala.toList` → a **copy** (independent, immutable, O(n) creation)
-
-Use views when you need live access or zero-copy. Use copies when you need isolation or immutability guarantees.
 </details>

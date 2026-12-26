@@ -7,7 +7,9 @@ tags: ["functions"]
 
 # 03 — Functions, Closures, Varargs & TCO
 
-**Practice goal** · Move a multiple return into the first argument position.
+In Lua, every function is an anonymous closure created at runtime — even `function foo()` is simply syntactic sugar for assigning a closure to `foo`. What makes Lua's function model uniquely expressive (and full of subtle traps) is how the register VM handles **multiple return values (MRVs)**, stack-resident **varargs (`...`)**, and guaranteed **proper tail calls (PTC)**. A pro pictures function arguments and returns as dynamic register slices on the Lua stack that expand or truncate depending on their exact syntactic position.
+
+**Practice goal** · Wield multiple returns, `nil`-safe varargs, private closure state, and zero-stack tail calls cleanly.
 
 ## Quick prediction
 
@@ -15,552 +17,250 @@ What happens here, and why?
 
 ::code-wrapper{language="lua"}
 ```lua
-local function pair() return 1,2 end; print(pair(), pair())
+local function pair() return "a", "b" end
+print(pair(), "c")
+print("c", pair())
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 1 1 2. Only the final expression expands to multiple results.
+Line 2 prints `a   c` (Notice `"b"` vanished!). Line 3 prints `c   a   b`.
+In Lua, a multi-return call or `...` expands to **all** its values **only when it is the very last expression** in an expression list. Anywhere else, Lua truncates it to strictly 1 value.
 
 </details>
 
-Functions are first-class values — closures with captured upvalues. Lua optimizes **proper tail calls** (PTC), meaning `return f()` doesn't grow the call stack. Multiple return values and varargs (`...`) are core semantics, not afterthoughts. This chapter covers the mechanics that separate "knowing Lua syntax" from building state machines, pipelines, and zero-allocation iterators.
+## Declarations, Recursion & Method Sugar
 
-## Declaration Forms & First-Class Semantics
+Writing `local function f() ... end` is **not** quite identical to `local f = function() ... end`. The first declares `local f` *before* compiling the body so recursive calls resolve to the local variable instead of looking up a global `f`:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Syntactic sugar: `local function f() end` is exactly:
-local f = function() end  -- but with one difference: the local is visible inside the body
--- This matters for recursion:
-local function fact(n)        -- f is visible to itself (can recurse)
-  if n <= 1 then return 1 end
-  return n * fact(n - 1)       -- fact refers to the local, not a global
-end
+-- ❌ Naive: `fact` is not in scope inside the right-hand side; looks up _G.fact (nil!)
+local bad_fact = function(n) return n <= 1 and 1 or n * bad_fact(n - 1) end
 
--- This FAILS — local not yet defined when function is created:
-local fact = function(n)
-  if n <= 1 then return 1 end
-  return n * fact(n - 1)  -- ERROR: fact is nil at call time (local not assigned yet)
-end
-
--- Method syntax: obj:method() is sugar for obj.method(obj)
-local Obj = {}
-function Obj:method(x)  -- sugar for: Obj.method = function(self, x)
-  return self, x
-end
-Obj:method(42)  -- (Obj, 42) — self = Obj
-Obj.method(Obj, 42)  -- equivalent explicit form
-
--- Functions as values: pass, store, return
-local apply = function(f, x) return f(x) end     -- higher-order function
-local add = function(a, b) return a + b end
-apply(add, 2, 3)  -- 5 (add ignores the extra arg)
+-- ✅ Pro: `local function` pre-declares `fact` before compiling the body
+local function fact(n) return n <= 1 and 1 or n * fact(n - 1) end
+print(fact(5)) -- 120
 ```
 ::
 
-## Multiple Return Values (MRV)
+Similarly, colon syntax `obj:send(msg)` is pure sugar for passing `obj` as hidden first parameter `self` (`obj.send(obj, msg)`):
 
 ::code-wrapper{language="lua"}
 ```lua
--- Functions return multiple values separated by commas
-local function minmax(arr)
-  local lo, hi = math.huge, -math.huge
-  for _, v in ipairs(arr) do
-    if v < lo then lo = v end
-    if v > hi then hi = v end
+local Counter = { n = 0 }
+function Counter:add(dx) self.n = self.n + dx; return self.n end
+
+print(Counter:add(5), Counter.add(Counter, 2)) -- 5  7
+```
+::
+
+If a function takes a single table or string literal, Lua lets you omit parentheses (`create_server { port = 8080 }`), which powers Lua's clean config DSLs.
+
+## Multiple Return Values (MRV) & Truncation Rules
+
+Functions can return any number of comma-separated values with zero tuple allocation on the heap. Where beginners trip up is **positional truncation**:
+
+| Call Context | How `f()` Expands (when `f()` returns `10, 20`) | Result |
+|---|---|---|
+| `local a, b = f()` | Last expression → expands all | `a = 10, b = 20` |
+| `local a, b = f(), 99` | Not last → **truncated to 1 value!** | `a = 10, b = 99` (`20` lost) |
+| `local t = { f() }` | Last in table → expands all | `{ 10, 20 }` |
+| `local t = { f(), 99 }` | Not last → **truncated to 1 value!** | `{ 10, 99 }` |
+| `return (f())` | Wrapped in `()` → **forced to 1 value!** | Returns only `10` |
+
+Wrapping a call in extra parentheses `(fn())` deliberately discards extra return values — crucial when passing `string.gsub` (which returns `new_str, match_count`) into `tonumber` or `print`:
+
+::code-wrapper{language="lua"}
+```lua
+-- string.gsub returns ("42", 1); tonumber("42", 1) crashes because base 1 is invalid!
+-- print(tonumber((" 42 "):gsub("%s+", ""))) --> ERROR without extra parens on gsub!
+local clean = ((" 42 "):gsub("%s+", "")) -- extra parens keep ONLY "42"
+print(tonumber(clean))                   -- 42
+```
+::
+
+## Varargs (`...`), `select`, and `table.pack`
+
+Avoid packing `{...}` in hot paths or when arguments might contain `nil` holes. Instead, inspect stack varargs directly with `select("#", ...)` (zero heap allocation) or preserve exact counts with `table.pack(...)`:
+
+::code-wrapper{language="lua"}
+```lua
+-- ❌ Naive: `{...}` drops trailing nils and `#` breaks on middle nils
+local function count_bad(...) return #{ ... } end
+print(count_bad("a", nil, nil)) -- 1 (wrong: 3 arguments were passed!)
+```
+::
+
+Use `select` for zero-allocation loops, or `table.pack` / `table.unpack(t, 1, t.n)` when storing arguments for delayed execution:
+
+::code-wrapper{language="lua"}
+```lua
+-- ✅ Pro: preserves every nil slot accurately
+local function defer(fn, ...)
+  local args = table.pack(...) -- stores args.n = exact argument count
+  return function() return fn(table.unpack(args, 1, args.n)) end
+end
+
+local job = defer(print, "user", nil, "ok", nil)
+job() -- user  nil  ok  nil
+```
+::
+
+For fast vararg inspection without allocating any table at all:
+
+::code-wrapper{language="lua"}
+```lua
+local function sum_all(...)
+  local total = 0
+  for i = 1, select("#", ...) do
+    total = total + (select(i, ...) or 0)
   end
-  return lo, hi
+  return total
 end
-
-local lo, hi = minmax({3, 1, 4, 1, 5, 9, 2, 6})  -- 1, 9
-local only_lo = minmax({3, 1, 4})                 -- 1 (extra discarded)
-local t = {minmax({3, 1, 4})}                     -- {1, 4} (all values packed)
-local t2 = {minmax({3, 1, 4}), 99}                -- {1, 4, 99}
-
--- MRV adjustment rules (critical to know):
--- 1. As the LAST argument in a call/table: all values used
--- 2. NOT the last argument: only first value used (rest discarded)
-print(minmax({3, 1, 4}), 99)    -- 1  9  99  (all from minmax + 99)
-print(99, minmax({3, 1, 4}))    -- 99  1      (minmax not last → only first value!)
-local t3 = {minmax({3,1,4}), "end"}  -- {1, "end"} — minmax truncated to 1 value
+print(sum_all(10, nil, 25, 5)) -- 40
 ```
 ::
 
-### Anti-pattern: MRV truncation in table constructors
+## Closures for True Private State
+
+Table fields are always public in Lua. When you need tamper-proof encapsulation (like credentials, balances, or rate-limiter tokens), store state in closure upvalues instead of `self`:
 
 ::code-wrapper{language="lua"}
 ```lua
--- BAD: when a multi-return call isn't the last element, values are silently lost
-local function get_pos() return 10, 20, 30 end
-local points = {get_pos(), get_pos(), get_pos()}
--- Expect: {10,20,30,10,20,30,10,20,30}
--- Actual: {10,10,10}  — only first value from each call!
-
--- FIX: wrap each in parens to force single-value, or use table.insert loop
-local function collect(...)
-  local out = {}
-  for _, v in ipairs({...}) do
-    -- ... but this has the same problem with MRV inside {...}
-  end
-end
-
--- Production: use a builder pattern
-local points = {}
-local function add_point(x, y, z)
-  points[#points + 1] = x
-  points[#points + 1] = y
-  points[#points + 1] = z
-end
-add_point(get_pos())   -- distributes 10,20,30 into x,y,z → appends 3 values
-```
-::
-
-## Varargs: `...`, `select`, `table.pack`/`unpack`
-
-::code-wrapper{language="lua"}
-```lua
--- `...` is a vararg expression. In a function body, it expands to all arguments.
--- As the last expression in a list, it expands to all values; otherwise just first.
-
-local function log(level, ...)
-  -- select("#", ...): count of varargs (zero allocation)
-  -- select(i, ...): returns args i..n (zero allocation — no table created)
-  local n = select("#", ...)
-  if level == "debug" then
-    for i = 1, n do
-      io.write(tostring(select(i, ...)), " ")  -- stream each arg without packing
-    end
-    io.write("\n")
-  end
-end
-
--- table.pack (5.2+): packs varargs into a table with .n = count
--- CRITICAL: preserves trailing nils (which {...} does NOT)
-local function safe_pack(...)
-  local t = table.pack(...)
-  -- t.n has the count, even if last args were nil
-  -- t[1], t[2], ... t[t.n] have the values
-  return t
-end
-
-local packed = safe_pack(1, nil, 3, nil)
-print(packed.n)      -- 4 (count preserved)
-print(packed[2])     -- nil (value is nil, but key exists — distinguish from missing)
-#packed             -- 0 or 3 (undefined — don't use # on packed varargs with nils)
-
--- table.unpack: the inverse — unpacks a table into values
-local args = {10, 20, 30}
-print(table.unpack(args))  -- 10  20  30
-print(table.unpack(args, 2, 3))  -- 20  30  (range: start, end)
-
--- Forwarding varargs:
-local function delegate(fn, ...)
-  return fn(...)  -- passes all varargs through, preserves MRV
-end
-delegate(print, "a", "b", "c")  -- a b c
-```
-::
-
-### Edge case: `nil` in varargs
-
-::code-wrapper{language="lua"}
-```lua
--- {...} loses trailing nils — you can't tell if the caller passed (1, nil, nil) or (1)
-local function bad(...) return #{...} end
-bad(1, nil, nil)  -- 1 (undefined — # sees hole at index 2)
-
--- table.pack preserves the count via .n
-local function good(...)
-  local t = table.pack(...)
-  return t.n      -- 3 (the actual count, including nils)
-end
-good(1, nil, nil)  -- 3
-
--- PRODUCTION: robust vararg iteration (handles nils in middle/end)
-local function each_arg(fn, ...)
-  local n = select("#", ...)     -- true count, zero allocation
-  for i = 1, n do
-    fn(select(i, ...))           -- select(i, ...) returns i-th arg (nil if nil)
-  end
-end
-each_arg(print, 1, nil, 3, nil)  -- prints: 1, nil, 3, nil (all 4 args)
-```
-::
-
-## Closures & Upvalue Mechanics
-
-::code-wrapper{language="lua"}
-```lua
--- A closure = function + upvalues (captured locals from enclosing scope)
--- Upvalues are heap-allocated cells. Multiple closures can share the same cell.
-
--- 1. Counter (shared upvalue cell between get/set)
-local function make_counter(initial)
-  local count = initial or 0  -- becomes an upvalue cell
+local function make_wallet(balance)
   return {
-    inc = function() count = count + 1; return count end,
-    dec = function() count = count - 1; return count end,
-    get = function() return count end,
-    reset = function() count = initial or 0 end,
+    deposit  = function(n) assert(n > 0); balance = balance + n; return balance end,
+    withdraw = function(n) assert(n > 0 and balance >= n); balance = balance - n; return balance end,
+    peek     = function() return balance end,
   }
 end
 
-local c = make_counter(10)
-c.inc()  -- 11
-c.inc()  -- 12
-c.get()  -- 12
--- inc, dec, get, reset all share the SAME count upvalue cell
-
--- 2. Private state via closure (no metatable needed)
-local function create_bank_account(initial_balance)
-  local balance = initial_balance or 0  -- private — not accessible externally
-
-  return {
-    deposit = function(amount)
-      assert(amount > 0, "must deposit positive amount")
-      balance = balance + amount
-      return balance
-    end,
-    withdraw = function(amount)
-      assert(amount > 0, "must withdraw positive amount")
-      assert(balance >= amount, "insufficient funds")
-      balance = balance - amount
-      return balance
-    end,
-    get_balance = function() return balance end,
-  }
-  -- balance is NOT in the returned table — it's an upvalue. True encapsulation.
-end
-
-local acc = create_bank_account(100)
-acc.deposit(50)       -- 150
-acc.withdraw(30)      -- 120
-acc.balance           -- nil (can't access private state directly)
+local w = make_wallet(100)
+print(w.deposit(50), w.balance) -- 150  nil (`balance` cannot be read or mutated directly)
 ```
 ::
 
-## Proper Tail Calls (PTC) & State Machines
+## Proper Tail Calls (PTC) & Zero-Stack State Machines
 
-Lua guarantees **proper tail calls**: `return f(args)` does not grow the stack. The caller's frame is replaced. This enables unbounded recursion and actor-style state machines.
+When a function ends with `return other_fn(args)` — literally returning the **exact, unmodified call** — Lua reuses the current stack frame instead of pushing a new one. You can recurse millions of times in `O(1)` stack memory.
+
+Be careful: doing **any** work after the call breaks tail position!
 
 ::code-wrapper{language="lua"}
 ```lua
--- TAIL CALL: `return f()` — no stack growth. Can recurse infinitely.
-local function loop(n)
-  if n == 0 then return "done" end
-  return loop(n - 1)  -- tail position: caller's frame discarded before entering loop
-end
-loop(100000000)  -- "done" — no stack overflow, constant stack space
+-- ❌ Not a tail call: `+ n` happens AFTER `sum_bad` returns (overflows stack on large n)
+local function sum_bad(n) return n == 0 and 0 or n + sum_bad(n - 1) end
 
--- NOT a tail call: anything after the call prevents PTC
-local function sum_bad(n, acc)
+-- ✅ Proper tail call: accumulator moves math BEFORE the call; constant O(1) stack!
+local function sum_pro(n, acc)
   acc = acc or 0
   if n == 0 then return acc end
-  return 1 + sum_bad(n - 1, acc)  -- +1 after the call → NOT tail → stack grows
+  return sum_pro(n - 1, acc + n)
 end
--- sum_bad(1000000)  -- stack overflow!
-
--- Fix: make it tail-recursive with accumulator
-local function sum_good(n, acc)
-  acc = acc or 0
-  if n == 0 then return acc end
-  return sum_good(n - 1, acc + n)  -- tail position: acc + n computed, then tail call
-end
-sum_good(10000000)  -- works — PTC, constant stack
-
--- State machine via tail calls (no stack growth across state transitions):
-local function state_idle(input)
-  if input == "start" then return state_running
-  elseif input == "quit" then return state_done
-  end
-  return state_idle  -- stay in current state (tail call to self)
-end
-
-local function state_running(input)
-  if input == "pause" then return state_paused
-  elseif input == "stop" then return state_idle
-  elseif input == "quit" then return state_done
-  end
-  return state_running
-end
-
-local function state_paused(input)
-  if input == "resume" then return state_running
-  elseif input == "stop" then return state_idle
-  end
-  return state_paused
-end
-
-local function state_done(_) return state_done end  -- terminal
-
--- Run the machine: each transition is a tail call — no stack growth for any path length
-local function run_machine(inputs)
-  local state = state_idle
-  for _, input in ipairs(inputs) do
-    state = state(input)  -- tail call: previous state function's frame discarded
-  end
-  return state == state_done and "terminated" or "active"
-end
-
-print(run_machine({"start", "pause", "resume", "stop", "quit"}))  -- "terminated"
+print(sum_pro(1000000)) -- 500000500000 (zero stack growth)
 ```
 ::
 
-### Anti-pattern: non-tail recursion for large inputs
+Pros model protocol parsers and game AI as mutually recursive state functions using tail calls — crisp control flow with zero stack buildup:
 
 ::code-wrapper{language="lua"}
 ```lua
--- BAD: naive recursive tree walk — stack overflow on deep trees
-local function depth_first_bad(node)
-  process(node)
-  for _, child in ipairs(node.children or {}) do
-    depth_first_bad(child)  -- not tail: process() runs before, loop after
-  end
-end
--- depth_first_bad(deep_tree) → stack overflow at ~1000-2000 levels (depending on C stack)
+local idle, active
 
--- GOOD: explicit stack (iterative) — handles any depth, same traversal order
-local function depth_first_good(root)
-  local stack = {root}
-  while stack[#stack] do  -- while not empty (but careful with # on sparse — see Array in ch02)
-    local node = stack[#stack]
-    stack[#stack] = nil  -- pop
-    process(node)
-    -- push children in reverse for left-to-right traversal
-    local children = node.children or {}
-    for i = #children, 1, -1 do
-      stack[#stack + 1] = children[i]
-    end
-  end
+function idle(ev, rest, i)
+  if not ev then return "stopped" end
+  return ev == "start" and active(rest[i], rest, i + 1) or idle(rest[i], rest, i + 1)
 end
+
+function active(ev, rest, i)
+  if not ev then return "running" end
+  return ev == "stop" and idle(rest[i], rest, i + 1) or active(rest[i], rest, i + 1)
+end
+
+local events = { "ping", "start", "work", "Running" }
+print(idle(events[1], events, 2)) -- running
 ```
 ::
 
-## Named Arguments & Option Merging
+*(Note: above, `ev == "start" and active(...) or idle(...)` evaluates inside a boolean expression, which is **not** a tail call! Always use `if ev == "start" then return active(...) else return idle(...) end` for genuine PTC!)*
+
+Let's write that exact transition properly so the VM emits the `TAILCALL` opcode:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Lua has no named params. Idiom: pass a single table with key-value pairs.
-local function create_server(opts)
-  -- Merge with defaults: explicit per-field, NOT table.merge (doesn't exist in stdlib)
-  opts = opts or {}
-  local host = opts.host or "0.0.0.0"      -- default
-  local port = opts.port or 8080
-  local tls = opts.tls ~= false and true or false  -- default true unless explicitly false
-  local max_conn = opts.max_conn or 1024
-  -- ... use host, port, tls, max_conn
-  return {host = host, port = port, tls = tls, max_conn = max_conn}
+local function step_idle(events, i)
+  local ev = events[i]
+  if not ev then return "idle" end
+  if ev == "start" then return step_idle(events, i + 1) end -- emits OP_TAILCALL
+  return step_idle(events, i + 1)
 end
-
-local server = create_server {
-  host = "127.0.0.1",
-  port = 3000,
-  tls = false,
-}
--- Notice: no parens needed when the sole argument is a table literal
-
--- Production: deep merge utility for nested config
-local function merge_defaults(opts, defaults)
-  local result = {}
-  for k, v in pairs(defaults) do
-    result[k] = (type(v) == "table" and type(opts[k]) == "table")
-      and merge_defaults(opts[k], v)  -- deep merge nested tables
-      or (opts[k] ~= nil and opts[k] or v)  -- shallow copy or default
-  end
-  for k, v in pairs(opts) do
-    if defaults[k] == nil then result[k] = v end  -- pass through unknown keys
-  end
-  return result
-end
-```
-::
-
-## Higher-Order Functions & Functional Patterns
-
-::code-wrapper{language="lua"}
-```lua
--- Memoize: cache results by argument. Uses weak table for auto-eviction.
-local function memoize(fn)
-  local cache = setmetatable({}, {__mode = "v"})  -- weak values: GC can evict
-  return function(x)
-    if cache[x] ~= nil then return cache[x] end
-    local result = fn(x)
-    cache[x] = result
-    return result
-  end
-end
-
-local slow_fib
-slow_fib = memoize(function(n)
-  if n < 2 then return n end
-  return slow_fib(n - 1) + slow_fib(n - 2)  -- recursive calls also hit cache
-end)
-print(slow_fib(50))  -- fast: each value computed once, O(n) not O(2^n)
-
--- Compose: right-to-left function composition
-local function compose(...)
-  local fns = {...}
-  return function(x)
-    for i = #fns, 1, -1 do
-      x = fns[i](x)
-    end
-    return x
-  end
-end
-
-local process = compose(
-  function(s) return s:upper() end,
-  function(s) return s:gsub("%s+", " ") end,
-  function(s) return s:reverse() end
-)
-print(process("hello   world"))  -- "DLROW OLLEH"
-
--- Curry: partial application
-local function curry(fn, arity)
-  arity = arity or debug.getinfo(fn, "u").nparams  -- introspect param count
-  return function(x)
-    if arity <= 1 then return fn(x) end
-    return curry(function(...) return fn(x, ...) end, arity - 1)
-  end
-end
-
-local add = function(a, b, c) return a + b + c end
-local add_one = curry(add)(1)       -- takes 2 more args
-local add_three = add_one(2)       -- takes 1 more arg
-print(add_three(3))                -- 6
-```
-::
-
-## `pcall` with Multiple Return Values
-
-::code-wrapper{language="lua"}
-```lua
--- pcall returns (true, result1, result2, ...) on success, (false, err) on failure
-local function safe_divide(a, b)
-  local ok, r1, r2 = pcall(function()
-    return math.floor(a / b), a % b  -- two return values
-  end)
-  if not ok then return nil, r1 end  -- r1 is the error message
-  return r1, r2                     -- quotient, remainder
-end
-
-local q, r = safe_divide(17, 5)  -- 3, 2
-local q2, err = safe_divide(17, 0)  -- nil, error message
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**Localize functions called in hot loops**: Same as with stdlib — `local fn = expensive` turns a global/upvalue chain into a direct local.
+- **Debug**: Wrap entrypoints in `xpcall(fn, debug.traceback)` instead of `pcall(fn)`. `pcall` unwinds the stack before returning the error string, losing caller frames; `xpcall` runs the handler *before* unwinding!
 
 ::code-wrapper{language="lua"}
 ```lua
-local function process_items(items)
-  local insert = table.insert  -- localize for the loop
-  local results = {}
-  for _, item in ipairs(items) do
-    insert(results, transform(item))  -- fast: insert is a local upvalue
-  end
-  return results
-end
+local ok, err = xpcall(function() error("bad packet") end, debug.traceback)
 ```
 ::
 
-**`xpcall` with traceback handler for better error messages**:
-
-::code-wrapper{language="lua"}
-```lua
-local function with_traceback(fn)
-  return xpcall(fn, function(err)
-    return debug.traceback(tostring(err), 2)  -- full stack with the error
-  end)
-end
-local ok, result = with_traceback(function()
-  error("boom")
-end)
-if not ok then print(result) end  -- boom\nstack traceback:\n\tfile.lua:N: ...
-```
-::
-
-**Use `__call` metamethod to make table-based objects callable**:
-
-::code-wrapper{language="lua"}
-```lua
-local Iterator = {}
-Iterator.__index = Iterator
-Iterator.__call = function(self) return self:next() end  -- obj() == obj:next()
-function Iterator.new(t) return setmetatable({_t = t, _i = 1}, Iterator) end
-function Iterator:next()
-  local v = self._t[self._i]
-  self._i = self._i + 1
-  return v  -- nil when exhausted
-end
-local it = Iterator.new({10, 20, 30})
-print(it())  -- 10
-print(it())  -- 20
-```
-::
+- **Performance**: Avoid creating anonymous closures inside inner per-frame loops (`60 FPS * 1,000 entities = 60,000 GC allocations/sec`). Hoist helper functions to module scope and pass context as arguments.
+- **Idiom**: Make configuration or factory tables directly callable like functions via the `__call` metamethod (`setmetatable(M, { __call = function(_, ...) return M.new(...) end })`).
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`return f()` is a tail call; `return (f())` is NOT**: Parentheses force single-value and also prevent PTC.
+- **Expressions that silently kill Proper Tail Calls**: None of the following are tail calls in Lua, and all of them grow the call stack:
+  - `return (f(x))` — parentheses force single-return adjustment after `f` finishes.
+  - `return f(x) + 1` or `return cond and f(x) or g(x)` — operators inspect/adjust the result after the call.
+  - `local r = f(x); return r` — stores into a local before returning.
+  - Calling `return f(x)` inside a block holding a Lua 5.4 `<close>` variable — cleanup must run *after* `f(x)` returns!
+- **Forgetting `:` vs `.` shifts every parameter by one**: Calling `player.damage(50)` instead of `player:damage(50)` binds `self = 50` and `amount = nil`, producing cryptic `attempt to index a number value (local 'self')` errors.
+- **Memoizing `nil` or `false` results**: In a memoize wrapper, checking `if cache[k] then return cache[k] end` recomputes whenever `fn(k)` legitimately returns `false` or `nil`. Check `if cache[k] ~= nil` (and use a unique sentinel `local NIL = {}` if `nil` results must be cached).
+
+## 🔍 Spot the Bug
+
+A developer writes a helper that logs every call to an API function and forwards all its arguments and return values. Two subtle bugs break production callers — what are they?
 
 ::code-wrapper{language="lua"}
 ```lua
-return f()     -- tail call: stack frame replaced
-return (f())   -- NOT a tail call: extra parens force single-value + prevent PTC
-```
-::
-
-**Functions have no `.name` property**: `function foo() end` has no built-in name. `debug.getinfo(f, "n").name` may return nil for anonymous functions.
-
-**Default parameter via `or` is dangerous for false/nil values**: `function f(x) x = x or default end` — if caller passes `false`, `x` becomes `default`. Use explicit nil check:
-
-::code-wrapper{language="lua"}
-```lua
-function f(x)
-  if x == nil then x = default end  -- preserves false
-end
-```
-::
-
-## 🧠 Spot the Bug
-
-::code-wrapper{language="lua"}
-```lua
-local function curry2(fn)
-  return function(a)
-    return function(b)
-      return fn(a, b)
-    end
+local function trace_calls(name, fn)
+  return function(...)
+    print("[CALL]", name, ...)
+    local res = fn(...)
+    return res
   end
 end
 
-local add = curry2(function(a, b) return a + b end)
-local add5 = add(5)
-print(add5(3))      -- 8
-print(add5(10))     -- 13
-print(add(5)(3))    -- 8
-
--- Now: what does this print?
-local results = {}
-for i = 1, 3 do
-  results[i] = add(i)
-end
-print(results[1](100), results[2](100), results[3](100))
+local function split_host_port() return "127.0.0.1", 8080 end
+local traced = trace_calls("split", split_host_port)
+local host, port = traced()
+print(host, port)
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Prints `101 102 103`.
+It prints `127.0.0.1   nil` — the second return value (`8080`) was silently dropped!
 
-Each `add(i)` call creates a **new closure** capturing `i` at that moment. Since the `for` loop creates a fresh `i` per iteration, each `results[i]` closure captures a different `i` value (1, 2, 3 respectively). So `results[1](100)` = 1 + 100 = 101, `results[2](100)` = 2 + 100 = 102, `results[3](100)` = 3 + 100 = 103.
+1. **Bug 1 (MRV truncation)**: `local res = fn(...)` only captures the **first** return value of `fn(...)`, discarding `8080` (and also breaking tail-call optimization!).
+2. **Fix**: Simply `return fn(...)` directly on the last line! That forwards **all** multiple return values and makes `fn(...)` a zero-overhead proper tail call:
 
-If this had been a `while` loop with a shared `i`, all three would return `103` (all capturing the final value 3 — see chapter 02's closure capture gotcha).
+::code-wrapper{language="lua"}
+```lua
+local function trace_calls(name, fn)
+  return function(...)
+    print("[CALL]", name, ...)
+    return fn(...) -- forwards ALL return values + proper tail call!
+  end
+end
+```
+::
 
 </details>

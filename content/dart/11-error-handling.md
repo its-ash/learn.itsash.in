@@ -7,6 +7,8 @@ tags: ["error", "handling"]
 
 # Dart — Exceptions, Error Hierarchy & Async Error Propagation
 
+Every production Dart app faces two fundamentally different failures: external world hiccups you must recover from (dropped Wi-Fi, malformed JSON, 429 rate limits) and internal programmer mistakes that mean your invariants are broken (out-of-bounds indices, uninitialized `late` fields). Dart splits these cleanly at the type level into **`Exception`** (expected, recoverable) and **`Error`** (bugs that must crash loud and fast). Under the hood, a pro treats stack traces and async `Zone` boundaries as forensic evidence — preserving original throw sites with `rethrow` and never letting unawaited futures or broad `catch (e)` blocks swallow fatal bugs.
+
 **Practice goal** · Report invalid decimals without turning them into zero.
 
 ## Quick prediction
@@ -22,442 +24,259 @@ print(int.tryParse('3.5') ?? 0);
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 0. A default loses the distinction between invalid input and a valid zero.
+Prints `0`. `int.tryParse` returns `null` for `'3.5'`, and `?? 0` silently turns malformed input into a valid `0` — erasing the difference between `"0"` and `"3.5"`. Use `int.parse` to throw `FormatException` or handle `null` explicitly before defaulting.
 
 </details>
 
-## `Exception` vs `Error` — Semantic Boundary
+## `Exception` vs `Error` — The Semantic Boundary
+
+Dart allows throwing any non-null object, so a naked `catch (e)` catches *everything* — including `Error` subclasses that signal corrupt program state.
+
+| Base Type | Common Subtypes | Meaning | Pro Action |
+| :--- | :--- | :--- | :--- |
+| **`Exception`** | `FormatException`, `HttpException`, `TimeoutException`, custom domain exceptions | Expected external/input failure | Catch specifically with `on Type catch (e)` and recover (retry, prompt user, return 4xx) |
+| **`Error`** | `RangeError`, `StateError`, `ArgumentError`, `LateInitializationError`, `TypeError` | Contract violation / code bug | **Do not catch** in business logic; let it crash to your top-level crash reporter and fix the bug |
+
+**❌ Naive — Naked `catch (e)` swallows programmer bugs**
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── Exception: recoverable runtime conditions a program SHOULD catch. ──
-//   - Network failures, bad input, missing files, API errors.
-//   - The program can recover (retry, fallback, show error to user).
-
-// ── Error: programming bugs that should CRASH (not be caught). ──
-//   - StateError, RangeError, NoSuchMethodError, AssertionError.
-//   - The program has a bug — catching it hides the bug. Fix the code.
-
-// ❌ Anti-pattern: catching Errors (hides bugs).
-void bad(List<int> list) {
-  try {
-    list[10].abs();  // RangeError — a bug in the code
-  } catch (e) {
-    // Swallowed — the bug is invisible. The list was too short.
-    // The program continues in a broken state.
-  }
-}
-
-// ✓ Correct: catch Exceptions (recoverable), let Errors crash.
-void good(List<int> list) {
-  try {
-    final data = fetchData();  // may throw HttpException (recoverable)
-    processData(data);
-  } on HttpException catch (e) {
-    // Recover: retry, cache, show user.
-    showRetryDialog(e);
-  }
-  // RangeError from list[10] propagates — crashes, visible in stack trace.
-}
-
-// The Error hierarchy:
-// ArgumentError       — invalid argument value
-// StateError          — object in a bad state (e.g., calling close() twice)
-// RangeError          — value/index out of range
-// NoSuchMethodError   — method doesn't exist (usually from `dynamic`)
-// UnsupportedError     — operation not supported (e.g., modify unmodifiable list)
-// ConcurrentModificationError — collection modified during iteration
-// LateInitializationError — `late` var read before assignment
-// AssertionError      — `assert` failed (debug only)
-```
-::
-
-## Custom Exceptions — Production Design
-
-::code-wrapper{language="dart"}
-```dart
-// Design custom exceptions with: a message, structured fields, toString().
-// Implement Exception (marker interface) — enables `on Exception` to catch it.
-
-class ApiException implements Exception {
-  final String message;
-  final int? statusCode;
-  final String? endpoint;
-  final Map<String, dynamic>? details;
-
-  const ApiException(
-    this.message, {
-    this.statusCode,
-    this.endpoint,
-    this.details,
-  });
-
-  @override
-  String toString() {
-    final parts = <String>['ApiException: $message'];
-    if (statusCode != null) parts.add('status=$statusCode');
-    if (endpoint != null) parts.add('endpoint=$endpoint');
-    return parts.join(' | ');
-  }
-}
-
-// Domain-specific exceptions with a sealed hierarchy:
-sealed class AppException implements Exception {
-  final String message;
-  const AppException(this.message);
-}
-
-class NetworkException extends AppException {
-  final int? statusCode;
-  const NetworkException(super.message, {this.statusCode});
-}
-
-class ValidationException extends AppException {
-  final String field;
-  const ValidationException(super.message, {required this.field});
-}
-
-class AuthException extends AppException {
-  const AuthException(super.message);
-}
-
-// Usage — catch specific types for specific recovery:
-Future<void> handleRequest() async {
-  try {
-    await process();
-  } on NetworkException catch (e) {
-    if (e.statusCode == 429) return retryAfterDelay();
-    throw e;  // rethrow other network errors
-  } on ValidationException catch (e) {
-    return BadRequest(error: '${e.field}: ${e.message}');
-  } on AuthException {
-    return Unauthorized();
-  }
-  // Unknown exceptions propagate (don't catch broadly).
-}
-```
-::
-
-## `rethrow` vs `throw e` — Stack Trace Preservation
-
-::code-wrapper{language="dart"}
-```dart
-// ── rethrow: preserves the ORIGINAL stack trace. ──
-// The error appears to originate from where it was first thrown.
-// Use when you log/handle partially but want the caller to also handle.
-
-// ── throw e: resets the stack trace to THIS line. ──
-// The original location is lost — debugging is harder.
-
-// ❌ Anti-pattern: throw e (loses the original stack trace).
-Future<void> badHandler() async {
-  try {
-    await riskyOperation();
-  } catch (e) {
-    log(e);
-    throw e;  // ← stack trace now starts here, not in riskyOperation
-  }
-}
-
-// ✓ Correct: rethrow (preserves the original stack trace).
-Future<void> goodHandler() async {
-  try {
-    await riskyOperation();
-  } catch (e, stackTrace) {
-    log(e, stackTrace);
-    rethrow;  // ← preserves the original throw location
-  }
-}
-
-// Capturing the stack trace explicitly:
-Future<void> withStackTrace() async {
-  try {
-    await riskyOperation();
-  } on SpecificException catch (e, stackTrace) {
-    // `stackTrace` is the original stack — log it for debugging.
-    logger.error(e, stackTrace);
-    rethrow;
-  } catch (e) {
-    // No stack trace variable — use rethrow to preserve it.
-    rethrow;
-  }
-}
-```
-::
-
-## Catch Order — Specific to Broad
-
-::code-wrapper{language="dart"}
-```dart
-// `on` clauses are checked TOP-TO-BOTTOM. More specific types MUST come first.
-// If a broader type is first, specific types below it are unreachable.
-
 try {
-  await operation();
-} on UserNotFoundException catch (e) {
-  // ✓ specific — caught here
-  handleUserNotFound(e);
-} on NotFoundException catch (e) {
-  // ✓ broader — caught here (if not UserNotFoundException)
-  handleNotFound(e);
-} on HttpException catch (e) {
-  // ✓ even broader
-  handleHttpError(e);
-} on Exception catch (e) {
-  // ✓ broadest exception — last resort
-  handleGenericException(e);
-} catch (e, stackTrace) {
-  // ✓ catches EVERYTHING (including non-Exception throwables like Error)
-  // Use as a last resort with logging + rethrow.
-  logger.error('Unexpected: $e', stackTrace);
-  rethrow;
+  final first = users[0]; // throws RangeError when `users` is empty!
+  await syncUser(first);
+} catch (e) {
+  showToast('Offline, will retry later'); // lies to the user, hides RangeError!
 }
+```
+::
 
-// ❌ Anti-pattern: broad catch first — specific catches are unreachable.
+**✅ Pro Fix — Filter with `on` for expected `Exception`s only**
+
+::code-wrapper{language="dart"}
+```dart
+if (users.isEmpty) return;
 try {
-  await operation();
-} on Exception catch (e) {
-  // catches ALL exceptions — UserNotFoundException below is unreachable
-} on UserNotFoundException catch (e) {
-  // ✗ dead code — never reached
+  await syncUser(users.first);
+} on SocketException catch (e) {
+  showToast('Offline (${e.message}), will retry later');
 }
 ```
 ::
 
-## The Swallow Trap — Never Catch What You Can't Handle
+**Why:** `on SocketException` matches only network `Exception` instances at the VM exception-dispatch table, allowing unexpected `RangeError` or `StateError` bugs to unwind the stack immediately with an intact trace.
+
+## Custom Sealed Exceptions — Exhaustive Domain Recovery
+
+Implement `Exception` on a `sealed class` hierarchy so callers can catch specific failures or pattern-match exhaustively over every domain error your layer can produce.
 
 ::code-wrapper{language="dart"}
 ```dart
-// ❌ Anti-pattern: catch (e) swallows everything — hides bugs.
-Future<void> processBad() async {
-  try {
-    var data = await fetchData();
-    var parsed = parseData(data);  // has a bug, throws StateError
-    save(parsed);
-  } catch (e) {
-    print('Something went wrong');  // StateError (bug) is swallowed
-    // The bug is invisible. No stack trace, no type, no way to debug.
-  }
+sealed class AuthException implements Exception {
+  final String message;
+  const AuthException(this.message);
 }
 
-// ✓ Correct: catch specific recoverable exceptions, let bugs propagate.
-Future<void> processGood() async {
-  try {
-    var data = await fetchData();
-    var parsed = parseData(data);
-    save(parsed);
-  } on HttpException catch (e) {
-    // Recover from network issues (retry, cache, show user).
-    showRetryDialog(e);
-  } on FormatException catch (e) {
-    // Recover from bad data format.
-    showFormatError(e);
-  }
-  // StateError (a bug in parseData) propagates — crashes with a stack trace,
-  // visible in logs, fixable. Don't swallow what you can't handle.
+final class RateLimitedException extends AuthException {
+  final Duration retryAfter;
+  const RateLimitedException(this.retryAfter) : super('Too many attempts');
 }
 
-// Acceptable broad catch — ONLY if you log and rethrow:
-Future<void> processWithLogging() async {
+final class InvalidTokenException extends AuthException {
+  const InvalidTokenException() : super('Token expired or revoked');
+}
+```
+::
+
+When matching `on` clauses, order them **from most specific to broadest** — Dart evaluates `on` blocks top-to-bottom and executes only the first match:
+
+::code-wrapper{language="dart"}
+```dart
+try {
+  await refreshSession();
+} on RateLimitedException catch (e) {
+  await Future<void>.delayed(e.retryAfter);
+} on AuthException catch (e) {
+  redirectToLogin(e.message); // catches InvalidTokenException & other subtypes
+}
+```
+::
+
+## `rethrow` vs `throw e` — Preserving Stack Traces
+
+When you catch an error to log metrics or roll back a transaction before passing it up, `throw e` overwrites the stack trace while `rethrow` keeps the exact line where the failure began.
+
+**❌ Naive — `throw e` destroys the original crash site**
+
+::code-wrapper{language="dart"}
+```dart
+try {
+  await chargeCard();
+} catch (e) {
+  metrics.increment('charge_failed');
+  throw e; // resets stackTrace to THIS line — root cause inside chargeCard() is lost!
+}
+```
+::
+
+**✅ Pro Fix — Capture `(e, st)` and `rethrow`**
+
+::code-wrapper{language="dart"}
+```dart
+try {
+  await chargeCard();
+} catch (e, st) {
+  logger.error('Charge failed', error: e, stackTrace: st);
+  rethrow; // preserves original stack frames from deep inside chargeCard()
+}
+```
+::
+
+**Why:** `throw e` executes a fresh throw instruction that records a brand-new stack trace starting at the `catch` block, whereas `rethrow` instructs the Dart runtime to resume unwinding with the existing exception object and its original `StackTrace`.
+
+## Async Error Propagation & `Zone` Boundaries
+
+`try`/`catch` only catches errors from futures that are **`await`ed** inside the `try` block. Returning a `Future` without `await`, or firing an unawaited future, lets its error escape the lexical `try`/`catch` into the active async `Zone`.
+
+**❌ Naive — Returning an unawaited `Future` inside `try`**
+
+::code-wrapper{language="dart"}
+```dart
+Future<String> loadConfig() {
   try {
-    await operation();
-  } catch (e, stackTrace) {
-    logger.error('Unexpected error', stackTrace);
-    rethrow;  // ← ALWAYS rethrow after logging a broad catch
+    return File('missing.json').readAsString(); // escapes try/catch!
+  } on FileSystemException {
+    return Future.value('{}'); // NEVER reached when readAsString rejects!
   }
 }
 ```
 ::
 
-## Async Error Propagation & Zones
+**✅ Pro Fix — Mark `async` and `await` inside `try`**
 
 ::code-wrapper{language="dart"}
 ```dart
-import 'dart:async';
-
-// ── try/catch works with await — the Future's error is caught. ──
-Future<void> asyncCatch() async {
+Future<String> loadConfig() async {
   try {
-    var data = await fetchData();  // throws → caught by try/catch
-  } on HttpException catch (e) {
-    print('Network error: $e');
+    return await File('missing.json').readAsString();
+  } on FileSystemException {
+    return '{}';
   }
 }
 ```
 ::
 
-::code-wrapper{language="dart"}
-```dart
-// ── Unawaited Future errors are "uncaught in the zone." ──
-// If a Future errors and no one awaits or catches it, the error
-// propagates to the zone's uncaught error handler.
+**Why:** Without `await`, the `try` block succeeds synchronously as soon as the pending `Future` object is created and returned; the `FileSystemException` fires ticks later on the event loop after the `try` frame has already popped.
 
-void bad() {
-  Future.error('boom');  // ← unawaited, uncaught → crashes or silent
-}
-
-void good() {
-  // Option 1: await it (in an async function).
-  // Option 2: catchError on the future.
-  Future.error('boom').catchError((e) => print('Handled: $e'));
-  // Option 3: unawaited to suppress lint (if you handle errors).
-  unawaited(
-    Future.error('boom').catchError((e) => print('Handled: $e')),
-  );
-}
-```
-::
+For top-level crash reporting of stray unawaited futures, use `PlatformDispatcher.instance.onError` (Flutter) or `runZonedGuarded` (CLI/server):
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── runZonedGuarded: top-level boundary for uncaught async errors. ──
 void main() {
   runZonedGuarded(() async {
-    // All async errors in this zone are caught by the handler.
-    await runApp();
-  }, (error, stack) {
-    // Last-resort error handler — log to Sentry, Crashlytics, etc.
-    logger.fatal('Uncaught async error: $error', stack);
+    await startServer();
+  }, (Object error, StackTrace stack) {
+    stderr.writeln('Uncaught zone error: $error\n$stack');
   });
 }
 ```
 ::
 
+## `finally` Masking Trap
+
+`finally` runs on normal return, `throw`, and `rethrow` — but if code inside `finally` throws, it **completely replaces** the original exception that was unwinding.
+
+**❌ Naive — Throwing during cleanup masks the real failure**
+
 ::code-wrapper{language="dart"}
 ```dart
-// ── Future.catchError vs try/catch ──
-// Prefer try/catch with await (clearer, type-safe). catchError is for .then() chains:
-fetchData()
-    .then((data) => processData(data))
-    .catchError((e) => handle(e));  // catches errors from then chain
+try {
+  await queryDb(conn); // throws SqlSyntaxException
+} finally {
+  await conn.close(); // if socket already died, close() throws and erases SqlSyntaxException!
+}
 ```
 ::
 
-## `finally` — Cleanup Semantics
+**✅ Pro Fix — Guard fallible cleanup inside `finally`**
 
 ::code-wrapper{language="dart"}
 ```dart
-// `finally` runs ALWAYS — on success, on exception, on return, on rethrow.
-// Use for resource cleanup (closing connections, releasing locks).
-
-Future<String> readFile(String path) async {
-  final file = File(path);
-  final stream = file.openRead();
+try {
+  await queryDb(conn);
+} finally {
   try {
-    final contents = await stream.transform(utf8.decoder).join();
-    return contents;
-  } catch (e) {
-    log('Read failed: $e');
-    rethrow;
-  } finally {
-    // Runs whether the try succeeded, threw, or rethrew.
-    await stream.drain();  // ensure stream is fully consumed/closed
-  }
-}
-
-// ❌ Anti-pattern: heavy logic in finally — can mask exceptions.
-Future<void> badFinally() async {
-  try {
-    await risky();
-  } finally {
-    await cleanup();  // if cleanup() throws, the original error is MASKED
-  }
-}
-
-// ✓ Correct: keep finally minimal, handle cleanup errors separately.
-Future<void> goodFinally() async {
-  try {
-    await risky();
-  } finally {
-    try {
-      await cleanup();
-    } catch (e) {
-      log('Cleanup failed: $e');  // log but don't throw — don't mask original error
-    }
+    await conn.close();
+  } on Exception catch (cleanupErr) {
+    logger.warn('Close failed: $cleanupErr'); // original exception continues unwinding
   }
 }
 ```
 ::
+
+**Why:** A stack frame can only propagate one active exception at a time; an unhandled throw inside `finally` aborts propagation of the pending exception in favor of the new one.
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: throw `Exception` subtypes for recoverable conditions, `Error` subtypes for bugs — `HttpException`, `FormatException` (recoverable, catch them); `StateError`, `RangeError` (bugs, let them crash). Don't catch `Error`s — they indicate a code bug, not a runtime condition.
-- **Idiom**: catch specific exceptions, not broad `catch (e)` — `on HttpException catch (e)` is clear; `catch (e)` catches everything (including bugs), hiding issues. Catch what you can recover from, let the rest propagate.
-- **Idiom**: `rethrow` (not `throw e`) to preserve the original stack trace — `rethrow` keeps the original throw location; `throw e` resets the stack to the catch site. Use when logging/handling partially but passing the error up.
-- **Idiom**: use `runZonedGuarded` for uncaught async errors — errors in unawaited Futures are "uncaught in the zone." `runZonedGuarded` catches them for logging/recovery. Use in `main` as a top-level safety net.
-- **Idiom**: order catches from specific to broad — `on UserNotFoundException` before `on NotFoundException` before `on Exception`. The first matching `on` clause wins; broader types first make specific catches unreachable (dead code).
-
-## ⚠️ Edge Cases & Gotchas
-
-- **Any object can be thrown**: `throw 'a string'` is valid (unlike Java). But convention: throw `Exception`/`Error` subtypes for catchability and clarity.
-- **`catch (e)` is too broad**: catches everything (including `Error`s like `RangeError`), hiding bugs. Prefer `on SpecificType catch (e)`.
-- **`throw e` resets the stack trace**: use `rethrow` to preserve the original. `throw e` makes the exception look like it originated from the `throw e` line.
-- **`finally` runs on `return`/`throw`/`rethrow`**: `try { return f(); } finally { cleanup(); }` — `cleanup` runs before `return`'s value is returned. Keep finally minimal to avoid masking exceptions.
-- **`assert` is debug-only**: stripped in AOT. `AssertionError` only occurs in debug. Don't use `assert` for runtime validation — use `if`/`throw ArgumentError`.
-- **Uncaught async errors crash or are silent**: unawaited Future errors are "uncaught in the zone." In Flutter: red screen in debug. In CLI: may crash. Always `await` or `.catchError` or use `runZonedGuarded`.
-- **Don't catch `Error`s**: `StateError`, `RangeError` are bugs — catching them hides the bug. Let them crash so you find and fix the root cause. Catch `Exception`s (recoverable).
-- **`on Exception catch (e)` catches all Exception subtypes**: but not `Error`s (which extend `Error`, not `Exception`). `catch (e, stack)` catches everything.
-- **`NoSuchMethodError` from `dynamic`**: calling a non-existent method on `dynamic` throws at runtime (no compile check). Use typed variables to catch at compile time.
-- **`ConcurrentModificationError`**: modifying a collection while iterating it (e.g., `list.remove` inside `for (var x in list)`) throws. Collect items to remove, then remove after the loop.
-
-## 🧠 Spot the Bug
-
-A developer wraps their entire request handler in a broad catch to "handle all errors gracefully":
+- **Safety**: Override `toString()` on every custom `Exception` class to include structured context (`statusCode`, `endpoint`, `field`); otherwise `print(e)` logs the useless string `Instance of 'ApiException'`.
+- **Idiom**: Use `Error.throwWithStackTrace(DomainException(e), st)` when wrapping a low-level exception in a domain exception so crash tools still point to the original failure line:
 
 ::code-wrapper{language="dart"}
 ```dart
-Future<Response> handle(Request req) async {
-  try {
-    final body = jsonDecode(await req.readAsString());
-    final user = parseUser(body);  // has a null-deref bug, throws StateError
-    return Response.ok(jsonEncode(user));
-  } catch (e) {
-    return Response(500, body: 'Internal error');
-  }
+try {
+  return jsonDecode(raw) as Map<String, dynamic>;
+} on FormatException catch (e, st) {
+  Error.throwWithStackTrace(PayloadException('Bad JSON: ${e.message}'), st);
 }
 ```
 ::
 
-Why is this dangerous?
+- **Clarity**: Enable the `unawaited_futures` and `only_throw_errors` lint rules in `analysis_options.yaml` so the analyzer flags forgotten `await`s and stray `throw 'string'` literals at compile time.
+- **Debug**: When intentionally firing a background future, wrap it in `unawaited(task().catchError(...))` from `dart:async` to document intent and attach an explicit error handler.
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Gotcha — `assert()` disappears in release builds**: `assert(amount > 0)` is completely stripped by the AOT/web production compilers; validate runtime inputs with `if (amount <= 0) throw ArgumentError.value(amount, 'amount')`.
+- **Gotcha — `on Exception` does NOT catch `Error` or thrown strings**: `on Exception catch (e)` only catches types implementing `Exception`; only a bare `catch (e, st)` (or `on Object catch (e, st)`) catches `Error` subtypes at top-level logging boundaries.
+- **Gotcha — `return` inside `finally` hijacks exceptions**: Placing a `return` statement inside a `finally` block silently cancels any exception thrown in `try` or `catch` — never `return` from `finally`.
+- **Gotcha — Zone mismatch when crossing `runZonedGuarded`**: Creating a `Completer` or binding callbacks outside `runZonedGuarded` and completing them inside can trigger zone-mismatch warnings in Flutter if `WidgetsFlutterBinding.ensureInitialized()` wasn't initialized in the same zone.
+- **Gotcha — `Future.wait` drops sibling errors by default**: If two parallel futures fail in `Future.wait([a(), b()])`, the first error rejects immediately and later errors can go unhandled or discard cleanup unless you handle per-future cleanup carefully.
+
+## 🔍 Spot the Bug
+
+Why does `parsePort('abc')` crash the entire server with an unhandled `FormatException` despite being wrapped in `try`/`on FormatException`?
+
+::code-wrapper{language="dart"}
+```dart
+Future<int> parsePort(String raw) {
+  try {
+    return Future.delayed(
+      const Duration(milliseconds: 10),
+      () => int.parse(raw),
+    );
+  } on FormatException {
+    return Future.value(8080);
+  }
+}
+```
+::
 
 <details>
 <summary>Answer</summary>
 
-`catch (e)` catches **everything** — including the `StateError` from the bug in `parseUser`. The error is swallowed, and the client gets a generic `500 Internal error` response. The developer never sees:
+`parsePort` is **not `async`** and does not `await` `Future.delayed(...)`. The `try` block simply constructs the `Future`, returns it synchronously without throwing, and exits. Ten milliseconds later, `int.parse('abc')` throws `FormatException` inside the timer callback after the `try`/`on FormatException` frame is already gone.
 
-- The exception type (`StateError`).
-- The error message (what was null? what state was wrong?).
-- The stack trace (which line in `parseUser` threw).
-
-The bug is invisible in production. The 500 response tells the developer nothing. This pattern is a debugging nightmare — every bug becomes an opaque 500.
-
-The fix — catch specific recoverable exceptions, let bugs propagate (or catch broadly ONLY with logging + rethrow):
+Mark the function `async` and `await` the future inside `try`:
 
 ::code-wrapper{language="dart"}
 ```dart
-Future<Response> handle(Request req) async {
+Future<int> parsePort(String raw) async {
   try {
-    final body = jsonDecode(await req.readAsString());
-    final user = parseUser(body);
-    return Response.ok(jsonEncode(user));
-  } on FormatException catch (e) {
-    // Recoverable: bad JSON → 400 to the client.
-    return Response(400, body: 'Invalid JSON: ${e.message}');
-  } on ValidationException catch (e) {
-    // Recoverable: bad input → 422 to the client.
-    return Response(422, body: 'Validation error: ${e.field}: ${e.message}');
-  }
-  // StateError (bug in parseUser) propagates → crashes with a stack trace.
-  // The developer sees the bug in logs, can fix it.
-}
-
-// If you MUST catch broadly (e.g., top-level middleware), log + rethrow:
-Future<Response> withLogging(Request req) async {
-  try {
-    return await handle(req);
-  } catch (e, stack) {
-    logger.error('Unhandled: $e', stack);
-    rethrow;  // or return 500 WITH the error logged
+    return await Future.delayed(
+      const Duration(milliseconds: 10),
+      () => int.parse(raw),
+    );
+  } on FormatException {
+    return 8080;
   }
 }
 ```

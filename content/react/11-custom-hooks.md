@@ -7,11 +7,13 @@ tags: ["custom", "hooks"]
 
 # 11 — Custom Hooks
 
+Copy-pasting the same `useState` + `useEffect` resize listener, debounced search timer, or `localStorage` sync across six components guarantees six slightly different bugs. Custom hooks let you extract and compose **stateful behavior** into clean, reusable JavaScript functions whose names begin with `use`. Under the hood, there is zero magic boundary: calling a custom hook simply attaches its inner `useState` and `useEffect` slots directly onto the **calling component's Fiber node**, meaning custom hooks share **logic**, never **state**.
+
 **Practice goal** · Share one counter across two controls.
 
 ## Quick prediction
 
-What happens in this component or test?
+If `Toolbar` calls `const a = useCounter()` and `Sidebar` calls `const b = useCounter()`, what happens to `b.count` when `a.increment()` runs?
 
 ::code-wrapper{language="javascript"}
 ```javascript
@@ -22,264 +24,183 @@ const a = useCounter(); const b = useCounter()
 <details>
 <summary>Check your reasoning</summary>
 
-Creates independent counters if the hook uses local state. Lift state to share one value.
+`b.count` does **not** change! Even inside the *same* component, two calls to `useCounter()` allocate two completely independent `useState` cells in React's hook list. Custom hooks reuse stateful **logic**; to share a single **state** value between controls, lift `useCounter()` to a common parent or provide its return value via Context.
 
 </details>
 
-## What Custom Hooks Are
+## Why the `use` Prefix Is Non-Negotiable
 
-::code-wrapper{language="javascript" filename="custom_hook_basics.js"}
+React tracks hooks by their **exact call index** on every render (`hook[0]`, `hook[1]`, `hook[2]`). Naming a function `use...` signals `eslint-plugin-react-hooks` (and **React Compiler**) that the function contains hooks and must obey the **Rules of Hooks**:
+
+1. **Top-level only**: Never call a hook inside `if`, `for`, `while`, `try/catch`, or event callbacks.
+2. **React callers only**: Call hooks only from React function components or other `use...` custom hooks.
+
+**❌ Naive Helper** — Hiding `useState` inside a non-`use` helper called conditionally:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// A custom hook is a JavaScript function that starts with "use" and may call
-// other hooks inside it. It's the React mechanism for REUSING STATEFUL LOGIC
-// across components — not state itself, but the logic that manages state.
-
-// The "use" prefix is NOT just convention — the linter (eslint-plugin-react-hooks)
-// treats it as a signal that the function follows the Rules of Hooks. Without
-// the "use" prefix, the linter won't check it, and hook violations go undetected.
-
-// RULES OF HOOKS (enforced inside custom hooks):
-// 1. Only call hooks at the TOP LEVEL — not inside loops, conditions, or nested functions
-// 2. Only call hooks from React functions (components or other custom hooks)
+function formatCurrency(amount) {
+  const [locale] = useState('en-US') // linter misses this because name lacks "use"!
+  return new Intl.NumberFormat(locale).format(amount)
+}
+// Calling: if (price > 0) formatCurrency(price) → corrupts Fiber hook indices & crashes!
 ```
 ::
 
-## Production Hooks
+**✅ Pro Fix** — Name every hook-calling function `use...` and invoke it unconditionally at the top of the component:
 
-### useDebounce
+::code-wrapper{language="javascript"}
+```javascript
+function useCurrencyFormatter() {
+  const [locale] = useState('en-US')
+  return useCallback((amount) => new Intl.NumberFormat(locale).format(amount), [locale])
+}
+```
+::
+
+## Essential Production Custom Hooks
+
+### 1. `useDebounce` — Taming Rapid Value Churn
+
+Delays propagating fast-changing input (like search keystrokes) until the user pauses for `delay` milliseconds:
 
 ::code-wrapper{language="javascript" filename="useDebounce.js"}
 ```javascript
-import { useState, useEffect } from 'react'
-
-function useDebounce(value, delay = 300) {
-  const [debouncedValue, setDebouncedValue] = useState(value)
+export function useDebounce(value, delay = 300) {
+  const [debounced, setDebounced] = useState(value)
 
   useEffect(() => {
-    const timeoutId = setTimeout(() => setDebouncedValue(value), delay)
-    return () => clearTimeout(timeoutId)
-    // Cleanup on every value change: resets the timer.
-    // The consumer only sees the debounced value after the user STOPS
-    // changing the input for `delay` ms.
+    const id = setTimeout(() => setDebounced(value), delay)
+    return () => clearTimeout(id)
   }, [value, delay])
 
-  return debouncedValue
-}
-
-// Usage:
-function SearchPage() {
-  const [query, setQuery] = useState('')
-  const debouncedQuery = useDebounce(query, 500)
-  // debouncedQuery lags behind query by 500ms of inactivity
-
-  useEffect(() => {
-    if (debouncedQuery) fetchResults(debouncedQuery)
-  }, [debouncedQuery])  // API call only fires when user stops typing for 500ms
-
-  return <input value={query} onChange={e => setQuery(e.target.value)} />
+  return debounced
 }
 ```
 ::
 
-### useFetch
+### 2. `useLocalStorage` — Lazy SSR-Safe Persistence + Cross-Tab Sync
 
-::code-wrapper{language="javascript" filename="useFetch.js"}
-```javascript
-import { useReducer, useEffect } from 'react'
-
-const initialState = { data: null, loading: true, error: null }
-
-function fetchReducer(state, action) {
-  switch (action.type) {
-    case 'start': return { data: null, loading: true, error: null }
-    case 'success': return { data: action.data, loading: false, error: null }
-    case 'error': return { data: null, loading: false, error: action.error }
-    default: return state
-  }
-}
-
-function useFetch(url, options) {
-  const [state, dispatch] = useReducer(fetchReducer, initialState)
-
-  useEffect(() => {
-    if (!url) return
-    const controller = new AbortController()
-    dispatch({ type: 'start' })
-    fetch(url, { ...options, signal: controller.signal })
-      .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.json() })
-      .then(data => dispatch({ type: 'success', data }))
-      .catch(err => { if (err.name !== 'AbortError') dispatch({ type: 'error', error: err.message }) })
-    return () => controller.abort()
-  }, [url])  // only re-fetch when url changes — NOT when options changes
-  // CAVEAT: options is usually a new object every render → including it in deps
-  // would cause an infinite fetch loop. The caller must memoize options if they
-  // want re-fetching on option changes, or use a JSON stringified dep.
-
-  return state
-}
-```
-::
-
-### useLocalStorage
+Reads storage lazily once on mount, guards against SSR / private-browsing quota errors, and syncs across browser tabs via the `storage` event:
 
 ::code-wrapper{language="javascript" filename="useLocalStorage.js"}
 ```javascript
-import { useState, useEffect, useCallback } from 'react'
-
-function useLocalStorage(key, initialValue) {
-  // Lazy init: read from localStorage only on mount
+export function useLocalStorage(key, initialValue) {
   const [value, setValue] = useState(() => {
-    try {
-      const stored = localStorage.getItem(key)
-      return stored ? JSON.parse(stored) : initialValue
-    } catch {
-      return initialValue  // localStorage might be unavailable (SSR, privacy mode)
-    }
+    if (typeof window === 'undefined') return initialValue
+    try { return JSON.parse(localStorage.getItem(key) ?? 'null') ?? initialValue }
+    catch { return initialValue }
   })
-
-  // Persist to localStorage whenever value changes
   useEffect(() => {
-    try {
-      localStorage.setItem(key, JSON.stringify(value))
-    } catch (err) {
-      console.warn(`Failed to persist ${key}:`, err)
-    }
+    try { localStorage.setItem(key, JSON.stringify(value)) } catch {}
   }, [key, value])
-
-  // Listen for cross-tab changes (storage event fires in other tabs)
   useEffect(() => {
-    const handleStorageChange = (e) => {
-      if (e.key === key && e.newValue !== null) {
-        try { setValue(JSON.parse(e.newValue)) } catch { /* ignore parse errors */ }
-      }
-    }
-    window.addEventListener('storage', handleStorageChange)
-    return () => window.removeEventListener('storage', handleStorageChange)
+    const sync = (e) => { if (e.key === key && e.newValue) setValue(JSON.parse(e.newValue)) }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
   }, [key])
-
   return [value, setValue]
 }
 ```
 ::
 
-### usePrevious
+### 3. `useMediaQuery` with `useSyncExternalStore`
 
-::code-wrapper{language="javascript" filename="usePrevious.js"}
+For external browser subscriptions (`matchMedia`, `navigator.onLine`, external stores), pros prefer React's `useSyncExternalStore` over `useState` + `useEffect` — it prevents concurrent tearing and accepts an explicit SSR snapshot:
+
+::code-wrapper{language="javascript" filename="useMediaQuery.js"}
 ```javascript
-import { useRef, useEffect } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 
-function usePrevious(value) {
-  const ref = useRef()
-  // Update the ref AFTER render so the CURRENT render still sees the old value.
-  // The effect runs after paint → ref.current holds the value from the PREVIOUS render.
-  useEffect(() => {
-    ref.current = value
-  }, [value])
-  return ref.current
-}
+export function useMediaQuery(query, serverFallback = false) {
+  const subscribe = useCallback((onChange) => {
+    const mql = window.matchMedia(query)
+    mql.addEventListener('change', onChange)
+    return () => mql.removeEventListener('change', onChange)
+  }, [query])
 
-// Usage:
-function PriceTag({ price }) {
-  const prevPrice = usePrevious(price)
-  const trend = prevPrice < price ? '↑' : prevPrice > price ? '↓' : '→'
-  return <span>{price} {trend}</span>
+  return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches, () => serverFallback)
 }
 ```
 ::
 
-## Hook Composition
+## Designing Clean Hook APIs & Return Shapes
 
-::code-wrapper{language="javascript" filename="hook_composition.js"}
+| Hook Return Shape | Example | Why Pros Choose It |
+|---|---|---|
+| 2-item Tuple (`as const` in TS) | `const [isOpen, toggle] = useToggle()` | Easy for callers to rename on destructuring (`[modalOpen, toggleModal]`) |
+| Named Object (3+ fields) | `const { data, error, retry } = useQuery(url)` | Callers cherry-pick fields in any order without positional `_` placeholders |
+
+Always stabilize functions returned from custom hooks with `useCallback` — callers frequently pass your hook's returned handlers straight into `useEffect` dependency arrays or `React.memo` children!
+
+::code-wrapper{language="typescript" filename="useToggle.ts"}
+```typescript
+export function useToggle(initial = false) {
+  const [on, setOn] = useState(initial)
+  const toggle = useCallback(() => setOn(prev => !prev), [])
+  return [on, toggle, setOn] as const
+}
+```
+::
+
+## Composing Small Hooks Into Domain Hooks
+
+Custom hooks shine when small, single-purpose primitives compose into higher-level feature hooks without wrapper hell:
+
+::code-wrapper{language="javascript" filename="useSearchProducts.js"}
 ```javascript
-// Custom hooks can call other custom hooks — this is the primary mechanism for
-// composing stateful logic. Build complex hooks from simpler ones.
-
-function useUser() {
-  const { data: user, loading } = useFetch('/api/me')
-  const prevUser = usePrevious(user)
-  return { user, prevUser, loading }
+export function useSearchProducts() {
+  const [query, setQuery] = useLocalStorage('recent-search', '')
+  const debouncedQuery = useDebounce(query, 350)
+  const isCompact = useMediaQuery('(max-width: 640px)')
+  return { query, setQuery, debouncedQuery, isCompact }
 }
-
-function useAuth() {
-  const { user, loading } = useUser()
-  const [token, setToken] = useLocalStorage('authToken', null)
-  const isAuthenticated = Boolean(user && token)
-
-  const logout = useCallback(() => {
-    setToken(null)
-    fetch('/api/logout', { method: 'POST' })
-  }, [setToken])
-
-  return { user, loading, isAuthenticated, token, setToken, logout }
-}
-
-// This composition is what makes hooks powerful: complex logic built from
-// simple, testable, reusable pieces — without inheritance or render props.
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript" filename="tips.js"}
-```javascript
-// [Idiom] Name hooks with "use" + what they return/manage: useDebounce, useFetch,
-// useLocalStorage, useToggle, useMediaQuery. The name should describe the capability.
-
-// [Idiom] Return an object (not an array) when the hook has 3+ values — callers
-// can destructure only what they need without worrying about position:
-//   const { data, loading, error } = useFetch(url)  // better than [data, loading, error]
-// Return an array for 2-value hooks (value, setter) to match useState convention.
-
-// [Debug] If a custom hook seems to cause stale values, check dependency arrays
-// in every internal hook. A missing dep in a nested useEffect/useCallback
-// captures stale values silently.
-
-// [Idiom] Keep hooks focused on ONE responsibility. useAuth shouldn't also
-// handle theming. Compose small hooks into larger ones rather than building
-// one mega-hook.
-
-// [Safety] Guard against SSR — localStorage, window, and document don't exist
-// during server rendering. Wrap in try/catch or check typeof window !== 'undefined'.
-```
-::
+- **Architecture**: Don't extract a custom hook just to wrap every single `useEffect` (`useMountLogger`). Extract hooks when **two or more components** share stateful coordination, or when isolating a self-contained browser API boundary improves readability and testing.
+- **TypeScript**: Always append `as const` when returning tuples (`return [value, setValue] as const`); otherwise TypeScript infers `(boolean | (() => void))[]` instead of `[boolean, () => void]`.
+- **Testing**: Test custom hooks directly with `renderHook` and `act` from `@testing-library/react` when the hook is a shared library utility; test application-specific hooks through real user interactions on the component using them.
+- **Safety**: Guard every `window`, `document`, or `localStorage` access during initial render (`typeof window !== 'undefined'`) or defer browser reads into `useEffect` / `useSyncExternalStore`'s client snapshot so SSR and static prerendering never crash.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript" filename="edge_cases.js"}
+- **Gotcha (Unstable Object/Callback Arguments Cause Infinite Loops)**: If your custom hook puts an `options` object or `onSuccess` callback parameter directly into an internal `useEffect` dependency array, any caller passing inline `usePoll(url, { interval: 5000 })` triggers an infinite effect loop! Destructure primitive fields (`const { interval = 5000 } = options ?? {}`) or wrap callback args in `useEffectEvent`:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Gotcha] Two components using the same custom hook do NOT share state.
-// Each component gets its OWN instance of the hook's useState/useEffect.
-// Hooks reuse LOGIC, not STATE. Sharing state requires Context (Ch 7) or
-// lifting state up to a common parent.
-
-// [Gotcha] The "use" prefix is enforced by the linter, not React itself.
-// A function named "getData" that calls useState won't be caught by the
-// linter — and calling it conditionally will silently break the Rules of Hooks.
-
-// [Gotcha] Hooks that accept functions as arguments need those functions to be
-// stable (useCallback'd) if they're in a dependency array, or the hook will
-// re-run on every render. useFetch(url, fetchFn) → if fetchFn isn't memoized,
-// the effect re-runs every render → infinite fetch loop.
-
-// [Gotcha] Returning a function from a custom hook that closes over state can
-// create stale closures. Wrap returned functions in useCallback with proper deps.
-
-// [Gotcha] SSR: localStorage, window, and document are undefined during server
-// rendering. Accessing them in useState's initializer or useLayoutEffect throws.
-// Guard with typeof window !== 'undefined' or use useEffect (which doesn't run on server).
+function useInterval(callback, delayMs) {
+  const onTick = useEffectEvent(callback) // callers can pass inline () => ... safely!
+  useEffect(() => {
+    if (delayMs == null) return
+    const id = setInterval(() => onTick(), delayMs)
+    return () => clearInterval(id)
+  }, [delayMs])
+}
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha (Returning Un-memoized Action Functions)**: Returning `const reset = () => setState(init)` without `useCallback` creates a new `reset` reference every render. If a consumer writes `useEffect(() => { reset() }, [id, reset])`, that effect fires on **every single render**!
+- **Gotcha (Hooks Returning JSX Elements)**: Avoid `useModal()` hooks that return `[ModalComponent, open]` where `ModalComponent` is defined inside the hook body. Defining a component function inside a hook creates a brand-new component type every render, destroying and remounting its DOM and input focus on every state change!
 
-A `useToggle` hook works on the first click but stops toggling after that:
+## 🔍 Spot the Bug
+
+A consumer uses `useFetchJson` with an inline headers object, and the browser tab immediately freezes under thousands of network requests per second:
 
 ::code-wrapper{language="javascript" filename="spot_the_bug.js"}
 ```javascript
-function useToggle(initialValue = false) {
-  const [value, setValue] = useState(initialValue)
-  const toggle = () => setValue(!value)
-  return [value, toggle]
+function useFetchJson(url, options = {}) {
+  const [data, setData] = useState(null)
+  useEffect(() => {
+    fetch(url, options).then(r => r.json()).then(setData)
+  }, [url, options])
+  return data
+}
+function Profile({ token }) {
+  const user = useFetchJson('/api/me', { headers: { Authorization: token } })
+  return <div>{user?.name}</div>
 }
 ```
 ::
@@ -287,43 +208,28 @@ function useToggle(initialValue = false) {
 <details>
 <summary>Answer</summary>
 
-`toggle` captures `value` from the **current render's closure**. After the first toggle, `value` changes and the component re-renders — but if `toggle` was captured by a consumer (e.g., passed to a memoized child or stored in a variable), the old closure with the old `value` persists. On the next call, `setValue(!value)` uses the stale `value` — toggling back to the original state, then back again, appearing to "stop toggling."
+Here is the infinite loop chain:
 
-**Fix**: use the functional updater form so it doesn't depend on the closure:
+1. `Profile` passes an inline object `{ headers: { Authorization: token } }` to `options`.
+2. `useFetchJson` completes the first fetch and calls `setData`, triggering a re-render of `Profile`.
+3. `Profile` re-executes and creates a **brand-new** `options` object reference.
+4. `Object.is(prevOptions, nextOptions)` is `false`, so `useEffect` fires `fetch` again → `setData` → re-render → infinite network DDOS! (Even calling `useFetchJson('/api/me')` with no 2nd arg loops because `options = {}` creates a new default `{}` every render!)
+
+**Fix**: Accept primitive dependencies (or stabilize/serialize headers inside the hook) and cancel in-flight requests with `AbortController`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-function useToggle(initialValue = false) {
-  const [value, setValue] = useState(initialValue)
-  const toggle = useCallback(() => setValue(prev => !prev), [])  // stable + no stale closure
-  return [value, toggle]
+function useFetchJson(url, token) {
+  const [data, setData] = useState(null)
+  useEffect(() => {
+    const ctrl = new AbortController()
+    fetch(url, { headers: token ? { Authorization: token } : undefined, signal: ctrl.signal })
+      .then(r => r.json()).then(setData).catch(e => { if (e.name !== 'AbortError') throw e })
+    return () => ctrl.abort()
+  }, [url, token])
+  return data
 }
 ```
 ::
 
-The `useCallback` with `[]` makes `toggle` a stable reference (no re-creation), and `prev => !prev` uses the functional updater so it always has the latest value — no stale closure.
-
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
-```javascript
-// 1. Custom hooks = reusable stateful LOGIC (not state itself). Each component
-//    using a hook gets its OWN independent state instance. Share STATE via Context.
-
-// 2. The "use" prefix is a linter signal, not just convention. Without it, the
-//    Rules of Hooks aren't checked — conditional hook calls go undetected.
-
-// 3. Common production hooks: useDebounce (debounce values), useFetch (data
-//    fetching + cancellation), useLocalStorage (persist + cross-tab sync),
-//    usePrevious (access prior render's value).
-
-// 4. Compose hooks from other hooks: useAuth → useUser + useLocalStorage.
-//    Build complex logic from small, focused, testable pieces.
-
-// 5. Functions returned from hooks should be wrapped in useCallback with proper
-//    deps to prevent stale closures and ensure stable references for consumers.
-//    Guard against SSR: typeof window !== 'undefined' for browser APIs.
-```
-::

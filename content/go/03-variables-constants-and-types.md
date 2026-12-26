@@ -7,499 +7,250 @@ tags: ["variables", "constants", "types"]
 
 # 03 — Variables, Constants & Types
 
-**Practice goal** · Choose a destination for a constant larger than 64 bits.
+In C or C++, forgetting to initialize a variable leaves random stack garbage in memory; in dynamic languages, everything starts as a boxed heap object or `undefined`. Go eliminates uninitialized memory completely: every variable you declare is zeroed down to the bit before your code can touch it, while constants exist purely inside the compiler with arbitrary mathematical precision (~256+ bits) and zero runtime footprint. A pro pictures every declaration by its exact byte representation on the stack and uses distinct named types so the compiler — at zero runtime cost — makes unit or ID mix-ups impossible to compile.
+
+**Practice goal** · Pick the right variable declaration form, exploit zero-value initialization safely, model domain invariants with named types and `iota` bitmasks, and eliminate `:=` block-shadowing bugs.
 
 ## Quick prediction
 
-What happens here, and why?
+Does this constant compile on a 64-bit machine, and what happens when you assign it to an `int`?
 
 ::code-wrapper{language="go"}
 ```go
-const limit = 1 << 80
+const huge = 1 << 80
+const ok   = huge >> 78
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Is valid as an untyped constant. Assigning it to an int fails because the destination has a fixed range.
+Both `const` lines compile cleanly! Untyped constants live exclusively in the compiler using arbitrary-precision arithmetic, so `1 << 80` does not overflow during compile-time math and `ok` evaluates to `4`. However, `x := huge` fails to compile (`constant 1208925819614629174706176 overflows int`) because a runtime `int` variable has a fixed 64-bit width.
 
 </details>
 
-## Variable Declaration — All Forms and When to Use Each
+## Variable Declaration Forms
+
+Go gives you four ways to bind a variable, each signaling clear intent to someone reading your code:
+
+| Form | Valid Scope | Idiomatic Use Case |
+|---|---|---|
+| `x := 42` | Inside functions only | Default choice for local variables when the inferred type (`int`) matches what you want |
+| `var x int64 = 42` | Package or function | When you need a specific width/interface (`int64`, `io.Reader`) instead of the literal's default type |
+| `var x Buffer` | Package or function | When you want the **zero value** ready for immediate use without an initializer |
+| `var ( ... )` | Package or function | Grouping related package-level state or multi-step local declarations cleanly |
 
 ::code-wrapper{language="go"}
 ```go
-// ┌─────────────────────────────────────────────────────────────────┐
-// │ Form            │ Scope        │ Use When                       │
-// │ ─────────────── │ ──────────── │ ────────────────────────────── │
-// │ var x int       │ any          │ need zero value, explicit type │
-// │ var x = 42      │ any          │ type inference at pkg scope    │
-// │ var x int = 42  │ any          │ explicit type + initial value  │
-// │ x := 42         │ func body    │ most common inside functions   │
-// │ var (...)       │ any          │ grouped package-level vars     │
-// └─────────────────────────────────────────────────────────────────┘
+var defaultTimeout = 30 * time.Second // package scope requires 'var' (':=' is illegal outside funcs)
 
-package server
-
-// Package-level declarations — use `var` (:= not allowed here).
-var (
-	shutdownChan = make(chan struct{})  // type inferred: chan struct{}
-	listenAddr   = ":8080"              // type inferred: string
-	maxProcs     = runtime.GOMAXPROCS(0) // type inferred: int (runtime call)
-)
-
-func example() {
-	// Inside functions — `:=` is idiomatic.
-	port := 8080
-	host, err := lookupHost("example.com")  // multi-value declaration
+func connect(addr string) error {
+	var retries int64 = 3              // explicit int64 instead of default int
+	conn, err := dial(addr, retries)   // short declaration for local call results
 	if err != nil {
-		return
+		return err
 	}
-
-	// `:=` with mixed new + existing variables — legal if ≥1 is new.
-	host2, err := lookupHost("other.com")  // host2 is new, err is reassigned
-	_ = host2
+	return conn.Close()
 }
 ```
 ::
 
-### `:=` rules and the shadowing trap
+### The `:=` Block-Shadowing Trap
+
+Inside the *same* lexical block, `a, err := ...` reuses an existing `err` as long as at least one variable on the left (`a`) is brand new. Inside a **nested `{ ... }` block** (`if`, `for`, `switch`), `:=` *always* declares fresh inner variables that hide outer ones!
+
+**❌ Naive Beginner Bug** — Accidentally shadowing an outer variable with `:=` inside an `if` block:
 
 ::code-wrapper{language="go"}
 ```go
-func shadowTrap() int {
-	x := 5
-
-	if true {
-		x := 10        // ❌ ANTI-PATTERN: declares a NEW x in the if-block scope
-		               //   shadows the outer x — outer x is never modified
-		fmt.Println(x) // 10 (inner x)
+var client *http.Client
+if useTLS {
+	client, err := newTLSClient() // DECLARES a brand-new inner 'client'!
+	if err != nil {
+		return err
 	}
-	fmt.Println(x)    // 5 (outer x unchanged)
-	return x           // returns 5
-
-	// ✅ CORRECT: use `=` to modify the outer variable:
-	// x = 10          // assignment, not declaration — modifies outer x
+	_ = client
 }
-
-// ⚠️ The same trap in for-loops (pre-Go 1.22):
-func loopShadowPre122() {
-	var fns []func()
-	for i := 0; i < 3; i++ {
-		fns = append(fns, func() { fmt.Println(i) })  // captures the SAME i
-	}
-	for _, f := range fns {
-		f()  // pre-1.22: prints 3 3 3 (all see final i=3)
-	}
-}
-
-// ✅ Fixed — pass as parameter (pre-1.22 pattern):
-func loopShadowFixed() {
-	var fns []func()
-	for i := 0; i < 3; i++ {
-		i := i  // ⚠️ creates a new i per iteration (pre-1.22 idiom)
-		fns = append(fns, func() { fmt.Println(i) })
-	}
-	// Go 1.22+ fixes this — loop vars are per-iteration by default.
-	// The `i := i` shadow is no longer needed (but doesn't hurt).
-}
+// BUG: outer 'client' here is STILL nil!
 ```
 ::
 
-## Zero Values — The Memory Story
+**✅ Pro Fix** — Pre-declare `err` (or assign into a temporary) and use plain `=` to mutate the outer variable:
 
 ::code-wrapper{language="go"}
 ```go
-// Every Go variable is initialized to its type's zero value.
-// No "uninitialized" memory ever exists — this is a safety guarantee.
-
-// ┌───────────────────────────────────────────────────────────────┐
-// │ Type          │ Zero value    │ Memory representation         │
-// │ ────────────  │ ────────────  │ ──────────────────────────── │
-// │ int, uint     │ 0             │ all zero bytes (e.g., 8 bytes)│
-// │ float64       │ 0.0           │ IEEE 754 all-zero = 0.0      │
-// │ bool          │ false         │ 0 byte                        │
-// │ string        │ ""            │ {ptr=nil, len=0} (16 bytes)   │
-// │ pointer       │ nil           │ 0x0 (8 bytes)                 │
-// │ slice         │ nil           │ {ptr=nil, len=0, cap=0} (24B)│
-// │ map           │ nil           │ pointer to nil hmap (8 bytes) │
-// │ chan          │ nil           │ pointer to nil hchan (8 bytes)│
-// │ func          │ nil           │ pointer to nil (8 bytes)      │
-// │ interface     │ nil           │ {type=nil, val=nil} (16 bytes)│
-// │ struct        │ all-zero      │ each field at its zero value  │
-// └───────────────────────────────────────────────────────────────┘
-
-func zeroValueDemo() {
-	var s []int
-	fmt.Println(s == nil)  // true — nil slice (ptr is nil, len 0, cap 0)
-
-	t := make([]int, 0)    // non-nil empty slice (ptr to real array, len 0, cap 0)
-	fmt.Println(t == nil)  // false
-
-	// Both have len=0 and range over them does nothing. BUT:
-	//   json.Marshal(s) → "null"     (nil slice)
-	//   json.Marshal(t) → "[]"       (empty slice)
-	// API consumers treat null and [] differently — be deliberate.
-}
-```
-::
-
-### Zero-value struct initialization
-
-::code-wrapper{language="go"}
-```go
-type Server struct {
-	Addr    string
-	Port    int
-	TLS     *tls.Config  // nil = no TLS (zero value is meaningful)
-	Timeout time.Duration
-}
-
-func zeroValueStruct() {
-	// Zero-value initialization — all fields at their zero values.
-	// Design structs so the zero value is usable (Go idiom).
-	var s Server
-	// s.Addr = "", s.Port = 0, s.TLS = nil, s.Timeout = 0
-
-	// `0` for Port is probably wrong — use a constructor:
-	srv := NewServer(":8080")
-	_ = srv
-}
-
-// ✅ Idiom: make zero values useful, provide constructors for required fields.
-func NewServer(addr string) *Server {
-	return &Server{
-		Addr:    addr,
-		Port:    8080,           // sensible default
-		Timeout: 30 * time.Second,
+var (
+	client *http.Client
+	err    error
+)
+if useTLS {
+	client, err = newTLSClient() // '=' mutates the outer 'client' variable
+	if err != nil {
+		return err
 	}
 }
-
-// ❌ ANTI-PATTERN: struct with required fields and no constructor.
-//   type Config struct { DSN string }  // zero value has empty DSN → runtime panic
-//   Users will write `var cfg Config` and forget DSN.
 ```
 ::
 
-## Constants — Compile-Time Immutability
+**Why**: Lexical scoping binds `:=` to the innermost `{}` block. Whenever every variable you want to update lives in an outer scope, `:=` silently creates a short-lived clone on the inner scope that vanishes at `}`.
+
+## Zero Values & Memory Layout
+
+Every allocated variable in Go starts with all bits cleared (`0`). Knowing what "all zero bytes" means for each type (on 64-bit architectures) explains half of Go's runtime behavior:
+
+| Type | Zero Value | Exact 64-bit Memory Representation |
+|---|---|---|
+| `int`, `int64`, `float64`, `bool` | `0`, `0.0`, `false` | 8 bytes (or 1 byte for `bool`) of `0x00` |
+| `string` | `""` | 16-byte header: `{ptr: nil, len: 0}` |
+| `[]T` (slice) | `nil` | 24-byte header: `{ptr: nil, len: 0, cap: 0}` (`append` and `len` work safely!) |
+| `map[K]V`, `chan T`, `*T`, `func()` | `nil` | 8-byte `0x00` pointer (reading a `nil` map works; **writing panics**!) |
+| `interface` (`any`, `error`) | `nil` | 16-byte pair: `{type: nil, data: nil}` |
+| `struct` | Every field zeroed | Contiguous block with every field set to its own zero value |
+
+### Nil Slice vs Empty Slice in JSON APIs
+
+Both a `nil` slice and an initialized empty slice have `len(s) == 0` and behave identically in `for range` and `append` — yet `encoding/json` serializes them differently:
 
 ::code-wrapper{language="go"}
 ```go
-// Constants are evaluated at compile time. They CANNOT be:
-//   - mutated at runtime
-//   - of types that require runtime computation (slices, maps, structs)
-//   - declared with function calls (unless the function is constant)
-
-const (
-	Pi       = 3.14159265358979323846264338327950288  // arbitrary precision
-	MaxInt32 = 1 << 31 - 1                              // compile-time arithmetic
-	DefaultPort = 8080
-)
-
-// Typed vs untyped:
-const (
-	TimeoutSeconds int = 30          // typed: must convert to use as int64
-	TimeoutGeneric   = 30            // untyped: adapts to any numeric context
-)
-
-func constantTypes() {
-	// Untyped constant adapts:
-	var i int = TimeoutGeneric        // ok — becomes int
-	var i64 int64 = TimeoutGeneric    // ok — becomes int64
-	var f float64 = TimeoutGeneric    // ok — becomes float64
-	_ = i; _ = i64; _ = f
-
-	// Typed constant requires explicit conversion:
-	var i2 int64 = int64(TimeoutSeconds)  // ok — explicit conversion
-	// var i3 int64 = TimeoutSeconds       // ❌ compile error: int ≠ int64
-	_ = i2
-}
+var nilSlice []string          // {ptr: nil, len: 0, cap: 0} -> json.Marshal emits: null
+emptySlice := []string{}       // {ptr: non-nil, len: 0, cap: 0} -> json.Marshal emits: []
+fmt.Println(nilSlice == nil, emptySlice == nil) // true false
 ```
 ::
 
-### Untyped constant precision — the power and the trap
+Frontend consumers often crash on `"items": null` when expecting `"items": []` — initialize API response slices with `make([]Item, 0)` or `[]Item{}` when an empty JSON array is part of your contract.
+
+### Make the Zero Value Useful
+
+Design structs so `var buf bytes.Buffer` or `var mu sync.Mutex` works immediately without calling an `Init()` method. When a struct *cannot* operate safely at its zero value (e.g., it requires a database pool), keep fields unexported and expose a `NewService(db)` constructor.
+
+## Untyped vs Typed Constants
+
+Untyped constants float above Go's strict type system until used in a typed expression, adapting seamlessly without casts — and performing compile-time float math without IEEE 754 rounding drift:
 
 ::code-wrapper{language="go"}
 ```go
-// Untyped constants have ARBITRARY precision (they're big.Int at compile time).
-// This lets you express values that don't fit in any runtime type:
+const untypedTimeout = 30        // untyped integer constant
+const typedTimeout int = 30      // locked to 'int'
 
-const (
-	Big = 1 << 100             // 2^100 — way bigger than int64 (2^63-1)
-	Small = Big >> 99          // 2^1 = 2 — works because Big is untyped
-)
-
-func bigConstants() {
-	// The constant itself is fine (compile-time):
-	fmt.Println(Small)         // 2
-
-	// But assigning to a runtime type fails if it doesn't fit:
-	// var x int = Big          // ❌ compile error: constant overflows int
-	var x int = Small           // ok — 2 fits in int
-	_ = x
-
-	// ⚠️ Float constant precision trap:
-	const Almost = 0.1 + 0.2   // 0.3 exactly (arbitrary precision at compile time)
-	var f float64 = 0.1 + 0.2  // 0.30000000000000004 (float64 arithmetic at runtime)
-	fmt.Println(Almost == 0.3) // true (compile-time, untyped)
-	fmt.Println(f == 0.3)      // false (runtime float64)
-}
+var a int64 = untypedTimeout     // compiles: adapts directly to int64
+var b int64 = int64(typedTimeout) // typed constant requires explicit conversion
 ```
 ::
 
-## `iota` — Beyond Simple Enums
+Notice the precision difference between compile-time untyped float math and runtime `float64` registers:
 
 ::code-wrapper{language="go"}
 ```go
-// iota resets to 0 in each const block and increments per LINE (not per use).
-
-// --- Basic enum ---
-type Weekday int
-const (
-	Sunday Weekday = iota    // 0
-	Monday                   // 1
-	Tuesday                  // 2
-	Wednesday                // 3
-	Thursday                 // 4
-	Friday                   // 5
-	Saturday                 // 6
-)
-
-// --- Bit flags (permissions) ---
-type Permission uint8
-const (
-	Read    Permission = 1 << iota    // 1  (00000001)
-	Write                              // 2  (00000010)
-	Execute                            // 4  (00000100)
-	Delete                             // 8  (00001000)
-	Admin    = Read | Write | Execute | Delete  // 15 — manual composition
-)
-
-func checkPerm(p, required Permission) bool {
-	return p&required == required  // all bits must be set
-}
-
-// --- Skipping with _ (file sizes) ---
-const (
-	_  = iota             // 0 — ignored (we don't need a "Byte" unit)
-	KB = 1 << (10 * iota) // 1 << 10 = 1024
-	MB                     // 1 << 20
-	GB                     // 1 << 30
-	TB                     // 1 << 40
-	PB                     // 1 << 50
-)
-
-// --- iota in expressions (state machine states) ---
-type State int
-const (
-	StateIdle State = iota     // 0
-	StateConnecting            // 1
-	StateConnected             // 2
-	StateDisconnecting         // 3
-	StateError    = -1         // explicit value, iota continues below
-)
-
-// --- iota for array index alignment ---
-const (
-	ColorRed = iota
-	ColorGreen
-	ColorBlue
-	ColorCount  // 3 — use as array size: [ColorCount]string
-)
-var colorNames = [ColorCount]string{"red", "green", "blue"}
+const exactThirds = 0.1 + 0.2 // evaluated in arbitrary-precision rational float at compile time
+x, y := 0.1, 0.2              // runtime IEEE 754 float64 variables
+fmt.Println(exactThirds == 0.3, x+y == 0.3) // true false
 ```
 ::
 
-### Adding `String()` to enums
+## `iota` — Enums, Bitmask Flags & Unit Multipliers
+
+Inside a `const ( ... )` block, `iota` starts at `0` on the first specification line and increments by `1` for **every line** in the block, repeating the previous expression whenever you omit the right-hand side.
 
 ::code-wrapper{language="go"}
 ```go
-// Go has no built-in enum string representation. Use `stringer` or manual.
+type Perm uint8
 
-// Manual approach — explicit, no code generation:
-type State int
 const (
-	StateIdle State = iota
-	StateConnecting
-	StateConnected
+	PermRead Perm = 1 << iota // 1 << 0 == 1 (0b0001)
+	PermWrite                 // 1 << 1 == 2 (0b0010)
+	PermExec                  // 1 << 2 == 4 (0b0100)
 )
-var stateNames = [...]string{"idle", "connecting", "connected"}
-func (s State) String() string {
-	if s < 0 || int(s) >= len(stateNames) {
-		return fmt.Sprintf("State(%d)", s)
-	}
-	return stateNames[s]
-}
 
-// `go generate` + `stringer` tool approach:
-//go:generate stringer -type=State -output=state_string.go
-// Produces a fast String() method — recommended for large enums.
+func Has(current, want Perm) bool { return current&want == want }
 ```
 ::
 
-## Named Types — Compile-Time Safety
+Skip `0` with `_ = iota` so an uninitialized zero-value struct field never silently masquerades as a valid enum state (like `RoleAdmin = 0`!):
 
 ::code-wrapper{language="go"}
 ```go
-// A `type` declaration creates a NEW type with the same underlying type.
-// Named types are NOT assignable to their underlying type without conversion.
+type Role uint8
 
+const (
+	_ Role = iota // 0 = invalid/unset zero value!
+	RoleViewer    // 1
+	RoleEditor    // 2
+	RoleAdmin     // 3
+)
+```
+::
+
+## Named Domain Types & the Blank Identifier (`_`)
+
+`type UserID int64` creates a **brand-new distinct type** (whereas `type Alias = int64` with `=` creates a mere alias for the exact same type). Named types carry zero memory or CPU overhead while stopping parameter-order bugs at compile time:
+
+::code-wrapper{language="go"}
+```go
 type UserID int64
-type AccountID int64
+type OrgID  int64
 
-func namedTypeSafety() {
-	var uid UserID = 42
-	var aid AccountID = 100
+func TransferOwner(u UserID, o OrgID) {}
 
-	// ❌ Compile error: cannot use uid (type UserID) as type AccountID
-	// _ = uid + aid
-
-	// ✅ Must convert explicitly — this is the safety feature:
-	combined := int64(uid) + int64(aid)  // ok — both converted to int64
-	_ = combined
-
-	// Methods on named types:
-	fmt.Println(uid)  // calls UserID.String() if defined, else prints the number
-}
-
-// Domain modeling with named types — prevents entire classes of bugs:
-type (
-	Celsius    float64
-	Fahrenheit float64
-	Kelvin     float64
-)
-
-func (c Celsius) ToF() Fahrenheit { return Fahrenheit(c*9/5 + 32) }
-func (c Celsius) ToK() Kelvin     { return Kelvin(c + 273.15) }
-func (c Celsius) String() string  { return fmt.Sprintf("%.1f°C", c) }
-
-// ⚠️ Named types share operations with their underlying type:
-//   Celsius(100) > Celsius(50)  // ✅ comparison works (float64 comparison)
-//   Celsius(100) + Celsius(50)  // ✅ arithmetic works (float64 arithmetic)
-//   Celsius(100) + 50.0         // ❌ untyped 50.0 works, but typed float64 doesn't
+// TransferOwner(OrgID(9), UserID(1)) // COMPILE ERROR: cannot use OrgID as UserID!
 ```
 ::
 
-## Type Inference Rules
+You can also use the write-only blank identifier `_` as a zero-cost compile-time assertion that a type implements an interface:
 
 ::code-wrapper{language="go"}
 ```go
-func typeInference() {
-	var i = 42          // int   (default for integer literals)
-	var f = 3.14        // float64 (default for float literals)
-	var s = "hello"     // string
-	var b = true        // bool
-	var r = 'A'         // rune (int32) — single quotes = rune literal
-
-	// Inferred from function return type:
-	var ctx = context.Background()  // context.Context
-
-	// ⚠️ Numeric literal defaults:
-	//   integer → int
-	//   float   → float64
-	//   rune    → rune (int32)
-	//   There's NO way to make `x := 42` infer int64 — use `var x int64 = 42`
-
-	// Inferred from composite literal:
-	m := map[string]int{"a": 1}  // map[string]int
-	sl := []int{1, 2, 3}         // []int
-	st := struct{ X int }{X: 5}  // anonymous struct
-
-	// ⚠️ nil has no type — can't infer:
-	// var x = nil  // ❌ compile error: use of untyped nil
-	var p *int = nil  // ✅ explicit type
-	_ = p
-}
-```
-::
-
-## The Blank Identifier `_`
-
-::code-wrapper{language="go"}
-```go
-// `_` discards a value. It's a write-only identifier — you can't read it.
-
-// 1. Discard unwanted return values:
-_, err := os.Open("file.txt")  // don't care about the file, just the error
-for _, v := range items {       // don't care about the index
-	_ = v
-}
-
-// 2. Discard an assignment to suppress "unused variable" error:
-func _suppress() {
-	x := expensiveComputation()
-	_ = x  // suppress unused error — but this is a code smell, prefer to use x
-}
-
-// 3. Import for side effects (blank import):
-import _ "github.com/lib/pq"  // runs pq's init() to register the postgres driver
-
-// 4. Interface satisfaction check (compile-time assertion):
-var _ io.Reader = (*MyReader)(nil)  // fails to compile if *MyReader doesn't satisfy io.Reader
-
-// 5. Explicitly ignore a channel receive:
-<-done  // wait for done signal, discard the value
+var _ fmt.Stringer = (*UserID)(nil) // fails at compile time if UserID drops String() string
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Safety**: `type UserID int64` prevents passing a `UserID` where an `AccountID` is expected — the compiler catches the bug. Use named types for all domain IDs, currency amounts, and measurement units. The zero cost (no runtime overhead) makes this a no-brainer.
-- **Idiom**: design structs so the zero value is immediately usable — `sync.Mutex{}`, `bytes.Buffer{}`, `http.Server{}` all work without initialization. If a field has no sensible zero value, make it unexported and require a constructor.
-- **Performance**: untyped constants avoid conversion overhead — `const Size = 1024` compiles to a literal instruction with zero conversion. Typed constants may need an implicit conversion at each use site.
-- **Idiom**: use `var _ Interface = (*Type)(nil)` at package scope to assert interface satisfaction at compile time — catches breakage when a method signature changes.
-- **Debug**: `go vet -shadow` (or `golangci-lint` with `shadow` enabled) catches variable shadowing — `x := 10` inside an `if` block that shadows an outer `x`. Enable in CI.
-- **Idiom**: `iota` with `1 << iota` is the clean way to define bit flags — each flag gets a distinct power-of-2 value. Compose with `|` (OR), test with `&` (AND), remove with `&^` (AND NOT).
+- **Safety**: Never assign `0` (`iota`'s first value) to a privileged or destructive enum state like `StatusApproved` or `RoleAdmin` — any uninitialized struct field defaults to `0`! Reserve `0` for `Unknown` / `_`.
+- **Idiom**: Prefer untyped constants (`const MaxBatch = 500`) over typed constants (`const MaxBatch int = 500`) unless exporting an enum type like `time.Duration`; callers avoid noisy `int64(MaxBatch)` casts.
+- **Tooling**: Generate fast `.String()` methods for `iota` enums automatically with `//go:generate go run golang.org/x/tools/cmd/stringer@latest -type=Role` so logs print `RoleAdmin` instead of `3`.
+- **Debug**: Enable `govet`'s `shadow` analyzer inside `.golangci.yml` to fail CI whenever an inner `err :=` or `ctx :=` accidentally shadows an outer variable.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`:=` requires at least one new variable**: `x, y := 1, 2` then `x, y := 3, 4` → compile error (no new variable). Use `=`.
-- **`:=` in a new scope shadows**: `if true { x := 5 }` declares a new `x`, not reassigning outer `x`. Use `=` to modify the outer variable.
-- **nil slice vs empty slice**: `var s []int` (nil, `s == nil` true) vs `s := []int{}` (non-nil, empty). `json.Marshal(nil)` → `null`; `json.Marshal([]int{})` → `[]`. APIs may treat these differently.
-- **nil interface vs nil concrete value**: `var p *int = nil; var i any = p; i == nil` → `false`. The interface holds `(*int, nil)`, not a nil interface. See chapter 12.
-- **Untyped constant overflow**: `const Big = 1 << 100` is fine (arbitrary precision), but `var x int = Big` → compile error (overflows int). Untyped constants only overflow when assigned to a type.
-- **`var x = nil` is illegal**: `nil` has no type, so type inference fails. Use `var x *int = nil`.
-- **Named types and literals**: `var c Celsius = 25.0` works (literal is untyped, adapts to `Celsius`), but `var c Celsius = float64(25.0)` → compile error (typed value needs conversion).
-- **`iota` increments per line**: in a `const` block, `iota` is 0 on the first line, 1 on the second — even if a line doesn't use `iota`. `const ( A = iota; B = 10; C = iota )` → A=0, B=10, C=2 (not 1).
-- **Constants can't reference runtime values**: `const Now = time.Now()` → compile error. Use `var` for runtime-computed values.
-- **Zero value of `time.Duration` is 0**: `var d time.Duration` → 0 (not "no duration"). `0 * time.Second` = 0ns. This is meaningful — check `d == 0` to detect "unset".
+- **Gotcha (`var x = nil` will not compile)**: `nil` is overloaded across pointers, slices, maps, channels, funcs, and interfaces, so the compiler cannot infer a single concrete type from `x := nil`. Always specify the type: `var p *User = nil` (or simply `var p *User`).
+- **Gotcha (`iota` counts lines, not uses)**: In `const ( A = 100; B = iota )`, `B` equals **`1`**, not `0`, because `B` sits on the second constant line (index 1) of the `const` block.
+- **Gotcha (Writing to a zero-value `nil` map panics)**: Unlike a `nil` slice where `append(s, 1)` allocates automatically, `var m map[string]int; m["a"] = 1` crashes with `panic: assignment to entry in nil map`. Always initialize writable maps with `m := make(map[string]int)` or `m := map[string]int{}`.
+- **Gotcha (Named types vs untyped literals vs typed variables)**: `var d time.Duration = 5` compiles because `5` is an untyped constant that adapts to `time.Duration` (`int64`), whereas `sec := 5; var d time.Duration = sec` fails to compile and requires `time.Duration(sec) * time.Second`.
+- **Gotcha (Go 1.22+ loop variable scoping)**: Before Go 1.22, `for i, v := range items` reused a single memory address for `i` and `v` across all iterations, breaking closures/goroutines unless you wrote `v := v`. Go 1.22+ allocates per-iteration variables automatically as long as `go.mod` specifies `go 1.22` or newer.
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+What does `loadPort()` return when `os.Getenv("PORT")` is `"9090"`?
 
 ::code-wrapper{language="go"}
 ```go
-const x = 1 << 62
-var y int = x
-var z int64 = x
-var w float64 = x
-
-fmt.Println(y, z, w)
+func loadPort() (int, error) {
+	port := 8080
+	if raw := os.Getenv("PORT"); raw != "" {
+		port, err := strconv.Atoi(raw)
+		if err != nil {
+			return 0, err
+		}
+		_ = port
+	}
+	return port, nil
+}
 ```
 ::
 
-What happens?
-::
 <details>
 <summary>Answer</summary>
 
-All three assignments compile and work:
+It returns **`8080, nil`** — silently ignoring `PORT=9090`!
 
-::code-wrapper{language="text"}
-```text
-4611686018427387904 4611686018427387904 4.611686018427388e+18
-```
-::
+Inside the `if` block, `port, err := strconv.Atoi(raw)` uses `:=` inside a nested scope. Because `err` is new, Go allows `:=`, which creates a **brand-new inner `port` variable** scoped strictly to the `if` body and leaves the outer `port` untouched at `8080`.
 
-`1 << 62` = 4,611,686,018,427,387,904, which fits in:
-- `int` (64-bit: max 2^63-1) ✅
-- `int64` (max 2^63-1) ✅
-- `float64` (can represent integers up to 2^53 exactly; beyond that, precision loss) — `w` prints in scientific notation with rounding
-
-The key: `x` is an **untyped constant** with arbitrary precision. It adapts to each type's context. If it were `const x = 1 << 65`, the `int` and `int64` assignments would fail (overflow) but `float64` would still work (float64 can represent large exponents).
+Fix it by declaring `var err error` before updates (or using a distinct variable name like `parsed, err := strconv.Atoi(raw)` followed by `port = parsed`).
 
 </details>
 
 ## 📚 What's Next
 
-→ [04 — Basic Types & Conversions](/go/04-basic-types-and-conversions) — integer overflow behavior, float64 precision, rune vs byte, string internals, and safe conversion patterns.
+→ [04 — Basic Types & Conversions](/go/04-basic-types-and-conversions) — silent integer overflow, IEEE 754 float traps, UTF-8 string memory layout, `[]byte` ↔ `string` copy allocations, and zero-allocation string builders.

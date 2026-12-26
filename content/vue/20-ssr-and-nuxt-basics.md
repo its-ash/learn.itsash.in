@@ -7,6 +7,8 @@ tags: ["ssr", "nuxt", "basics"]
 
 # 20 — SSR & Nuxt Basics
 
+In Server-Side Rendering (SSR), your Vue code runs twice in two radically different worlds: once in a Node/Nitro server process to emit fast, indexable HTML, and a second time in the user's browser to **hydrate**—walking the existing server DOM and attaching event listeners without re-creating elements. This dual execution hides two classic traps: **cross-request state leaks** (when a singleton server variable shows User A's session to User B) and **hydration mismatches** (when server HTML and client VNodes disagree on timestamps, IDs, or browser globals). A pro writes universal Vue where the initial render is 100% deterministic across server and browser, deferring browser-only APIs to `onMounted`.
+
 **Practice goal** · Keep a generated identifier stable through hydration.
 
 ## Quick prediction
@@ -22,344 +24,165 @@ const id = useState('id', () => Math.random())
 <details>
 <summary>Check your reasoning</summary>
 
-Nuxt transfers the initialized value to hydration. Independent random calls can disagree.
+No hydration mismatch! Nuxt's `useState` runs the initializer factory once on the server, serializes the number into the HTML payload, and restores that exact value during client hydration instead of calling `Math.random()` a second time. (For DOM `id` attributes in Vue 3.5+, prefer Vue's built-in SSR-stable `useId()`.)
 
 </details>
 
-## SSR Lifecycle — Server vs Client
+## SSR vs Client Hydration Lifecycle
 
-::code-wrapper{language="typescript" filename="ssr-lifecycle.ts"}
+| Phase | Server (Node / Nitro) | Client Hydration (Browser) |
+|---|---|---|
+| **App Instance** | Fresh `createSSRApp()` per HTTP request | Single `createSSRApp()` mounted to `#app` |
+| **`setup()`** | Runs once to build initial state | Runs once to build matching VNode tree |
+| **Watchers / Effects** | Disabled (no reactive re-renders on server) | Active and tracking dependencies |
+| **`onServerPrefetch`** | Awaited before `renderToString()` | Ignored |
+| **`onMounted` / `onUnmounted`** | **Never runs** (no DOM exists) | Runs *after* hydration succeeds |
+
+Hydration is **not** a fresh render. Vue walks the server's real DOM nodes alongside its client VNodes; if tag names or text differ, Vue bails out, logs a Hydration Mismatch warning, destroys the server DOM subtree, and re-renders from scratch—causing layout shift and flickering UI.
+
+## Raw Vue SSR — `onServerPrefetch` & Request Isolation
+
+On a server, module-level singletons persist across every user's HTTP request. Always instantiate `createSSRApp` and `createPinia` inside the request handler, serialize Pinia's state into the HTML response, and restore it before client mount.
+
+::code-wrapper{language="typescript" filename="entry-server.ts"}
 ```typescript
-// ── Server-side rendering lifecycle: ────────────────────
-// 1. createApp() — app instance created (per-request in production)
-// 2. setup() runs for all components — refs, computed, watchers registered
-// 3. onServerPrefetch callbacks fire — async data fetching
-// 4. Server waits for all onServerPrefetch promises to resolve
-// 5. renderToString() — renders the component tree to HTML string
-// 6. HTML + serialized state sent to client
-
-// ── Client hydration lifecycle: ──────────────────────────
-// 1. Browser receives HTML + JS bundle
-// 2. HTML is displayed immediately (user sees content before JS loads)
-// 3. createApp() — same component tree created on client
-// 4. onServerPrefetch SKIPPED — server already fetched the data
-// 5. Hydration: Vue "attaches" to existing DOM (no re-render, just event listeners)
-// 6. If DOM matches expected VNodes: seamless. If not: hydration mismatch warning.
-
-// ── Key difference: hydration is NOT a re-render ─────────
-// Vue assumes the server HTML is correct and just adds interactivity.
-// If the client and server produce different HTML, Vue discards the server
-// HTML and re-renders from scratch (expensive, visible flash).
-```
-::
-
-## onServerPrefetch — Data Preloading on Server
-
-::code-wrapper{language="typescript" filename="SSRDataFetch.ts"}
-```typescript
-import { ref, onServerPrefetch, onMounted } from 'vue'
-
-const data = ref(null)
-
-// ── onServerPrefetch: runs ONLY on the server during SSR ──
-// The callback returns a promise — server waits for resolution before rendering.
-// The fetched data is in the component's reactive state when HTML is generated.
-onServerPrefetch(async () => {
-  const res = await fetch('https://api.example.com/data')
-  data.value = await res.json()
-})
-
-// ── Client-side: fetch if data wasn't provided by SSR (no SSR data) ──
-// During hydration, onServerPrefetch is skipped — data stays null if not injected.
-// This onMounted acts as a fallback for client-side navigation (SPA mode).
-onMounted(async () => {
-  if (!data.value) {
-    const res = await fetch('/api/data')
-    data.value = await res.json()
-  }
-})
-```
-::
-
-## State Serialization — Server to Client
-
-::code-wrapper{language="typescript" filename="state-serialization.ts"}
-```typescript
-import { createSSRApp } from 'vue'
-import { renderToString } from '@vue/server-renderer'
-import { createPinia } from 'pinia'
-import App from './App.vue'
-
-// ── Server: render + serialize state ─────────────────────
-export async function serverRender() {
-  const pinia = createPinia()  // FRESH per request (no cross-request leaks)
-  const app = createSSRApp(App)
-  app.use(pinia)
-
-  // ── Pre-populate Pinia stores (equivalent to onServerPrefetch) ──
-  const userStore = useUserStore(pinia)
-  await userStore.fetchUser()
-
-  // ── Render to HTML string ──
+export async function renderRequest() {
+  const pinia = createPinia() // fresh per HTTP request — prevents user data bleed!
+  const app = createSSRApp(App).use(pinia)
   const html = await renderToString(app)
-
-  // ── Serialize Pinia state for client hydration ──
-  const state = JSON.stringify(pinia.state.value)
-
-  // ── Inject into HTML: client reads this on load ──
-  return `
-    <div id="app">${html}</div>
-    <script>window.__PINIA_STATE__ = ${state}</script>
-  `
-}
-
-// ── Client: hydrate with server state ───────────────────
-export function clientHydrate() {
-  const pinia = createPinia()
-
-  // ── Restore server state before mounting ──
-  if (window.__PINIA_STATE__) {
-    pinia.state.value = window.__PINIA_STATE__  // replace, not merge
-  }
-
-  const app = createSSRApp(App)  // createSSRApp for hydration (not createApp)
-  app.use(pinia)
-  app.mount('#app')  // hydrates existing DOM, doesn't re-render
+  const payload = JSON.stringify(pinia.state.value).replace(/</g, '\\u003c')
+  return `<div id="app">${html}</div><script>window.__PINIA__=${payload}</script>`
 }
 ```
 ::
 
-## Hydration Mismatches — Causes and Fixes
+Notice `.replace(/</g, '\\u003c')`: if a user's name contains `</script>`, raw `JSON.stringify` breaks out of the script tag and triggers XSS! On the client, restore `pinia.state.value = window.__PINIA__` before `app.mount('#app')`.
 
-::code-wrapper{language="typescript" filename="hydration-mismatches.ts"}
+Inside raw SSR components, pre-populate data with `onServerPrefetch` and guard client-only SPA navigations in `onMounted`:
+
+::code-wrapper{language="typescript" filename="useSSRProfile.ts"}
 ```typescript
-import { ref, computed, onMounted } from 'vue'
-
-// ── 1. Date/time-based rendering (server time ≠ client time) ──
-const now = ref(new Date())
-// Server renders 14:00, client renders 14:01 → mismatch
-// Fix: render relative time on client only, or use a fixed timestamp from server
-
-const formattedTime = computed(() => {
-  // ❌ Bad: server and client compute different values
-  return new Date().toLocaleTimeString()  // different on server vs client
-
-  // ✅ Good: use a fixed timestamp (from server data)
-  return new Date(serverTimestamp.value).toLocaleTimeString()
+const profile = ref<Profile | null>(null)
+onServerPrefetch(async () => { profile.value = await api.getProfile() })
+onMounted(async () => {
+  if (!profile.value) profile.value = await api.getProfile() // SPA nav fallback
 })
-
-// ── 2. Math.random() in render ──────────────────────────
-const randomId = Math.random()  // different on server and client
-// Fix: generate random IDs in onMounted (client-only) or use UUID from server
-
-// ── 3. window/document in template or setup ─────────────
-// Server: no window → undefined or error
-const width = ref(0)
-// ❌ Bad: window in setup — crashes on server
-// const width = ref(window.innerWidth)
-// ✅ Good: read in onMounted (client-only)
-onMounted(() => { width.value = window.innerWidth })
-
-// ── 4. v-if based on client-only state ───────────────────
-const isClient = ref(false)
-onMounted(() => { isClient.value = true })  // true only on client
-// Server renders v-if="false" (hidden), client renders v-if="true" (shown) → mismatch
-// Fix: use ClientOnly wrapper (Nuxt) or :disabled on Teleport
-
-// ── 5. CSS order differences (server vs client bundle) ──
-// Different CSS load order can cause different computed styles.
-// Not a Vue issue per se, but manifests as hydration warning.
 ```
 ::
 
-## Nuxt — Universal Rendering Architecture
+## Hydration Mismatches — Classic Traps & Pro Fixes
 
-::code-wrapper{language="typescript" filename="nuxt-patterns.ts"}
+Any non-deterministic value or browser API read synchronously inside `<script setup>` or `<template>` guarantees a crash or hydration mismatch.
+
+❌ **Naive `<script setup>` (crashes SSR on `window` & mismatches on `Math.random`)**:
+
+::code-wrapper{language="typescript"}
 ```typescript
-// ── Nuxt 3: file-based routing, auto-imports, universal rendering ──
+const inputId = `field-${Math.random()}` // ❌ Server ID !== Client ID
+const width = ref(window.innerWidth)     // ❌ ReferenceError: window is not defined
+```
+::
 
-// ── 1. useFetch: Nuxt's built-in data fetching (SSR + client) ──
-import { useFetch, useAsyncData } from '#imports'  // auto-imported
+✅ **Pro fix — `useId()` for deterministic IDs + `onMounted` for browser APIs**:
 
-// useFetch: handles SSR pre-fetch, client hydration, and client-side refetch
-const { data: users, pending, error, refresh } = await useFetch('/api/users')
-// Server: fetches during SSR, serializes result in payload
-// Client: hydrates from payload (no re-fetch), refetches on client navigation
+::code-wrapper{language="typescript" filename="SSRSafeField.ts"}
+```typescript
+import { ref, onMounted, onUnmounted, useId } from 'vue'
 
-// ── 2. useAsyncData: custom fetcher with SSR ──
-const { data } = await useAsyncData('users', async () => {
-  // Custom fetcher — Nuxt handles SSR serialization + hydration
-  const res = await $fetch('/api/users')
-  return res
+const inputId = useId() // ✅ Vue 3.5+ deterministic tree-based ID on server & client
+const width = ref(0)    // ✅ Both server & initial hydration render 0
+
+onMounted(() => {
+  const sync = () => { width.value = window.innerWidth }
+  sync()
+  window.addEventListener('resize', sync)
+  onUnmounted(() => window.removeEventListener('resize', sync))
 })
-
-// ── 3. Server routes (Nuxt server API) ──
-// server/api/users.get.ts:
-// export default defineEventHandler(async () => {
-//   return await db.query('SELECT * FROM users')
-// })
-
-// ── 4. ClientOnly: render children only on client (avoid mismatch) ──
-// <ClientOnly>
-//   <MapComponent />  <!-- rendered only after hydration -->
-//   <template #fallback>
-//     <div>Loading map…</div>  <!-- server + initial client -->
-//   </template>
-// </ClientOnly>
-
-// ── 5. SSR-safe window access: import.meta.client ──
-if (import.meta.client) {
-  // Client-only code — safely skipped on server
-  window.addEventListener('resize', handler)
-}
 ```
 ::
 
-## SSR-Safe Composables
+## Nuxt — Universal Data Fetching & Payload Forwarding
 
-::code-wrapper{language="typescript" filename="ssr-safe-composables.ts"}
+Nuxt eliminates manual state serialization with `useFetch`, `useAsyncData`, and `useState`.
+
+❌ **Naive raw `$fetch` in `<script setup>` (double-fetches on server AND client!)**:
+
+::code-wrapper{language="typescript"}
 ```typescript
-import { ref, onMounted, onScopeDispose, watch, type Ref } from 'vue'
+// ❌ Runs on server during SSR, throws away result, then fetches AGAIN on hydration!
+const users = await $fetch('/api/users')
+```
+::
 
-// ── SSR-safe composable: handles server (no DOM) and client ──
-export function useWindowWidth(): Ref<number> {
-  const width = ref(0)
+✅ **Pro fix — `useFetch` / `useAsyncData` for SSR payload deduplication**:
 
-  // ── onMounted: client-only — server never runs it ──
-  onMounted(() => {
-    width.value = window.innerWidth
-    const handler = () => { width.value = window.innerWidth }
-    window.addEventListener('resize', handler)
-    onScopeDispose(() => window.removeEventListener('resize', handler))
-  })
+::code-wrapper{language="typescript" filename="app/pages/users.vue"}
+```typescript
+// ✅ Fetches once on server, embeds in Nuxt payload, hydrates with 0 client network calls
+const { data: users, status, error, refresh } = await useFetch('/api/users', {
+  pick: ['id', 'name'], // trims unused JSON fields from HTML payload size
+})
+```
+::
 
-  // ── Server: width stays 0 (no window) ──
-  // Client: width updates on mount (hydration-compatible — 0 matches server)
-  return width
-}
+Reserve raw `$fetch('/api/users', { method: 'POST' })` for client-side event handlers (button clicks, form submissions), and wrap third-party canvas/map widgets in Nuxt's `<ClientOnly>`:
 
-// ── SSR-safe localStorage composable ──
-export function useLocalStorage(key: string, initial: string): Ref<string> {
-  const value = ref(initial)
-
-  // ── onMounted: client-only — localStorage doesn't exist on server ──
-  onMounted(() => {
-    const stored = localStorage.getItem(key)
-    if (stored !== null) value.value = stored
-
-    // Watch: save to localStorage on change
-    watch(value, (newVal) => {
-      localStorage.setItem(key, newVal)
-    })
-  })
-
-  return value
-}
+::code-wrapper{language="html"}
+```html
+<ClientOnly fallback-tag="div" fallback="Loading interactive map...">
+  <LeafletMap />
+</ClientOnly>
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-// ── 1. createSSRApp vs createApp ──
-// createSSRApp: hydrates existing DOM (SSR) — doesn't re-render on mount.
-// createApp: replaces DOM (SPA) — creates new DOM from scratch.
-// Using createApp for SSR: full re-render, hydration warning, flash of content.
-
-// ── 2. Hydration: Vue assumes server HTML is correct ──
-// If mismatch: Vue discards server HTML, re-renders. Visible flash + perf cost.
-// Debug: run in dev mode — Vue logs hydration mismatch warnings with details.
-
-// ── 3. Pinia: createPinia per request on server ──
-// Module-scoped Pinia leaks state between requests (security bug).
-// Nuxt handles this automatically; custom SSR must create per-request.
-
-// ── 4. ClientOnly: skip SSR for client-only components ──
-// Maps, charts, webcams — anything requiring window/canvas.
-// Server renders fallback, client renders real content after hydration.
-
-// ── 5. import.meta.client / import.meta.server (Nuxt/Vite) ──
-// Tree-shakeable: client-only code removed from server bundle and vice versa.
-// Better than typeof window checks (runtime check, not build-time elimination).
-```
-::
+- **Tree-Shaking**: Gate environment-specific logic with `if (import.meta.client)` or `if (import.meta.server)` instead of `typeof window !== 'undefined'`—Vite statically eliminates dead branches so server secrets never enter client bundles.
+- **Performance (Nuxt Route Rules)**: Mix rendering modes per route in `nuxt.config.ts` via `routeRules`—prerender static marketing pages (`'/': { prerender: true }`), cache product pages at the edge (`'/shop/**': { swr: 3600 }`), and run private dashboards client-only (`'/admin/**': { ssr: false }`).
+- **Performance (Lazy Hydration)**: Defer hydrating below-the-fold components in Vue 3.5+ / Nuxt (`<LazyComments hydrate-on-visible />`) so main-thread JS stays idle until the user scrolls down.
+- **Safety**: Use `useState('key', () => init)` instead of module-level `export const state = ref(...)` in Nuxt composables so state stays isolated per request on the server.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
+- **Gotcha (Timezone Mismatch)**: `new Date(post.createdAt).toLocaleTimeString()` formats in `UTC` on most cloud servers and in the user's local timezone on the browser, triggering a text mismatch. Format localized dates inside `<ClientOnly>` / `<NuxtTime>` or enforce an explicit `timeZone` in `Intl.DateTimeFormat`.
+- **Gotcha (Invalid HTML Nesting)**: Putting a `<div>` inside a `<p>` or omitting `<tbody>` inside `<table>` causes the browser's HTML parser to silently rewrite the server DOM before Vue hydrates, breaking Vue's VNode cursor walk.
+- **Gotcha (Uncaught `onServerPrefetch` Rejections)**: An unhandled rejection inside `onServerPrefetch` aborts `renderToString()` and turns the whole HTTP request into a `500` error. Catch non-critical failures gracefully.
+- **Gotcha (SSR Memory Leaks)**: Registering `setInterval` or global event listeners directly inside `<script setup>` (outside `onMounted`) leaks forever in the Node server process because `onUnmounted` never executes on the server!
+
+## 🔍 Spot the Bug
+
+Two concurrent users hit this SSR app at the same millisecond. User B suddenly sees User A's shopping cart! Where is the leak?
+
+::code-wrapper{language="typescript" filename="composables/useCart.ts"}
 ```typescript
-// ── 1. Module-scoped state leaks across SSR requests ──
-// const shared = ref(0) at module scope → Request A's data visible to Request B.
-// Fix: create state per-request (Pinia, or factory function in app creation).
+import { ref } from 'vue'
 
-// ── 2. onServerPrefetch errors crash SSR if not caught ──
-// If onServerPrefetch throws, the entire server render fails (500 error).
-// Wrap in try/catch, or use Nuxt's useFetch (auto error handling).
+const items = ref<string[]>([])
 
-// ── 3. Hydration mismatch on Date formatting ──
-// Server: UTC timezone. Client: user's timezone.
-// Same timestamp → different formatted strings → mismatch.
-// Fix: format on client only (ClientOnly) or use UTC consistently.
-
-// ── 4. Teleport to="body" breaks on server (no document) ──
-// Use :disabled="typeof document === 'undefined'" or Nuxt's <Teleport> wrapper.
-// Server renders in-place, client teleports on hydration.
-
-// ── 5. Third-party libraries requiring window crash SSR ──
-// Wrap in <ClientOnly> or import dynamically in onMounted.
-// Or: use Nuxt plugin with mode: 'client' (only registered on client).
-
-// ── 6. Async setup + SSR: requires Suspense ──
-// Top-level await in setup makes the component async.
-// On server: renderToString waits for it. On client: needs <Suspense>.
-```
-::
-
-## 🧠 Spot the Bug
-
-An SSR app shows a hydration mismatch warning for a clock component.
-
-::code-wrapper{language="vue" filename="ClockBug.vue"}
-```vue
-<script setup>
-import { ref, onMounted } from 'vue'
-
-const time = ref(new Date().toLocaleTimeString())  // ← computed at setup time
-</script>
-
-<template>
-  <div>Current time: {{ time }}</div>
-</template>
+export function useCart() {
+  const add = (sku: string) => items.value.push(sku)
+  return { items, add }
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`new Date().toLocaleTimeString()` runs during `setup()` — on the server, it captures the server's time at render time. On the client, `setup()` runs during hydration and captures a *different* time (milliseconds or seconds later, possibly a different timezone). The server HTML says "14:00:00.000" but the client computes "14:00:00.250" — mismatch.
+`const items = ref([])` is declared at **ES module scope**. In a browser SPA, one tab serves one user; in a Node/Nitro SSR server, a single Node process imports `useCart.ts` once and shares that module-scoped `items` array across **every user's HTTP request** (Cross-Request State Pollution).
 
-**Fix** — render the time only on the client (after hydration) or use a fixed timestamp from the server:
+Move shared SSR state into a request-scoped Pinia store or Nuxt's `useState`:
 
-::code-wrapper{language="vue" filename="ClockFixed.vue"}
-```vue
-<script setup>
-import { ref, onMounted } from 'vue'
-
-const time = ref('')
-
-onMounted(() => {
-  // Client-only: updates after hydration — no mismatch
-  time.value = new Date().toLocaleTimeString()
-})
-</script>
-
-<template>
-  <div>Current time: {{ time || 'Loading…' }}</div>
-</template>
+::code-wrapper{language="typescript"}
+```typescript
+export function useCart() {
+  const items = useState<string[]>('cart-items', () => []) // isolated per SSR request!
+  const add = (sku: string) => items.value.push(sku)
+  return { items, add }
+}
 ```
 ::
 
-**The lesson**: any value that depends on "when" it's computed (Date, Math.random, performance.now) will differ between server render and client hydration. Compute it in `onMounted` (client-only) or use a fixed value from server-side data.
+Never mutate module-level `ref` or `reactive` singletons during SSR.
 
 </details>

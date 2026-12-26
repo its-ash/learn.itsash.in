@@ -1,654 +1,256 @@
 ---
 title: "01 — Introduction & How LLMs Work"
-description: "Next-token prediction, tokenization, context budgets — the mechanistic model every technique builds on."
+description: "Next-token prediction, subword tokenization, context budgets, and positional attention — the mechanical mental model behind every pro prompt."
 section: "Foundations"
-tags: ["introduction", "how", "llms", "work"]
+tags: ["next-token-prediction", "tokenization", "context-window", "attention", "foundations"]
 ---
 
 # 01 — Introduction & How LLMs Work
 
-A prompt tells a model what to do with supplied information. Start with a short source sentence and one question whose answer you can check yourself. Compare every claim in the reply with the source before changing the wording.
+When a newcomer gets a bad answer from an AI assistant, they usually react as if they are talking to a careless human intern: *"Why didn't it read what I meant? Let me ask again more politely!"*
 
-**Practice goal** · Remove an unsupported explanation from a sales summary.
+When a Staff Prompt Engineer gets a bad answer, they ask a completely different question: **"Given the exact subword tokens I placed in the window, why did the probability distribution favor those next tokens?"**
 
-## Quick prediction
+An LLM does not "think" ahead before speaking, does not see individual letters the way your eyes do, and does not remember yesterday's conversation. It does **one mechanical operation** in a loop: take every token in the current window and predict the single most plausible next token, then append that token and repeat. Once you truly see that loop, mysterious AI failures become predictable — and fixable — in seconds.
 
-What would a reliable answer look like?
+## Quick Prediction
 
-> Summarize “Revenue rose from 8 to 10” without adding a cause.
+Compare these two prompts sent to the exact same model on a clean chat session:
+
+> **Prompt A:**
+> Summarize this sales update: "Q3 revenue rose from $8.2M to $10.1M." Explain why revenue grew in one sentence.
+
+> **Prompt B:**
+> Summarize this sales update in one sentence using ONLY facts stated in the quote: "Q3 revenue rose from $8.2M to $10.1M." If the reason for the change is not stated, explicitly write: "No cause was provided."
+
+What will the model write for Prompt A, and why does it invent a business story even though it "knows" lying is bad?
 
 <details>
 <summary>Check your reasoning</summary>
 
-A valid answer gives the change. A cause would be invented because the input contains none.
+For **Prompt A**, the model will almost certainly invent a plausible-sounding business cause — such as *"Q3 revenue grew by $1.9M due to stronger enterprise demand and seasonal expansion."*
+
+Why? Because in billions of pages of business reports in its training data, the phrase *"Explain why revenue grew"* is followed 99.9% of the time by a causal business explanation, and almost never by *"Your prompt didn't tell me."* Prompt A cornered the probability distribution into inventing a cause to satisfy your command. **Prompt B** reshapes the continuation space by explicitly making `"No cause was provided."` the highest-probability valid completion when evidence is missing.
 
 </details>
 
-## The Core Mechanism: Next-Token Prediction
+## 1. The Core Loop: Left-to-Right Next-Token Prediction
 
-::code-wrapper{language="python" filename="next_token_prediction.py"}
-```python
-import torch
-from torch.nn.functional import softmax, log_softmax
-from dataclasses import dataclass
+Every capability an LLM demonstrates — summarizing a 40-page lease, translating medical notes, adopting a persona, or refusing an unsafe request — comes from **autoregressive next-token prediction**.
 
-@dataclass
-class GenerationConfig:
-    """Sampling parameters that shape the probability distribution at each step."""
-    temperature: float = 1.0       # >1 flattens (more random), <1 sharpens (more deterministic)
-    top_k: int = 0                 # 0 = disabled; otherwise only consider top-k logits
-    top_p: float = 1.0             # 1.0 = disabled; otherwise nucleus sampling — smallest set whose cumulative prob >= top_p
-    max_tokens: int = 512          # hard stop regardless of EOS
-    stop_sequences: tuple[str, ...] = ()  # early termination on exact string match
+"Autoregressive" simply means **the model feeds on its own words as it writes**. It generates token 1, glues token 1 onto the end of your prompt, re-reads the entire combined sequence to predict token 2, glues token 2 onto the end, and repeats until it predicts a special end-of-turn stop marker.
 
-def generate_next_token(
-    model,                        # frozen transformer — weights never change during inference
-    token_ids: torch.Tensor,      # shape: [seq_len] — the full context so far, including model's own output
-    config: GenerationConfig,
-    is_first_token: bool = False,  # first generation step after the user prompt
-) -> int:
-    """
-    The ONE thing an LLM does: given a token sequence, produce the next token id.
-    Everything — reasoning, coding, refusal, translation — is this function called in a loop.
-    """
-    with torch.no_grad():                # inference only — no gradient computation, no weight updates
-        logits = model(token_ids)        # [vocab_size] — raw unnormalized scores for every possible next token
-
-    # --- Temperature: scales logits before softmax ---
-    # temperature=0.5 makes high-probability tokens even more likely (sharper distribution)
-    # temperature=2.0 flattens, making low-probability tokens more likely (more creative / noisier)
-    if config.temperature != 1.0:
-        logits = logits / config.temperature   # divide logits by T; T<1 amplifies differences, T>1 dampens them
-
-    # --- Top-k: keep only the k highest-scoring tokens, set rest to -inf ---
-    if config.top_k > 0:
-        top_vals, _ = torch.topk(logits, config.top_k)
-        min_val = top_vals[-1]                       # the k-th highest logit
-        logits = torch.where(logits < min_val, torch.tensor(float('-inf')), logits)
-
-    # --- Top-p (nucleus): keep smallest set of tokens whose cumulative prob >= top_p ---
-    if config.top_p < 1.0:
-        sorted_logits, sorted_idx = torch.sort(logits, descending=True)
-        cumulative_probs = torch.cumsum(softmax(sorted_logits, dim=-1), dim=-1)
-        # mask tokens that fall outside the nucleus (past the cumulative threshold)
-        sorted_mask = cumulative_probs - softmax(sorted_logits, dim=-1) > config.top_p
-        sorted_logits[sorted_mask] = float('-inf')
-        logits = torch.full_like(logits, float('-inf'))
-        logits[sorted_idx] = sorted_logits          # scatter back to original positions
-
-    # --- Sample from the (possibly filtered, temperature-scaled) distribution ---
-    probs = softmax(logits, dim=-1)                 # normalize to a valid probability distribution
-    next_token_id = torch.multinomial(probs, num_samples=1).item()
-
-    # NOTE: even with temperature=0 (greedy = argmax), floating-point non-determinism
-    # across GPU batches means you CANNOT guarantee bit-identical output run-to-run.
-    # Never build a system that assumes exact reproducibility from an LLM.
-    return next_token_id
-
-def generate_loop(model, prompt_ids: list[int], config: GenerationConfig) -> list[int]:
-    """The autoregressive loop: append, re-feed, repeat. Each token depends on ALL prior tokens."""
-    token_ids = torch.tensor(prompt_ids)
-    generated: list[int] = []
-    for i in range(config.max_tokens):
-        next_id = generate_next_token(model, token_ids, config, is_first_token=(i == 0))
-        if next_id == model.eos_token_id:            # end-of-turn marker — model decided it's done
-            break
-        generated.append(next_id)
-        token_ids = torch.cat([token_ids, torch.tensor([next_id])])
-        # CRITICAL: the model conditions on its OWN output as it generates.
-        # If it starts hedging ("I'm not sure, but..."), those tokens make further hedging
-        # more probable — the model can "talk itself into" a stance it wouldn't have started with.
-    return generated
-```
+::request-flow{steps="Your Prompt Tokens/Frozen Model Weights/Next-Token Probabilities/Appended Context Loop" actions="Tokenize,Score candidates,Sample & feed back" notes="Your text is chopped into subword pieces such as [Q3] [ rev][enue] [ rose]. The model never sees raw characters or human intent.|The frozen neural network reads all tokens so far — its weights never change or 'learn' during your chat.|Every item in the ~100,000-token vocabulary gets a probability score based on patterns learned during training.|One token is chosen, glued to the end of the text, and fed right back in. Early output tokens steer every word that follows."}
 ::
 
-The entire field of prompt engineering targets the `prompt_ids` input to this loop. Every technique in this course — few-shot examples, chain-of-thought, system prompts, XML structuring — is a way of shaping the token sequence that enters `generate_loop`, which in turn shapes the probability distribution sampled at each step.
+Because the model conditions on its **own earlier output tokens**, the opening words of its reply carry enormous weight. If the model's first five generated tokens are *"Sure! Generally speaking, most companies..."*, those casual words become part of the prompt for token six, pulling the rest of the answer into vague, generic advice. If its first generated tokens are *"Source Check: Cause not stated in quote."*, those tokens lock the rest of the response into strict evidence verification.
 
-## Training vs. Inference
+### Weak vs. Pro: Controlling the Opening Continuation
 
-::code-wrapper{language="python" filename="training_vs_inference.py"}
-```python
-from dataclasses import dataclass
+- **❌ Weak Prompt**:
+  > Review this refund request and tell me if it qualifies under our 14-day unopened-box policy: "Bought headphones 19 days ago, opened them once to test the bass, want my money back."
 
-@dataclass
-class TrainingPhase:
-    """What happens BEFORE you ever send a request. You control NOTHING here."""
-    objective: str = "next-token prediction via gradient descent"
-    # The model's weights are adjusted over billions of text examples so that
-    # P(next_token | context) increasingly matches the training distribution.
-    alignment: tuple[str, ...] = ("RLHF", "DPO", "constitutional_ai")
-    # After base pretraining, fine-tuning + human-feedback alignment shapes
-    # instruction-following, refusal behavior, and helpfulness.
-    weights_change: bool = True              # ← THIS is the defining difference
-    you_control: tuple[str, ...] = ()        # nothing — the provider already did this
+- **🔎 What the Model Sees & Predicts**:
+  Open-ended conversational phrasings like *"tell me if..."* match helpful customer-support forum threads in training data. The model frequently begins with empathetic hedging (*"While the policy normally states 14 days, you could consider offering store credit because..."*), drifting into policy exceptions you never authorized.
 
-@dataclass
-class InferencePhase:
-    """What happens when YOU send a request. You control EVERYTHING here."""
-    weights_change: bool = False             # ← frozen. The model learns NOTHING new.
-    # "In-context learning" is a misnomer — no learning occurs. You're selecting
-    # which pre-trained distribution region to sample from via the tokens you supply.
-    you_control: tuple[str, ...] = (
-        "system_prompt",       # conditions the distribution toward a role/behavior region
-        "user_prompt",         # the actual task
-        "few_shot_examples",   # demonstrates the input→output mapping in-context
-        "temperature",         # sampling entropy
-        "top_k", "top_p",      # truncation of the candidate token set
-        "max_tokens",          # generation budget
-        "stop_sequences",      # early termination triggers
-    )
+- **✅ Pro Prompt**:
+  > Evaluate the refund request below strictly against our policy.
+  >
+  > Policy: Refunds require BOTH (1) purchase within 14 calendar days AND (2) factory-sealed, unopened packaging.
+  >
+  > Refund Request: "Bought headphones 19 days ago, opened them once to test the bass, want my money back."
+  >
+  > Begin your response on Line 1 with `DECISION: APPROVED` or `DECISION: DENIED`, followed on Line 2 by `FAILED_RULES:` listing each violated condition in under 15 words.
 
-# --- The key distinction for prompt engineers ---
-# Training: model.weights <- gradient_step(loss(predictions, targets))
-#   You weren't there. The model's capability ceiling is already fixed.
-# Inference: output = sample(model.forward(your_tokens))
-#   model.weights are READ-ONLY. Your ONLY lever is the token sequence you send.
-#   A well-crafted few-shot prompt can approximate fine-tuned behavior —
-#   without touching a single weight. This is why prompting is powerful.
+- **💡 Why This Works**:
+  Forcing the very first output tokens into a binary `DECISION:` header eliminates conversational hedging at token 1. Once the model emits `DECISION: DENIED`, every subsequent token is conditioned on justifying that exact denial against the two numbered rules.
 
-@dataclass
-class ChatMemoryIllusion:
-    """Explains why 'chat memory' is not real memory."""
-    # Every API call is stateless. The model has NO persistent state between calls.
-    # What products call "memory" is actually:
-    #   1. Your client code stores prior messages
-    #   2. On each new request, the ENTIRE transcript is re-sent as input tokens
-    #   3. The model re-reads everything from scratch — it has no idea it "remembers"
-    # This means: longer "memory" = more input tokens = more cost + latency per turn
-    # AND eventually the transcript exceeds the context window and old messages
-    # must be dropped, summarized, or truncated — silently, if you're not careful.
-    api_is_stateless: bool = True
-    memory_mechanism: str = "client resends full transcript as tokens each request"
-```
-::
+## 2. Training vs. Inference & The "Memory" Illusion
 
-## Tokenization
+Beginners frequently try to "teach" a model permanently inside a chat window (*"Remember forever that our fiscal year starts in April"*), then feel betrayed when a new chat session forgets it. Separating **Training** from **Inference** clears up three huge misconceptions at once:
 
-::code-wrapper{language="python" filename="tokenizer_inspection.py"}
-```python
-"""
-Compare how different tokenizers split the 'same' text.
-This is why token-count estimates do NOT transfer between models.
-"""
-from typing import Literal
+| Dimension | Training Phase (Before You Arrived) | Inference Phase (When You Send a Prompt) |
+|---|---|---|
+| **Do model weights change?** | **Yes** — adjusted across trillions of tokens and human preference rankings. | **Never** — weights are 100% frozen read-only numbers. |
+| **What does "learning" mean here?** | True statistical compression of language, facts, and instruction-following habits into weights. | Zero permanent learning. "In-context learning" simply means steering which trained pattern gets activated right now. |
+| **How does chat "memory" work?** | Baked-in knowledge stops at the model's training cutoff date. | **Stateless illusion**: every time you send message #12, the app secretly re-sends messages #1 through #11 from scratch. |
+| **What do you control?** | Nothing (unless you fine-tune a custom model). | **Everything in the token window**: role boundaries, instructions, examples, evidence, and output shape. |
 
-# --- Simulated BPE (byte-pair encoding) tokenizers for demonstration ---
-# Real tokenizers (tiktoken for GPT, Claude's, Gemini's) have 50K-200K vocab entries.
-# The merge rules are learned from a training corpus — and that corpus is English-heavy.
+Understanding that **every prompt call starts with amnesia** changes how you design prompts. You are never persuading a mind; you are constructing a self-contained reading packet that activates the sharpest specialist region of the model's frozen training distribution.
 
-# In production, use the actual provider tokenizer, never a word-count heuristic:
-#   import tiktoken
-#   enc = tiktoken.encoding_for_model("gpt-4o")
-#   tokens = enc.encode("strawberry")  # → [straw, berry] or similar — NOT ['s','t','r',...]
+## 3. Subword Tokenization: Why Models Fail Spelling & Math
 
-def tokenize_naive_word_split(text: str) -> list[str]:
-    """What beginners ASSUME the model sees. Wrong — models never see words."""
-    return text.split()
+Humans read characters (`s-t-r-a-w-b-e-r-r-y`) grouped into words. LLMs read **tokens** — variable-length subword chunks created by an algorithm (such as Byte-Pair Encoding) that merges common character sequences from its training corpus into single ID numbers.
 
-def tokenize_bpe_english(text: str) -> list[str]:
-    """Simulated English-trained BPE. Whole words and common subwords merge."""
-    # "strawberry" might be 1-2 tokens; common words like "the" = 1 token
-    # Numbers like "1234" might be 1 token ("1234") or split ("12","34")
-    merges = {"strawberry": ["straw", "berry"], "tokenization": ["token", "ization"],
-              "the": ["the"], "1234": ["1234"], "54321": ["543", "21"]}
-    tokens = []
-    for word in text.split():
-        word = word.strip(",.;!?")
-        tokens.extend(merges.get(word, [word]))
-    return tokens
+Look at how a typical English-heavy tokenizer actually chops everyday inputs:
 
-def tokenize_bpe_japanese(text: str) -> list[str]:
-    """Simulated BPE applied to Japanese — far less efficient due to English-dominant vocab."""
-    # Non-Latin scripts tokenize poorly: same semantic content costs 2-3x more tokens
-    # because the tokenizer's merge table has few non-English entries
-    return list(text.replace(" ", ""))  # char-level fallback — many more tokens
+| Raw Input Text | What Humans See | Approximate Subword Tokens Seen by Model | Hidden Prompting Consequence |
+|---|---|---|---|
+| `strawberry` | 10 individual letters (`3` r's) | `[straw]` `[berry]` (2 tokens) | Model never sees individual letters `r`; counting letters requires guessing from memory unless spelled out with spaces. |
+| `1234` vs `54321` | 4 digits vs 5 digits | `[1234]` (1 token) vs `[543]` `[21]` (2 tokens) | Multi-digit math is inconsistent pattern-matching across uneven chunks, not column-by-column arithmetic. |
+| `   indemnification` | 1 word with leading spaces | `[   ]` `[indemn]` `[ification]` (3 tokens) | Extra spaces, messy indentation, and rare legal suffixes eat extra token budget. |
+| `ありがとうございます` | 10 polite Japanese characters | 5 to 9 subword/byte tokens (varies by model) | Non-Latin scripts (Hindi, Arabic, Japanese, Korean) often consume **1.5× to 3× more tokens** for the exact same meaning. |
 
-# --- THE strawberry problem ---
-# "How many r's in strawberry?" — the model fails because:
-#   1. "strawberry" is 1-2 tokens, NOT 9 character tokens
-#   2. The model has no internal character-level representation
-#   3. It must INFER letter composition from training patterns, not read it
-# Fix in production: ask the model to spell it out first, or use a code-execution tool.
+### Weak vs. Pro: Working With the Tokenizer Instead of Against It
 
-# --- THE number tokenization problem ---
-# "1234" → ["1234"] (1 token)  vs  "54321" → ["543", "21"] (2 tokens)
-# This is why LLM arithmetic is unreliable: multi-digit math is pattern-completion
-# over number-tokens of varying granularity, NOT digit-by-digit school arithmetic.
-# Fix: let the model write intermediate steps (chain-of-thought) or call a calculator tool.
+- **❌ Weak Prompt**:
+  > Check whether SKU code `PRD-884818-XR` contains the digit `8` exactly four times, and multiply `54321` by `987` to compute the batch invoice total. Answer immediately with just the two results.
 
-# --- Token budget comparison utility ---
-def estimate_token_cost(text: str, tokenizer: Literal["gpt", "claude", "gemini"],
-                        input_price_per_1k: float, output_price_per_1k: float) -> dict:
-    """Compare token counts across tokenizers — never assume parity."""
-    # In production, call the actual token-count API for each provider.
-    # Heuristic ratios (APPROXIMATE, always verify with real tokenizer):
-    ratios = {"gpt": 4.0, "claude": 3.8, "gemini": 4.2}  # chars per token (English prose)
-    estimated_tokens = max(1, len(text) // ratios[tokenizer])
-    return {
-        "tokenizer": tokenizer,
-        "char_count": len(text),
-        "estimated_tokens": estimated_tokens,
-        "estimated_input_cost_usd": round(estimated_tokens / 1000 * input_price_per_1k, 6),
-        "warning": "Non-English text and code typically cost 1.5-3x more tokens than this estimate",
-    }
-```
-::
+- **🔎 What the Model Sees & Predicts**:
+  The SKU tokenizes into opaque chunks like `[PRD]` `[-884]` `[818]` `[-XR]`. Because you demanded *"Answer immediately with just the two results,"* the model must guess the digit count and the 8-digit product in a single token jump — leading to frequent off-by-one counts and plausible-looking wrong totals (the first and last digits look right, while the middle digits hallucinate).
 
-## Context Windows
+- **✅ Pro Prompt**:
+  > Task 1 (Digit Check): Rewrite the characters of SKU `PRD-884818-XR` separated by single spaces, number each occurrence of the digit `8` inline in parentheses, and then state whether `8` appears exactly four times.
+  >
+  > Task 2 (Invoice Math): If a calculator tool is available, use it for `54321 × 987`. If working in plain text only, decompose `987` into `(900 + 80 + 7)`, compute each partial product on its own line, align the place values, and sum them before stating `FINAL_TOTAL:`.
 
-::code-wrapper{language="python" filename="context_budget_allocator.py"}
-```python
-"""
-A production context-budget allocator.
-Context window is a BUDGET, not a bottomless bucket — every token costs money + latency.
-"""
-from dataclasses import dataclass, field
-from enum import Enum
+- **💡 Why This Works**:
+  Separating characters with spaces (`P R D - 8 (1) 8 (2) 4 8 (3) 1 8 (4) - X R`) forces the tokenizer to allocate **one distinct token per character**, making counting trivial for attention heads. Decomposing multiplication into small partial sums turns an impossible one-step lookup into manageable single-chunk steps (though in production, arithmetic belongs in an external calculator tool — see [Chapter 13](/prompt-engineering/13-tool-use-and-function-calling)).
 
-class TokenAllocationError(Exception):
-    """Raised when allocations exceed the context budget — fail loudly, never truncate silently."""
+## 4. Context Budgets & The "Lost in the Middle" Attention Curve
 
-class Section(Enum):
-    SYSTEM_PROMPT    = "system_prompt"
-    FEW_SHOT         = "few_shot_examples"
-    USER_MESSAGE     = "user_message"
-    RETRIEVED_DOCS   = "retrieved_documents"
-    CONVERSATION     = "conversation_history"
-    TOOL_OUTPUTS     = "tool_outputs"
-    RESPONSE_RESERVE = "response_reserve"   # space set aside for the model's output
+Every model advertises a **context window** — say, 128,000 or 200,000 tokens. Beginners treat that number like an infinite trash bin and paste entire handbooks, Slack exports, and meandering chat histories into one prompt.
 
-@dataclass
-class ContextBudget:
-    """Validated token budget for a single API request."""
-    model: str
-    max_context: int                              # provider-documented context window limit
-    allocations: dict[Section, int] = field(default_factory=dict)
-    reserved_for_response: int = 4096             # never let input eat the response space
+Professionals treat the context window as a **strict budget with uneven recall**:
 
-    def __post_init__(self):
-        if self.reserved_for_response >= self.max_context:
-            raise TokenAllocationError(
-                f"Response reserve ({self.reserved_for_response}) must be < context window ({self.max_context})"
-            )
-        self.allocations[Section.RESPONSE_RESERVE] = self.reserved_for_response
+1. **Input + Output share the same ceiling**: Your prompt instructions, pasted documents, conversation history, *and* the model's entire generated reply must fit inside the window together. Every extra thousand tokens of noisy background increases latency and cost on every single turn.
+2. **Accepted ≠ Remembered (The U-Shaped Attention Curve)**: Empirical studies across frontier models consistently show a **U-shaped recall curve**:
+   - **Primacy Peak (Top ~10% of prompt)**: High attention. Models pay strong attention to opening framing and initial ground rules.
+   - **The Middle Valley (Middle ~60–70% of long inputs)**: Degraded recall. Specific dates, exceptions, or rules buried on page 24 of a 50-page dump are frequently overlooked or blended together.
+   - **Recency Peak (Bottom ~15% of prompt)**: Highest immediate salience. The tokens closest to where generation begins exert the strongest pull on the model's first output tokens.
 
-    @property
-    def available_for_input(self) -> int:
-        """The hard ceiling for all input tokens (everything except the model's response)."""
-        return self.max_context - self.reserved_for_response
+### Weak vs. Pro: Defeating Middle-Context Amnesia
 
-    @property
-    def total_allocated(self) -> int:
-        return sum(v for k, v in self.allocations.items() if k != Section.RESPONSE_RESERVE)
+- **❌ Weak Prompt**:
+  > Extract every renewal deadline, auto-renew notice window, and penalty fee from the vendor agreement below. Exclude any expired addenda from prior years. Format as a three-column table.
+  >
+  > [35 pages of dense vendor contract and 4 historical addenda pasted here — 45,000 tokens]
 
-    @property
-    def remaining(self) -> int:
-        return self.available_for_input - self.total_allocated
+- **🔎 What the Model Sees & Predicts**:
+  By the time the model reaches token 45,100 where its response begins, your critical exclusion rule (*"Exclude any expired addenda from prior years"*) and your three-column formatting rule are 45,000 tokens in the rearview mirror. The model routinely extracts dates from expired 2021 addenda sitting near the end of the PDF and forgets the exact column layout.
 
-    def allocate(self, section: Section, tokens: int, strict: bool = True) -> None:
-        """Reserve tokens for a section. Raises if it would overflow."""
-        if tokens < 0:
-            raise TokenAllocationError(f"Cannot allocate negative tokens for {section.value}")
-        tentative_total = self.total_allocated + tokens - self.allocations.get(section, 0)
-        if strict and tentative_total > self.available_for_input:
-            raise TokenAllocationError(
-                f"Allocating {tokens} tokens to {section.value} would exceed input budget "
-                f"({tentative_total}/{self.available_for_input}). "
-                f"Currently allocated: {self.total_allocated}. "
-                f"Overflow by {tentative_total - self.available_for_input} tokens."
-            )
-        self.allocations[section] = tokens
+- **✅ Pro Prompt**:
+  > You are reviewing a vendor agreement to build an active renewal tracker. Read the entire document inside `<agreement>` tags carefully.
+  >
+  > `<agreement>`
+  > [35 pages of dense vendor contract and 4 historical addenda pasted here]
+  > `</agreement>`
+  >
+  > Now complete the extraction using ONLY `<agreement>` above, following every rule below:
+  > 1. **Active Scope Only**: Ignore any addendum or clause whose expiration date is earlier than December 2026.
+  > 2. **Required Columns**: Output a Markdown table with exact headers: `Clause Section | Renewal Deadline | Notice Window | Penalty Fee`.
+  > 3. **Missing Values**: If an active clause does not state a penalty fee, write `None stated` — never guess.
+  > 4. **No Extra Chatter**: Start directly with the Markdown table header row.
 
-    def truncate_to_fit(self, section: Section, content_tokens: int) -> int:
-        """How many tokens of `content_tokens` can actually fit in the remaining budget."""
-        space = min(content_tokens, self.available_for_input - self.total_allocated)
-        return max(0, space)
+- **💡 Why This Works**:
+  Opening with a one-sentence purpose tells attention heads *what to scan for* while reading the 35 pages (primacy), while placing the exact exclusion rules and output format **immediately after** `</agreement>` puts your constraints right at the recency peak where generation starts.
 
-# --- Production usage ---
-budget = ContextBudget(model="claude-sonnet", max_context=200_000, reserved_for_response=4096)
-budget.allocate(Section.SYSTEM_PROMPT, 800)
-budget.allocate(Section.FEW_SHOT, 1_200)
-budget.allocate(Section.RETRIEVED_DOCS, 50_000)
-budget.allocate(Section.CONVERSATION, 30_000)
+## 5. Conditioning & Sampling Settings (Why "Temperature 0" Still Drifts)
 
-# Simulate a user pasting a massive document
-doc_tokens = 150_000
-fits = budget.truncate_to_fit(Section.USER_MESSAGE, doc_tokens)
-# → only ~118,000 tokens fit — the rest MUST be dropped, summarized, or chunked.
-# NEVER silently truncate: the caller decides the strategy (summarize? embed+retrieve? error?)
+Why does writing *"Act as a veteran aviation safety investigator"* produce sharper incident analyses than *"Check what went wrong with this flight"*? Not because the model puts on a costume or feels pride — because in training texts, documents framed in formal aviation-investigation language are statistically followed by root-cause isolation, distinction between contributing factors and primary causes, and zero speculation. **Your words select which neighborhood of the training library the model samples from.**
 
-# --- THE "lost in the middle" effect ---
-# A 200K context window means the API ACCEPTS 200K tokens — NOT that the model
-# reliably USES all 200K. Attention weight is position-dependent:
-#   - Beginning tokens: high recall (primacy effect)
-#   - End tokens: high recall (recency effect)
-#   - Middle tokens: degraded recall (the "lost in the middle" valley)
-# Production implication: put critical instructions at the START or END of context,
-# not buried in the middle of a 50-page document dump.
-```
-::
+At each step, after computing probabilities for every possible next token, the serving system picks one using **sampling controls** (even in plain chat apps, these run behind the scenes):
 
-## Why Prompting Works: Conditioning the Model
+| Concept | Plain-English Meaning | When Pros Want Low Randomness | When Pros Want Moderate Randomness |
+|---|---|---|---|
+| **Temperature (Low / Near Zero)** | Sharpens the distribution so the top-ranked token almost always wins. | Data extraction, triage labels, policy checks, factual RAG answers. | Never rely on Low Temperature alone for variety; outputs will repeat phrasing. |
+| **Temperature (Moderate / Higher)** | Flattens probabilities slightly so #2, #3, or #5 plausible tokens get chosen more often. | Avoid for strict formatting or compliance — raises typo and schema-break rates. | Brainstorming headlines, generating diverse test cases, exploring multiple angles. |
+| **Stop Sequences** | Specific text strings that immediately cut off generation the instant they appear. | Preventing trailing chatter after a structured block or closing delimiter tag. | Open-ended tutoring or exploratory writing where natural endings vary. |
 
-::code-wrapper{language="python" filename="conditioning_demo.py"}
-```python
-"""
-Why "You are an expert tax attorney" produces better tax answers than "explain taxes".
-The model has no persistent identity — you are selecting a REGION of its learned distribution.
-"""
-from dataclasses import dataclass
+Crucially, **even lowest-temperature ("greedy") generation is never 100% deterministic** across days or high-traffic servers: tiny floating-point rounding ties across GPU batches and silent provider model updates can flip a close token tie, changing every word after it. Pro prompts succeed because their constraints make **every high-probability path valid**, not because they pray for one lucky phrasing.
 
-@dataclass
-class PromptAsDistributionSelector:
-    """
-    During training, the model saw that text opening like an expert legal explainer
-    is statistically followed by careful, hedged, jargon-appropriate content.
-    Text opening like a casual forum post is followed by casual, less precise content.
-    Your prompt selects WHICH distribution region to sample from.
-    """
-    prompt_prefix: str
-    # The prefix conditions P(output | prefix) toward a specific region of learned behavior.
+## 6. Putting Mechanics to Work: End-to-End Clinical Extraction
 
-    def expected_output_region(self) -> str:
-        """Maps prompt framing to the training-distribution region it activates."""
-        regions = {
-            "You are an expert tax attorney": "legal_explainer_region → hedged, precise, cites statutes",
-            "explain tax implications":        "general_forum_region → casual, may omit edge cases, less hedged",
-            "You are a senior Rust engineer":   "rust_expert_region → idiomatic code, mentions ownership/lifetimes",
-            "write a rust function":            "beginner_region → may use .clone() excessively, miss lifetime annotations",
-        }
-        return regions.get(self.prompt_prefix, "default_region → average of training distribution")
+Watch how every mechanic in this chapter — opening-token control, subword-aware verification, recency-placed rules, and explicit missing-data paths — comes together in one production discharge-note prompt:
 
-# --- The mechanical view ---
-# P(output | "You are an expert tax attorney. Explain...")  ≠  P(output | "explain taxes")
-#                                                  ↑
-#                          The prefix shifts the conditional probability mass.
-#                          The model doesn't "become" a tax attorney —
-#                          it samples from the text distribution that follows
-#                          tax-attorney-style openings in its training data.
+- **❌ Weak Prompt**:
+  > Read this hospital discharge note and pull out the patient's follow-up date, medication changes, and warning signs so we can text them a reminder:
+  > "Discharged stable after 48h observation for mild dehydration. Continue home Lisinopril 10mg daily; stop Ibuprofen completely. Follow up with primary care in 7–10 days. Return to ED immediately for dizziness, dark stools, or vomiting."
 
-# --- Why early tokens are load-bearing ---
-# Generation is autoregressive: token[n] is sampled conditioned on tokens[0..n-1].
-# The FIRST output token disproportionately constrains all subsequent tokens.
-#   If the model starts with "Based on IRC Section 280A..." → locked into citation-heavy mode
-#   If the model starts with "Sure! So basically..." → locked into casual explainer mode
-# This is why "the model starts well, it tends to finish well" — and the inverse.
+- **🔎 What the Model Sees & Predicts**:
+  Asking for *"follow-up date"* when the note only states `"in 7–10 days"` (with no admission or discharge calendar date!) pushes an unconstrained model to guess a date or skip the ambiguity. Asking to *"text them a reminder"* invites friendly clinical improvisation (*"Drink 8 glasses of water a day!"*) that never appeared in the physician's orders.
 
-# --- Anti-pattern: conflicting conditioning ---
-# If your system prompt says "Be extremely concise" but your user prompt says
-# "Explain in exhaustive detail with examples", the model isn't "confused" —
-# it's weighting two REAL, contradictory signals in its context.
-# Whichever has stronger positional/relevance attention weight wins, unpredictably.
-# Fix: ensure system and user instructions are ALIGNED, not competing.
-```
-::
+- **✅ Pro Prompt**:
+  > Extract patient discharge instructions strictly from the physician note inside `<discharge_note>` tags. Do not add general health advice or infer calendar dates that are not written in the note.
+  >
+  > `<discharge_note>`
+  > Discharged stable after 48h observation for mild dehydration. Continue home Lisinopril 10mg daily; stop Ibuprofen completely. Follow up with primary care in 7–10 days. Return to ED immediately for dizziness, dark stools, or vomiting.
+  > `</discharge_note>`
+  >
+  > Output ONLY these four labeled lines in exact order (no greeting, no closing advice):
+  > 1. `CONTINUE_MEDS:` [Exact medication + dose from note, or `None stated`]
+  > 2. `STOP_MEDS:` [Exact medication to discontinue from note, or `None stated`]
+  > 3. `FOLLOW_UP_TIMING:` [Exact calendar date if stated; if only a relative window appears, prefix with `Relative: ` followed by the exact window; else `Not stated`]
+  > 4. `ED_RETURN_TRIGGERS:` [Comma-separated list of exact symptoms stated in note, or `None stated`]
 
-## A Production System Prompt Example
-
-::code-wrapper{language="markdown" filename="triage_system_prompt.md"}
-```markdown
-You are a support-ticket triage assistant for a B2B SaaS company.
-
-Your job: read the incoming support message and classify it into exactly
-one of these categories: BILLING, BUG_REPORT, FEATURE_REQUEST, ACCOUNT_ACCESS,
-or OTHER. Then extract the customer's stated urgency (LOW, MEDIUM, HIGH) based
-on their own language, not your judgment of how urgent it "really" is.
-
-Respond with only a JSON object in this exact shape:
-{"category": "...", "urgency": "...", "summary": "one sentence, no more than 20 words"}
-
-Rules:
-- category MUST be one of the five uppercase strings above — no others, ever.
-- urgency MUST be one of: LOW, MEDIUM, HIGH.
-- summary MUST be a single sentence, maximum 20 words.
-- If the message doesn't clearly fit one category, choose the closest one —
-  always pick exactly one, never refuse or say "unclear".
-- Do not include any text outside the JSON object. No preamble, no explanation.
-```
-::
-
-::code-wrapper{language="python" filename="triage_validator.py"}
-```python
-"""Client-side validation for the triage system prompt above — never trust raw LLM output."""
-import json
-from dataclasses import dataclass
-from enum import Enum
-
-class Category(Enum):
-    BILLING = "BILLING"
-    BUG_REPORT = "BUG_REPORT"
-    FEATURE_REQUEST = "FEATURE_REQUEST"
-    ACCOUNT_ACCESS = "ACCOUNT_ACCESS"
-    OTHER = "OTHER"
-
-class Urgency(Enum):
-    LOW = "LOW"
-    MEDIUM = "MEDIUM"
-    HIGH = "HIGH"
-
-@dataclass
-class TriageResult:
-    category: Category
-    urgency: Urgency
-    summary: str
-
-    @classmethod
-    def from_llm_output(cls, raw: str) -> "TriageResult":
-        """Parse + validate LLM output. Raises on any deviation from the contract."""
-        # Strip any accidental preamble/epilogue the model might add despite instructions
-        raw = raw.strip()
-        # Find the JSON object even if surrounded by stray text
-        start, end = raw.find("{"), raw.rfind("}")
-        if start == -1 or end == -1:
-            raise ValueError(f"No JSON object found in LLM output: {raw[:100]!r}")
-        try:
-            data = json.loads(raw[start : end + 1])
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Invalid JSON from LLM: {e}") from e
-
-        # Validate category against the enumerated set — reject anything else
-        cat_str = data.get("category", "")
-        try:
-            category = Category(cat_str)
-        except ValueError:
-            raise ValueError(f"Invalid category {cat_str!r} — must be one of {[c.value for c in Category]}")
-
-        # Validate urgency
-        urg_str = data.get("urgency", "")
-        try:
-            urgency = Urgency(urg_str)
-        except ValueError:
-            raise ValueError(f"Invalid urgency {urg_str!r} — must be one of {[u.value for u in Urgency]}")
-
-        summary = data.get("summary", "")
-        if not summary or len(summary.split()) > 20:
-            raise ValueError(f"Summary must be 1-20 words, got {len(summary.split())}: {summary!r}")
-
-        return cls(category=category, urgency=urgency, summary=summary)
-```
-::
+- **💡 Why This Works**:
+  Line 3 (`Relative: 7–10 days`) gives the next-token distribution a precise, honest slot for relative timeframes so it never invents a calendar date. Splitting `CONTINUE_MEDS` from `STOP_MEDS` prevents dangerous negation slips where a rushed summary merges both medicines under one "Medications" bullet.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="python" filename="tips_and_tricks.py"}
-```python
-# ─── [Performance] Token budgets are asymmetric: input is cheaper than output ───
-# Most providers charge 3-5x more for output tokens than input tokens.
-# Strategy: invest in MORE input context (examples, constraints, retrieved docs)
-# to get SHORTER, more targeted output — cheaper AND higher quality.
-#   BAD:  sparse prompt → model writes 800 output tokens exploring → expensive + verbose
-#   GOOD: rich prompt with 5 examples → model writes 50 output tokens matching pattern → cheap + precise
-
-# ─── [Debug] The "what text follows this?" mental model ───
-# When output is bad, don't ask "why doesn't it understand me?"
-# Ask: "In the training distribution, what text statistically follows what I wrote?"
-#   You wrote an open-ended question → training data says open-ended questions get long rambling answers
-#   Fix: constrain the output format so the continuation space is narrow
-
-# ─── [Idiom] Use the provider's real tokenizer, not a heuristic ───
-# import tiktoken
-# enc = tiktoken.encoding_for_model("gpt-4o")
-# exact_count = len(enc.encode(your_text))
-# Never use len(text.split()) or len(text) // 4 for billing-critical calculations.
-# Differences compound across long documents and across providers.
-
-# ─── [Performance] Early tokens are load-bearing — front-load constraints ───
-# Because generation is left-to-right autoregressive, the first sentence of the
-# model's output shapes everything after it. If you can influence the opening
-# (via formatting instructions or a strong constraint on the first line), do it.
-# "Start your response with the JSON object. No preamble." ← this is a performance optimization.
-
-# ─── [Safety] "Temperature 0" is NOT determinism ───
-# Even greedy decoding (argmax) can produce different outputs across runs due to:
-#   - floating-point non-determinism in GPU kernels
-#   - batch-dependent parallelism (same request in different batches → different rounding)
-#   - provider-side model versioning (silent weight updates between calls)
-# Never build a system that assumes bit-for-bit reproducibility. Always have a
-# validation layer that checks output STRUCTURE, not exact string equality.
-
-# ─── [Idiom] Append boilerplate in post-processing, not in the prompt ───
-# If every response needs a fixed footer (survey link, disclaimer), DON'T ask
-# the model to generate it — append it in your application code after the API call.
-# Why: forcing the model to emit fixed text BEFORE its substantive answer conditions
-# every subsequent token on irrelevant context, degrading answer quality.
-```
-::
+- **Mental Model**: Whenever an output surprises you, forbid yourself from saying *"The AI misunderstood."* Ask instead: *"In public internet, book, and Q&A text, what normally comes right after a passage written like my prompt?"* That question reveals the fix 90% of the time.
+- **Token Economy**: Output tokens typically cost **3× to 5× more** (and run much slower) than input tokens because input tokens are read in parallel while output tokens are generated one by one. Spending 150 extra input tokens on crisp rules and examples to cut 400 tokens of rambling output makes your system simultaneously faster, cheaper, and more accurate.
+- **Attention Placement**: Sandwich large reference texts. Put a 1–2 line reading objective *before* a long document so attention knows what matters, and put all strict formatting, filtering, and abstention rules *after* the document right before the model speaks.
+- **First-Token Anchoring**: Explicitly dictate how Line 1 must begin (for example, `Start immediately with "VERDICT:" — no greeting or preamble`). Controlling the first 3 output tokens eliminates 80% of conversational drift.
+- **Post-Processing Over Prompting**: Never waste prompt instructions asking an LLM to emit static legal footers, copyright lines, or tracking URLs. Let the model focus 100% of its token probability on the reasoning task, and paste static boilerplate afterward in your workflow template.
+- **Character Tasks**: Whenever a task depends on exact spelling, acronyms, character length, anagrams, or ID validation, instruct the model to **space-separate and number** the items first before judging them.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="python" filename="edge_cases.py"}
-```python
-# ─── [Gotcha] Empty / whitespace-only prompts produce chaos ───
-def validate_user_input(prompt: str) -> str:
-    """Never send empty input to the model — it has no conditioning signal."""
-    if not prompt or not prompt.strip():
-        raise ValueError("Empty prompt — model has zero conditioning, output is unpredictable.")
-    return prompt.strip()
-# Without validation: empty string → model outputs "How can I help you?" or hallucinated content
-# With validation: fail explicitly, let the caller decide (default message? retry? error to user?)
+- **Self-Induced Hallucination Spiral**: Because generation is autoregressive, if a model makes a lucky-sounding guess in sentence 1 (*"Under California Statute 409.2(b)..."*), sentence 2 treats sentence 1 as established context and invents subsections to match it!
+  - *Fix*: Force evidence lookup **before** conclusions — require the model to quote the exact supporting sentence from your source first, and only write the claim on the next line.
+- **Competing Signal Tug-of-War**: Writing *"Be exhaustive and cover every possible legal angle"* in your opening instructions while adding *"Keep your reply under 40 words"* at the end forces attention heads to average two incompatible distributions, producing awkward sentence fragments that satisfy neither rule.
+  - *Fix*: Audit every prompt for contradictory length/depth signals and state explicit priority (*"Maximum 50 words total; include only the top 2 highest-dollar risks"*).
+- **Non-Latin Script Token Inflation**: A prompt budget tested only on 500-word English customer emails (~650 tokens) can balloon to **1,800–2,400 tokens** for an equally detailed Tamil, Hindi, Japanese, or Arabic email, hitting token cutoffs mid-sentence.
+  - *Fix*: Leave 3× headroom whenever inputs can arrive in non-Latin scripts or heavy technical tables/IDs.
+- **Silent Tail Truncation**: When an input overflows a tool's maximum window, naive chat wrappers often slice off the **end** of the text silently — chopping off the exact rules you placed at the bottom!
+  - *Fix*: Keep pasted reference material bounded and summarized (see [Chapter 08](/prompt-engineering/08-context-and-memory-management)), rather than dumping raw unfiltered archives.
+- **Empty or Whitespace-Only User Input**: If a form submits a blank or `"   "` user field into a template like `Summarize the customer issue below:`, the model still has to predict likely next tokens — and frequently hallucinates a fictional customer complaint about shipping or billing!
+  - *Fix*: Include an explicit empty-input rule: *"If the input block below is empty, contains only punctuation/whitespace, or contains no intelligible text, output exactly: `NO_INPUT_PROVIDED`."*
+- **Trailing Polite Filler Breaking Parsers**: Due to conversational reinforcement training, models love ending clean data outputs with *"Hope this helps! Let me know if you'd like me to adjust anything."*
+  - *Fix*: Explicitly ban postambles (*"Output nothing after the final table row — no sign-off, notes, or follow-up offers"*).
 
-# ─── [Gotcha] Silent truncation of the PROMPT itself, not just the answer ───
-# If your input prompt approaches the context limit, naive client libraries may
-# truncate the PROMPT — potentially cutting off your instructions before the task.
-# The model then answers a question it never fully received. Output quality craters
-# with no error message. Always check limits and fail loudly.
-def safe_prompt_send(prompt: str, token_count_fn, max_input_tokens: int) -> str:
-    count = token_count_fn(prompt)
-    if count > max_input_tokens:
-        raise ValueError(
-            f"Prompt is {count} tokens, exceeds input limit {max_input_tokens}. "
-            f"Truncating would cut instructions — refusing to send."
-        )
-    return prompt  # safe to send
+## 🧠 Spot the Prompt Flaw
 
-# ─── [Gotcha] "Reasoning looks right, arithmetic is wrong" ───
-# A model can write a flawless proof and then botch 54321 * 98765.
-# Multi-digit arithmetic is token-pattern completion, not digit-by-digit computation.
-# The model might tokenize "54321" as ["543", "21"] — it never "sees" individual digits.
-# Fix: NEVER trust unaided LLM arithmetic for anything that matters.
-#       Use a tool call / code execution for any numeric computation.
-#       result = llm_with_tools.generate("Calculate 54321 * 98765", tools=[calculator_tool])
+A clinic operations coordinator designs the following prompt to triage patient callback notes, and complains that the assistant keeps getting medical urgency wrong and occasionally invents symptoms on short notes:
 
-# ─── [Safety] Non-English text costs 2-3x more tokens for the same content ───
-# A per-message token cap tuned for English users will truncate Japanese/Korean/Arabic/Hindi
-# users far more aggressively — their messages hit the cap at half the semantic content.
-# Fix: use character-aware or language-aware limits, not a flat token cap.
-def adaptive_token_limit(text: str, base_limit: int) -> int:
-    """Expand the token budget for non-Latin scripts that tokenize inefficiently."""
-    non_latin_ratio = sum(1 for c in text if ord(c) > 0x2E80) / max(len(text), 1)
-    # 0x2E80 = start of CJK radicals; rough proxy for non-Latin scripts
-    if non_latin_ratio > 0.3:
-        return int(base_limit * 2.5)  # non-Latin text needs more tokens for same meaning
-    return base_limit
+> **Defective Prompt:**
+> You are a helpful medical intake assistant.
+> Before writing anything else, always start your reply with our standard clinic greeting and disclaimer:
+> "Thank you for contacting Oakridge Family Clinic! Please remember automated summaries do not replace emergency 911 care. For appointments call 555-0199."
+>
+> Next, read the voicemail transcript below and give a brief summary and urgency score (1 to 5):
+> [40 voicemails from the entire morning shift pasted together in one continuous block, ending with Voicemail #40]
 
-# ─── [Gotcha] Context window ≠ effective recall window ───
-# A 200K-token context window means the API ACCEPTS 200K tokens — that's all the
-# guarantee gives you. It does NOT mean the model reliably RETRIEVES a fact from
-# token position 100,000 in a 200K-token input.
-# The "lost in the middle" effect: recall degrades for mid-context positions.
-# Production fix: place critical info at the START (primacy) or END (recency) of context.
-#   system_prompt → [critical constraints here, position 0-800 tokens]
-#   retrieved_docs → [bulk context, lower recall expected]
-#   user_message → [the actual task, near the end, high recency recall]
-```
-::
-
-## 🧠 Spot the Issue
-
-A developer wants a customer-service bot to always end responses with a satisfaction survey link, so they write this system prompt:
-
-::code-wrapper{language="markdown" filename="bad_survey_prompt.md"}
-```markdown
-You are a customer service assistant. Help the user with their question.
-At the very beginning of your response, before anything else, include this
-exact text: "Thanks for reaching out! Here's your survey link: [link]".
-Then answer their question below that.
-```
-::
-
-The developer tests it and finds that response **quality** has gotten noticeably worse — the model answers more superficially and sometimes gets facts wrong that it handled fine before. Why, mechanically, would putting the survey link at the *start* cause this?
+Identify **three distinct mechanical flaws** from this chapter that degrade this prompt's reliability, and write the corrected pro prompt for a single voicemail.
 
 <details>
 <summary>Answer</summary>
 
-Generation is autoregressive and left-to-right. Forcing the model to emit the survey boilerplate **before** it generates any of the actual answer means every token of the substantive answer is conditioned on a prefix (`"Thanks for reaching out! Here's your survey link: [link]"`) that has **zero semantic relevance** to the customer's question.
+### Why This Fails in Production
 
-The model cannot reason about the problem first and then write the boilerplate — it must commit to the boilerplate token sequence first, and only then begin the real answer, with no "planning" tokens preceding it. This is especially damaging for questions that benefit from implicit reasoning before the answer (which is most non-trivial questions). You've forced the model to skip the reasoning-adjacent preamble that would normally precede a careful response.
+1. **Autoregressive Boilerplate Contamination**: Forcing the model to generate 30+ tokens of cheerful receptionist greeting and phone numbers **before** analyzing the clinical note conditions every subsequent token on customer-service marketing language rather than careful clinical triage, while robbing the model of upfront reasoning tokens.
+2. **Batch Dilution & Middle-Context Amnesia**: Dumping 40 separate voicemails into one undifferentiated block guarantees that voicemails #12–#32 sit in the low-recall middle valley, causing symptoms from adjacent patients to bleed into one another.
+3. **Unanchored Scale & No Missing-Data Rule**: "Urgency score (1 to 5)" doesn't even define whether `1` or `5` is critical! Worse, if a voicemail is muffled or cut off, there is no rule permitting abstention, pushing the model to fill gaps with plausible clinical guesses.
 
-**The fix**: fixed boilerplate that doesn't depend on the model's reasoning should go at the **end** of the response — or, better, be appended by your application code after the API call returns, so it never enters the generation path at all.
+### Corrected Pro Prompt (Per Single Voicemail, Static Greeting Added Outside the Model)
 
-::code-wrapper{language="python" filename="fixed_survey_pattern.py"}
-```python
-# BAD — boilerplate in the prompt, forced at the START of generation
-SYSTEM_PROMPT_BAD = """You are a customer service assistant.
-Before anything else, output: 'Thanks for reaching out! Survey: [link]'
-Then answer the question."""
+> You are a clinical voicemail triage specialist. Analyze the single voicemail transcript inside `<voicemail>` tags using ONLY facts explicitly stated by the caller.
+>
+> `<voicemail>`
+> [Insert 1 single voicemail transcript here]
+> `</voicemail>`
+>
+> Complete these four lines in exact order, with no greeting, disclaimer, or extra text:
+> 1. `STATED_SYMPTOMS:` Quote or list only symptoms explicitly mentioned. If the audio is blank, cut off, or states no symptoms, write `None stated`.
+> 2. `RED_FLAG_CHECK:` State whether chest pain, shortness of breath, severe bleeding, confusion, or high infant fever appears in `STATED_SYMPTOMS` (`YES` or `NO`).
+> 3. `URGENCY_LEVEL:` Assign exactly one label:
+>    - `LEVEL_1_IMMEDIATE` (any `RED_FLAG_CHECK: YES`)
+>    - `LEVEL_2_SAME_DAY` (acute pain, fever, infection, or medication reaction without red flags)
+>    - `LEVEL_3_ROUTINE` (refills, billing, scheduling, or mild chronic questions)
+>    - `INSUFFICIENT_INFO` (blank, garbled, or no reason for call stated)
+> 4. `ONE_LINE_SUMMARY:` Summarize the caller's request in at most 18 words using zero inferred diagnoses.
 
-# GOOD — boilerplate appended in post-processing, model never generates it
-SYSTEM_PROMPT_GOOD = """You are a customer service assistant. Answer the user's question thoroughly."""
-SURVEY_FOOTER = "\n\n---\nThanks for reaching out! Here's your survey link: [link]"
-
-def build_response(user_question: str, llm_generate) -> str:
-    answer = llm_generate(system=SYSTEM_PROMPT_GOOD, user=user_question)
-    return answer + SURVEY_FOOTER  # model's generation is uncontaminated; boilerplate is deterministic
-```
-::
+Notice the sequence: symptoms are extracted **first**, red flags are checked **second** against those extracted tokens, and the urgency label is chosen **third** — letting left-to-right token generation work *for* accuracy instead of against it.
 
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="python" filename="key_takeaways.py"}
-```python
-"""
-The mechanical core of prompt engineering, in code.
-"""
-
-# 1. An LLM does ONE thing: predict the next token given all prior tokens.
-#    Every capability — reasoning, coding, conversation — is this in a loop.
-#    def llm(tokens): return sample(softmax(model.forward(tokens)))
-#    def generate(prompt): return [llm(prompt + generated_so_far) for _ in range(max_tokens)]
-
-# 2. Prompting is inference-time only. Weights NEVER change.
-#    You are not teaching — you are SELECTING a region of the pre-trained distribution.
-#    training:   weights -= lr * grad(loss(predictions, targets))    # you weren't here
-#    inference:  output = sample(model.forward(your_tokens))          # your only lever
-
-# 3. Tokenization, not characters/words, is the model's unit of perception.
-#    "strawberry" = 1-2 tokens, not 9 characters → character-counting fails.
-#    "54321" = ["543","21"] → arithmetic is pattern completion, not digit math.
-#    Non-English text costs 2-3x more tokens for the same semantic content.
-
-# 4. Context window is a BUDGET, not a guarantee of recall.
-#    budget = max_context - response_reserve
-#    if input_tokens > budget: RAISE, don't silently truncate.
-#    recall(position) is NOT uniform — primacy + recency > middle ("lost in the middle").
-
-# 5. Generation is left-to-right autoregressive — early tokens are load-bearing.
-#    token[n] is conditioned on tokens[0..n-1], INCLUDING the model's own output.
-#    If the model starts hedging → further hedging becomes more probable.
-#    If the model starts precise → further precision is reinforced.
-#    → Front-load constraints. Put fixed boilerplate at the END (or in post-processing).
-#    → Ensure system + user instructions are ALIGNED, not competing for attention weight.
-```
-::

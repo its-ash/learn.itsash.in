@@ -7,6 +7,8 @@ tags: ["macros"]
 
 # 24 — Macros
 
+Functions and generics require fixed arity and concrete signatures—they can't accept variadic arguments like `println!("{x} {y}")` or generate trait implementations like `#[derive(Debug)]`. Rust macros operate on structured **token trees** during compilation, expanding before type-checking runs. Under the hood, unlike C's text-pasting `#define`, Rust's `macro_rules!` preserves AST expression boundaries and variable **hygiene**, preventing operator-precedence bugs and accidental local variable shadowing while still Type-checking every expanded line.
+
 **Practice goal** · Compare cloning a vector element with cloning a shared pointer.
 
 ## Quick prediction
@@ -22,89 +24,57 @@ let v = vec![String::new(); 3];
 <details>
 <summary>Check your reasoning</summary>
 
-Creates three independent strings using cloning. Repeating a shared pointer would share the target.
+Creates a `Vec<String>` containing **three independent** empty `String` values by evaluating the expression once and calling `.clone()` for the remaining slots. (If you pass `Rc::new(...)`, `.clone()` shares the same allocation across all 3 slots!)
 
 </details>
 
-A **macro** writes code for you at compile time. You already use many: `println!`, `vec!`, `format!`, `assert_eq!`, `#[derive(Debug)]`.
+## Declarative Macros (`macro_rules!`) & Double Evaluation
 
-Two kinds:
+`$x:expr` captures an entire AST expression as a single unit—so `square!(1 + 2)` expands safely to `(1 + 2) * (1 + 2) == 9` (never C's broken `1 + 2 * 1 + 2 == 5`).
 
-- **Declarative** (`macro_rules!`) — pattern → code templates. Covered here.
-- **Procedural** (`#[derive(...)]`, `#[tokio::main]`, `sql!(...)`) — Rust functions that transform code; written in a separate crate.
-
-## Your First Macro
+**❌ Naive**: Pasting `$x` twice evaluates side effects (function calls, I/O, atomics) **twice**:
 
 ::code-wrapper{language="rust"}
 ```rust
-macro_rules! square {
-    ($x:expr) => { $x * $x };
-}
+macro_rules! bad_square { ($x:expr) => { $x * $x }; }
 
-fn main() {
-    println!("{}", square!(4));       // 16
-    println!("{}", square!(1 + 2));   // 9
-}
+let mut n = 0;
+let mut step = || { n += 1; n };
+assert_eq!(bad_square!(step()), 2); // Bug: step() * step() == 1 * 2!
 ```
 ::
 
-**Tricky (good surprise)**: `square!(1 + 2)` is `9`, not `5` like a C macro would give. `$x:expr` captures `1 + 2` as **one** expression, so the result is `(1 + 2) * (1 + 2)`.
-
-**Tricky (bad surprise)**: the argument is pasted twice, so it **runs** twice:
-
-::code-wrapper{language="rust"}
-```rust
-macro_rules! square {
-    ($x:expr) => { $x * $x };
-}
-
-fn main() {
-    let mut n = 0;
-    let mut next = || { n += 1; n };
-    println!("{}", square!(next()));   // 2 — it's next() * next() = 1 * 2
-}
-```
-::
-
-Evaluate once into a variable:
+**✅ Pro**: Wrap multi-statement macro expressions in double braces `{{ ... }}` and bind `$x` to a local variable once:
 
 ::code-wrapper{language="rust"}
 ```rust
 macro_rules! square {
     ($x:expr) => {{
-        let v = $x;      // evaluated exactly once
-        v * v
+        let val = $x; // evaluated once; hygienic name cannot clash with caller!
+        val * val
     }};
 }
 ```
 ::
 
-## Fragment Types
+## Common Fragment Specifiers
 
-| Fragment | Matches |
-|---|---|
-| `$x:expr` | an expression: `1 + 2`, `foo()`, `vec![1]` |
-| `$i:ident` | a name: `count`, `MyType` |
-| `$t:ty` | a type: `i32`, `Vec<String>` |
-| `$l:literal` | a literal: `5`, `"hi"` |
-| `$b:block` | `{ ... }` |
-| `$p:pat` | a pattern: `Some(x)`, `1..=5` |
-| `$tt:tt` | any single token tree |
+| Specifier | What it matches | Example input |
+|---|---|---|
+| `$e:expr` | Any Rust expression | `a + b`, `foo()`, `if c { 1 } else { 2 }` |
+| `$i:ident` | Variable, function, or type identifier | `count`, `User` |
+| `$t:ty` | Type signature | `i32`, `Result<Vec<u8>, io::Error>` |
+| `$p:pat` | Match pattern | `Some(x)`, `1..=5` |
+| `$l:literal` | Constant literal | `42`, `"hello"`, `true` |
+| `$tt:tt` | Single token or `{...}` / `(...)` / `[...]` group | Anything |
 
-## Repetition
+## Variadic Repetition (`$()*`, `$()+`, `$()?`)
+
+Use `$( ... ),*` (zero or more) or `$( ... ),+` (one or more) plus `$(,)?` for optional trailing commas:
 
 ::code-wrapper{language="rust"}
 ```rust
-macro_rules! my_vec {
-    () => { Vec::new() };
-    ($($x:expr),+ $(,)?) => {{          // one or more, comma-separated, optional trailing comma
-        let mut v = Vec::new();
-        $( v.push($x); )+               // repeat once per captured $x
-        v
-    }};
-}
-
-macro_rules! hashmap {
+macro_rules! map {
     ($($k:expr => $v:expr),* $(,)?) => {{
         let mut m = std::collections::HashMap::new();
         $( m.insert($k, $v); )*
@@ -112,142 +82,76 @@ macro_rules! hashmap {
     }};
 }
 
-fn main() {
-    let v: Vec<i32> = my_vec![1, 2, 3,];
-    let e: Vec<i32> = my_vec![];
-    let m = hashmap! { "a" => 1, "b" => 2 };
-    println!("{v:?} {e:?} {}", m["b"]);   // [1, 2, 3] [] 2
-}
+let scores = map! { "alice" => 10, "bob" => 20, };
+assert_eq!(scores["bob"], 20);
 ```
 ::
 
-- `*` = zero or more, `+` = one or more, `?` = zero or one.
+## Arm Ordering & Hygiene
 
-### Recursion
+Macro arms match **top to bottom**, and greedy matchers like `$x:expr` swallow bare keywords if placed first:
 
 ::code-wrapper{language="rust"}
 ```rust
-macro_rules! maximum {
-    ($x:expr) => { $x };
-    ($x:expr, $($rest:expr),+) => {{
-        let a = $x;
-        let b = maximum!($($rest),+);   // the macro calls itself
-        if a > b { a } else { b }
-    }};
+macro_rules! tag {
+    (ping) => { "matched literal keyword ping" }; // specific arm FIRST!
+    ($x:expr) => { "matched generic expression" };
 }
-
-fn main() {
-    println!("{}", maximum!(3, 9, 4));  // 9
-}
+assert_eq!(tag!(ping), "matched literal keyword ping");
 ```
 ::
 
-## Arm Order Matters
-
-**Tricky**: the **first** arm that matches wins:
+Hygiene guarantees variables introduced *inside* a macro live in a distinct syntax context from caller variables of the exact same name:
 
 ::code-wrapper{language="rust"}
 ```rust
-macro_rules! describe {
-    ($x:expr) => { "expression" };
-    (hello) => { "the word hello" };    // never reached — `hello` is also a valid expr
-}
+macro_rules! shadow_attempt { () => { let x = 999; }; }
 
-fn main() {
-    println!("{}", describe!(hello));   // expression
-}
+let x = 1;
+shadow_attempt!();
+assert_eq!(x, 1); // caller's `x` is untouched
 ```
 ::
 
-Put specific arms **before** general ones.
+## Essential Built-in Compiler Macros
 
-## Hygiene
-
-Variables created inside a macro don't leak out, and can't clash with yours:
+Rust ships compile-time introspection and control helpers you should know by heart:
 
 ::code-wrapper{language="rust"}
 ```rust
-macro_rules! make_x {
-    () => { let x = 99; };
-}
-
-fn main() {
-    let x = 1;
-    make_x!();
-    println!("{x}");   // 1 — the macro's `x` is a different variable
-}
-```
-::
-
-## Definition Order
-
-**Tricky**: inside one file, a `macro_rules!` must be defined **above** where it's used:
-
-::code-wrapper{language="rust"}
-```rust
-// fn main() { early!(); }      // error: cannot find macro `early` in this scope
-// macro_rules! early { () => {} }
-
-macro_rules! early { () => { println!("ok") } }
-fn main() { early!(); }
-```
-::
-
-To use a macro from another module or crate, mark it `#[macro_export]` (it then lives at the crate root: `crate::early!`).
-
-## Handy Built-in Macros
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    println!("{}", stringify!(1 + 2));        // "1 + 2" — the code as text, not evaluated
-    println!("{}", concat!("a", 1, true));    // a1true
-    println!("{}:{}", file!(), line!());      // where am I?
-    let x = dbg!(2 * 3);                      // prints [src/main.rs:5:13] 2 * 3 = 6
-    assert!(x == 6, "x was {x}");
-    let ok = matches!(x, 1..=9);
-    println!("{ok}");
-}
-
-fn later() -> i32 {
-    todo!("write this")                       // compiles; panics if called
-}
+assert_eq!(stringify!(1 + 2), "1 + 2");          // tokens → &'static str
+assert_eq!(concat!("v", 1, ".", 0), "v1.0");     // compile-time string join
+assert!(matches!(Some(4), Some(1..=5)));         // boolean pattern check
+let port = dbg!(4000 + 4000);                    // logs file:line & returns 8000
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — reach for a function or generic first; use a macro only when a function can't do it (variable arguments, new syntax, code generation).
-- **Debug** — `cargo install cargo-expand && cargo expand` shows the code after macros run.
-- **Idiom** — wrap macro bodies in `{{ ... }}` so they can be used as expressions with local variables.
-- **Idiom** — accept a trailing comma with `$(,)?`.
-- **Idiom** — store `$x` in a local once if it is used more than once.
+- **Idiom**: Write a plain function or generic trait first; reach for `macro_rules!` only for variadic arguments, DSL syntax, or eliminating repetitive impl boilerplate across primitive types.
+- **Debug**: Run `cargo expand` (via `cargo install cargo-expand`) to inspect the exact Rust source code produced after all declarative and procedural (`#[derive]`) macros expand.
+- **Idiom**: Prefix internal helper rules inside exported macros with `@` (e.g., `(@inner $x:expr) => ...`) so recursive steps don't collide with public invocation patterns.
+- **Portability**: Inside `#[macro_export]` macros, reference your own crate items via `$crate::MyType` (and std via `::std::...`) so the macro works regardless of what the caller has imported.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Double evaluation** — using `$x` twice runs its side effects twice.
-- **Arm order** — general arms (`$x:expr`) placed first hide specific ones.
-- **Order** — `macro_rules!` must appear before its use in the same file.
-- **Export** — `#[macro_export]` macros are at the crate root, not in their module.
-- **Errors** — mistakes inside macros produce long, confusing errors; test macros with small inputs first.
-- **todo!()** — compiles fine and panics at run time; search for it before release.
+- **Double evaluation**: Mentioning `$x` multiple times in the expansion re-executes `$x` every time—bind `let val = $x;` first.
+- **Top-down file scoping**: Unlike functions, a local `macro_rules!` is only visible *below* its definition line unless exported via `pub(crate) use my_macro;`.
+- **`#[macro_export]` hoists to root**: Annotating a macro deep in `src/net/http.rs` with `#[macro_export]` places it at the crate root (`my_crate::my_macro!`), not `my_crate::net::http::my_macro!`.
+- **Single-expression braces**: Expanding to multiple statements without an outer `{ ... }` block (`{{ ... }}` inside the macro arm) breaks when callers write `let v = my_macro!(...);`.
+- **`todo!()` vs `unimplemented!()`**: Both type-check as `!` (any return type) and panic at runtime—configure Clippy (`clippy::todo`) in CI so unfinished branches never ship.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Two separate bugs break `let v = log_val!(tick());`—one at compile time and one at runtime. Spot both:
 
 ::code-wrapper{language="rust"}
 ```rust
-macro_rules! log_and_return {
+macro_rules! log_val {
     ($x:expr) => {
-        println!("value = {}", $x);
+        println!("val = {}", $x);
         $x
     };
-}
-
-fn main() {
-    let mut calls = 0;
-    let mut tick = || { calls += 1; calls };
-    let v = log_and_return!(tick());
-    println!("v = {v}, calls = {calls}");
 }
 ```
 ::
@@ -255,31 +159,21 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-Two problems:
+1. **Compile error**: Because the outer `{ ... }` belongs to the macro arm syntax itself, `let v = log_val!(tick());` expands to `let v = println!(...); tick();`—missing an enclosing block expression!
+2. **Double-evaluation bug**: `$x` is expanded twice, so `tick()` runs once for `println!` and a *second* time for the returned value.
 
-1. The body has two statements without an outer block, so as an expression (`let v = ...`) it doesn't compile — the macro expands to `println!(...); tick()` where an expression is expected.
-2. Even with a block, `$x` appears twice, so `tick()` would run twice: it logs `1` but returns `2`.
-
-Fix both:
+Wrap in double braces `{{ ... }}` and evaluate `$x` once into a hygienic binding:
 
 ::code-wrapper{language="rust"}
 ```rust
-macro_rules! log_and_return {
+macro_rules! log_val {
     ($x:expr) => {{
-        let v = $x;
-        println!("value = {v}");
-        v
+        let val = $x;
+        println!("val = {val}");
+        val
     }};
 }
 ```
 ::
 
-Now it prints `value = 1` and `v = 1, calls = 1`.
-
 </details>
-
-## Summary
-
-`macro_rules!` matches input patterns and pastes code. `$x:expr` keeps expressions grouped, but each use re-runs them — bind to a local first. Order arms from specific to general, and prefer plain functions when they are enough.
-
-Next: Unsafe Rust.

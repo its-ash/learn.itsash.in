@@ -7,6 +7,8 @@ tags: ["destructuring", "spread"]
 
 # 09 — Destructuring Internals: Pattern Matching, Defaults & the `null` Trap
 
+Destructuring looks like an inverted literal on the left side of `=`, yet under the hood V8 compiles array patterns `[a, b]` into **iterator protocol calls** (`Symbol.iterator`) and object patterns `{ a, b }` into direct property reads with strict `=== undefined` checks for defaults. That subtle distinction explains the #1 production crash in modern JavaScript APIs: JSON payloads frequently return `null` for empty fields, and `null` bypasses destructuring defaults (`= {}`) completely, crashing nested reads with a `TypeError`. A pro always distinguishes **missing/`undefined`** (triggers `=`) from **`null`** (requires `?? {}`) and knows that spread (`...`) only ever copies one level deep.
+
 **Practice goal** · Update one nested tag without copying unrelated objects.
 
 ## Quick prediction
@@ -22,7 +24,7 @@ const a = { tags: [] }; const b = { ...a }; b.tags.push('new'); console.log(a.ta
 <details>
 <summary>Check your reasoning</summary>
 
-Shows new. Spread copies references. Clone the nested array before editing.
+Prints `['new']`. Object spread `{ ...a }` performs a **shallow copy**: `b` gets a new outer object wrapper, but `b.tags` copies the exact same array reference as `a.tags`. Mutating `b.tags` mutates `a.tags`.
 
 </details>
 
@@ -31,383 +33,195 @@ Shows new. Spread copies references. Clone the nested array before editing.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const rename = record => ({ ...record, tags: record.tags.with(0, 'new') })
+const setFirstTag = (rec, tag) => ({
+  ...rec,
+  tags: rec.tags.length ? rec.tags.with(0, tag) : [tag],
+});
 ```
 ::
 
-Only the record and tag array are replaced. An empty tag array needs a separate insert because with rejects an absent index.
+Structural sharing clones only the path being modified (`rec` and `rec.tags`), leaving sibling nested objects untouched.
 
 </details>
 
-## Array Destructuring: Positional Binding
+## Array vs Object Destructuring Mechanics
+
+Array destructuring works on **any iterable** (arrays, strings, `Set`, `Map`, generators) by pulling values positionally from its iterator. Object destructuring matches **property keys by name** (`{ sourceKey: targetVar = defaultVal }`).
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Basic positional binding ──
-const [a, b, c] = [1, 2, 3];
-console.log(a, b, c);  // 1 2 3
+// Array pattern works on ANY iterable — here pulling first 2 chars from a Set!
+const [first, , third = "fallback"] = new Set(["α", "β"]);
+console.log(first, third); // "α" "fallback"
 
-// ── Skip elements (holes in the pattern) ──
-const [first, , third] = [1, 2, 3];
-console.log(first, third);  // 1 3 (second element skipped)
+// Object pattern: { sourceProperty: localVariable = defaultValue }
+const { port: listenPort = 3000, host = "0.0.0.0" } = { port: 8080 };
+console.log(listenPort, host); // 8080 "0.0.0.0"
 ```
 ::
 
+Nested patterns bind only the **leaf variables**, not the intermediate containers:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Rest pattern (collect remaining elements) ──
-const [head, ...rest] = [1, 2, 3, 4];
-console.log(head);    // 1
-console.log(rest);   // [2, 3, 4] (real Array)
-
-// ── Default values (used when the element is undefined) ──
-const [x = 10, y = 20] = [5];
-console.log(x, y);  // 5 20 (x got 5, y is undefined → default 20)
+const event = { meta: { traceId: "tr_9", user: { role: "admin" } } };
+const { meta: { traceId, user: { role } } } = event;
+console.log(traceId, role); // "tr_9" "admin" (Note: `meta` and `user` are NOT defined!)
 ```
 ::
 
+## The `null` Trap: Why Defaults Fail on JSON Payloads
+
+In JavaScript, default initializers (`= defaultValue`) fire **strictly when a value is `=== undefined`**. Because SQL databases and REST/GraphQL APIs routinely emit `null` for absent relations, `null` sails right past `= {}` and crashes!
+
+| Input Value in `{ user = { name: "Guest" } }` | Is `val === undefined`? | Resulting `user` | Nested `{ user: { name } = {} }` |
+| :--- | :--- | :--- | :--- |
+| `{}` (missing key) | `true` | `{ name: "Guest" }` | `"Guest"` (if `name` has default) |
+| `{ user: undefined }` | `true` | `{ name: "Guest" }` | Safe |
+| `{ user: null }` | **`false`** (`null !== undefined`) | **`null`** | 💥 **`TypeError: Cannot destructure 'name' of null`** |
+
+**❌ Naive Function Parameter Default**: `= {}` protects against `fn()` and `fn(undefined)`, **not** `fn(null)`.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Swapping variables (no temp needed) ──
-let left = 1, right = 2;
-[left, right] = [right, left];  // left=2, right=1
-
-// ── Swapping without a temp (engine-level XOR swap is not used — JS creates a temp array) ──
-// [a, b] = [b, a] creates a temporary array [b, a], then destructures it.
-// Not as efficient as a true XOR swap, but clear and idiomatic.
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Destructuring from a function return ──
-function getCoords() { return [10, 20]; }
-const [x2, y2] = getCoords();  // x2=10, y2=20
-
-// ── Destructuring in a for...of loop ──
-const entries = [["a", 1], ["b", 2], ["c", 3]];
-for (const [key, value] of entries) {
-    console.log(key, value);  // "a" 1, "b" 2, "c" 3
+function getEmail({ profile: { email } = {} } = {}) {
+  return email;
 }
-for (const [index, value] of ["x", "y", "z"].entries()) {
-    console.log(index, value);  // 0 "x", 1 "y", 2 "z"
+// getEmail(null);             // 💥 TypeError!
+// getEmail({ profile: null }); // 💥 TypeError!
+```
+::
+
+**✅ Pro Fix**: Guard nullable API boundaries with nullish coalescing (`??`) or optional chaining (`?.`), which catch **both** `null` and `undefined`.
+
+::code-wrapper{language="javascript"}
+```javascript
+function getEmailSafe(user) {
+  const { email = "none@example.com" } = user?.profile ?? {};
+  return email;
 }
+console.log(getEmailSafe(null), getEmailSafe({ profile: null }));
+// "none@example.com" "none@example.com"
 ```
 ::
 
-## Object Destructuring: Property Binding by Name
+**Why**: `user?.profile` short-circuits to `undefined` if `user` is `null` or `undefined`, and `?? {}` converts `null` or `undefined` on `profile` into a safe empty object `{}` before destructuring runs.
+
+## Rest (`...`) vs Spread (`...`): Extraction & Immutable Updates
+
+Rest (`...` on the **left** of `=`) collects remaining items; Spread (`...` on the **right** of `=`) expands properties or iterables into a new container.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Basic property binding (match by property name) ──
-const { name, age } = { name: "Alice", age: 30 };
-console.log(name, age);  // "Alice" 30
-
-// ── Rename: bind to a different variable name ──
-const { name: userName, age: userAge } = { name: "Alice", age: 30 };
-console.log(userName, userAge);  // "Alice" 30
-// Syntax: { sourceProperty: targetVariable }
+// Strip sensitive fields cleanly via Object Rest (copies own enumerable keys only)
+const dbUser = { id: 7, name: "Ada", passwordHash: "sha256$...", role: "staff" };
+const { passwordHash, ...publicUser } = dbUser;
+console.log(publicUser); // { id: 7, name: "Ada", role: "staff" }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Default values (used when the property is undefined) ──
-const { port = 3000, host = "localhost" } = { port: 8080 };
-console.log(port, host);  // 8080 "localhost" (host was undefined → default)
-
-// ── Rename + default ──
-const { port: p = 3000, host: h = "localhost" } = { port: 8080 };
-console.log(p, h);  // 8080 "localhost"
-```
-::
+When merging defaults with user options using spread, **key order determines precedence** (later keys overwrite earlier keys) — and remember that explicit `undefined` *still* overwrites!
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Nested destructuring ──
-const user = {
-    name: "Alice",
-    profile: {
-        email: "alice@example.com",
-        address: { city: "NYC", zip: "10001" },
-    },
-};
-const { profile: { email, address: { city, zip } } } = user;
-console.log(email, city, zip);  // "alice@example.com" "NYC" "10001"
-// Note: `profile` and `address` are NOT bound — only the leaf properties (email, city, zip).
-```
-::
+const defaults = { retries: 3, timeout: 5000 };
+const opts = { retries: undefined };
+console.log({ ...defaults, ...opts }); // { retries: undefined, timeout: 5000 } — trap!
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Rest pattern in object destructuring (collect remaining properties) ──
-const { name: n, ...rest } = { name: "Alice", age: 30, role: "admin" };
-console.log(n);     // "Alice"
-console.log(rest);  // { age: 30, role: "admin" }
-
-// ── Computed property names in destructuring ──
-const key = "name";
-const { [key]: value } = { name: "Alice" };
-console.log(value);  // "Alice"
-```
-::
-
-## Anti-Pattern: Destructuring `null` Throws
-
-::code-wrapper{language="javascript"}
-```javascript
-// ❌ NAIVE — destructuring null or undefined throws a TypeError
-function getUserInfo(user) {
-    const { name, email } = user;  // ✗ if user is null → TypeError: Cannot destructure property 'name' of null
-    return { name, email };
-}
-getUserInfo(null);  // TypeError!
-
-// ✅ CORRECT — provide a default empty object
-function getUserInfoSafe(user) {
-    const { name, email } = user ?? {};  // if user is null → {} → name/email are undefined
-    return { name, email };
-}
-getUserInfoSafe(null);  // { name: undefined, email: undefined } (no error)
-
-// ✅ ALSO GOOD — default parameter
-function getUserInfoSafe2({ name, email } = {}) {
-    return { name, email };
-}
-getUserInfoSafe2(null);  // ✗ still throws! The default only applies when NO arg is passed.
-// Default param only triggers on `undefined` (no argument), not on `null`!
-getUserInfoSafe2(undefined);  // ✓ uses default {} (no arg → undefined → default)
-getUserInfoSafe2();          // ✓ uses default {} (no arg → default)
-getUserInfoSafe2(null);      // ✗ TypeError (null is passed, not undefined — no default!)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── The null vs undefined distinction in defaults ──
-// Default values trigger ONLY when the value is `undefined`:
-// - undefined → uses default
-// - null → does NOT use default (null is a real value, kept as-is)
-const { x = "default" } = { x: undefined };  // x = "default" (undefined triggers default)
-const { y = "default" } = { y: null };       // y = null (null does NOT trigger default!)
-const { z = "default" } = {};                // z = "default" (missing → undefined → default)
-```
-::
-
-## Production Pattern: Safe Deep Destructuring
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Safe deep destructuring with ?? {} at each level ──
-function parseApiResponse(response) {
-    // Each level gets ?? {} so null/undefined at any depth doesn't throw
-    const {
-        data: {
-            user: {
-                name = "Anonymous",
-                profile: {
-                    email = "no-email@example.com",
-                } = {},
-            } = {},
-        } = {},
-    } = response ?? {};
-
-    return { name, email };
-}
-
-// Works with any input:
-parseApiResponse(null);                        // { name: "Anonymous", email: "no-email@example.com" }
-parseApiResponse({});                           // { name: "Anonymous", email: "no-email@example.com" }
-parseApiResponse({ data: null });               // { name: "Anonymous", email: "no-email@example.com" }
-parseApiResponse({ data: { user: null } });      // { name: "Anonymous", email: "no-email@example.com" }
-parseApiResponse({ data: { user: { name: "Alice" } } });  // { name: "Alice", email: "no-email@example.com" }
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Alternative: optional chaining + nullish coalescing (no destructuring) ──
-function parseApi2(response) {
-    return {
-        name: response?.data?.user?.name ?? "Anonymous",
-        email: response?.data?.user?.profile?.email ?? "no-email@example.com",
-    };
-}
-// Optional chaining is simpler for read-only access, but destructuring is better
-// when you need to extract many properties from the same object.
-```
-::
-
-## Destructuring in Function Parameters
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Function parameter destructuring with defaults ──
-function configure({
-    host = "localhost",
-    port = 3000,
-    ssl = false,
-    timeout = 30000,
-} = {}) {
-    // The `= {}` default is for the WHOLE parameter (when no arg or undefined is passed)
-    console.log(`${ssl ? "https" : "http"}://${host}:${port} (timeout: ${timeout}ms)`);
-}
-
-configure();                          // http://localhost:3000 (timeout: 30000ms)
-configure({ port: 8080 });           // http://localhost:8080 (timeout: 30000ms)
-configure({ ssl: true, host: "api.example.com" });  // https://api.example.com:3000
-configure(undefined);                // http://localhost:3000 (undefined → default {})
-// configure(null);  // ✗ TypeError: Cannot destructure property 'host' of null
-// (null does NOT trigger the `= {}` default — only undefined does)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Destructuring with renaming in parameters ──
-function process({ input: source, output: destination, format = "json" }) {
-    console.log(`${source} → ${destination} (${format})`);
-}
-process({ input: "file.txt", output: "file.json" });  // file.txt → file.json (json)
-
-// ── Mixed positional and destructured parameters ──
-function fetchData(url, { method = "GET", headers = {}, body = null } = {}) {
-    // First param is positional (url), second is destructured (options object)
-    console.log(`${method} ${url}`, { headers, body });
-}
-fetchData("/api/users", { method: "POST", body: "data" });
+// ✅ Safe option normalizer with destructuring defaults:
+const normalize = ({ retries = 3, timeout = 5000 } = {}) => ({ retries, timeout });
+console.log(normalize(opts)); // { retries: 3, timeout: 5000 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Destructuring for swapping without a temp ──
-let a = 1, b = 2;
-[a, b] = [b, a];  // a=2, b=1
-
-// ── Destructuring for extracting values from regex matches ──
-const [fullMatch, year, month, day] = "2024-01-15".match(/^(\d{4})-(\d{2})-(\d{2})$/);
-console.log(year, month, day);  // "2024" "01" "15"
-```
-::
+- **Performance**: Default expressions inside destructuring are **lazily evaluated** — `{ cache = createExpensiveCache() } = opts` only calls `createExpensiveCache()` when `opts.cache === undefined`.
+- **Idiom**: Destructure `[key, value]` directly when iterating `Map`s, `Object.entries()`, or `[index, item]` from `arr.entries()`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Destructuring Map entries ──
-const config = new Map([["host", "localhost"], ["port", "3000"]]);
-for (const [key, value] of config) {
-    console.log(key, value);  // "host" "localhost", "port" "3000"
+for (const [idx, val] of ["a", "b"].entries()) {
+  console.log(idx, val); // 0 "a", 1 "b"
 }
-
-// ── Destructuring to pick properties (omit rest) ──
-const user = { id: 1, name: "Alice", email: "a@b.com", password: "secret" };
-const { password, ...safeUser } = user;  // strip password from the rest
-console.log(safeUser);  // { id: 1, name: "Alice", email: "a@b.com" }
 ```
 ::
+
+- **Idiom**: Combine regex **named capture groups** with object destructuring instead of brittle positional match indices:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Destructuring for multiple return values (tuple-like) ──
-function divmod(a, b) {
-    return [Math.trunc(a / b), a % b];  // return [quotient, remainder]
-}
-const [quotient, remainder] = divmod(17, 5);  // 3, 2
-
-// ── Deep default with nullish coalescing ──
-const { deep = { nested: "default" } } = obj ?? {};
-// If obj is null → {} → deep is undefined → default { nested: "default" }
+const { groups: { year, month } = {} } = /^(?<year>\d{4})-(?<month>\d{2})/.exec("2026-12") ?? {};
+console.log(year, month); // "2026" "12"
 ```
 ::
+
+- **Clarity**: Swap two variables in place (`[a, b] = [b, a]`) or destructure concurrent `Promise.all` results (`const [user, posts] = await Promise.all([fetchUser(), fetchPosts()])`).
+- **Safety**: Conditional spread works cleanly for objects (`{ ...base, ...(isAdmin && { admin: true }) }`) because spreading `false`, `null`, `undefined`, or `0` into an object literal `{ ...false }` is a safe no-op!
 
 ## ⚠️ Edge Cases & Gotchas
 
+- **Gotcha (Array Spread vs Object Spread on `null`/`false`)**: `{ ...null }` and `{ ...undefined }` safely evaluate to `{}`, whereas `[...null]` or `[...undefined]` **throws a `TypeError`** (`null is not iterable`)!
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Destructuring null/undefined throws (not like access which returns undefined) ──
-const { x } = null;       // TypeError: Cannot destructure property 'x' of null
-const { y } = undefined;  // TypeError: Cannot destructure property 'y' of undefined
-// Fix: const { x } = obj ?? {};
-
-// ── Default values trigger on undefined, NOT on null ──
-const { a = "default" } = { a: undefined };  // a = "default" (undefined triggers)
-const { b = "default" } = { b: null };       // b = null (null does NOT trigger default)
-const { c = "default" } = {};                 // c = "default" (missing → undefined → default)
+console.log({ ...null, a: 1 }); // { a: 1 } (safe in object literal)
+// console.log([...null]);      // 💥 TypeError: null is not iterable (use [...(items ?? [])])
 ```
 ::
 
+- **Gotcha (Reassigning Existing Variables Without `const`/`let`)**: Starting a statement with `{ a, b } = obj` fails with a `SyntaxError` because the parser sees `{ ... }` as a code block, not an object pattern! Wrap the whole assignment in parentheses:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Rest must be LAST in destructuring ──
-const [first, ...rest, last] = [1, 2, 3];  // ✗ SyntaxError: Rest element must be last
-const { a, ...rest, b } = obj;  // ✗ SyntaxError: Rest element must be last
-// ✅ Correct: const [first, ...rest] = [1, 2, 3]; rest is [2, 3] (includes last)
-
-// ── Array destructuring is positional (order matters) ──
-const [a, b] = [1, 2];  // a=1, b=2 (positional — index-based)
-const { a: x, b: y } = { a: 1, b: 2 };  // x=1, y=2 (named — order doesn't matter)
-// Array patterns bind by position; object patterns bind by name.
+let a, b;
+({ a, b } = { a: 10, b: 20 }); // Parentheses required when omitting const/let!
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Destructuring with computed keys requires the property to exist ──
-const key = "dynamic";
-const { [key]: val } = { dynamic: 42 };
-console.log(val);  // 42
-const { [key]: val2 = "default" } = {};
-console.log(val2);  // "default" (property missing → undefined → default)
-```
-::
+- **Gotcha (Array Destructuring Consumes Lazy Iterators Partially)**: `const [first] = generator()` pulls *only* 1 item and calls `iterator.return()` (triggering `finally` blocks in the generator), whereas `[...generator()][0]` exhausts the entire stream into memory!
+- **Gotcha (Spread Loses Prototypes & Getters)**: `{ ...instance }` returns a plain `{}` inheriting from `Object.prototype`, discarding class methods on `instance`'s prototype chain and flattening own getters into static data snapshots.
+- **Gotcha (Rest Element Must Be Last)**: Both `[head, ...mid, tail]` and `{ a, ...rest, z }` are compile-time `SyntaxError`s — the rest binding (`...`) must always be the final element in its pattern.
+
+## 🔍 Spot the Bug
+
+An API returns `{ retries: 0, host: null, port: undefined }`. What does `connect` actually log?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Function param destructuring with null ──
-function f({ a = 1 } = {}) { console.log(a); }
-f();          // 1 (no arg → undefined → default {} → a defaults to 1)
-f(undefined); // 1 (undefined → default {} → a defaults to 1)
-f(null);      // ✗ TypeError (null does NOT trigger the `= {}` default!)
-f({});        // 1 (empty object → a is undefined → defaults to 1)
-```
-::
-
-## 🧠 Quick Quiz
-
-What does this output?
-
-::code-wrapper{language="javascript"}
-```javascript
-const obj = { a: 1, b: null, c: undefined };
-const { a = "d", b = "d", c = "d", d = "d" } = obj;
-console.log(a, b, c, d);
+function connect(raw) {
+  const {
+    retries = 3,
+    host = "localhost",
+    port = 5432,
+  } = raw ?? {};
+  console.log({ retries: retries || 3, host, port });
+}
+connect({ retries: 0, host: null, port: undefined });
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
+It logs **`{ retries: 3, host: null, port: 5432 }`** — **two subtle bugs**!
+
+1. **`retries` bug (`0` overwritten by `||`)**: Destructuring correctly kept `retries = 0` (since `0 !== undefined`), but `retries || 3` treated `0` as falsy and overwrote valid `0` retries with `3`!
+2. **`host` bug (`null` bypassed destructuring default)**: Because `raw.host` is `null` (not `undefined`), `host = "localhost"` never triggered, leaving `host` as `null` instead of `"localhost"`.
+
+**The Pro Fix**: Use `??` on nullable fields so `0` and `false` are preserved while both `null` and `undefined` fall back cleanly:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-1 "d" "d" "d"
+function connect(raw) {
+  const cfg = raw ?? {};
+  console.log({
+    retries: cfg.retries ?? 3,       // 0 (preserved!)
+    host: cfg.host ?? "localhost",   // "localhost" (null handled!)
+    port: cfg.port ?? 5432,          // 5432
+  });
+}
 ```
 ::
-
-- `a` = `1` — property exists with value `1` (not undefined, so no default)
-- `b` = `"d"` — property is `null`. Wait... `null` does NOT trigger defaults! So `b` should be `null`...
-
-Let me re-check: `null` does NOT trigger the default. The default only triggers for `undefined`.
-
-So:
-- `a` = `1` — exists, value is `1`, not undefined → keeps `1`
-- `b` = `null` — exists, value is `null`, NOT undefined → keeps `null` (no default!)
-- `c` = `"d"` — exists, value is `undefined` → triggers default `"d"`
-- `d` = `"d"` — doesn't exist (missing) → equivalent to undefined → triggers default `"d"`
-
-Output: `1 null "d" "d"`
-
-**The lesson**: default values in destructuring trigger **only** when the value is `undefined` (explicitly or because the property is missing). `null` is a real value and does NOT trigger defaults. This is the #1 destructuring gotcha.
 
 </details>

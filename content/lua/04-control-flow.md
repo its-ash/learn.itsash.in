@@ -7,7 +7,9 @@ tags: ["control", "flow"]
 
 # 04 — Control Flow, Dispatch Tables & Iterator Protocols
 
-**Practice goal** · Count down past zero with a negative step.
+Lua keeps its control-flow grammar deliberately tiny: there is no `switch` statement, no `continue` keyword, and `if` is strictly a statement rather than an expression. Instead of bloating the compiler, Lua exposes fast primitives — **short-circuit value operators**, **`O(1)` function dispatch tables**, **`goto` labels**, and a zero-allocation **generic `for` iterator protocol**. A pro pictures every `for k, v in iter` loop as a simple 3-register state machine (`iterator_fn, invariant_state, control_var`) ticking inside the VM without allocating closures.
+
+**Practice goal** · Avoid ternary and float-loop traps, replace `switch` chains with dispatch tables, and write custom iterators.
 
 ## Quick prediction
 
@@ -15,605 +17,228 @@ What happens here, and why?
 
 ::code-wrapper{language="lua"}
 ```lua
-for i=3,1 do print(i) end
+local allow_empty = true
+local label = allow_empty and false or "fallback"
+print(label)
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints nothing. The default step is positive. Supply -1 to count down.
+Prints `"fallback"` — **not** `false`!
+`allow_empty and false` evaluates to `false`. Then `false or "fallback"` sees a falsy left side and evaluates to `"fallback"`. Never use `cond and a or b` when `a` can evaluate to `false` or `nil`!
 
 </details>
 
-Lua's control flow is minimal: `if`/`elseif`/`else`, `while`, `repeat`/`until`, numeric `for`, generic `for` (iterator protocol), `break`, `goto`/labels, and `return`. No `switch`, no `continue`, no ternary expression. Production Lua replaces these with **table dispatch** (O(1) switch), **custom iterators** (the `for k, v in iter() do` protocol), and **goto for state machines**.
+## `if` Statements & the `and`/`or` Ternary Trap
 
-## `if`/`elseif`/`else` — Statement, Not Expression
+Logical operators `and` and `or` short-circuit and return the **deciding operand value** (not a coerced boolean), while `not` always returns `true` or `false`:
 
 ::code-wrapper{language="lua"}
 ```lua
--- if is a STATEMENT — no value, can't use inline in expressions
-local x = 10
-if x > 5 then
-  print("big")
-elseif x > 0 then
-  print("medium")
-else
-  print("small")
-end
-
--- No ternary. `and`/`or` short-circuit is the closest, but with a trap:
-local x = false
-local result = x and "yes" or "no"  -- "no" (correct here)
-
-local y = nil
-local result2 = y and "yes" or "no"  -- "no" (correct here)
-
--- TRAP: if the "true" branch value is itself falsy, or returns the wrong thing
-local z = true
-local bad = z and nil or "fallback"  -- "fallback" — BUG: wanted nil when z is true!
--- Because: z and nil → nil (falsy), so `or "fallback"` → "fallback"
-
--- Safe ternary: wrap in a table to force truthiness
-local safe = z and {nil} or {"fallback"}  -- always a 1-element table
-local value = safe[1]  -- nil or "fallback" (unwrapped correctly)
-
--- Production: just use if/else. It's clearer and has no trap.
-local value
-if z then value = nil else value = "fallback" end
+print("hi" and 42)   -- 42   (left is truthy → returns right)
+print(nil and 42)    -- nil  (left is falsy  → short-circuits left)
+print(false or "ok") -- "ok" (left is falsy  → returns right)
+print(not 0)         -- false (remember: 0 is truthy!)
 ```
 ::
 
-## Numeric `for` — Precise Semantics
+When the "true" branch might legitimately be `false` or `nil`, write an explicit `if`/`else` statement instead of a clever broken one-liner:
 
 ::code-wrapper{language="lua"}
 ```lua
--- for v = e1, e2, e3 do ... end
--- e1=start, e2=limit, e3=step (default 1)
--- Evaluates e1, e2, e3 ONCE before the loop (then iterates with integer/float math)
+-- ✅ Pro: crystal clear and handles `false` / `nil` branches safely
+local res
+if allow_empty then res = false else res = "fallback" end
+```
+::
 
--- Integer loop: exact, stops when v > limit (for positive step)
-for i = 1, 5 do print(i) end     -- 1 2 3 4 5
-for i = 5, 1, -1 do print(i) end -- 5 4 3 2 1
-for i = 0, 10, 2 do print(i) end -- 0 2 4 6 8 10
+## Numeric `for` Loops: Steps, Bounds & Float Drift
 
--- Float loop: CAUTION — floating point error accumulates
-for i = 0.1, 1.0, 0.1 do print(i) end
--- Prints: 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9 1.0 — but only by luck
--- 0.1+0.1+0.1 = 0.30000000000000004 in float — loop may stop early or late
+`for i = start, stop, step do` evaluates `start`, `stop`, and `step` (default `+1`) **once** before entering the loop, and creates a fresh local `i` for every iteration:
 
--- SAFE float loop: use integer counter, compute float from it
+::code-wrapper{language="lua"}
+```lua
+for i = 3, 1 do print(i) end     -- prints NOTHING (default step is +1, and 3 > 1)
+for i = 3, -1, -2 do print(i) end -- prints 3, 1, -1
+```
+::
+
+Never step by binary-inexact decimals like `0.1`: IEEE-754 rounding drift (`0.1 * 10` accumulated via `+` becomes `1.0000000000000002 > 1.0`) can silently drop your final iteration!
+
+::code-wrapper{language="lua"}
+```lua
+-- ❌ Naive: accumulated float error often stops at 0.9, skipping 1.0!
+for x = 0.1, 1.0, 0.1 do end
+
+-- ✅ Pro: loop over exact integers and scale
 for i = 1, 10 do
-  local x = i * 0.1  -- 0.1, 0.2, ... 1.0 (exact multiplication, no accumulation)
-  print(x)
-end
-
--- Loop variable is local to the loop body — fresh each iteration (for closures)
-local fns = {}
-for i = 1, 3 do
-  fns[i] = function() return i end  -- each captures its own i (per-iteration local)
-end
-print(fns[1](), fns[2](), fns[3]())  -- 1 2 3 (NOT 3 3 3)
-```
-::
-
-### Edge case: `for` with NaN or inf limits
-
-::code-wrapper{language="lua"}
-```lua
-for i = 1, math.huge do
-  if i > 100 then break end  -- infinite loop without break: math.huge as limit
-end
-
--- NaN limit: loop body never executes (NaN comparisons are always false)
-for i = 1, 0/0 do print("never") end  -- 0/0 = NaN; i <= NaN is false; no iterations
-
--- Zero step: infinite loop (v never changes)
--- for i = 1, 5, 0 do print(i) end  -- INFINITE LOOP — never terminates
-```
-::
-
-## Generic `for` — The Iterator Protocol
-
-The generic `for` loop: `for var_1, ..., var_n in explist do ... end` desugars to:
-
-::code-wrapper{language="lua"}
-```lua
-do
-  local f, s, var = explist      -- iterator function, state, initial control variable
-  while true do
-    local results = f(s, var)     -- call: f(state, prev_control_var)
-    var = results[1]              -- (but using actual MRV: var1, var2, ... = f(s, var))
-    if var == nil then break end  -- loop ends when first return value is nil
-    -- loop body with var1, ..., varn in scope
-  end
+  local x = i / 10
 end
 ```
 ::
 
-::code-wrapper{language="lua"}
-```lua
--- ipairs: stateless iterator over array part (1..n)
--- f = ipairs iterator fn, s = the table, var = current index (starts at 0)
-local function ipairs_iter(t, i)
-  i = i + 1
-  local v = t[i]
-  if v ~= nil then return i, v end  -- return (index, value) — nil v ends loop
-  return nil                         -- first return nil → loop terminates
-end
-local function my_ipairs(t) return ipairs_iter, t, 0 end
+## `while`, `repeat ... until`, and `goto continue`
 
-for i, v in my_ipairs({10, 20, 30}) do print(i, v) end
--- 1 10 / 2 20 / 3 30
-
--- pairs: iterate ALL keys (array + hash), order undefined
--- Uses next() as the iterator: next(t, k) returns (next_key, next_value) or nil
-for k, v in pairs({a = 1, b = 2}) do print(k, v) end  -- a 1 / b 2 (or b 2 / a 1)
-```
-::
-
-### Custom iterator: reverse range (stateless)
+Unlike C's `do ... while`, Lua's `repeat ... until cond` keeps locals declared *inside* the loop body in scope for the `until` condition:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Stateless: no closure allocation per iteration — pure function + state + control
-local function rev_iter(t, i)
-  i = i - 1
-  if i >= 1 then return i, t[i] end  -- return (index, value); nil ends loop
-  return nil
-end
-
-local function reverse_ipairs(t)
-  return rev_iter, t, #t + 1  -- f, s, initial_var (start one past end)
-end
-
-for i, v in reverse_ipairs({"a", "b", "c"}) do print(i, v) end
--- 3 c / 2 b / 1 a
-```
-::
-
-### Custom iterator: stateful (closure-based)
-
-::code-wrapper{language="lua"}
-```lua
--- Closure-based: returns a single function that maintains state internally
--- Simpler to write, but allocates a closure per iteration start
-local function range(start, stop, step)
-  step = step or 1
-  local i = start - step
-  return function()
-    i = i + step
-    if (step > 0 and i <= stop) or (step < 0 and i >= stop) then
-      return i
-    end
-  end
-end
-
-for x in range(1, 5) do print(x) end       -- 1 2 3 4 5
-for x in range(10, 2, -2) do print(x) end  -- 10 8 6 4 2
-
--- Generator: fibonacci sequence (infinite — caller controls termination)
-local function fib()
-  local a, b = 0, 1
-  return function()
-    a, b = b, a + b  -- parallel assignment: RHS evaluated first
-    return a
-  end
-end
-
-local f = fib()
-for i = 1, 10 do
-  io.write(f(), " ")
-end
--- 1 1 2 3 5 8 13 21 34 55
-```
-::
-
-### Iterator with coroutine (see ch11 for full coroutines)
-
-::code-wrapper{language="lua"}
-```lua
--- Coroutines enable complex iteration (e.g., tree traversal) as a simple for-loop
-local function tree_preorder(node)
-  return coroutine.wrap(function()
-    local function visit(n)
-      if not n then return end
-      coroutine.yield(n.value)        -- yield each value
-      for _, child in ipairs(n.children or {}) do
-        visit(child)                   -- recurse, yields propagate up
-      end
-    end
-    visit(node)
-  end)
-end
-
--- Usage: iterate tree like an array, no stack management needed
-for value in tree_preorder(root_node) do
-  print(value)
-end
-```
-::
-
-## `while` and `repeat`/`until`
-
-::code-wrapper{language="lua"}
-```lua
--- while: check before each iteration (may run zero times)
-local i = 1
-while i <= 5 do
-  print(i)
-  i = i + 1
-end
-
--- repeat-until: check AFTER each iteration (runs at least once)
--- Until condition is checked with access to loop-body locals
-local input
+local attempts = 0
 repeat
-  io.write("Enter y/n: ")
-  input = io.read()
-until input == "y" or input == "n"  -- can see `input` (body-local visible to until)
-
--- CRITICAL: until condition sees locals from the LAST iteration of the body
--- But NOT from a prior iteration (each iteration's locals are fresh)
+  attempts = attempts + 1
+  local done = (attempts == 3)
+until done -- `done` is still in scope here!
 ```
 ::
 
-### `break` and the missing `continue`
+Lua has no `continue` keyword, and `break` only exits the **innermost** loop. Since Lua 5.2+, `goto` with `::label::` cleanly handles both `continue` and multi-loop escapes:
 
 ::code-wrapper{language="lua"}
 ```lua
--- break exits the INNERMOST loop only
-for i = 1, 3 do
-  for j = 1, 3 do
-    if j == 2 then break end  -- exits inner loop, outer continues
-    print(i, j)
-  end
-end
--- 1 1 / 2 1 / 3 1
-
--- No continue in Lua. Options:
-
--- 1. Wrap body in `if not skip then ... end`
-for i = 1, 10 do
-  if i % 2 == 0 then  -- skip even
-    -- nothing
-  else
-    print(i)  -- only odd
-  end
-end
-
--- 2. goto (Lua 5.2+) — clean continue replacement
-for i = 1, 10 do
-  if i % 2 == 0 then goto continue end
-  print(i)
+for _, n in ipairs({ 10, -3, 25, 0, 8 }) do
+  if n <= 0 then goto continue end
+  print("valid:", n)
   ::continue::
 end
-
--- 3. Extract to function with early return (cleanest for complex logic)
-local function process(i)
-  if i % 2 == 0 then return end  -- skip
-  print(i)
-end
-for i = 1, 10 do process(i) end
 ```
 ::
 
-## `goto` — Structured Escape & State Machines
+## Generic `for` & the Zero-Allocation Iterator Protocol
+
+Every `for k, v in explist do` loop expects `explist` to produce three values: `(iter_fn, state, ctrl_var)`. Each step calls `k, v = iter_fn(state, ctrl_var)`, updates `ctrl_var = k`, and stops as soon as `k == nil`.
+
+| Built-in | Visits | Order | Stops At First `nil` Hole? |
+|---|---|---|---|
+| `ipairs(t)` | Integer keys `1, 2, ...` | Sequential `1..n` | **Yes** |
+| `pairs(t)` | All keys (array + hash) | **Arbitrary hash order** | No (visits all non-`nil` keys) |
+
+You can write **closure-based iterators** (easy, allocates 1 closure per loop) or **stateless iterators** like `ipairs` (zero heap allocations per loop — critical in 60 FPS game loops):
 
 ::code-wrapper{language="lua"}
 ```lua
--- goto is available in Lua 5.2+. Cannot jump into a local variable's scope,
--- cannot jump out of a function, cannot jump into a block's local scope.
-
--- Pattern 1: multi-level break (break only exits one loop)
-for i = 1, 10 do
-  for j = 1, 10 do
-    if found_at(i, j) then goto found end
-  end
+-- ✅ Pro stateless reverse iterator: 0 allocations when called!
+local function rev_next(t, i)
+  i = i - 1
+  if i >= 1 then return i, t[i] end
 end
-::found::
-print("exited both loops")
 
--- Pattern 2: continue (shown above)
+local function ripairs(t) return rev_next, t, #t + 1 end
 
--- Pattern 3: state machine without function call overhead
-local function parse_header(text)
-  ::read_key::
-  local key = read_token(text)
-  if key == "" then goto done end
-  ::read_colon::
-  if peek_char() ~= ":" then goto error end
-  consume_char()
-  ::read_value::
-  local value = read_token(text)
-  store(key, value)
-  goto read_key
-  ::error::
-  return nil, "parse error at key: " .. key
-  ::done::
-  return true
-end
+for i, v in ripairs({ "a", "b", "c" }) do print(i, v) end -- 3 c, 2 b, 1 a
 ```
 ::
 
-### Anti-pattern: goto for general control flow
+## Table Dispatch: Lua's `O(1)` `switch` Statement
+
+Instead of a 15-branch `elseif` chain (`O(n)` string comparisons), pros map keys directly to handler functions in a lookup table (`O(1)` hash lookup):
 
 ::code-wrapper{language="lua"}
 ```lua
--- BAD: goto used as a replacement for normal control flow — unreadable spaghetti
-goto step3
-::step1::
-do_something()
-::step2::
-do_other()
-::step3::
-goto step1  -- infinite goto loop — use `while true` instead
-
--- GOOD: goto is ONLY for: (1) multi-level break, (2) continue, (3) state machines
--- where the state transitions are the logic, not a sequence of steps.
-```
-::
-
-## Table Dispatch — O(1) Switch Replacement
-
-::code-wrapper{language="lua"}
-```lua
--- No switch in Lua. Table of functions is the idiomatic, performant replacement.
 local handlers = {
-  ["GET"]    = function(req) return fetch_resource(req.path) end,
-  ["POST"]   = function(req) return create_resource(req.body) end,
-  ["PUT"]    = function(req) return update_resource(req.path, req.body) end,
-  ["DELETE"] = function(req) return delete_resource(req.path) end,
-  ["PATCH"]  = function(req) return patch_resource(req.path, req.body) end,
+  ping = function() return "pong" end,
+  add  = function(a, b) return a + b end,
 }
 
-local function route(req)
-  local handler = handlers[req.method]  -- O(1) hash lookup, not O(n) elseif chain
-  if not handler then
-    return 405, "method not allowed"
-  end
-  return handler(req)
+local function dispatch(cmd, ...)
+  local fn = handlers[cmd]
+  if not fn then return nil, "unknown command: " .. tostring(cmd) end
+  return fn(...)
 end
 
--- Dispatch with default handler:
-local function dispatch(event, ...)
-  local handler = handlers[event] or default_handler  -- fallback
-  return handler(...)
-end
-
--- Pattern: command registry with metadata
-local commands = {}
-local function register_cmd(name, fn, help)
-  commands[name] = {fn = fn, help = help or ""}
-end
-
-register_cmd("help", function()
-  for name, cmd in pairs(commands) do
-    print(name, cmd.help)
-  end
-end, "show this help")
-register_cmd("quit", function() os.exit(0) end, "exit program")
-
--- Runtime extensible: add commands without touching the dispatch code
-register_cmd("version", function() print("v1.0") end, "show version")
+print(dispatch("add", 4, 9)) -- 13
 ```
 ::
 
-### Edge case: dispatch table with integer keys vs string keys
+## Scoped Resource Lifetimes with `do ... end` & `<close>`
+
+Wrap temporary buffers or file handles in `do ... end`. In Lua 5.4+, annotating a local with `<close>` guarantees its `__close` metamethod runs the instant execution leaves the block — whether normally, via `break`/`goto`/`return`, or on an uncaught error:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Integer keys and string keys that look like integers are DIFFERENT keys
-local t = {}
-t[1] = "array index 1"
-t["1"] = "string key '1'"
-print(t[1])    -- "array index 1"
-print(t["1"]) -- "string key '1'"
-print(t[1.0]) -- "array index 1" (1.0 == 1 in Lua; same key)
-
--- HTTP status codes: use integer keys, not string
-local status_texts = {
-  [200] = "OK",
-  [404] = "Not Found",
-  [500] = "Internal Server Error",
-}
-print(status_texts[404])  -- "Not Found" (integer key)
-print(status_texts["404"]) -- nil (string key — different!)
-```
-::
-
-## Comparison & Logical Operators
-
-::code-wrapper{language="lua"}
-```lua
--- Comparison: ==, ~= (NOT !=), <, >, <=, >=
-5 == 5.0   -- true (mathematically equal, int vs float)
-"5" == 5   -- false (different types — no coercion in ==)
-nil == nil -- true
-{} == {}   -- false (table identity comparison, not content)
-local t = {}
-t == t     -- true (same reference)
-
--- Metamethod __eq: only called if both operands are tables (or userdata),
--- AND they are NOT the same object, AND both have the same __eq metamethod.
--- (Not called for different types, not called if either is nil/number/string)
-
--- Logical: and, or, not (lowercase, no && || !)
--- Short-circuit: return the VALUE, not a boolean (like JS, unlike Python's True/False)
-true and "yes"        -- "yes" (and returns 2nd operand if 1st is truthy)
-false and "yes"       -- false (and returns 1st if it's falsy)
-nil and "yes"         -- nil
-true or "yes"         -- true (or returns 1st if truthy)
-false or "yes"        -- "yes" (or returns 2nd if 1st is falsy)
-nil or "yes"          -- "yes"
-not nil               -- true (not DOES return boolean)
-not false             -- true
-not 0                -- false (0 is truthy!)
-not ""               -- false ("" is truthy!)
-```
-::
-
-## `do`/`end` — Explicit Scope Blocks
-
-::code-wrapper{language="lua"}
-```lua
--- do...end creates a lexical scope without a loop or condition
--- Use for: limiting variable lifetime, cleanup, isolating locals
-
 do
-  local large_buffer = allocate_megabyte()
-  process(large_buffer)
-  -- large_buffer goes out of scope here → eligible for GC immediately
-end
--- large_buffer is nil here — not holding memory
-
--- Pattern: resource lifecycle with do/end
-do
-  local file <close> = io.open("data.txt", "r")  -- Lua 5.4: <close> auto-closes
-  local data = file:read("*a")
-  process(data)
-  -- file:close() called automatically at end of block (even on error)
-end
+  local f <close> = assert(io.open("/dev/null", "r"))
+  print(type(f))
+end -- `f` is guaranteed closed right here!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**Use `goto continue` for clean skip logic**: Better than nested `if` or extracting functions when the skip condition is simple.
+- **Performance**: Prefer numeric `for i = 1, #t do` over `ipairs(t)` in ultra-hot inner loops; both PUC-Rio Lua and LuaJIT compile numeric `for` into a single dedicated VM instruction (`OP_FORLOOP`).
+- **Determinism**: Never rely on `pairs(t)` iteration order for tests, serialization, or network checksums — Lua randomizes hash seeds per run. Sort keys into an array first:
 
 ::code-wrapper{language="lua"}
 ```lua
-for _, item in ipairs(items) do
-  if not validate(item) then goto continue end
-  if item.skip then goto continue end
-  process(item)
-  ::continue::
-end
+local keys = {}
+for k in pairs(cfg) do keys[#keys + 1] = k end
+table.sort(keys)
+for _, k in ipairs(keys) do print(k, cfg[k]) end
 ```
 ::
 
-**Build custom iterators instead of manual indexing**: `for x in my_iter() do` is cleaner and less error-prone than `for i = 1, #t do local x = t[i] end`.
-
-::code-wrapper{language="lua"}
-```lua
--- Stateless iterator for iterating two tables in parallel (zip)
-local function zip_iter(data, i)
-  i = i + 1
-  local a, b = data[1][i], data[2][i]
-  if a ~= nil or b ~= nil then return i, a, b end
-end
-local function zip(t1, t2)
-  return zip_iter, {t1, t2}, 0
-end
-for i, a, b in zip({1, 2, 3}, {"a", "b", "c"}) do
-  print(i, a, b)  -- 1 1 a / 2 2 b / 3 3 c
-end
-```
-::
-
-**Table dispatch with fallback chain**: For layered handlers (e.g., event bubbling).
-
-::code-wrapper{language="lua"}
-```lua
-local function dispatch(event_name, ...)
-  local handler = specific_handlers[event_name]  -- try specific first
-  if handler then return handler(...) end
-  handler = general_handlers[event_name]  -- then general
-  if handler then return handler(...) end
-  return default_handler(...)  -- finally default
-end
-```
-::
+- **Clarity**: Restrict `goto` strictly to `::continue::`, multi-loop `::found::` breaks, and parser state machines. Never jump backward when a `while` loop expresses the intent.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`for` loop with a function call as limit**: The function is called ONCE, not per iteration.
+- **`goto` cannot jump over a `local` into its active scope**: Putting `::continue::` *before* the end of a block that declares a `local` after the `goto` fails to compile! Always place `::continue::` as the **very last statement** inside the loop body (or wrap locals in an inner `do ... end`).
 
 ::code-wrapper{language="lua"}
 ```lua
-local function count()
-  n = n + 1  -- side effect
-  return 5
-end
-for i = 1, count() do print(i) end  -- count() called once; prints 1 2 3 4 5
-```
-::
-
-**`break` inside a function inside a loop does NOT break the loop**: `break` only breaks the lexically enclosing loop, not dynamically.
-
-::code-wrapper{language="lua"}
-```lua
-for i = 1, 10 do
-  local function f() break end  -- SYNTAX ERROR: break outside loop
-  -- Even if legal, calling f() wouldn't break the for — break is lexical, not dynamic
+for i = 1, 3 do
+  if i == 2 then goto continue end
+  local msg = "item " .. i -- ERROR if anything existed AFTER ::continue:: using msg!
+  print(msg)
+  ::continue::             -- Safe ONLY because block ends immediately here
 end
 ```
 ::
 
-**`goto` cannot jump into the scope of a local**: This is a compile error, not runtime.
+- **Integer keys vs numeric string keys in dispatch tables**: `routes[404]` and `routes["404"]` are **two completely separate keys** (`404 ~= "404"`), whereas `routes[404.0]` aliases `routes[404]` in Lua 5.3+. Normalize external keys (`tonumber` or `tostring`) before lookup.
+- **Mutating the loop variable inside `for i = 1, 5`**: Assigning `i = 99` inside a numeric `for` body only modifies a shadow local for that single iteration; the VM's internal loop counter ignores your assignment and still runs `2, 3, 4, 5`! Use a `while` loop when you must advance the index dynamically.
+
+## 🔍 Spot the Bug
+
+This token scanner tries to skip `"--"` comment tokens along with the comment text immediately following them by advancing `i = i + 1` inside a numeric `for` loop. What actually prints?
 
 ::code-wrapper{language="lua"}
 ```lua
-do
-  goto skip
-  local x = 5    -- x's scope starts here
-  ::skip::
-  print(x)       -- x is in scope here, but we jumped past its declaration
-end
--- ERROR: <goto skip> jumps into the scope of local 'x'
-```
-::
+local tokens = { "SELECT", "--", "secret_comment", "FROM", "users" }
+local kept = {}
 
-**`pairs` order is undefined — never rely on insertion order**: Use a separate ordered keys array if you need ordered iteration.
-
-::code-wrapper{language="lua"}
-```lua
-local ordered = {}
-local dict = {}
-for _, key in ipairs({"name", "age", "email"}) do
-  dict[key] = get_value(key)
-  ordered[#ordered + 1] = key  -- maintain order separately
+for i = 1, #tokens do
+  if tokens[i] == "--" then
+    i = i + 1 -- try to skip the next token too
+  else
+    kept[#kept + 1] = tokens[i]
+  end
 end
-for _, key in ipairs(ordered) do  -- ordered iteration
-  print(key, dict[key])
-end
-```
-::
 
-## 🧠 Spot the Bug
-
-::code-wrapper{language="lua"}
-```lua
-local fns = {}
-local i = 1
-while i <= 3 do
-  fns[i] = function() return i end
-  i = i + 1
-end
-print(fns[1](), fns[2](), fns[3]())
+print(table.concat(kept, " "))
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Prints `4 4 4`.
+It prints `SELECT secret_comment FROM users` — `"secret_comment"` was **not** skipped!
 
-Unlike the `for` loop (which creates a fresh `i` per iteration), the `while` loop uses a single `i` variable. All three closures capture the **same upvalue cell**. By the time the closures are called, `i` has been incremented to 4 (the loop exits when `i > 3`). So all three return 4.
+In Lua, a numeric `for` loop keeps a hidden internal VM counter register and copies it into a fresh `local i` at the top of each iteration. Mutating `i = i + 1` inside the body has **zero effect** on the next iteration's `i`!
 
-Fix: introduce a new `local` inside the loop body to create a fresh cell per iteration:
+Fix it by switching to a `while i <= #tokens` loop whenever iteration needs variable step jumps:
 
 ::code-wrapper{language="lua"}
 ```lua
 local i = 1
-while i <= 3 do
-  do
-    local captured = i
-    fns[i] = function() return captured end
+while i <= #tokens do
+  if tokens[i] == "--" then
+    i = i + 2
+  else
+    kept[#kept + 1] = tokens[i]
+    i = i + 1
   end
-  i = i + 1
 end
--- Now fns[1]() → 1, fns[2]() → 2, fns[3]() → 3
 ```
 ::
 

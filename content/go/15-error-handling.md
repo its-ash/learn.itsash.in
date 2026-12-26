@@ -7,7 +7,9 @@ tags: ["error", "handling"]
 
 # 15 — Error Handling
 
-**Practice goal** · Find a wrapped sentinel through two layers of context.
+Go deliberately omits `try/catch` exceptions so control flow never jumps invisibly across ten stack frames on a network timeout or missing row. Instead, `error` is just a built-in single-method interface (`Error() string`) returned alongside normal values, forcing every failure boundary into plain sight. Under the hood, modern Go builds **linked trees of errors**: each call layer wraps the lower-level cause with `fmt.Errorf("context: %w", err)`, giving operators human-readable causal breadcrumbs while preserving the original sentinel or struct for `errors.Is`, `errors.As`, and Go 1.26's generic `errors.AsType[T]`.
+
+**Practice goal** · Wrap an underlying error across two layers with `%w` and match both sentinels and structured error types cleanly.
 
 ## Quick prediction
 
@@ -15,434 +17,209 @@ What happens here, and why?
 
 ::code-wrapper{language="go"}
 ```go
-fmt.Println(errors.Is(fmt.Errorf("read: %w", io.EOF), io.EOF))
+err1 := fmt.Errorf("read: %w", io.EOF)
+err2 := fmt.Errorf("read: %v", io.EOF)
+fmt.Println(errors.Is(err1, io.EOF), errors.Is(err2, io.EOF))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints true. Wrapping preserves the cause. Formatting with %v loses it.
+Prints `true false`. `%w` attaches `io.EOF` via an `Unwrap() error` method so `errors.Is` can walk the chain; `%v` converts `io.EOF` into flat text and severs the causal link (use `%v` intentionally when hiding internal implementation errors across public API boundaries).
 
 </details>
 
-Go has no exceptions. Errors are values returned from functions. This makes error handling explicit and visible — every failure point is a visible `if err != nil` check.
+## Wrapping Errors — Building Causal Context
 
-## Error Wrapping — The Stack-Trace Pattern
+Every layer that propagates an error upward should add **what it was trying to do and with which identifier** — never log *and* return the same error (which floods production logs with 4 duplicate entries per failure).
+
+❌ **Naive (bare `return err` loses context, or `log + return` double-logs)**:
 
 ::code-wrapper{language="go"}
 ```go
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ Error chain: each layer wraps with context.                         │
-// │                                                                      │
-// │   db.Exec(...)        → *pq.Error: connection refused               │
-// │   ↳ repo.Save()      → "save user: connection refused"             │
-// │   ↳ handler.Create() → "create user: save user: connection refused"│
-// │   ↳ main              → logs full chain                              │
-// │                                                                      │
-// │ fmt.Errorf("context: %w", err) wraps — preserves err for Is/As.     │
-// │ fmt.Errorf("context: %v", err) formats — loses err (no Is/As match)│
-// └──────────────────────────────────────────────────────────────────────┘
-
-func saveUser(ctx context.Context, db *sql.DB, u *User) error {
-	_, err := db.ExecContext(ctx, "INSERT INTO users ...", u.Name, u.Email)
+func loadOrder(ctx context.Context, id int64) (*Order, error) {
+	row, err := queryOrder(ctx, id)
 	if err != nil {
-		return fmt.Errorf("save user %d: %w", u.ID, err)  // wrap + add context
+		log.Printf("error: %v", err) // noisy duplicate log!
+		return nil, err              // caller only sees "sql: no rows in result set"
 	}
-	return nil
+	return row, nil
 }
-
-func createUser(ctx context.Context, db *sql.DB, u *User) error {
-	if err := saveUser(ctx, db, u); err != nil {
-		return fmt.Errorf("create user: %w", err)  // wrap again
-	}
-	return nil
-}
-
-// Final error message: "create user: save user 42: connection refused"
-// The original *pq.Error is preserved for errors.Is/As at the bottom.
 ```
 ::
 
-## `errors.Is` — Sentinel Error Matching
+✅ **Pro Fix (wrap with `%w` at each layer, log once at the top handler)**:
 
 ::code-wrapper{language="go"}
 ```go
-// errors.Is walks the wrap chain and checks if ANY error in the chain
-// matches the target (using == or a custom Is() method).
-
-import (
-	"errors"
-	"io"
-	"os"
-)
-
-func readFile(path string) ([]byte, error) {
-	data, err := os.ReadFile(path)
+func loadOrder(ctx context.Context, id int64) (*Order, error) {
+	row, err := queryOrder(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("load order %d: %w", id, err)
 	}
-	return data, nil
-}
-
-func handleFile(path string) {
-	_, err := readFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		fmt.Println("file not found — creating default")
-		// Handle "not found" specifically
-	} else if errors.Is(err, io.EOF) {
-		fmt.Println("unexpected EOF")
-	} else if err != nil {
-		log.Fatal(err)  // other errors
-	}
-}
-
-// ❌ ANTI-PATTERN: using == directly (misses wrapped errors)
-// if err == os.ErrNotExist { ... }  // false if err wraps os.ErrNotExist
-// ✅ errors.Is walks the chain — works with wrapped errors
-```
-::
-
-## `errors.As` — Typed Error Extraction
-
-::code-wrapper{language="go"}
-```go
-// errors.As walks the chain and, if it finds an error of the target type,
-// assigns it to the target and returns true.
-// Lets callers extract structured error fields.
-
-func handleDBError(err error) {
-	var pqErr *pq.Error
-	if errors.As(err, &pqErr) {  // ⚠️ &pqErr — pointer to the target
-		switch pqErr.Code {
-		case "23505":  // unique_violation
-			fmt.Println("duplicate key:", pqErr.Detail)
-		case "23503":  // foreign_key_violation
-			fmt.Println("foreign key violation:", pqErr.Detail)
-		default:
-			fmt.Println("postgres error:", pqErr.Code, pqErr.Message)
-		}
-	}
+	return row, nil
 }
 ```
 ::
 
+**Why**: Top-level middleware logs one clean breadcrumb line (`"checkout user 9: load order 42: sql: no rows in result set"`) while HTTP mapping code can still inspect `sql.ErrNoRows` inside the chain.
+
+## Sentinel Matching with `errors.Is`
+
+Sentinel errors are package-level values named `ErrXxx` (`sql.ErrNoRows`, `os.ErrNotExist`, `context.Canceled`). Never compare errors with `==` — `==` only checks the outermost wrapper and breaks the moment any function adds `fmt.Errorf("%w", err)`.
+
 ::code-wrapper{language="go"}
 ```go
-// ─── Custom error type with structured fields ───
+var ErrNotFound = errors.New("user: not found")
+
+func handleErr(err error) int {
+	if errors.Is(err, ErrNotFound) { // walks Unwrap() chain (and errors.Join trees)
+		return http.StatusNotFound
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
+	return http.StatusInternalServerError
+}
+```
+::
+
+## Structured Error Extraction — `errors.As` & `errors.AsType`
+
+When callers need structured metadata (which field failed validation, retry-after delay, Postgres SQLSTATE code), define a custom struct whose pointer implements `Error() string`:
+
+::code-wrapper{language="go"}
+```go
 type ValidationError struct {
-	Field   string
-	Message string
-	Code    int
+	Field  string
+	Reason string
 }
 
 func (e *ValidationError) Error() string {
-	return fmt.Sprintf("validation [%s]: %s (code %d)", e.Field, e.Message, e.Code)
-}
-
-func validate(u *User) error {
-	if u.Email == "" {
-		return &ValidationError{Field: "email", Message: "required", Code: 1001}
-	}
-	if !strings.Contains(u.Email, "@") {
-		return &ValidationError{Field: "email", Message: "invalid format", Code: 1002}
-	}
-	return nil
-}
-
-// Caller extracts the structured error:
-func createUser(u *User) {
-	if err := validate(u); err != nil {
-		var ve *ValidationError
-		if errors.As(err, &ve) {
-			// ve.Field = "email", ve.Code = 1001 — structured error handling
-			http.Error(w, fmt.Sprintf(`{"error":"%s","field":"%s"}`, ve.Message, ve.Field), 400)
-			return
-		}
-		// Unknown error type — log and return 500
-		log.Printf("unexpected error: %v", err)
-		http.Error(w, "internal error", 500)
-	}
+	return fmt.Sprintf("invalid %s: %s", e.Field, e.Reason)
 }
 ```
 ::
 
-## Sentinel Errors — Package-Level Error Values
+Extract it across any number of `%w` wrappers using `errors.As` (passing `&target`, a pointer to your variable) — or in **Go 1.26+**, use generic `errors.AsType[T](err)` with zero predeclared variable boilerplate:
 
 ::code-wrapper{language="go"}
 ```go
-// Sentinel errors are predeclared error values callers match with errors.Is.
-// Convention: name them ErrXxx (exported, package-level).
-
-package userstore
-
-import "errors"
-
-var (
-	ErrNotFound      = errors.New("user: not found")
-	ErrAlreadyExists = errors.New("user: already exists")
-	ErrInvalidID     = errors.New("user: invalid id")
-)
-
-func GetByID(ctx context.Context, id int64) (*User, error) {
-	if id <= 0 {
-		return nil, fmt.Errorf("get by id %d: %w", id, ErrInvalidID)
-	}
-	// ... DB query ...
-	if notFound {
-		return nil, ErrNotFound  // return the sentinel directly
-	}
-	return u, nil
+// Go 1.13+ standard idiom (note &ve — pointer to *ValidationError):
+var ve *ValidationError
+if errors.As(err, &ve) {
+	fmt.Println(ve.Field, ve.Reason)
 }
 
-// Caller:
-func handler(ctx context.Context, store *UserStore, id int64) {
-	u, err := store.GetByID(ctx, id)
-	if errors.Is(err, userstore.ErrNotFound) {
-		http.Error(w, "user not found", 404)
-		return
-	}
-	if errors.Is(err, userstore.ErrInvalidID) {
-		http.Error(w, "invalid id", 400)
-		return
-	}
-	if err != nil {
-		log.Fatal(err)
-	}
-	_ = u
+// Go 1.26+ generic idiom (no &target pointer mistake possible):
+if ve, ok := errors.AsType[*ValidationError](err); ok {
+	fmt.Println(ve.Field, ve.Reason)
 }
 ```
 ::
 
-## The Nil-Interface Trap on Errors
+## Combining Independent Failures with `errors.Join`
+
+When validating multiple fields or closing several resources in parallel, `errors.Join` (Go 1.20+) bundles every non-nil error into a single tree (`Unwrap() []error`) — and returns `nil` automatically if all inputs are `nil`!
 
 ::code-wrapper{language="go"}
 ```go
-// ❌ ANTI-PATTERN: returning a nil pointer of a concrete error type
-type MyError struct{ Code int }
-func (e *MyError) Error() string { return fmt.Sprintf("code %d", e.Code) }
-
-func badFunc(fail bool) error {
-	if fail {
-		var err *MyError = nil  // nil pointer
-		return err  // ❌ returns a NON-NIL error interface wrapping a nil pointer!
+func validateUser(name, email string) error {
+	var errs []error
+	if name == "" {
+		errs = append(errs, &ValidationError{Field: "name", Reason: "required"})
 	}
-	return nil
-}
-
-func caller() {
-	err := badFunc(true)
-	fmt.Println(err == nil)  // false! — the trap
-	// err.Error() would panic (nil pointer dereference)
-}
-
-// ✅ CORRECT: return nil directly for a nil error
-func goodFunc(fail bool) error {
-	if fail {
-		return &MyError{Code: 42}  // return a real error, not a nil pointer
+	if !strings.Contains(email, "@") {
+		errs = append(errs, &ValidationError{Field: "email", Reason: "missing @"})
 	}
-	return nil  // return nil directly — true nil interface
-}
-
-// This is the #1 error-handling bug in Go. The rule:
-//   If you return an error interface, return nil directly (not a nil pointer
-//   of a concrete error type). A nil pointer wrapped in an error interface
-//   is non-nil — the caller's err != nil check passes, but calling err.Error()
-//   panics.
-```
-::
-
-## `panic` and `recover` — When and How
-
-::code-wrapper{language="go"}
-```go
-// panic is for UNRECOVERABLE conditions — bugs, invariant violations.
-// NOT for normal error handling. Return an error for expected failures.
-
-// ─── Legitimate panic: "must" functions (programmer error) ───
-func MustParseTemplate(src string) *template.Template {
-	t, err := template.New("").Parse(src)
-	if err != nil {
-		panic(fmt.Sprintf("template parse error (programmer bug): %v", err))
-	}
-	return t
-}
-// "Must" prefix convention: the input is a compile-time constant; if it
-// fails, it's a programmer mistake that should be caught during development.
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── recover — catching panics (rare, mainly in middleware) ───
-func safeHandler(fn func()) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("panic recovered: %v", r)
-			// Log the stack trace for debugging:
-			log.Printf("panic: %v\n%s", r, debug.Stack())
-		}
-	}()
-	fn()
-	return nil
+	return errors.Join(errs...) // nil when errs is empty!
 }
 ```
 ::
 
+Both `errors.Is` and `errors.As` traverse **all** branches of a joined error via pre-order depth-first search.
+
+## `panic` and `recover` — Bugs Only, Never Control Flow
+
+| Situation | Right Mechanism | Why |
+|---|---|---|
+| Bad user input, DB down, file missing, timeout | Return `error` | Expected operational failure; caller decides retry/status |
+| Broken invariant, nil required dependency at startup, `regexp.MustCompile` constant | `panic(...)` | Programmer bug; fail fast during startup/tests |
+| Top-level HTTP/RPC worker goroutine | `defer recover()` + stack log | Keep one buggy request from crashing the entire server process |
+
+An unrecovered `panic` inside **any** goroutine terminates the **entire Go process**, even if `main` has a `recover()`. Every background goroutine handling untrusted requests needs its own boundary guard:
+
 ::code-wrapper{language="go"}
 ```go
-// ─── recover in goroutines (prevent program crash) ───
 func safeGo(fn func()) {
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("goroutine panic: %v\n%s", r, debug.Stack())
+				slog.Error("goroutine panic", "panic", r, "stack", string(debug.Stack()))
 			}
 		}()
 		fn()
 	}()
 }
-
-// ⚠️ An unrecovered panic in a goroutine CRASHES THE ENTIRE PROGRAM.
-// Always recover in goroutines that handle external input (HTTP handlers,
-// message consumers) — a single bad request shouldn't take down the server.
-```
-::
-
-## Production Pattern — Error Categorization
-
-::code-wrapper{language="go"}
-```go
-// Categorize errors for HTTP status mapping:
-func httpStatusFor(err error) int {
-	// Check custom error types first (most specific):
-	var ve *ValidationError
-	if errors.As(err, &ve) {
-		return http.StatusBadRequest  // 400
-	}
-
-	// Then sentinels:
-	switch {
-	case errors.Is(err, ErrNotFound):
-		return http.StatusNotFound  // 404
-	case errors.Is(err, ErrAlreadyExists):
-		return http.StatusConflict  // 409
-	case errors.Is(err, ErrInvalidID):
-		return http.StatusBadRequest  // 400
-	case errors.Is(err, context.DeadlineExceeded):
-		return http.StatusGatewayTimeout  // 504
-	case errors.Is(err, context.Canceled):
-		return 499  // client closed request (nginx convention)
-	}
-
-	// Check for specific DB errors:
-	var pqErr *pq.Error
-	if errors.As(err, &pqErr) {
-		switch pqErr.Code {
-		case "23505":  // unique_violation
-			return http.StatusConflict  // 409
-		case "23503":  // foreign_key_violation
-			return http.StatusBadRequest  // 400
-		}
-	}
-
-	// Fallback: internal error
-	return http.StatusInternalServerError  // 500
-}
-```
-::
-
-## `errors.Join` (Go 1.20+)
-
-::code-wrapper{language="go"}
-```go
-// errors.Join combines multiple errors into one.
-// errors.Is/As walk all joined errors.
-
-func validateAll(u *User) error {
-	var errs []error
-	if u.Name == "" {
-		errs = append(errs, &ValidationError{Field: "name", Message: "required"})
-	}
-	if u.Email == "" {
-		errs = append(errs, &ValidationError{Field: "email", Message: "required"})
-	}
-	if u.Age < 0 {
-		errs = append(errs, &ValidationError{Field: "age", Message: "must be non-negative"})
-	}
-	return errors.Join(errs...)  // nil if no errors, combined if any
-}
-
-// Joined error's Error() prints all sub-errors:
-// "validation [name]: required\nvalidation [email]: required"
-
-// errors.Is checks all joined errors:
-// errors.Is(joinedErr, someErr) — true if any joined error matches
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: wrap errors with context at each layer — `fmt.Errorf("doing X: %w", err)` — so the final error reads like a stack trace. The context should describe what the caller was doing, not the low-level failure.
-- **Idiom**: use `errors.Is` for sentinel errors — it walks the wrap chain. `err == ErrNotFound` misses wrapped errors. Always use `errors.Is`.
-- **Idiom**: use `errors.As` to extract typed errors with fields — `var perr *PathError; if errors.As(err, &perr) { ... perr.Path }`. Pass `&perr` (pointer to the target), not `perr`.
-- **Idiom**: use `%w` (not `%v`) in `fmt.Errorf` to wrap — `%w` preserves the original for `Is`/`As`; `%v` formats into the message and loses the chain. Use `%v` only when you deliberately want to hide the original.
-- **Idiom**: reserve `panic` for genuine bugs — violated invariants, "this should never happen." Normal failures return `error`. The `MustX` convention panics for programmer mistakes (bad compile-time constants).
-- **Safety**: always `recover` in goroutines that handle external input — a single bad request causing a panic shouldn't crash the server. Log the panic + stack trace for debugging.
+- **Idiom**: Handle errors once — either **wrap and return** (`fmt.Errorf("save user %d: %w", id, err)`) OR **log and degrade/respond** at the top boundary, never both.
+- **Safety**: Use `%v` instead of `%w` at public SDK/module boundaries when you intentionally want to **prevent** callers from coupling to an internal third-party error type like `*pgconn.PgError`.
+- **Idiom**: Prefix startup helper functions that panic on programmer mistakes with `Must` (`regexp.MustCompile`, `template.Must`), and call them only during `init` or `main` bootstrap.
+- **Clarity**: Format wrapped messages without capital letters or trailing punctuation (`"open config: %w"`, not `"Failed to open config: %w."`) so chained messages read naturally: `"boot server: open config: permission denied"`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`%w` vs `%v`**: `%w` wraps (preserves for `Is`/`As`); `%v` formats (loses chain). Use `%w` almost always.
-- **Sentinel comparison with `==` misses wraps**: `err == ErrNotFound` is false if `err` wraps `ErrNotFound`. Use `errors.Is`.
-- **`errors.As` target must be `&target`**: `var e *MyError; errors.As(err, &e)` — pass `&e` (`**MyError`), not `e` (`*MyError`).
-- **Returning nil pointer as error = non-nil interface**: `var p *MyError = nil; return p` — the returned `error` is non-nil (has type `*MyError`). Return `nil` directly.
-- **`panic` in a goroutine crashes the program**: unrecovered panics terminate the whole process. Always `recover` in goroutines that handle external input.
-- **`recover` only works in the deferred function of the panicking goroutine**: you can't recover from another goroutine's panic. Each goroutine needs its own `recover`.
-- **`log.Fatal` calls `os.Exit`**: skips deferred functions. Don't use it in library code or anywhere with cleanup `defer`s. Use only in `main` for fatal startup errors.
-- **`errors.Join(nil, nil)` returns nil**: joining nil errors returns nil. Joining non-nil errors returns a non-nil combined error.
-- **Multiple `%w` in `fmt.Errorf`** (Go 1.20+): `fmt.Errorf("%w and %w", err1, err2)` wraps both — `errors.Is` checks both. Rare but supported.
-- **Ignoring an error is a bug**: `_ = f()` hides failures. `errcheck` linter flags these. At minimum, log the error.
+- **`errors.As` without `&` panics at runtime**: Passing `var ve *ValidationError; errors.As(err, ve)` passes a non-pointer-to-target and **panics** (`errors: target must be a non-nil pointer`). Pass `&ve`, or use `errors.AsType[*ValidationError](err)` on Go 1.26+.
+- **Typed nil error pointer (`(*MyError)(nil)`)**: Returning `var e *MyError; return e` from a function returning `error` produces a **non-nil** `error` interface! Always `return nil` explicitly.
+- **Pointer vs value receiver on custom errors**: Implement `func (e *MyError) Error() string` on a **pointer** receiver and return `&MyError{}`. With a value receiver, two separate `MyError{}` instances with identical fields compare equal under `errors.Is`, causing accidental sentinel collisions!
+- **`log.Fatal` and `os.Exit` skip `defer`**: Calling `log.Fatal(err)` immediately terminates the process via `os.Exit(1)` without running deferred DB closes, temp-file cleanups, or OpenTelemetry flushes. Reserve `os.Exit` for a thin wrapper in `main()`.
+- **Deferred `Close()` error loss on writes**: Ignoring `f.Close()` on a writable file can silently lose buffered data that fails to flush to disk; capture it with a named return (`defer func() { err = errors.Join(err, f.Close()) }()`).
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+Two bugs lurk in `checkErr` when `run()` returns a wrapped `*ValidationError`. Spot both:
 
 ::code-wrapper{language="go"}
 ```go
-var ErrNotFound = errors.New("not found")
-
-func getUser(id int) (*User, error) {
-	if id == 0 {
-		return nil, fmt.Errorf("getUser %d: %w", id, ErrNotFound)
+func checkErr(err error) {
+	if err == io.EOF {
+		return
 	}
-	return &User{}, nil
-}
-
-func main() {
-	_, err := getUser(0)
-	fmt.Println(errors.Is(err, ErrNotFound))
-	fmt.Println(err == ErrNotFound)
+	var ve *ValidationError
+	if errors.As(err, ve) {
+		fmt.Println("bad field:", ve.Field)
+	}
 }
 ```
 ::
 
-What's printed?
-::
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
-true
-false
+1. **`err == io.EOF` misses wrapped EOFs**: If `run()` wrapped `io.EOF` with `fmt.Errorf("stream: %w", io.EOF)`, `err == io.EOF` is `false`. Use `errors.Is(err, io.EOF)`.
+2. **`errors.As(err, ve)` panics**: `ve` is a `nil` `*ValidationError`, not a pointer to the target variable. `errors.As` panics with `errors: target must be a non-nil pointer`. Pass `&ve` (or use `ve, ok := errors.AsType[*ValidationError](err)` in Go 1.26+):
+
+::code-wrapper{language="go"}
+```go
+func checkErr(err error) {
+	if errors.Is(err, io.EOF) {
+		return
+	}
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		fmt.Println("bad field:", ve.Field)
+	}
+}
 ```
 ::
-
-- `errors.Is(err, ErrNotFound)` → `true` — `errors.Is` walks the wrap chain and finds `ErrNotFound` inside the `fmt.Errorf`-wrapped error.
-- `err == ErrNotFound` → `false` — `err` is `"getUser 0: not found"` (a wrapped error), not `ErrNotFound` itself. Direct `==` only matches the top-level error, not wrapped ones.
-
-This is why you must use `errors.Is` instead of `==` for sentinel comparison — `==` misses wrapped errors, and all errors in production code should be wrapped (to add context).
 
 </details>
 
 ## 📚 What's Next
 
-→ [16 — Goroutines](/go/16-goroutines) — goroutine scheduling, GOMAXPROCS, leak prevention, and the preemptive scheduler.
+→ [16 — Goroutines](/go/16-goroutines) — G-M-P scheduling, 2 KB dynamic stacks, `WaitGroup.Go`, bounded worker pools, and leak detection.

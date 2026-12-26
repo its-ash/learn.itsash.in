@@ -7,6 +7,8 @@ tags: ["smart", "pointers"]
 
 # 19 — Smart Pointers
 
+Stack values have one owner and die at the closing brace—great for speed, too rigid for recursive trees, graphs, or shared caches. Smart pointers are small structs implementing `Deref` (act like a reference) and `Drop` (clean up automatically) to give you heap allocation, shared reference counting, or interior mutability. Under the hood, they are explicit 1-to-3-word stack handles managing a heap control block without a tracing garbage collector.
+
 **Practice goal** · Observe the reference count after dropping a clone.
 
 ## Quick prediction
@@ -22,204 +24,149 @@ let x = std::rc::Rc::new(1); let y = x.clone(); println!("{}", std::rc::Rc::stro
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 2. Cloning increments ownership of the same allocation.
+Prints `2`. Cloning an `Rc` does not copy the `1` on the heap—it copies the pointer and bumps the shared strong reference count to `2`.
 
 </details>
 
-A **smart pointer** is a struct that acts like a reference (`Deref`) and cleans up after itself (`Drop`).
+## Choosing the Right Smart Pointer
 
-| Type | What it gives you |
-|---|---|
-| `Box<T>` | one owner, value on the heap |
-| `Rc<T>` | many owners, **single thread**, read-only |
-| `Arc<T>` | many owners, **thread-safe**, read-only |
-| `Cell<T>` / `RefCell<T>` | change data behind a `&` (single thread) |
-| `Mutex<T>` / `RwLock<T>` | change data behind a `&` (thread-safe, chapter 22) |
-| `Weak<T>` | a non-owning link to an `Rc`/`Arc` value |
+| Type | Ownership | Mutability | Thread-Safe? |
+|---|---|---|---|
+| `Box<T>` | Single owner | Via `mut Box<T>` | Yes (if `T: Send`) |
+| `Rc<T>` | Shared (ref-counted) | Immutable `&T` only | No (non-atomic count) |
+| `Arc<T>` | Shared (atomic count) | Immutable `&T` only | Yes (`T: Send + Sync`) |
+| `Cell<T>` | Single (wrap in `Rc`) | Copy/move in & out via `&self` | No |
+| `RefCell<T>` | Single (wrap in `Rc`) | Runtime-checked `&` / `&mut` | No |
+| `Weak<T>` | Non-owning observer | Must `.upgrade()` first | Matches `Rc` or `Arc` |
 
-## `Box<T>`
+## `Box<T>` — Single Heap Owner
+
+`Box<T>` puts `T` on the heap while leaving a single `usize` pointer on the stack—essential for recursive types, `Box<dyn Trait>`, or keeping huge arrays off tiny thread stacks:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let b = Box::new(5);
-    println!("{}", *b + 1);     // 6 — `*` reaches the value
-    println!("{}", std::mem::size_of::<Box<[u8; 1000]>>());   // 8 — only the pointer is on the stack
-}
+let b = Box::new([0u8; 4096]);
+println!("stack ptr = {} bytes, first = {}", size_of_val(&b), b[0]); // 8, 0
 ```
 ::
 
-Use `Box` for:
+## `Rc<T>` — Shared Single-Thread Ownership
 
-- recursive types (chapter 12: `enum List { Cons(i32, Box<List>), Nil }`)
-- trait objects: `Box<dyn Trait>`
-- moving a large value cheaply (only the pointer is copied)
-
-## `Rc<T>` — Shared Ownership
+`Rc<T>` frees its heap allocation only when the last strong handle drops:
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::rc::Rc;
 
-fn main() {
-    let a = Rc::new(String::from("shared"));
-    let b = Rc::clone(&a);                     // NOT a deep copy — just count + 1
-    println!("{}", Rc::strong_count(&a));      // 2
-    drop(b);
-    println!("{}", Rc::strong_count(&a));      // 1
-}                                              // count hits 0 → the String is freed
+let a = Rc::new(String::from("shared"));
+let b = Rc::clone(&a);                // cheap pointer copy + count++
+println!("{}", Rc::strong_count(&a)); // 2
+drop(b);
+println!("{}", Rc::strong_count(&a)); // 1
 ```
 ::
 
-**Tricky**: `Rc` only gives shared (`&`) access:
+Because multiple owners exist simultaneously, `Rc<T>` only hands out shared `&T` references (unless `Rc::get_mut` sees `strong_count == 1`), and the compiler rejects sending `Rc` across threads (`!Send`).
+
+## `Cell<T>` and `RefCell<T>` — Interior Mutability
+
+When a trait signature or shared graph only gives you `&self`, interior mutability lets you mutate safely.
+
+For `Copy` types (counters, flags), `Cell<T>` swaps values directly with **zero** runtime borrow checks or panics:
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::rc::Rc;
+use std::cell::Cell;
 
-fn main() {
-    let r = Rc::new(vec![1]);
-    // r.push(2);   // error[E0596]: cannot borrow data in an `Rc` as mutable
-}
+let hits = Cell::new(0u32);
+hits.set(hits.get() + 1);
+assert_eq!(hits.get(), 1);
 ```
 ::
 
-**Tricky**: `Rc` can't cross threads:
+For non-`Copy` types (`Vec`, `String`, structs), `RefCell<T>` moves Rust's borrow checker from **compile time** to **runtime** using a borrow counter:
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
-fn main() {
-    let r = Rc::new(5);
-    // std::thread::spawn(move || println!("{r}"));
-    // error[E0277]: `Rc<i32>` cannot be sent between threads safely
-    // → use std::sync::Arc instead
-}
+let shared = Rc::new(RefCell::new(vec![1]));
+let alias = Rc::clone(&shared);
+alias.borrow_mut().push(2);
+assert_eq!(*shared.borrow(), [1, 2]);
 ```
 ::
 
-## `Cell` and `RefCell` — Interior Mutability
+### The `RefCell` Runtime Panic Trap
 
-Sometimes you need to change data that you only have a `&` to.
+**❌ Naive**: Holding a `Ref` guard alive in a variable while asking for `borrow_mut()` panics at runtime (`RefCell already borrowed`):
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::cell::{Cell, RefCell};
-
-fn main() {
-    let c = Cell::new(1);          // for Copy values: get/set, no borrowing at all
-    c.set(c.get() + 1);
-    println!("{}", c.get());       // 2
-
-    let r = RefCell::new(vec![1]); // for anything: borrow rules checked at RUN time
-    r.borrow_mut().push(2);
-    println!("{:?}", r.borrow());  // [1, 2]
-}
+let cell = std::cell::RefCell::new(vec![1, 2]);
+let guard = cell.borrow();
+assert!(cell.try_borrow_mut().is_err()); // borrow_mut() would PANIC here!
+drop(guard);
 ```
 ::
 
-`Rc<RefCell<T>>` = shared **and** mutable (single thread):
+**✅ Pro**: Extract what you need so temporary borrows drop before the semicolon, or use `try_borrow_mut()` when re-entrancy is possible:
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::cell::RefCell;
-use std::rc::Rc;
-
-fn main() {
-    let shared = Rc::new(RefCell::new(vec![1]));
-    let other = Rc::clone(&shared);
-    other.borrow_mut().push(2);
-    println!("{:?}", shared.borrow());   // [1, 2] — both see the change
-}
+let cell = std::cell::RefCell::new(vec![1, 2]);
+let len = cell.borrow().len(); // temporary Ref guard drops at `;`
+cell.borrow_mut().push(len as i32);
 ```
 ::
 
-**Tricky**: `RefCell` breaks the borrow rules at **run time** with a panic instead of a compile error:
+## `Weak<T>` — Breaking Reference Cycles
+
+If node `A` holds an `Rc` to `B` and `B` holds an `Rc` to `A`, neither `strong_count` ever reaches `0`, silently leaking memory. Parent-to-child links own (`Rc`), while child-to-parent back-links observe without owning (`Weak`):
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::cell::RefCell;
-
-fn main() {
-    let cell = RefCell::new(vec![1, 2]);
-    let reader = cell.borrow();           // a shared borrow is alive...
-    // cell.borrow_mut().push(3);         // ...panic: RefCell already borrowed
-    println!("{}", cell.try_borrow_mut().is_err());   // true — the non-panicking check
-    drop(reader);
-
-    let n = cell.borrow().len();          // the temporary borrow ends at the `;`
-    cell.borrow_mut().push(n as i32);     // fine
-    println!("{:?}", cell.borrow());      // [1, 2, 2]
-}
-```
-::
-
-Keep `borrow()`/`borrow_mut()` guards short — don't store them in variables longer than needed.
-
-## `Weak<T>` — Breaking Cycles
-
-**Tricky**: two `Rc`s pointing at each other never reach count 0 → memory leak (not a crash, not unsafe — just never freed). Use `Weak` for "back" links:
-
-::code-wrapper{language="rust"}
-```rust
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::{cell::RefCell, rc::{Rc, Weak}};
 
 struct Node {
-    name: String,
-    parent: RefCell<Weak<Node>>,        // child → parent: does NOT own
-    children: RefCell<Vec<Rc<Node>>>,   // parent → child: owns
-}
-
-fn main() {
-    let leaf = Rc::new(Node { name: "leaf".into(), parent: RefCell::new(Weak::new()), children: RefCell::new(vec![]) });
-    let root = Rc::new(Node { name: "root".into(), parent: RefCell::new(Weak::new()), children: RefCell::new(vec![Rc::clone(&leaf)]) });
-    *leaf.parent.borrow_mut() = Rc::downgrade(&root);
-
-    let parent_name = leaf.parent.borrow().upgrade().map(|p| p.name.clone());
-    println!("{parent_name:?}");                                     // Some("root")
-    println!("{} {}", Rc::strong_count(&root), Rc::weak_count(&root)); // 1 1
+    name: &'static str,
+    parent: RefCell<Weak<Node>>,
+    children: RefCell<Vec<Rc<Node>>>,
 }
 ```
 ::
 
-`upgrade()` returns `None` once the value is gone:
+Create a `Weak` via `Rc::downgrade(&rc)` and read it safely via `.upgrade()`, which returns `Option<Rc<T>>` (`None` once the target is dropped):
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::rc::{Rc, Weak};
-
-fn main() {
-    let weak: Weak<String>;
-    {
-        let s = Rc::new(String::from("temp"));
-        weak = Rc::downgrade(&s);
-        println!("{:?}", weak.upgrade());   // Some("temp")
-    }
-    println!("{:?}", weak.upgrade());       // None — the String was freed
-}
+let weak = {
+    let temp = Rc::new("ephemeral");
+    let w = Rc::downgrade(&temp);
+    assert_eq!(w.upgrade().as_deref(), Some(&"ephemeral"));
+    w
+}; // `temp` drops here (strong_count == 0)
+assert!(weak.upgrade().is_none());
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — write `Rc::clone(&a)` rather than `a.clone()` so readers see it is cheap.
-- **Idiom** — `Cell` for small `Copy` values (counters, flags); `RefCell` for everything else.
-- **Safety** — `try_borrow_mut()` avoids the panic when you're not sure.
-- **Idiom** — owners hold `Rc`, back-links hold `Weak`.
-- **Threads** — swap `Rc` → `Arc` and `RefCell` → `Mutex` when going multi-threaded.
+- **Idiom**: Write `Rc::clone(&x)` (and `Arc::clone(&x)`) instead of `x.clone()` so code reviewers immediately see an $O(1)$ ref-count bump rather than a deep heap copy.
+- **Performance**: Prefer `Cell<T>` over `RefCell<T>` for integers, booleans, and small `Copy` types—`Cell` has zero borrow-flag overhead and can never panic.
+- **Safety**: Keep `RefCell::borrow()` and `borrow_mut()` guards scoped to a single statement or `{ ... }` block, especially before calling callbacks.
+- **Idiom**: Use `Cow<'a, str>` (Clone-on-Write smart pointer) when a function usually borrows `&str` and only allocates a `String` on rare edits.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Rc** — read-only; wrap the inside in `RefCell` to mutate.
-- **Rc** — not `Send`; the compiler stops you from using it across threads.
-- **RefCell** — double `borrow_mut()` (or `borrow` + `borrow_mut`) panics at run time.
-- **Cycles** — `Rc` cycles leak memory silently; use `Weak` for one direction.
-- **Weak** — `upgrade()` can return `None` at any time; always handle it.
-- **Clone** — `Rc::clone` copies the pointer, but `(*rc).clone()` deep-copies the value.
+- **Runtime borrow panics**: Calling a helper method on `&self` while holding `self.field.borrow_mut()` panics if that helper also borrows `self.field`.
+- **Silent cycle leaks**: Leaking memory via an `Rc` cycle is memory-safe in Rust (no dangling pointers), so the compiler will **not** stop you—design ownership as a DAG and use `Weak` for back-edges.
+- **`Rc` across threads**: `Rc` uses plain integer increments; passing it to `thread::spawn` fails to compile. Swap `Rc<RefCell<T>>` for `Arc<Mutex<T>>` across threads.
+- **Deep vs shallow clone**: `Rc::clone(&rc)` clones the pointer; `(*rc).clone()` (or `rc.as_ref().clone()`) deep-clones the inner `T`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does `b.deposit(50)` compile cleanly and then crash at runtime?
 
 ::code-wrapper{language="rust"}
 ```rust
@@ -233,21 +180,15 @@ impl Bank {
         *self.balance.borrow_mut() = *current + amount;
     }
 }
-
-fn main() {
-    let b = Bank { balance: RefCell::new(100) };
-    b.deposit(50);
-    println!("{}", b.balance.borrow());
-}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Compiles, then panics: `RefCell already borrowed`. `current` keeps a shared borrow alive while `borrow_mut()` asks for exclusive access.
+`current` holds an active `Ref<i64>` shared guard until the end of `deposit()`. Calling `self.balance.borrow_mut()` on the very next line violates exclusive mutability at runtime and panics with `RefCell already borrowed`.
 
-Fix — take one mutable borrow and do everything through it:
+Mutate directly through a single `RefMut` guard (or use `Cell<i64>` since `i64: Copy`):
 
 ::code-wrapper{language="rust"}
 ```rust
@@ -258,35 +199,3 @@ fn deposit(&self, amount: i64) {
 ::
 
 </details>
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="rust"}
-```rust
-use std::rc::Rc;
-
-fn main() {
-    let a = Rc::new(1);
-    let b = Rc::clone(&a);
-    let c = Rc::new(*a);
-    {
-        let _d = Rc::clone(&b);
-        println!("{}", Rc::strong_count(&a));
-    }
-    println!("{} {}", Rc::strong_count(&a), Rc::strong_count(&c));
-}
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-`3` then `2 1`. `a`, `b` and `_d` share one allocation. `c` is a **new** `Rc` holding a copy of the number, with its own count.
-
-</details>
-
-## Summary
-
-`Box` = single owner on the heap. `Rc`/`Arc` = many owners. `Cell`/`RefCell` = mutate behind `&`, with `RefCell` checking borrows at run time (and panicking on conflicts). Use `Weak` to avoid reference cycles.
-
-Next: Modules & Crates.

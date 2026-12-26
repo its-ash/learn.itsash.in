@@ -7,7 +7,9 @@ tags: ["variables", "data", "types"]
 
 # 02 — Types, Scoping, Integers & Memory Semantics
 
-**Practice goal** · Preserve an explicit false when merging options.
+Values in Lua carry types; variables do not. Under the hood, every Lua value is a compact tagged struct (`TValue`) representing one of just **8 runtime types**, while lexical scoping turns captured `local` variables into heap-allocated **upvalue cells** that outlive their stack frame. Mastering Lua's sharp edges — like `0` and `""` being truthy, 64-bit integer vs float division, and `nil` holes breaking `#t` — prevents 90% of production Lua bugs before you write them.
+
+**Practice goal** · Handle truthiness, integer precision, lexical upvalues, and reference lifetimes without silent data loss.
 
 ## Quick prediction
 
@@ -15,552 +17,250 @@ What happens here, and why?
 
 ::code-wrapper{language="lua"}
 ```lua
-print(0 and "yes" or "no")
+local timeout = 0
+print(timeout and "enabled" or "disabled")
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints yes. Only false and nil are falsy.
+Prints `enabled`. In Lua, **only `false` and `nil` are falsy**. `0`, `0.0`, `""` (empty string), and `{}` (empty table) are all truthy!
 
 </details>
 
-Lua has 8 types: `nil`, `boolean`, `number`, `string`, `table`, `function`, `userdata`, `thread`. There is no integer/float type distinction at the language level — `number` is a union. There is no block scope — only lexical (function/block) scope via `local`. Strings are immutable interned byte sequences. Tables are reference-allocated objects with an array part + hash part. Every one of these facts has production-level consequences.
+## The 8 Runtime Types
 
-## The 8 Types & Type Guards
+`type(v)` always returns one of eight lowercase string names and never throws — even on `nil`:
+
+| `type(v)` | Value / Reference | What It Represents |
+|---|---|---|
+| `"nil"` | Value | Absence of data; assigning `nil` deletes a table key |
+| `"boolean"` | Value | `false` or `true` (the only falsy values are `false` and `nil`) |
+| `"number"` | Value | Unified number type backed by 64-bit `integer` or IEEE-754 `float` (Lua 5.3+) |
+| `"string"` | Interned Value | Immutable byte sequence; identical strings share one memory address (`O(1)` `==`) |
+| `"table"` | Reference (GC) | Lua's sole data structure (combined `1..n` array + hash map) |
+| `"function"` | Reference (GC) | First-class Lua closure or C function |
+| `"thread"` | Reference (GC) | Independent coroutine execution stack (not an OS thread) |
+| `"userdata"` | Reference (GC) | Raw C memory block or pointer managed with optional Lua metatables |
+
+Because custom classes are just tables, pros check object types by comparing metatables directly:
 
 ::code-wrapper{language="lua"}
 ```lua
--- type() returns a string. It's the ONLY function that works on nil without error.
-type(nil)            -- "nil"
-type(true)           -- "boolean"
-type(42)             -- "number"
-type(3.14)           -- "number"  (no "float" type in Lua 5.3+; subtype is internal)
-type("hi")           -- "string"
-type({})             -- "table"
-type(print)          -- "function"
-type(coroutine.create(function() end))  -- "thread"
-type(io.open("x"))   -- "userdata" (C object wrapped)
+local Vec2 = {}; Vec2.__index = Vec2
+local function new_vec(x, y) return setmetatable({ x = x, y = y }, Vec2) end
+local function is_vec2(v) return getmetatable(v) == Vec2 end
 
--- Production type guard: discriminated union via metatable tag
-local function is_type(v, tag)
-  return type(v) == "table" and getmetatable(v) == tag
+print(type(new_vec(1, 2)), is_vec2(new_vec(1, 2))) -- table  true
+```
+::
+
+## Truthiness & Safe Option Defaults
+
+Because `0` and `""` are truthy, the common `opts.val or default` idiom works safely for `0`, **except** when `opts.val` is a boolean that can legitimately be `false`!
+
+::code-wrapper{language="lua"}
+```lua
+-- ❌ Naive: explicit `tls = false` is falsy, so `or true` overrides it back to true!
+local function connect_bad(opts)
+  local tls = opts.tls or true
+  return tls
 end
+print(connect_bad({ tls = false })) -- true (BUG!)
+```
+::
 
-local Vector = {}
-Vector.__index = Vector
-function Vector.new(x, y)
-  return setmetatable({x = x, y = y}, Vector)  -- metatable IS the type tag
+Compare explicitly against `nil` (or `~= false` for default-on booleans):
+
+::code-wrapper{language="lua"}
+```lua
+-- ✅ Pro: preserves explicit false; only falls back when key is nil
+local function connect_pro(opts)
+  local tls = (opts.tls == nil) and true or opts.tls
+  local retries = (opts.retries == nil) and 3 or opts.retries
+  return tls, retries
 end
-
-local v = Vector.new(1, 2)
-is_type(v, Vector)   -- true  — no instanceof, just metatable identity
+print(connect_pro({ tls = false, retries = 0 })) -- false  0
 ```
 ::
 
-## Integer vs Float (Lua 5.3+)
+## Numbers: 64-Bit Integers vs Floats (Lua 5.3+)
+
+Both `42` and `42.0` report `type(x) == "number"` and compare equal (`42 == 42.0` is `true`), yet Lua tracks an internal subtype visible via `math.type()`:
 
 ::code-wrapper{language="lua"}
 ```lua
--- 5.3+: numbers are either 64-bit integers or double-precision floats (internally tagged)
--- The subtypes are observable via math.type()
-math.type(42)        -- "integer"
-math.type(42.0)      -- "float"
-math.type(42 // 1)   -- "integer" (floor division → integer)
-math.type(42 / 1)    -- "float"  (true division → always float)
-math.type("42")     -- nil (not a number)
-
--- Arithmetic rules:
-10 / 2               -- 5.0   (true division: ALWAYS returns float)
-10 // 2              -- 5     (floor division: returns int if both int)
-10 % 3               -- 1     (modulo: result type follows operands)
-10.0 // 3            -- 3.0   (float floor div if any operand float)
-2 ^ 10                -- 1024.0 (pow: ALWAYS returns float, even for int inputs)
-
--- Integer overflow wraps; float overflow gives inf
-math.maxinteger + 1   -- math.mininteger (wraps around — UB in C, defined in Lua)
-math.maxinteger * 2   -- -2 (wraps)
-1e308 * 10            -- inf (no overflow error, IEEE 754)
+print(math.type(10), math.type(10.0))     -- integer  float
+print(10 / 2, math.type(10 / 2))          -- 5.0      float   (`/` ALWAYS returns float)
+print(10 // 3, math.type(10 // 3))        -- 3        integer (`//` floor-divides integers)
+print(2 ^ 10, math.type(2 ^ 10))          -- 1024.0   float   (`^` ALWAYS returns float)
 ```
 ::
 
-### Edge case: float-to-integer precision loss
+Watch out for large 64-bit IDs (like Snowflake IDs or database keys above `2^53`): converting them through float operations (`/`, `^`, or JSON parsers using doubles) silently rounds low bits:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Integers beyond 2^53 lose precision when stored as float
-local big = 2^53 + 1  -- 9007199254740993.0 (float)
-math.tointeger(big)   -- nil  (can't represent as integer — precision lost)
-
--- Comparing int and float: Lua compares by mathematical value, not bit pattern
-1 == 1.0              -- true  (mathematically equal)
-1 < 1.5               -- true
-math.type(1)          -- "integer"
-math.type(1.0)         -- "float"
--- 1 and 1.0 are EQUAL but DIFFERENT subtypes. Use math.type() to distinguish.
-
--- Anti-pattern: using / for counting
-local count = 100 / 2  -- 50.0 (float!) — propagate floats through your int math
--- Use // for integer results
-local count = 100 // 2  -- 50 (integer)
+local id = (1 << 53) + 1
+print(id == (id + 0.0))       -- true in 5.4? No: false! Float loses the +1 bit
+print(math.tointeger(2^53+1)) -- nil (cannot convert inexact float to integer)
 ```
 ::
 
-## Scoping: Lexical, Not Block
+## Lexical Scoping, Upvalues & `_ENV`
 
-`local` creates a variable visible in the enclosing **lexical block** (function body, `if`/`for`/`while`/`do` block). This is block scope. But there's a critical distinction: `local` declarations are visible from the point of declaration to the end of the enclosing block — not hoisted.
+Variables in Lua are **global by default** unless declared with `local`. Every `local` is block-scoped (`do`, `if`, `for`, `while`, `function`) from its declaration line downward:
 
 ::code-wrapper{language="lua"}
 ```lua
--- local IS block-scoped (contrary to popular belief — the "no block scope" myth is wrong)
 do
   local x = 10
-  do
-    local y = 20
-    print(x, y)       -- 10  20 (inner block sees outer locals)
-  end
-  print(y)            -- nil (y is out of scope — block-scoped!)
+  print(x) -- 10
 end
-print(x)              -- nil
-
--- The myth: "Lua has no block scope" comes from pre-5.0 days. 5.0+ has block scope.
--- But: for-loop variables are local to the loop body (block-scoped)
-for i = 1, 3 do
-  local item = items[i]
-end
-print(i)              -- nil (i is loop-local)
-print(item)           -- nil (item is block-local)
+print(x)   -- nil (out of scope)
 ```
 ::
 
-### Closure capture: upvalues
+When an inner function references an outer `local`, the VM promotes that stack slot into a heap **upvalue cell** when the block exits. Multiple closures share that exact mutable cell:
 
 ::code-wrapper{language="lua"}
 ```lua
--- A local captured by an inner function becomes an "upvalue" — a heap-allocated
--- cell that holds the local's value. The closure references this cell, not a copy.
-local function make_counter()
-  local count = 0                    -- stack local → becomes upvalue when captured
-  return function()
-    count = count + 1               -- mutates the upvalue cell, not a copy
-    return count
-  end
+local function counter()
+  local n = 0
+  return function() n = n + 1; return n end
 end
-
-local c = make_counter()
-c()  -- 1
-c()  -- 2
--- count is NOT on the stack anymore — it's on the heap, kept alive by the closure
-
--- Each closure call creates a NEW upvalue cell — independent state
-local c2 = make_counter()
-c2()  -- 1 (separate from c's count)
+local next_id = counter()
+print(next_id(), next_id()) -- 1  2
 ```
 ::
 
-### Anti-pattern: closure in loop captures variable, not value
+What about globals? Every free variable `foo = 1` is compiled into `_ENV.foo = 1`, where `_ENV` is simply an implicit outer upvalue initialized to `_G`. Rebinding `local _ENV` redirects all unqualified names inside a block without touching `_G`:
 
 ::code-wrapper{language="lua"}
 ```lua
--- BAD: all closures capture the SAME upvalue cell (the loop variable `i`)
-local fns = {}
-for i = 1, 3 do
-  fns[i] = function() return i end
-end
-print(fns[1](), fns[2](), fns[3]())  -- 1  2  3 (OK in Lua! — for loop creates new i each iter)
-
--- But with while loops, the variable is shared:
-local fns2 = {}
-local j = 1
-while j <= 3 do
-  fns2[j] = function() return j end  -- all capture the SAME j
-  j = j + 1
-end
-print(fns2[1](), fns2[2](), fns2[3]())  -- 4  4  4 (all see final value of j!)
-
--- FIX: introduce a new scope per iteration to create fresh upvalue cells
-local fns3 = {}
-local k = 1
-while k <= 3 do
-  do  -- new block → new local → new upvalue cell
-    local captured = k
-    fns3[k] = function() return captured end
-  end
-  k = k + 1
-end
-print(fns3[1](), fns3[2](), fns3[3]())  -- 1  2  3
-```
-::
-
-## `_ENV` & Global Access Mechanics
-
-Every chunk is compiled with an implicit upvalue `_ENV` that controls where globals are read/written. `_ENV` defaults to `_G`.
-
-::code-wrapper{language="lua"}
-```lua
--- Writing `x = 1` is syntactic sugar for `_ENV.x = 1`
--- Reading `x` is sugar for `_ENV.x`
--- `_G` is a global variable pointing to the global table; `_ENV` is the actual mechanism
-
--- In a chunk, _ENV is the first upvalue of the main function:
-local info = debug.getinfo(1, "u")
-print(info.nups)        -- at least 1 (the _ENV upvalue)
-
--- Swap _ENV to redirect all global access in a scope:
-do
-  local _ENV = {}       -- shadow _ENV for this block — all globals become nil
-  print("still works") -- error: attempt to call nil value 'print' (not in our _ENV)
-end
-
--- Practical: create a "module environment" that can see _G but write to a local table
 local M = {}
 do
-  local _ENV = M       -- all unqualified names in this block write to M, not _G
-  function helper()     -- M.helper (not _G.helper)
-    return "private"
-  end
-  value = 42            -- M.value (not _G.value)
+  local _ENV = M
+  version = "2.0" -- writes M.version, NOT _G.version!
 end
-print(M.helper())      -- "private"
-print(M.value)         -- 42
-print(_G.helper)       -- nil (didn't pollute _G)
+print(M.version, _G.version) -- 2.0  nil
 ```
 ::
 
-## Strings: Interned, Immutable, Byte-indexed
+## Strings: Interned Bytes & the Loop Concat Trap
+
+Lua strings are immutable 8-bit byte sequences. `#s` counts **bytes**, not Unicode characters (`utf8.len` counts codepoints):
 
 ::code-wrapper{language="lua"}
 ```lua
--- Strings are immutable byte sequences, interned (identical strings share storage)
-local a = "hello"
-local b = "hello"
-print(a == b)         -- true (pointer comparison after interning — no memcmp needed)
-
--- 1-indexed byte access via string.sub; NO s[i] syntax (unlike Python/JS)
-local s = "héllo"    -- é is 2 bytes in UTF-8
-s:sub(1, 1)          -- "h" (byte 1)
-s:sub(2, 2)          -- "\xc3" (first byte of é — NOT the character é!)
-#s                   -- 6 (byte length, not character count — é is 2 bytes)
-utf8.len(s)           -- 5 (character count, Lua 5.3+)
-
--- Short literal: "..."
--- Long literal: [[...]] (no escape processing) or [==[...]==] (nestable)
-local code = [[
-  local x = "no escaping needed: \n is literal"
-]]
-local nested = [==[
-  this [[inner]] is fine — different = count
-]==]
-
--- Conversion:
-tostring(42)         -- "42"
-tostring(3.14)       -- "3.14"
-tostring(true)       -- "true"
-tostring(nil)        -- "nil"
-tonumber("42")       -- 42
-tonumber("0x1F")    -- 31 (hex)
-tonumber("3.14e2")   -- 314.0 (scientific)
-tonumber("  42 ")   -- 42 (whitespace trimmed)
-tonumber("abc")     -- nil (not an error — returns nil)
-tonumber("42", 16)  -- 66 (base 16)
+local word = "café"
+print(#word, utf8.len(word)) -- 5 bytes, 4 UTF-8 codepoints
 ```
 ::
 
-### Anti-pattern: string concatenation in a loop
+Because strings are immutable and interned on creation, concatenating inside a loop copies the growing prefix every iteration (`O(n²)` allocations):
 
 ::code-wrapper{language="lua"}
 ```lua
--- BAD: O(n²) — each .. allocates a new immutable string, copies both halves
-local result = ""
-for i = 1, 10000 do
-  result = result .. tostring(i) .. ","
-end
+-- ❌ Naive: allocates and re-hashes 10,000 intermediate strings (O(n²))
+local out = ""
+for i = 1, 10000 do out = out .. i .. "," end
+```
+::
 
--- GOOD: O(n) — accumulate in table, single concat at the end
+Collect chunks in an array table and join once with `table.concat`:
+
+::code-wrapper{language="lua"}
+```lua
+-- ✅ Pro: single allocation and linear copy (O(n), ~100x faster)
 local parts = {}
-for i = 1, 10000 do
-  parts[i] = tostring(i)           -- pre-allocate: parts[i] not table.insert
-end
-local result = table.concat(parts, ",")  -- single allocation, single copy
-
--- BENCHMARK: 10K iterations
--- .. loop:      ~500ms   (50µs per concat, quadratic)
--- table.concat: ~0.5ms  (1000x faster)
+for i = 1, 10000 do parts[i] = tostring(i) end
+local out = table.concat(parts, ",")
 ```
 ::
 
-## Tables: Array Part + Hash Part
+## Coercion Traps & Weak Tables
 
-Tables internally maintain two regions: a contiguous **array part** (1..n) for fast indexed access, and a **hash part** for all other keys. The boundary is managed by the rehash algorithm — when the array part fills, Lua computes a new boundary that maximizes array usage.
+Lua automatically coerces numeric strings in `+` and numbers in `..`, which hides bad input until runtime crashes on `"N/A" + 1`, while `==` **never** coerces (`"10" == 10` is `false`). Validate external inputs explicitly:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Array part (contiguous integer keys 1..n)
-local arr = {10, 20, 30}
--- arr[1]=10, arr[2]=20, arr[3]=30 — stored in array part
-#arr                -- 3 (length = last contiguous integer index)
-
--- Hash part (all other keys)
-local dict = {name = "Alice", age = 30}
--- "name" and "age" stored in hash part
-
--- Mixed: array part gets 1,2,3; hash part gets "name"
-local mixed = {10, 20, 30, name = "Alice"}
-#mixed              -- 3 (array part length only)
-
--- The # operator: returns ANY border (n where t[n] ~= nil and t[n+1] == nil)
--- For contiguous arrays, this is unambiguous. For sparse arrays, it's undefined.
-local sparse = {}
-sparse[1] = "a"
-sparse[2] = "b"
-sparse[1000000] = "z"
-#sparse             -- 2 OR 1000000 — implementation-defined! Don't rely on it.
+local raw = "42"
+local count = assert(tonumber(raw), "expected numeric count") + 1
+print(count, "42" == 42) -- 43  false
 ```
 ::
 
-### Edge case: `#` on tables with nil holes
+Tables, functions, and threads live on the garbage-collected heap by reference. If you cache objects in a normal table, that cache holds strong references and leaks memory forever. Giving the cache a metatable with `__mode = "k"` (weak keys) or `__mode = "v"` (weak values) lets the GC reclaim entries automatically when nothing else references them:
 
 ::code-wrapper{language="lua"}
 ```lua
-local t = {10, 20, 30, 40, 50}
-t[3] = nil           -- remove middle element — creates a hole
-#t                   -- 2 OR 5 — UNDEFINED BEHAVIOR (any border is valid)
-
--- Production: never use # on tables with holes. Maintain explicit length.
-local Array = {}
-Array.__index = Array
-
-function Array.new()
-  return setmetatable({n = 0}, Array)   -- explicit length field
+local cache = setmetatable({}, { __mode = "v" }) -- weak values
+do
+  local payload = { data = "temp" }
+  cache.job1 = payload
 end
-
-function Array:push(v)
-  self.n = self.n + 1
-  self[self.n] = v
-  return self
-end
-
-function Array:pop()
-  if self.n == 0 then return nil end
-  local v = self[self.n]
-  self[self.n] = nil       -- clear slot for GC
-  self.n = self.n - 1
-  return v
-end
-
-function Array:len()
-  return self.n            -- O(1), reliable, no # ambiguity
-end
-
-local a = Array.new():push(1):push(2):push(3)
-print(a:len())             -- 3
-a:pop()
-print(a:len())             -- 2
-```
-::
-
-## Falsy Values: Only `nil` and `false`
-
-::code-wrapper{language="lua"}
-```lua
--- ONLY nil and false are falsy. Everything else is truthy.
-if 0 then end          -- true  (0 is truthy — unlike JS/Python)
-if "" then end         -- true  (empty string is truthy)
-if {} then end         -- true  (empty table is truthy)
-if 0.0 then end        -- true  (zero float is truthy)
-
--- Default value pattern: `v or default` — but trap if v can be false/nil
-local opts = {timeout = 0}
-local timeout = opts.timeout or 5000   -- BUG: if timeout is 0, gets 5000!
--- Fix: explicit nil check
-local timeout = (opts.timeout ~= nil) and opts.timeout or 5000  -- 0 preserved
-
--- Boolean option pattern:
-local verbose = opts.verbose ~= false  -- default true unless explicitly false
-local debug = opts.debug == true       -- default false unless explicitly true
-```
-::
-
-## Type Coercion Rules
-
-::code-wrapper{language="lua"}
-```lua
--- .. (concatenation) coerces numbers to strings:
-"value: " .. 42       -- "value: 42"
-"x" .. 3.14           -- "x3.14"
-"flag=" .. true       -- ERROR: attempt to concatenate a boolean value
-
--- Arithmetic coerces string-numbers to numbers:
-"10" + 5             -- 15 (string "10" → number 10)
-"3.14" * 2            -- 6.28
-"0x10" + 0            -- 16 (hex string coerced)
-"abc" + 1             -- ERROR: attempt to perform arithmetic on a string value
-
--- Comparison: NO coercion between string and number
-"10" == 10            -- false (different types)
-"10" < 20             -- ERROR: attempt to compare string with number
--- (string < string uses lexicographic byte comparison)
-"abc" < "abd"          -- true (byte comparison)
-```
-::
-
-### Anti-pattern: relying on string coercion in arithmetic
-
-::code-wrapper{language="lua"}
-```lua
--- BAD: implicit coercion is fragile — breaks on non-numeric strings, no validation
-local total = data["count"] + 1  -- if data.count is "N/A" → runtime error
-
--- GOOD: explicit tonumber with validation
-local count = tonumber(data.count)
-if not count then
-  error("expected number, got: " .. tostring(data.count))
-end
-local total = count + 1
-
--- PRODUCTION: typed access layer
-local function get_number(t, key, default)
-  local v = t[key]
-  if v == nil then return default end
-  if type(v) == "number" then return v end
-  local n = tonumber(v)
-  if n then return n end
-  error(string.format("field '%s' must be a number, got %s", key, type(v)), 2)
-end
-```
-::
-
-## Memory: References, GC, Weak Tables
-
-::code-wrapper{language="lua"}
-```lua
--- Tables, functions, threads, userdata are reference types (GC-allocated)
--- Strings, numbers, booleans, nil are value types (copied on assignment)
-
-local t1 = {a = 1}
-local t2 = t1          -- t2 and t1 point to the SAME table object
-t2.a = 99
-print(t1.a)            -- 99 (same object)
-
-local s1 = "hello"
-local s2 = s1          -- s2 gets a reference to the same interned string
-s2 = "world"           -- s2 now points to "world"; s1 still "hello" (immutable)
-
--- Weak tables: entries don't prevent GC of keys/values
-local cache = setmetatable({}, {__mode = "v"})  -- weak values
-local obj = {id = 1}
-cache[1] = obj
-obj = nil              -- only reference was in cache — now eligible for GC
-collectgarbage()       -- force GC cycle
-print(cache[1])        -- nil (value was collected)
-
--- Weak keys: {__mode = "k"} — key can be collected if no other references
--- Weak both: {__mode = "kv"}
-
--- Memoization with weak cache (auto-evicts when key is GC'd):
-local memoize = setmetatable({}, {__mode = "k"})
-local function expensive(x)
-  if memoize[x] then return memoize[x] end
-  local result = x * x  -- simulate work
-  memoize[x] = result
-  return result
-end
+collectgarbage("collect")
+print(cache.job1) -- nil (collected automatically once payload left scope!)
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**Use `math.tointeger()` to validate integer inputs**: Returns `nil` if the float can't be represented as an integer (precision loss).
+- **Safety**: Validate integer inputs with `math.tointeger(tonumber(x))` instead of `tonumber(x)` alone when indexing arrays or bit-shifting, rejecting fractional floats like `3.5`.
+- **Performance**: Test whether any table (array, dict, or mixed) is empty in `O(1)` time using `next(t) == nil`. Never use `#t == 0` on dictionary tables — `#` ignores hash keys completely!
 
 ::code-wrapper{language="lua"}
 ```lua
-local function require_int(v)
-  local n = math.tointeger(v)
-  if not n then error("not an integer: " .. tostring(v), 2) end
-  return n
-end
+local dict = { host = "localhost" }
+print(#dict, next(dict) == nil) -- 0 (misleading!), false (accurate!)
 ```
 ::
 
-**`select()` for varargs without table allocation**: `select(i, ...)` returns args i..n without packing into a table — zero allocation.
-
-::code-wrapper{language="lua"}
-```lua
-local function vararg_len(...)
-  return select("#", ...)  -- count without allocating {...}
-end
-```
-::
-
-**Use `next(t)` as a "is empty" check**: `next(t)` returns nil if the table is empty — O(1).
-
-::code-wrapper{language="lua"}
-```lua
-local function is_empty(t)
-  return next(t) == nil  -- true if no keys at all (checks both array and hash part)
-end
-```
-::
+- **Idiom**: Use raw long strings `[[...]]` or `[=[...]=]` for multi-line SQL, regex patterns, or Windows paths so backslashes require zero escaping.
+- **Memory**: Check live Lua heap memory anytime in kilobytes with `collectgarbage("count")`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`nil` in table constructor removes the key**: `local t = {a = 1, b = nil, c = 3}` — key `b` does not exist. It's not "set to nil"; it's absent.
+- **Integer overflow wraps silently**: Unlike Python (arbitrary precision), Lua 64-bit integers wrap two's-complement on overflow (`math.maxinteger + 1 == math.mininteger`).
+- **Floor division `//` rounds toward `−∞`, not zero**: `-7 // 2` evaluates to `-4` (unlike C or JavaScript `Math.trunc`, which give `-3`).
+- **`nil` inside an array creates a "hole" that breaks `#`**: For `{ 10, nil, 30 }`, `#t` is allowed to return **either `1` or `3`** because `#t` binary-searches for *any* index `i` where `t[i] ~= nil` and `t[i + 1] == nil`. Store an explicit `.n` count whenever `nil` elements are valid.
 
 ::code-wrapper{language="lua"}
 ```lua
-local t = {a = 1, b = nil, c = 3}
-print(t.b)            -- nil (key doesn't exist)
-print(next(t, "a"))   -- "c" (b is skipped — it's not in the table)
+local row = { "ok", nil, "done", n = 3 }
+for i = 1, row.n do print(i, row[i]) end -- safely visits index 2 (nil) and 3 ("done")
 ```
 ::
 
-**Float comparison is inexact**: `0.1 + 0.2 == 0.3` is `false` due to IEEE 754 representation.
+- **Loop closure capture (`for` vs `while`)**: Numeric/generic `for` loops create a **fresh** loop variable per iteration, whereas `while` mutates a single outer variable unless you declare an inner `local` copy.
+
+## 🔍 Spot the Bug
+
+This config loader merges user settings over defaults, then checks if any overrides were passed. Two things go wrong here — can you spot both?
 
 ::code-wrapper{language="lua"}
 ```lua
-0.1 + 0.2 == 0.3      -- false
--- Use epsilon comparison for floats:
-local function feq(a, b, eps)
-  return math.abs(a - b) < (eps or 1e-10)
+local function apply_config(overrides)
+  if #overrides == 0 then return { retries = 3, readonly = true } end
+  return {
+    retries  = overrides.retries or 3,
+    readonly = overrides.readonly or true,
+  }
 end
-feq(0.1 + 0.2, 0.3)  -- true
-```
-::
 
-**Integer division `//` rounds toward negative infinity**, not zero:
-
-::code-wrapper{language="lua"}
-```lua
-7 // 2       -- 3
--7 // 2      -- -4  (floor: toward -inf, not -3 like C's integer division)
-7 // -2      -- -4
--7 // -2     -- 3
--- If you need truncation toward zero: math.floor(a / b) won't match // for negatives.
--- Use: a > 0 and b > 0 and a // b or math.ceil(a / b) (careful with signs)
-```
-::
-
-## 🧠 Spot the Bug
-
-::code-wrapper{language="lua"}
-```lua
-local items = {}
-for i = 1, 5 do
-  items[i] = function() return i * 10 end
-end
-items[1]()  -- ???
-items[5]()  -- ???
+local cfg = apply_config({ retries = 0, readonly = false })
+print(cfg.retries, cfg.readonly)
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`items[1]()` → `10`, `items[5]()` → `50`.
+It prints `3   true` instead of `0   false`!
 
-In a `for` loop, the loop variable `i` is a fresh local per iteration (this is defined behavior in Lua 5.0+). Each closure captures its own `i` upvalue. This is different from while-loop capture (shown above). The `for` loop desugars to creating a new local `i` per iteration body, so each closure gets an independent cell.
-
-If you used a `while` loop with a shared `i`, all closures would return `50`.
+1. **Bug 1 (`#overrides == 0`)**: `overrides` only has string keys (`retries`, `readonly`), so its array part is empty and `#overrides` is **`0`**! The function exits early on line 2 and ignores **every** dictionary override. Fix: check `if next(overrides) == nil then`.
+2. **Bug 2 (`overrides.readonly or true`)**: Even after fixing line 2, `false or true` evaluates to `true`, discarding `readonly = false` (though `0 or 3` would keep `0` because `0` is truthy). Fix: `(overrides.readonly == nil) and true or overrides.readonly`.
 
 </details>

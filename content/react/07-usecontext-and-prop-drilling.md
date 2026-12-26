@@ -7,11 +7,13 @@ tags: ["usecontext", "prop", "drilling"]
 
 # 07 — `useContext` & Prop Drilling
 
+Threading `user`, `theme`, or `locale` through five layers of layout components that never read them turns refactors into brittle plumbing exercises. Context lets an ancestor broadcast data across an entire component subtree without intermediate prop forwarding. Under the hood, a Context Provider maintains a dependency list on its Fiber node: whenever its `value` fails `Object.is`, React walks the subtree and schedules a re-render on **every** subscribed consumer — bypassing `React.memo` boundaries along the way.
+
 **Practice goal** · Compare an absent provider with an explicit undefined value.
 
 ## Quick prediction
 
-What happens in this component or test?
+Suppose `const ThemeContext = createContext('dark')`. What is `theme` inside `<ThemeContext.Provider value={undefined}>`?
 
 ::code-wrapper{language="javascript"}
 ```javascript
@@ -22,302 +24,182 @@ const theme = useContext(ThemeContext)
 <details>
 <summary>Check your reasoning</summary>
 
-Can be undefined when a provider explicitly supplies undefined. Defaults apply only without a matching provider.
+`theme` is `undefined`, **not** `'dark'`. The default value passed to `createContext('dark')` is only used when React walks all the way to the root of the Fiber tree and finds **no matching Provider** above the component. Once a Provider exists, its `value` wins literally — unlike JavaScript default parameters (`theme = 'dark'`).
 
 </details>
 
-## The Problem: Prop Drilling
+## Prop Drilling vs Component Composition vs Context
 
-::code-wrapper{language="javascript" filename="prop_drilling.js"}
+Before reaching for Context, distinguish when intermediate components actually need decoupling versus simple composition:
+
+**❌ Naive Prop Drilling** — Intermediate layout wrappers forced to forward props they don't use:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// ANTI-PATTERN: passing props through components that don't use them
-function App() {
-  const [user, setUser] = useState(null)
-  return <Layout user={user} setUser={setUser} />  // Layout doesn't use user
-}
-function Layout({ user, setUser }) {
-  return <Sidebar user={user} setUser={setUser} />  // Sidebar doesn't use user
-}
-function Sidebar({ user, setUser }) {
-  return <UserMenu user={user} setUser={setUser} />  // UserMenu is the actual consumer
-}
-// 3 levels of drilling for a value only UserMenu needs.
-// Adding a new prop to user → update every intermediate component's interface.
-// Refactoring any intermediate component → risk breaking the prop chain.
+function App({ user }) { return <Layout user={user} /> }
+function Layout({ user }) { return <Sidebar user={user} /> }
+function Sidebar({ user }) { return <Avatar user={user} /> } // 3 layers coupled to user
 ```
 ::
 
-## createContext + useContext
+**✅ Fix 1: `children` Composition** — Often better than Context when `App` already owns the leaf JSX:
 
-::code-wrapper{language="javascript" filename="context_basics.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-import { createContext, useContext, useState } from 'react'
-
-// 1. Create a context with a default value (used only when NO provider is found)
-const AuthContext = createContext(null)  // null default = "no auth context"
-
-// 2. Provide a value at the top of the tree
-function App() {
-  const [user, setUser] = useState(null)
-  return (
-    <AuthContext.Provider value={{ user, setUser }}>
-      <Layout />
-    </AuthContext.Provider>
-  )
-}
-
-// 3. Consume in any descendant — no drilling through intermediate components
-function UserMenu() {
-  const { user, setUser } = useContext(AuthContext)  // directly, no props
-  if (!user) return <LoginButton onClick={() => setUser(loginUser())} />
-  return <div>{user.name}</div>
-}
-// Layout and Sidebar no longer need to know about user at all.
-```
-::
-
-## Context Re-render Mechanics
-
-::code-wrapper{language="javascript" filename="context_renders.js"}
-```javascript
-// CRITICAL: when the Provider's value changes, ALL consumers re-render.
-// EVERY component that calls useContext(AuthContext) re-renders, regardless of
-// whether it uses the part that changed.
-
-// ANTI-PATTERN: new value object every render → all consumers re-render every time
-function App() {
-  const [user, setUser] = useState(null)
-  const [theme, setTheme] = useState('dark')  // unrelated state
-  return (
-    <AuthContext.Provider value={{ user, setUser }}>
-      {/* Every time setTheme fires, App re-renders → { user, setUser } is a NEW
-          object → AuthContext value changes → ALL consumers re-render,
-          even though user didn't change. */}
-      <Layout />
-    </AuthContext.Provider>
-  )
-}
-
-// FIX: memoize the value object
-function App() {
-  const [user, setUser] = useState(null)
-  const [theme, setTheme] = useState('dark')
-
-  const authValue = useMemo(() => ({ user, setUser }), [user])
-  // setUser is stable (useState guarantees this), so deps only include user.
-  // Now the value object only changes when user changes → consumers only
-  // re-render when auth actually changes, not when theme toggles.
-
-  return (
-    <AuthContext.Provider value={authValue}>
-      <Layout />
-    </AuthContext.Provider>
-  )
+function App({ user }) {
+  return <Layout><Sidebar><Avatar user={user} /></Sidebar></Layout>
 }
 ```
 ::
 
-## Context Splitting: Stable vs Dynamic
+**✅ Fix 2: Context** — Best when distant, arbitrary descendants across many routes need low-frequency ambient state (`auth`, `theme`, `locale`):
 
-::code-wrapper{language="javascript" filename="context_splitting.js"}
+::code-wrapper{language="javascript" filename="auth_context.js"}
 ```javascript
-// PRODUCTION PATTERN: split contexts by change frequency
-// Stable values (setUser, theme config) in one context.
-// Dynamic values (user object, loading state) in another.
-
-const AuthActionsContext = createContext(null)  // stable: setters, callbacks
-const AuthStateContext = createContext(null)     // dynamic: user, loading
-
-function AuthProvider({ children }) {
-  const [user, setUser] = useState(null)
-  const [loading, setLoading] = useState(false)
-
-  // Actions are stable — setUser and setLoading are guaranteed stable by useState
-  const actions = useMemo(() => ({
-    login: async (credentials) => {
-      setLoading(true)
-      const user = await api.login(credentials)
-      setUser(user)
-      setLoading(false)
-    },
-    logout: () => setUser(null),
-  }), [])  // no deps → stable forever
-
-  // State changes on login/logout
-  const state = useMemo(() => ({ user, loading }), [user, loading])
-
-  return (
-    <AuthActionsContext.Provider value={actions}>
-      <AuthStateContext.Provider value={state}>
-        {children}
-      </AuthStateContext.Provider>
-    </AuthActionsContext.Provider>
-  )
-}
-
-// A component that only needs login() doesn't re-render when user changes:
-function LoginButton() {
-  const { login } = useContext(AuthActionsContext)  // stable → no re-renders from state
-  return <button onClick={() => login(creds)}>Log In</button>
-}
-// A component that shows user info re-renders only when user changes:
-function Profile() {
-  const { user, loading } = useContext(AuthStateContext)  // re-renders on user change
-  if (loading) return <Spinner />
-  return <div>{user?.name}</div>
-}
-```
-::
-
-## Custom Hooks for Context Consumption
-
-::code-wrapper{language="javascript" filename="custom_context_hooks.js"}
-```javascript
-// PRODUCTION PATTERN: wrap useContext in a custom hook for type safety + error checking
-function useAuth() {
-  const context = useContext(AuthContext)
-  if (context === undefined) {
-    throw new Error('useAuth must be used within an AuthProvider')
-    // This error fires if someone uses useAuth outside <AuthProvider> —
-    // catches the mistake at runtime with a clear message instead of a
-    // confusing null reference error deep in a consumer.
-  }
-  return context
-}
-
-// Usage:
-function UserMenu() {
-  const { user, logout } = useAuth()  // clean, self-documenting, type-safe
-  // ...
-}
-
-// The default value should be undefined (not null) to enable the error check:
 const AuthContext = createContext(undefined)
-// createContext(null) → context === null → the undefined check won't catch it
-// createContext(undefined) → context === undefined → the check fires correctly
+
+function App() {
+  const [user, setUser] = useState(null)
+  const value = useMemo(() => ({ user, setUser }), [user])
+  return <AuthContext.Provider value={value}><Layout /></AuthContext.Provider>
+}
 ```
 ::
+
+*(Note: In React 19+, you can render `<AuthContext value={value}>` directly without `.Provider`.)*
+
+## Guarded Custom Consumer Hooks
+
+Always initialize `createContext(undefined)` and wrap `useContext` in a dedicated hook so missing providers fail loudly with an actionable stack trace instead of `Cannot destructure property 'user' of null`:
+
+::code-wrapper{language="javascript" filename="use_auth.js"}
+```javascript
+export function useAuth() {
+  const ctx = useContext(AuthContext)
+  if (ctx === undefined) throw new Error('useAuth must be used inside <AuthProvider>')
+  return ctx
+}
+```
+::
+
+## Context Re-render Mechanics & Referential Stability
+
+React compares `prevValue` and `nextValue` on the Provider using `Object.is`. Whenever that check returns `false`, **every** component calling `useContext(ThatContext)` re-renders — even if the consumer is wrapped in `React.memo`.
+
+**❌ Naive Provider** — Inline object literal invalidates every consumer on unrelated parent renders:
+
+::code-wrapper{language="javascript"}
+```javascript
+function AppShell() {
+  const [user, setUser] = useState(null)
+  const [sidebarOpen, setSidebarOpen] = useState(false) // unrelated UI state
+  return (
+    <AuthContext.Provider value={{ user, setUser }}>
+      <Main onToggle={() => setSidebarOpen(o => !o)} />
+    </AuthContext.Provider>
+  )
+}
+```
+::
+
+**✅ Pro Fix** — Isolate provider state into a dedicated wrapper component (and memoize object values):
+
+::code-wrapper{language="javascript" filename="auth_provider.js"}
+```javascript
+export function AuthProvider({ children }) {
+  const [user, setUser] = useState(null)
+  const value = useMemo(() => ({ user, setUser }), [user])
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+}
+```
+::
+
+**Why**: Two things protect performance here. First, `useMemo` keeps `value` referentially identical until `user` changes. Second, because `children` is passed into `AuthProvider` as an already-created React element prop from its parent, even when `user` updates, non-consumer components inside `children` bail out automatically!
+
+## Splitting State and Actions Contexts
+
+Even with `useMemo`, combining `{ user, setUser }` in one context means a `<LogoutButton />` that only calls `setUser(null)` still re-renders every time `user.lastSeen` updates. Pros split high-churn state from stable dispatchers:
+
+| Context Pattern | Consumer Re-renders When... | Best For |
+|---|---|---|
+| Single `{ state, dispatch }` context | Any field in `state` changes | Tiny trees, rare updates (theme toggle) |
+| Split `StateContext` + `DispatchContext` | Action-only components **never** re-render on state changes | Auth, modals, toasts, form wizards |
+| External store (`useSyncExternalStore` / Zustand) | Only the specific selected slice changes | High-frequency cross-tree state (live tickers, carts) |
+
+::code-wrapper{language="javascript" filename="split_context.js"}
+```javascript
+const CartStateCtx = createContext(undefined)
+const CartDispatchCtx = createContext(undefined)
+
+export function CartProvider({ children }) {
+  const [cart, dispatch] = useReducer(cartReducer, [])
+  return (
+    <CartDispatchCtx.Provider value={dispatch}>
+      <CartStateCtx.Provider value={cart}>{children}</CartStateCtx.Provider>
+    </CartDispatchCtx.Provider>
+  )
+}
+```
+::
+
+Now an `<AddToCartButton />` calling `useContext(CartDispatchCtx)` receives `dispatch` (guaranteed stable by React) and **zero** re-renders when items are added to the cart.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript" filename="tips.js"}
-```javascript
-// [Idiom] Always wrap useContext in a custom hook (useAuth, useTheme, useCart).
-// Benefits: type safety, clear error if used outside provider, self-documenting.
-
-// [Performance] Memoize context values with useMemo. A new object literal
-// { a, b } every render causes ALL consumers to re-render even if a and b
-// haven't changed — Object.is fails on new object references.
-
-// [Idiom] Split contexts by change frequency. Put stable values (setters,
-// callbacks) in a separate context from dynamic values (data, loading state).
-// Consumers of stable values won't re-render when dynamic values change.
-
-// [Debug] If a consumer isn't getting the provider's value, check:
-// 1. Is the consumer INSIDE the provider in the tree?
-// 2. Is the default value undefined (to enable the "outside provider" error)?
-// 3. Are you nesting providers correctly (outer wraps inner)?
-
-// [Idiom] For context values that are just functions (dispatch, callbacks),
-// useCallback each function and wrap in useMemo for the value object.
-// useState setters are already stable — no need to useCallback them.
-```
-::
+- **Architecture**: Reach for component composition (`children` or slot props) before Context when you only need to bypass 1–2 layout wrappers; reserve Context for genuinely ambient or compound-component state (e.g., `<Tabs>` + `<Tab>`).
+- **Performance**: Scope Providers to the **lowest common subtree** that needs them rather than piling 15 global providers onto `<App />`.
+- **Idiom**: In React 19, `use(ThemeContext)` can also read context — and unlike `useContext`, `use()` is allowed inside `if` blocks and early returns!
+- **Safety**: Pair `createContext(undefined)` with a custom `useX()` guard hook so unit tests and Storybook stories immediately tell you which Provider wrapper is missing.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript" filename="edge_cases.js"}
+- **Gotcha (`React.memo` Does Not Block Context)**: `React.memo` only compares **props**. If a memoized child calls `useContext(UserContext)` and `UserContext` emits a new value reference, React pierces straight through `React.memo` and re-renders the consumer.
+- **Gotcha (No Built-in Slice Selectors)**: Calling `const { theme } = useContext(AppSettingsContext)` still re-renders your component when `AppSettingsContext.notifications` changes. Split unrelated domains into separate contexts (`ThemeContext` vs `NotificationsContext`).
+- **Gotcha (Consuming in the Same Component That Renders the Provider)**: `useContext` looks **upward** in the Fiber tree above the calling component, never downward into JSX it returns:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Gotcha] The default value is used ONLY when no provider is found above the
-// consumer. If a provider exists but passes value={undefined}, the consumer
-// gets undefined — NOT the default. The default is a fallback for missing
-// providers, not for undefined values.
-
-// [Gotcha] useContext inside a component that's ABOVE the provider returns the
-// default value (or throws if your custom hook checks for it). The provider
-// must wrap the consumer in the component tree.
-
-// [Gotcha] Context value changes cause ALL consumers to re-render — there's no
-// way to opt out per-consumer. If only one field changes, every consumer that
-// uses the context (even for other fields) re-renders. This is why context
-// splitting (stable vs dynamic) matters for performance.
-
-// [Gotcha] Nested providers of the same context: the INNERMOST provider wins.
-// <ThemeContext.Provider value="dark">
-//   <ThemeContext.Provider value="light">  ← consumers here get "light"
-//     <Component />
-//   </ThemeContext.Provider>
-// </ThemeContext.Provider>
-// This can be used intentionally for overrides (e.g., a dark section in a light app).
-
-// [Gotcha] Context does NOT participate in bailout optimizations. Even if a
-// consumer's props haven't changed and it's wrapped in React.memo, a context
-// value change will still trigger a re-render. React.memo only checks props,
-// not context. To prevent this, split the context so the consumer subscribes
-// only to the slice it needs.
+function Page() {
+  const theme = useContext(ThemeContext) // reads ancestor above Page, NOT 'light' below!
+  return <ThemeContext.Provider value="light"><Header /></ThemeContext.Provider>
+}
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha (Shadowed Nested Providers)**: Nesting two Providers of the same Context is legal — React resolves to the **nearest** ancestor Provider. This is great for scoped dark-mode cards, and confusing if done accidentally.
 
-Every keystroke in a search input causes the entire app to re-render, even though the search state is local to one component:
+## 🔍 Spot the Bug
+
+`<ResetButton />` is wrapped in `React.memo` and takes zero props, yet React DevTools Profiler shows it re-rendering on every single mouse move:
 
 ::code-wrapper{language="javascript" filename="spot_the_bug.js"}
 ```javascript
-function App() {
-  const [user, setUser] = useState(null)
+function Canvas({ children }) {
+  const [pos, setPos] = useState({ x: 0, y: 0 })
+  const reset = useCallback(() => setPos({ x: 0, y: 0 }), [])
   return (
-    <AuthContext.Provider value={{ user, setUser }}>
-      <SearchPage />
-    </AuthContext.Provider>
+    <div onMouseMove={e => setPos({ x: e.clientX, y: e.clientY })}>
+      <MouseContext.Provider value={{ pos, reset }}>{children}</MouseContext.Provider>
+    </div>
   )
 }
-function SearchPage() {
-  const [query, setQuery] = useState('')
-  // Every keystroke → setQuery → App re-renders → { user, setUser } is a NEW
-  // object → AuthContext value changes → ALL AuthContext consumers re-render.
-  return <input value={query} onChange={e => setQuery(e.target.value)} />
-}
+const ResetButton = memo(() => <button onClick={useContext(MouseContext).reset}>Reset</button>)
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-The `AuthContext.Provider` value is `{ user, setUser }` — a new object literal created on every render of `App`. When `SearchPage`'s local state (`query`) changes, it causes `App` to re-render (because `SearchPage` is a child of `App`). On `App`'s re-render, `{ user, setUser }` creates a new object reference → the context value changes → **all** `AuthContext` consumers re-render, even though `user` didn't change.
+Even though `reset` is stabilized with `useCallback` and `ResetButton` is wrapped in `memo`, `{ pos, reset }` is a brand-new object literal on every mouse move (`pos` changed). Because `ResetButton` subscribes to `MouseContext`, **any** change to `MouseContext`'s value forces `ResetButton` to re-render — `React.memo` only checks props, not context!
 
-**Fix**: memoize the value object so it only changes when `user` changes:
+**Fix**: Split `MousePosContext` and `MouseResetContext` (since `pos` changes at 60Hz while `reset` is permanently stable):
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const authValue = useMemo(() => ({ user, setUser }), [user])
-// setUser is stable (useState guarantee), so deps only needs user.
-// Now the context value is referentially stable across unrelated re-renders.
+<MouseResetContext.Provider value={reset}>
+  <MousePosContext.Provider value={pos}>{children}</MousePosContext.Provider>
+</MouseResetContext.Provider>
 ```
 ::
 
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
-```javascript
-// 1. Context solves prop drilling — provide at the top, consume anywhere below.
-//    createContext(default) + Provider value={...} + useContext(context).
-
-// 2. When the Provider value changes, ALL consumers re-render — no opt-out.
-//    Memoize the value with useMemo to prevent unnecessary re-renders.
-
-// 3. Split contexts by change frequency: stable values (setters, callbacks) in
-//    one context, dynamic values (data, loading) in another. Consumers of
-//    stable values don't re-render when dynamic values change.
-
-// 4. Wrap useContext in a custom hook (useAuth) with an "outside provider" error
-//    check. Use createContext(undefined) so the check can distinguish "no provider"
-//    from "provider with undefined value."
-
-// 5. React.memo does NOT prevent context-triggered re-renders — memo only checks
-//    props. To prevent context re-renders, split the context so the consumer
-//    subscribes only to the slice it needs.
-```
-::

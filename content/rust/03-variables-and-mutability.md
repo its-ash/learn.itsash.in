@@ -7,287 +7,204 @@ tags: ["variables", "mutability"]
 
 # 03 — Variables & Mutability
 
-**Practice goal** · Shadow a string with its parsed length.
+In Rust, immutability is the default contract: when you read `let config = load();`, you know nothing twenty lines later can silently mutate `config` unless the author explicitly opted into `let mut`. Under the hood, `mut` is a property of the **variable binding** rather than the heap data itself, while **shadowing** (`let x = ...; let x = ...;`) creates a brand-new stack slot that can even change types as data transforms through a pipeline. Understanding how bindings interact with scope, drop order, and global state prevents subtle resource leaks and lock bugs.
+
+**Practice goal** · Transform raw text into a typed value via shadowing, and tell apart immediate wildcard drops (`let _`) from scope-bound bindings (`let _guard`).
 
 ## Quick prediction
 
-What happens here, and why?
+Does this compile, and what is `n`'s final type and value?
 
 ::code-wrapper{language="rust"}
 ```rust
-let n = "42"; let n = n.len();
+let n = "42";
+let n = n.len();
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Changes the binding type by shadowing. Mutation alone cannot change a type.
+Compiles cleanly! The second `let n` **shadows** the first `&str` binding with a brand-new `usize` binding equal to `2`. Had you written `let mut n = "42"; n = n.len();`, it would fail with a type mismatch (`expected &str, found usize`).
 
 </details>
 
-## Immutable by Default
+## Immutable Bindings vs `let mut`
+
+Bindings are immutable unless declared with `mut`:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
     let x = 5;
-    // x = 6;          // error[E0384]: cannot assign twice to immutable variable `x`
-
+    // x = 6;       // error[E0384]: cannot assign twice to immutable variable `x`
     let mut y = 5;
     y += 1;
-    println!("{x} {y}");   // 5 6
+    println!("{x} {y}"); // 5 6
 }
 ```
 ::
 
-`mut` belongs to the **name** (binding), not the value. Moving a value into a new binding can change it:
+Because `mut` belongs to the **binding**, moving an immutable value into a `let mut` binding unlocks mutation — and moving a `mut` value into a plain `let` freezes it!
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let v = vec![1];
-    let mut w = v;     // same Vec, now through a mutable binding
-    w.push(2);
-    println!("{w:?}"); // [1, 2]
+    let v = vec![1, 2];
+    let mut v = v; // move same Vec into a mutable binding (zero allocation)
+    v.push(3);
+    let v = v;     // freeze it again for the rest of the function!
+    println!("{v:?}");
 }
 ```
 ::
 
-**Tricky**: `mut` does not let you change the **type**:
+## Deferred Initialization (No Uninitialized Reads)
+
+You can declare a binding first and initialize it across branches without `mut`, as long as the compiler can prove **every** reachable path assigns it once before first read:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let mut x = 5;
-    // x = "hi";       // error[E0308]: mismatched types — expected integer, found `&str`
-}
-```
-::
-
-## Declare Now, Assign Later
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let label;                     // no value yet, no `mut` needed
-    let n = 7;
-    if n > 3 {
-        label = "big";
+    let role;
+    if std::env::args().len() > 1 {
+        role = "cli";
     } else {
-        label = "small";
+        role = "default";
     }
-    println!("{label}");           // big — assigned exactly once on every path
+    println!("{role}"); // compiler verified both branches initialized `role`
 }
 ```
 ::
 
-Reading before assigning is a compile error, not garbage memory:
+## Shadowing & Scope Boundaries
+
+Shadowing lets you refine raw input step by step without inventing throwaway names (`raw_port`, `trimmed_port`, `parsed_port`):
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let x: i32;
-    // println!("{x}");   // error[E0381]: used binding `x` isn't initialized
+    let port = " 8080\n";
+    let port = port.trim();                // &str
+    let port: u16 = port.parse().unwrap(); // u16
+    println!("{}", port + 1);              // 8081
 }
 ```
 ::
 
-## Shadowing
-
-A new `let` with the same name creates a **new variable** that hides the old one:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let input = "  42  ";
-    let input = input.trim();              // &str
-    let input: i32 = input.parse().unwrap(); // now i32 — a different type is fine
-    println!("{}", input + 1);             // 43
-}
-```
-::
-
-**Tricky**: shadowing inside a block ends at the block:
+A shadow created inside an inner `{ ... }` block only hides the outer binding until that block ends — it never overwrites the outer variable:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
     let x = 5;
     {
-        let x = x * 2;
-        println!("inner {x}");   // inner 10
+        let x = x * 10;
+        println!("inner: {x}"); // 50
     }
-    println!("outer {x}");       // outer 5  ← the original was never changed
+    println!("outer: {x}");     // 5 (untouched!)
 }
 ```
 ::
 
-Compare with `mut`, which really changes the one variable:
+## The Drop Trap: Shadowing vs `let _` vs `let _x`
+
+Shadowing hides a name, **not** the underlying value — the old value stays alive on the stack until the block exits, dropping in **reverse** creation order (LIFO). Even trickier: `let _ = val;` does **not** bind `val` at all and drops it immediately on that line!
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let mut x = 5;
-    {
-        x = x * 2;
-    }
-    println!("{x}");   // 10
-}
-```
-::
-
-**Tricky**: shadowing does **not** destroy the old value early. Both live until the end of scope, and drop in reverse order:
-
-::code-wrapper{language="rust"}
-```rust
-struct Loud(&'static str);
-impl Drop for Loud {
+struct Tag(&'static str);
+impl Drop for Tag {
     fn drop(&mut self) { println!("drop {}", self.0); }
 }
 
 fn main() {
-    let s = Loud("a");
-    let s = Loud("b");      // "a" is hidden, not dropped
-    let _ = Loud("c");      // `_` does NOT bind → dropped immediately
-    let _d = Loud("d");     // `_d` DOES bind → lives to the end
-    println!("end of main");
-}
-// drop c
-// end of main
-// drop d
-// drop b
-// drop a
-```
-::
-
-`let _ = ...` vs `let _name = ...` matters for things like lock guards (chapter 22).
-
-## Constants and Statics
-
-::code-wrapper{language="rust"}
-```rust
-const MAX_POINTS: u32 = 100_000;     // type is REQUIRED, value copied in at each use
-static GREETING: &str = "hello";     // one fixed memory location for the whole program
-
-fn main() {
-    println!("{MAX_POINTS} {GREETING}");
+    let x = Tag("1-first");
+    let x = Tag("2-shadow"); // "1-first" is hidden, NOT dropped yet!
+    let _ = Tag("3-wild");   // `_` drops IMMEDIATELY right here!
+    let _k = Tag("4-named"); // `_k` binds until end of scope
+    println!("body done ({})", x.0);
 }
 ```
 ::
 
-| | `let` | `const` | `static` |
+Running this prints `drop 3-wild` **before** `body done`, and then `drop 4-named`, `drop 2-shadow`, `drop 1-first` at the closing brace.
+
+## `const`, `static`, and Safe Global State
+
+| Feature | `let` | `const` | `static` |
 |---|---|---|---|
-| Type annotation | optional | **required** | **required** |
-| Value | any, at run time | compile-time constant | compile-time constant |
-| Scope | block | anywhere (even global) | anywhere |
-| Memory | stack slot | inlined, no address | one fixed address |
+| Type annotation | Inferred or explicit | **Required** | **Required** |
+| Evaluated when | Runtime | Compile time (`const` context) | Compile time (or lazy wrapper) |
+| Memory address | Stack slot | Inlined at every call site | Single fixed global address |
+
+**❌ Naive**: Reaching for `static mut` for global counters or caches. In Rust Edition 2024, taking `&` or `&mut` to a `static mut` is a hard error by default because concurrent access causes instant Undefined Behavior.
 
 ::code-wrapper{language="rust"}
 ```rust
-// const N = 5;                      // error: missing type for `const` item
-// const S: String = String::from("x"); // error: cannot call non-const fn in constants
-const S: &str = "x";                 // OK — string literals are fine
+static mut HITS: u64 = 0;
+// unsafe { let r = &HITS; } // error[E0133] / deny(static_mut_refs) in Edition 2024!
 ```
 ::
 
-### Avoid `static mut`
+**✅ Pro**: Use lock-free atomics for counters/flags, and `std::sync::LazyLock` (or `OnceLock`) for one-time runtime initialization:
 
 ::code-wrapper{language="rust"}
 ```rust
-static mut COUNT: u32 = 0;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static APP_ID: LazyLock<String> = LazyLock::new(|| format!("pid-{}", std::process::id()));
 
 fn main() {
-    // let r = unsafe { &COUNT };
-    // error: creating a shared reference to mutable static (deny by default in edition 2024)
+    HITS.fetch_add(1, Ordering::Relaxed);
+    println!("{} hits={}", *APP_ID, HITS.load(Ordering::Relaxed));
 }
 ```
 ::
 
-Use an atomic instead — no `unsafe` needed:
+## Early Unpacking with `let ... else`
+
+When a pattern *must* match to continue, `let ... else` binds variables in the outer scope without rightward indentation drift. The `else` block **must diverge** (`return`, `break`, `continue`, or `panic!`):
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::sync::atomic::{AtomicU32, Ordering};
-
-static COUNT: AtomicU32 = AtomicU32::new(0);
-
-fn main() {
-    COUNT.fetch_add(1, Ordering::Relaxed);
-    println!("{}", COUNT.load(Ordering::Relaxed));   // 1
-}
-```
-::
-
-For a value computed once at run time, use `OnceLock`:
-
-::code-wrapper{language="rust"}
-```rust
-use std::sync::OnceLock;
-
-static NAME: OnceLock<String> = OnceLock::new();
-
-fn name() -> &'static str {
-    NAME.get_or_init(|| "computed once".to_uppercase())
-}
-
-fn main() {
-    println!("{}", name());   // COMPUTED ONCE
-}
-```
-::
-
-## `let ... else`
-
-::code-wrapper{language="rust"}
-```rust
-fn first_word(s: &str) -> &str {
-    let Some(word) = s.split_whitespace().next() else {
-        return "";          // the else block MUST exit (return/break/panic)
+fn parse_header(line: &str) -> Option<(&str, &str)> {
+    let Some((k, v)) = line.split_once(':') else {
+        return None;
     };
-    word
-}
-
-fn main() {
-    println!("[{}]", first_word("hello world"));   // [hello]
-    println!("[{}]", first_word("   "));           // []
+    Some((k.trim(), v.trim()))
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Debug** — `dbg!(expr)` prints file, line, the expression and its value, then returns the value: `let y = dbg!(x * 2) + 1;`
-- **Idiom** — prefer shadowing (`let s = s.trim();`) over names like `s2`, `s_trimmed`.
-- **Idiom** — `_unused` silences "unused variable" warnings but still keeps the value alive.
-- **Readability** — `1_000_000` is the same as `1000000`.
-- **Lint** — the compiler warns when a `mut` is never mutated: `variable does not need to be mutable`.
+- **Debug**: Wrap any sub-expression in `dbg!(x * 2)` — it prints the file, line, expression text, and value to `stderr`, then returns ownership of the value right back into your calculation.
+- **Idiom**: Mutate inside a short setup block or freeze after mutation (`let v = v;`) so accidental writes later in the function cannot compile.
+- **Clarity**: Use numeric underscores (`const TIMEOUT_MS: u64 = 30_000;`) so magnitudes are readable at a glance.
+- **Modern Stdlib**: Prefer `std::sync::LazyLock` (stabilized in std) over older external crates like `lazy_static!` or `once_cell`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Shadowing** — a shadow inside `{ }` disappears at the `}`; the outer value is unchanged.
-- **Type** — `mut` cannot change a variable's type; shadowing can.
-- **Drop** — `let _ = value;` drops immediately; `let _x = value;` keeps it to the end of scope.
-- **Const** — `const` items always need an explicit type and cannot call normal (non-`const`) functions.
-- **Static** — in edition 2024, taking `&` or `&mut` to a `static mut` is a hard error by default.
-- **Init** — `let x;` without a type works only if the compiler can infer it from a later assignment.
+- **Concurrency Bug (`let _ = mutex.lock()`)**: Writing `let _ = mtx.lock().unwrap();` acquires the lock and **immediately drops and unlocks it on the same line**! Always bind a named guard (`let _guard = mtx.lock().unwrap();`) so the lock stays held until the scope exits.
+- **Memory Retention**: Shadowing a huge `let buf = vec![0u8; 100_000_000];` with `let buf = buf.len();` does **not** free the 100 MB vector until the block ends — call `drop(buf)` explicitly before shadowing if you need the RAM back early.
+- **`const` Interior Mutability Trap**: Because `const` values are copied/inlined at every usage site, mutating an `AtomicUsize` declared as `const` mutates a temporary copy and throws it away! Atomics and `LazyLock` must always be `static`.
+- **Type Lock**: `let mut x = 1;` never allows `x = "one";` — only shadowing (`let x = "one";`) creates a new binding with a new type.
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
 
-What does this print?
+A developer wrote a helper meant to hold a guard active while `step()` executes, yet two threads enter `step()` simultaneously! Why?
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let x = 1;
-    let x = x + 1;
-    {
-        let x = x * 10;
-        println!("{x}");
-    }
-    let mut y = x;
-    y += 100;
-    println!("{x} {y}");
+use std::sync::Mutex;
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn process(step: fn()) {
+    let _ = LOCK.lock().unwrap();
+    step();
 }
 ```
 ::
@@ -295,19 +212,17 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="bash"}
-```bash
-20
-2 102
+`let _ = ...` is the wildcard discard pattern — it never binds the `MutexGuard` to a stack variable, so the guard is dropped (unlocking `LOCK`) **before** `step()` even begins!
+
+Fix: bind it to an underscore-prefixed identifier so it lives until the closing `}` of `process()`:
+
+::code-wrapper{language="rust"}
+```rust
+fn process(step: fn()) {
+    let _guard = LOCK.lock().unwrap(); // held until `process()` returns!
+    step();
+}
 ```
 ::
 
-The inner `x` (20) only exists inside the block. `y` is a copy of `x` (an `i32` is `Copy`), so changing `y` does not change `x`.
-
 </details>
-
-## Summary
-
-Variables are immutable unless marked `mut`. Shadowing makes a new variable (it may change type); `mut` changes the same one. Use `const` for fixed values, atomics or `OnceLock` instead of `static mut`.
-
-Next: Data Types.

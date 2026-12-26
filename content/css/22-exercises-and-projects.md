@@ -7,238 +7,232 @@ tags: ["exercises", "projects"]
 
 # 22 — Exercises & Projects: Production CSS Systems
 
-**Practice goal** · Fit a gallery at 192px and again at 1280px without horizontal scrolling.
+Knowing individual CSS properties is one thing; composing cascade layers, intrinsic grids, logical spacing, accessible focus states, and GPU-safe motion into cohesive components without a single line of sloppy override code is what makes a design-systems engineer. Under the hood, every production UI kit boils down to seven foundational blueprints: a layered token reset, responsive navigation, intrinsic 2D shells, translucent surfaces, anchored overlays, reduced-motion indicators, and a full page composition. Work through each compact blueprint below, stress-testing it at 320px width, 200% browser zoom, keyboard-only navigation, and `dir="rtl"`.
+
+**Practice goal** · Build seven production-grade CSS blueprints that hold up at 192px narrow slots and 1280px viewports with zero horizontal overflow.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+Why do pros write `min(100%, 16rem)` inside `minmax(...)` instead of `minmax(16rem, 1fr)`?
 
 ::code-wrapper{language="css"}
 ```css
-.gallery { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+}
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Fits a 12rem grid container. The inner minimum prevents a 16rem floor from forcing overflow.
+With plain `minmax(16rem, 1fr)`, placing `.gallery` inside a `12rem` narrow mobile screen or sidebar forces every column to stay at least `16rem` wide — causing horizontal overflow! Wrapping `min(100%, 16rem)` lets the column shrink smoothly to `100%` whenever the container drops below `16rem`.
 
 </details>
 
-Seven projects progressing from a reusable reset to a full capstone landing page. Each applies the code-first patterns from chapters 1–21: `@layer` architecture, BEM, fluid CSS, container queries, logical properties, `:focus-visible`, `prefers-reduced-motion`, and `transform`/`opacity` animations.
+## Project 1 — Layered Reset & `light-dark()` Token Foundation
 
-## Project 1 — Layered Reset + Token System
-
-A reusable `@layer` reset + token + base system. Drop into any project.
+Lock your cascade layer priority on line 1, strip user-agent quirks cleanly, and define automatic light/dark `oklch` design tokens without duplicating `@media` blocks:
 
 ::code-wrapper{language="css"}
 ```css
 @layer reset, tokens, base, components, utilities;
 
 @layer reset {
-  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-  img, picture, video, canvas, svg { display: block; max-inline-size: 100%; }  /* responsive media */
-  input, button, textarea, select { font: inherit; }  /* form elements inherit font */
-  p, h1, h2, h3, h4, h5, h6 { overflow-wrap: break-word; }  /* prevent overflow from long words */
+  *, *::before, *::after { box-sizing: border-box; margin: 0; }
+  img, svg, video { display: block; max-inline-size: 100%; }
+  input, button, textarea, select { font: inherit; }
 }
+```
+::
 
+Now wire your semantic tokens and fluid typographic base layer:
+
+::code-wrapper{language="css"}
+```css
 @layer tokens {
   :root {
-    --c-bg: #fff; --c-fg: #333; --c-primary: oklch(0.62 0.18 245);
-    --font-sans: system-ui, -apple-system, sans-serif;
-    --space-1: .25rem; --space-2: .5rem; --space-3: 1rem; --space-4: 2rem;
-    --radius: 8px;
+    color-scheme: light dark;
+    --bg: light-dark(oklch(0.99 0 0), oklch(0.16 0.01 255));
+    --fg: light-dark(oklch(0.2 0.01 255), oklch(0.95 0 0));
+    --brand: oklch(0.6 0.18 250);
   }
-  @media (prefers-color-scheme: dark) { :root { --c-bg: #1a1a1a; --c-fg: #eee; --c-primary: oklch(0.7 0.16 245); } }
-  [data-theme="dark"] { --c-bg: #1a1a1a; --c-fg: #eee; }  /* manual toggle */
 }
-
 @layer base {
-  body {
-    font-family: var(--font-sans);
-    font-size: clamp(1rem, 0.9rem + 0.5vw, 1.125rem);  /* fluid, bounded */
-    line-height: 1.5;  /* unitless — scales per-element */
-    background: var(--c-bg); color: var(--c-fg);
-  }
-  h1 { font-size: clamp(2rem, 1.5rem + 2vw, 3rem); line-height: 1.2; }
-  h2 { font-size: clamp(1.5rem, 1.2rem + 1.5vw, 2rem); line-height: 1.3; }
-  a { color: var(--c-primary); }
-  :focus-visible { outline: 2px solid var(--c-primary); outline-offset: 2px; }  /* keyboard-only focus */
-}
-
-@layer utilities {
-  .u-stack > * + * { margin-block-start: var(--space-3); }  /* lobotomized owl */
+  body { font: 400 clamp(1rem, 0.95rem + 0.25vw, 1.125rem)/1.55 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 }
 ```
 ::
 
-## Project 2 — Responsive Navbar with CSS-Only Mobile Menu
+## Project 2 — Responsive Navbar with GPU Underline & Native Disclosure
 
-::code-wrapper{language="html"}
-```html
-<nav class="nav">
-  <div class="nav__logo">MySite</div>
-  <input type="checkbox" id="nav-toggle" class="nav__toggle" hidden>
-  <label for="nav-toggle" class="nav__hamburger" aria-label="Toggle menu"><span></span><span></span><span></span></label>
-  <ul class="nav__menu">
-    <li><a class="nav__link" href="#">Home</a></li>
-    <li><a class="nav__link" href="#">About</a></li>
-    <li><a class="nav__link" href="#">Contact</a></li>
-  </ul>
-</nav>
-```
-::
+Use logical properties and a compositor-only `scaleX()` underline for desktop links, pairing `<details>` or Popover API for accessible mobile disclosure without fragile checkbox hacks:
 
 ::code-wrapper{language="css"}
 ```css
-.nav { display: flex; align-items: center; justify-content: space-between; padding: 1rem 2rem; }
-.nav__menu { display: flex; gap: 2rem; list-style: none; }
-.nav__link { text-decoration: none; color: var(--c-fg); position: relative; }
+.nav { display: flex; align-items: center; justify-content: space-between; padding: 1rem 1.5rem; }
+.nav__list { display: flex; gap: 1.5rem; list-style: none; padding: 0; }
+.nav__link { position: relative; color: inherit; text-decoration: none; padding-block: 0.25rem; }
+```
+::
+
+Animate the active/hover underline purely on the GPU compositor:
+
+::code-wrapper{language="css"}
+```css
 .nav__link::after {
-  content: ""; position: absolute; inset-block-end: 0; inset-inline: 0; block-size: 2px;
-  background: var(--c-primary); transform: scaleX(0); transform-origin: inline-start;
-  transition: transform 0.3s ease;  /* GPU-friendly: transform, not width */
+  content: ""; position: absolute; inset-block-end: 0; inset-inline: 0;
+  block-size: 2px; background: var(--brand);
+  scale: 0 1; transform-origin: 0 50%; transition: scale 0.2s ease-out;
 }
-.nav__link:hover::after { transform: scaleX(1); }
-
-@media (max-width: 768px) {
-  .nav__hamburger { display: flex; flex-direction: column; gap: 5px; cursor: pointer; }
-  .nav__hamburger span { inline-size: 25px; block-size: 3px; background: var(--c-fg); }
-  .nav__menu {
-    position: absolute; inset-block-start: 100%; inset-inline: 0; flex-direction: column; gap: 0;
-    background: var(--c-bg); padding: 1rem 2rem;
-    transform: scaleY(0); transform-origin: block-start;  /* GPU animation, not height */
-    transition: transform 0.3s ease;
-  }
-  .nav__toggle:checked ~ .nav__menu { transform: scaleY(1); }  /* CSS-only toggle via :checked ~ */
-}
+.nav__link:is(:hover, :focus-visible)::after { scale: 1 1; }
 ```
 ::
 
-## Project 3 — Grid Dashboard
+## Project 3 — Intrinsic 2D Dashboard Shell + Container-Aware Cards
+
+Combine named `grid-template-areas` for the outer shell (`100dvh`, never `100vh`) with intrinsic `auto-fit` card tracks inside `<main>`:
 
 ::code-wrapper{language="css"}
 ```css
-.dashboard {
+.shell {
   display: grid;
-  grid-template-areas: "header header" "sidebar main" "footer footer";
-  grid-template-columns: 250px 1fr;
-  grid-template-rows: auto 1fr auto;
   min-block-size: 100dvh;
+  grid: "head head" auto "nav main" 1fr / 15rem 1fr;
 }
-@media (max-width: 768px) {
-  .dashboard { grid-template-columns: 1fr; grid-template-areas: "header" "main" "footer"; }
-  .sidebar { display: none; }
-}
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 1.5rem; }
-.card { background: var(--c-bg); border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); overflow: hidden; }
-.card__header {
-  padding: 1rem; color: white;
-  background: linear-gradient(135deg, var(--c-primary), color-mix(in oklch, var(--c-primary) 70%, purple));
+@media (width < 48rem) {
+  .shell { grid: "head" auto "main" 1fr / 1fr; }
 }
 ```
 ::
 
-## Project 4 — Glassmorphism Login Card
+Make every card container-query-aware so nested cards adapt to their slot width automatically:
 
 ::code-wrapper{language="css"}
 ```css
-body { min-block-size: 100dvh; display: grid; place-items: center; background: linear-gradient(135deg, #667eea, #764ba2); }
-.login {
-  background: rgba(255, 255, 255, 0.2);  /* translucent so blur shows through */
-  -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);  /* Safari + standard */
-  border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 16px; padding: 2.5rem;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
-  inline-size: min(400px, 90vw); color: white;
-  animation: fadeUp 0.6s ease both;  /* both = forwards + backwards (start + end state) */
+.card-grid { display: grid; gap: 1.25rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.card-slot { container-type: inline-size; }
+@container (width >= 24rem) {
+  .metric-card { display: flex; justify-content: space-between; align-items: center; }
 }
-.login__input {
-  inline-size: 100%; padding: 0.75rem 1rem; margin-block-end: 1rem;
-  background: rgba(255, 255, 255, 0.1); border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 8px; color: white;
-  transition: border-color 0.3s, box-shadow 0.3s;
-}
-.login__input:focus-visible { outline: none; border-color: rgba(255,255,255,0.6); box-shadow: 0 0 0 3px rgba(255,255,255,0.2); }
-@keyframes fadeUp { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
-@media (prefers-reduced-motion: reduce) { .login { animation: none; } }  /* a11y */
 ```
 ::
 
-## Project 5 — No-JS Tooltip System
+## Project 4 — Resilient Glassmorphism Auth Card
+
+Guard `backdrop-filter` with both `@supports` and `prefers-reduced-transparency` so older browsers and low-vision users get a crisp, readable opaque surface:
 
 ::code-wrapper{language="css"}
 ```css
-.tooltip { position: relative; display: inline-block; }
-.tooltip__content {
-  position: absolute; inset-block-end: 100%; inset-inline-start: 50%;
-  transform: translateX(-50%) translateY(8px) scale(0.9);  /* start: offset + small */
-  background: #333; color: white; padding: 0.5rem 0.75rem; border-radius: 6px;
-  font-size: 0.875rem; white-space: nowrap; opacity: 0; visibility: hidden;
-  transition: opacity 0.2s, transform 0.2s; pointer-events: none; margin-block-end: 8px;
+.auth-card {
+  inline-size: min(26rem, 100% - 2rem);
+  padding: 2rem; border-radius: 16px;
+  background: oklch(0.2 0.02 255 / 0.94);
+  border: 1px solid oklch(1 0 0 / 0.16);
 }
-.tooltip__content::after {  /* arrow via border trick */
-  content: ""; position: absolute; inset-block-start: 100%; inset-inline-start: 50%;
-  transform: translateX(-50%); border: 6px solid transparent; border-block-start-color: #333;
-}
-.tooltip:hover .tooltip__content { opacity: 1; visibility: visible; transform: translateX(-50%) translateY(0) scale(1); }
 ```
 ::
 
-## Project 6 — Animated Loaders
+Layer the frosted blur progressively only when supported and permitted:
 
 ::code-wrapper{language="css"}
 ```css
-.loader-spin { inline-size: 40px; block-size: 40px; border: 4px solid #eee; border-block-start-color: var(--c-primary); border-radius: 50%; animation: spin 0.8s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
-
-.loader-dots { display: flex; gap: 0.5rem; }
-.loader-dots span { inline-size: 12px; block-size: 12px; background: var(--c-primary); border-radius: 50%; animation: pulse 1.4s ease-in-out infinite both; }
-.loader-dots span:nth-child(2) { animation-delay: 0.2s; }  /* staggered via negative delay */
-.loader-dots span:nth-child(3) { animation-delay: 0.4s; }
-@keyframes pulse { 0%, 80%, 100% { transform: scale(0); opacity: 0.5; } 40% { transform: scale(1); opacity: 1; } }
-
-@media (prefers-reduced-motion: reduce) { .loader-spin, .loader-dots span { animation: none; } }
+@supports ((-webkit-backdrop-filter: blur(16px)) or (backdrop-filter: blur(16px))) {
+  @media (prefers-reduced-transparency: no-preference) {
+    .auth-card {
+      background: oklch(0.2 0.02 255 / 0.55);
+      -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px);
+    }
+  }
+}
 ```
 ::
 
-## Project 7 — Capstone Landing Page
+## Project 5 — Keyboard-Accessible No-JS Tooltip
 
-Combines all skills. Requirements: reset + base (Project 1) with `@layer`; hero (full viewport, gradient, animated entrance, CTA buttons with hover); features grid (`auto-fit` + `minmax`, `drop-shadow` for icon shadows, hover lift via `transform`); pricing table (3 tiers, featured elevated via `box-shadow` + `scale`); testimonials (scroll-snap carousel, CSS-only); footer (multi-column grid, collapses on mobile); navbar (Project 2); theming (`data-theme` + `prefers-color-scheme`, CSS variables, `color-mix()`); accessibility (`:focus-visible`, `prefers-reduced-motion`, semantic HTML, contrast); performance (`content-visibility: auto`, `font-display: swap`, `transform`/`opacity` only); i18n (logical properties throughout); architecture (BEM, `@layer`).
+A hover-only tooltip fails WCAG 1.4.13 because keyboard users tabbing to an icon button never see it. Trigger on `:is(:hover, :focus-visible)` and keep `pointer-events: none` or hoverable bridge spacing clean:
 
-**Bonus**: container queries for component responsiveness; `:has()` for state-based styling (a pricing card with a "popular" badge); scroll-driven animation for a progress bar; view transition for theme toggle.
-
-## Production Checklist
-
-::code-wrapper{language="markdown"}
-```markdown
-- [ ] @layer architecture (reset, tokens, base, components, utilities)
-- [ ] CSS variables for all design tokens (OKLCH colors)
-- [ ] BEM naming (flat specificity, no nesting)
-- [ ] Flexbox for 1D, Grid for 2D
-- [ ] Responsive: auto-fit/minmax, clamp(), mobile-first media queries
-- [ ] Container queries for component contexts
-- [ ] Logical properties (i18n-ready, RTL)
-- [ ] :focus-visible for keyboard focus
-- [ ] prefers-reduced-motion respected
-- [ ] prefers-color-scheme + data-theme for dark mode
-- [ ] Animations use transform/opacity (not width/height)
-- [ ] content-visibility: auto for long pages
-- [ ] font-display: swap for web fonts
-- [ ] Vendor prefixes via Autoprefixer
-- [ ] @supports for progressive enhancement
-- [ ] Semantic HTML, sufficient contrast
+::code-wrapper{language="css"}
+```css
+.tip-wrap { position: relative; display: inline-flex; }
+.tip-bubble {
+  position: absolute; inset-block-end: calc(100% + 8px); inset-inline-start: 50%;
+  translate: -50% 4px; opacity: 0; visibility: hidden;
+  padding: 0.375rem 0.625rem; border-radius: 6px; white-space: nowrap;
+  background: oklch(0.2 0 0); color: oklch(0.98 0 0);
+  transition: opacity 0.15s ease-out, translate 0.15s ease-out, visibility 0.15s;
+}
+.tip-wrap:is(:hover, :focus-within) .tip-bubble { opacity: 1; visibility: visible; translate: -50% 0; }
 ```
 ::
 
-## Summary
+## Project 6 — Compositor-Only Loaders with Reduced-Motion Fallback
 
-You've applied the full CSS toolkit — from a layered reset and navbar to a grid dashboard, glassmorphism card, tooltips, loaders, and a capstone landing page. You can structure (`@layer`, BEM), layout (flex/grid, responsive, container queries), theme (variables, dark mode, OKLCH), animate (transform/opacity), optimize (`content-visibility`, fonts), and ensure accessibility and i18n. This is a production-quality CSS foundation.
+Never leave users staring at a frozen, dead-looking spinner when `prefers-reduced-motion: reduce` is active — swap kinetic rotation for a gentle opacity pulse:
+
+::code-wrapper{language="css"}
+```css
+@keyframes spin { to { rotate: 1turn; } }
+@keyframes breathe { 50% { opacity: 0.35; } }
+
+.spinner {
+  inline-size: 1.5rem; aspect-ratio: 1; border-radius: 50%;
+  border: 2.5px solid oklch(0.5 0 0 / 0.2); border-block-start-color: var(--brand);
+  animation: spin 0.75s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .spinner { border-color: var(--brand); animation: breathe 1.6s ease-in-out infinite; }
+}
+```
+::
+
+## Project 7 — Capstone Design-System Landing Page
+
+Combine Projects 1–6 into a complete single-page product showcase meeting every production preflight gate below:
+
+| Audit Pillar | Mandatory Implementation Gate |
+| :--- | :--- |
+| **Cascade & Tokens** | `@layer reset, tokens, base, components, utilities;` + `oklch()` & `light-dark()` tokens |
+| **Intrinsic Layout** | Zero horizontal scroll from `320px` to `2560px`; `100dvh` hero; `@container` card variants |
+| **Internationalization** | 100% logical properties (`inline`/`block`); passes instant `<html dir="rtl">` mirror test |
+| **Accessibility** | `:focus-visible` ring ≥ 3:1 contrast; ≥ 24px (44px touch) hit targets; `200%` text zoom no clip |
+| **Performance** | Animations strictly `translate`/`scale`/`rotate`/`opacity`; `content-visibility: auto` below fold |
 
 ## 💡 Tips & Tricks
 
-**Workflow** · Check intrinsic layout with one very long label and one missing image.
+- **Workflow**: Stress-test every finished layout with three chaos inputs before shipping: a 60-character unbroken German compound word (`overflow-wrap: break-word`), a missing broken `<img>` URL (`aspect-ratio`), and `<html dir="rtl">`.
+- **Idiom**: Use individual transform properties (`translate`, `rotate`, `scale`) instead of overwriting a single `transform` string so hover `scale` and entrance `translate` compose cleanly without clobbering each other.
+- **Accessibility**: Pair `prefers-reduced-motion: reduce` with gentle `opacity` cross-fades rather than `animation: none` on loading indicators so users still know an async request is alive.
+- **Sizing**: Use concentric border radii (`--outer-radius: calc(var(--inner-radius) + var(--card-padding))`) whenever a padded card frames an inner image or button so corners align optically.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Boundary** · A fixed height clips translated copy when the browser zooms. Let the content define the height.
+- **Fixed Block Sizes Clip Zoomed & Translated Copy**: Setting `block-size: 48px` (instead of `min-block-size: 48px`) on banners or cards clips text as soon as a user enables 200% browser font scaling or switches from English to 35%-longer German/French strings.
+- **`100vw` Creates Phantom Horizontal Scrollbars**: On operating systems with classic non-overlay scrollbars, `100vw` includes the scrollbar track width, causing a permanent 15px horizontal overflow whenever vertical scrolling appears. Use `100%` or Grid full-bleed tracks instead.
+- **Sticky Headers Obscuring `:focus-visible` Targets**: When a sticky navbar sits at `inset-block-start: 0`, tabbing backward or clicking `#anchor` links slides focused elements *underneath* the header (failing WCAG 2.4.11 Focus Not Obscured). Add `scroll-padding-block-start: var(--nav-height)` on `html`!
+- **`visibility: hidden` Transition Timing**: When hiding a tooltip (`Project 5`), transitioning `opacity` without including `visibility` in `transition` snaps `visibility: hidden` at `0ms`, cutting off the fade-out instantly.
+
+## 🔍 Spot the Bug
+
+This pricing card grid works on a 1440px laptop, and the sticky top navbar looks sleek — yet mobile QA reports a horizontal scrollbar on 360px phones, and accessibility QA reports that `#pricing` anchor links hide the heading behind the sticky navbar. Spot both bugs:
+
+::code-wrapper{language="css"}
+```css
+.sticky-nav { position: sticky; inset-block-start: 0; block-size: 4rem; }
+.pricing-grid {
+  inline-size: 100vw;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr));
+}
+```
+::
+
+<details>
+<summary>Answer</summary>
+
+1. **Mobile & scrollbar overflow (two culprits)**: `inline-size: 100vw` includes the vertical scrollbar width on desktop, and `minmax(22rem, 1fr)` (`352px` + any outer padding) refuses to shrink inside a `320px–360px` phone viewport! Fix: remove `inline-size: 100vw` (block elements naturally fill `100%`) and write `minmax(min(100%, 22rem), 1fr)`.
+2. **Obscured anchor & focus target**: `.sticky-nav` covers the top `4rem` of the viewport, so jumping to `#pricing` or tabbing up hides content underneath it. Fix: add `html { scroll-padding-block-start: 4.5rem; }`.
+
+</details>

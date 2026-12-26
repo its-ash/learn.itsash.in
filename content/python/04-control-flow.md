@@ -7,11 +7,13 @@ tags: ["control", "flow"]
 
 # 04 — Control Flow
 
-**Practice goal** · Reject an empty approval list.
+Control flow decides which instructions run next, and Python shapes it around **iteration protocols and structural patterns** rather than manual C-style index counters. Under the hood, every `for` loop drives an iterator object (`iter()` → `next()`), loops carry an optional `else` block that means *"no `break` occurred"*, and `match`/`case` destructures nested dicts, lists, and dataclasses in a single step. Mastering these constructs—and avoiding traps like mutating a list mid-loop or accidental `case` variable capture—makes your logic both compact and bug-free.
+
+**Practice goal** · Write clean search, validation, and pattern-matching logic without off-by-one counters, flag variables, or empty-input bugs.
 
 ## Quick prediction
 
-What happens here, and why?
+What does this print, and how could it bite an authorization check?
 
 ::code-wrapper{language="python"}
 ```python
@@ -22,322 +24,119 @@ print(all([]), any([]))
 <details>
 <summary>Check your reasoning</summary>
 
-Prints True and False. No element violates all. Check for nonempty input when at least one approval is required.
+It prints `True False`. `all(iterable)` checks that *no element is falsy* (vacuous truth), so an empty list passes `all([]) == True`! Whenever business logic requires at least one approval, guard non-emptiness explicitly: `bool(approvals) and all(approvals)`.
 
 </details>
 
-## `if` / `elif` / `else`
+## `if` / `elif` / `else` & Conditional Expressions
+
+Python evaluates branches top-to-bottom and executes **only the first truthy branch**, so more specific conditions must always come before broader ones:
 
 ::code-wrapper{language="python"}
 ```python
-def grade(score):
-    if score >= 90:
-        return "A"
-    elif score >= 80:
-        return "B"
-    elif score >= 70:
-        return "C"
-    else:
-        return "F"
+def classify(score):
+    if score >= 90: return "A"
+    elif score >= 80: return "B"
+    return "C"
 
-print(grade(95), grade(80), grade(0))   # A B F
+print(classify(95), classify(82), classify(50))  # A B C
 ```
 ::
 
-**Tricky**: order matters. Only the **first** true branch runs:
+Python's inline conditional expression (`a if cond else b`) binds **looser** than arithmetic and string operators—parenthesize it whenever you embed it inside a larger expression:
 
 ::code-wrapper{language="python"}
 ```python
-def grade_wrong(score):
-    if score >= 70:
-        return "C"        # 95 stops here!
-    elif score >= 90:
-        return "A"        # never reached
-    return "F"
-
-print(grade_wrong(95))    # 'C'
+n = 0
+print("count: " + ("none" if n == 0 else str(n)))  # 'count: none'
+print("count: " + "none" if n == 0 else str(n))    # 'count: none' (by luck) vs '5' when n=5!
 ```
 ::
 
-### Conditional expression (Python's "ternary")
-
-::code-wrapper{language="python"}
-```python
-age = 20
-status = "adult" if age >= 18 else "minor"
-print(status)   # adult
-
-# Tricky: it binds LOOSER than `+`
-n = 5
-print("n=" + str(n) if n > 0 else "none")   # 'n=5'
-print("x" + "y" if False else "z")          # 'z'  ← NOT 'xz' — whole "x"+"y" is the true branch
-```
-::
-
-### Edge cases in conditions
-
-::code-wrapper{language="python"}
-```python
-items = []
-if items:                     # empty list is falsy — idiomatic emptiness check
-    print("has items")
-else:
-    print("empty")            # prints
-
-if items == []:               # works, but not idiomatic
-    pass
-
-x = 0
-if x is not None and 10 / x > 1:   # short-circuit protects nothing here →
-    pass                            # ZeroDivisionError! x is 0, not None
-```
-::
+Without parentheses on line 3, `"count: " + "none"` is parsed together as the `True` branch, so when `n = 5` the `"count: "` prefix vanishes completely!
 
 ## `while` Loops
+
+`while` re-checks its condition at the **top** of each pass, making `while True:` paired with an internal `break` (or a walrus expression) ideal when exit conditions appear mid-step:
 
 ::code-wrapper{language="python"}
 ```python
 def collatz_steps(n):
     steps = 0
-    while n != 1:
+    while n > 1:
         n = n // 2 if n % 2 == 0 else 3 * n + 1
         steps += 1
     return steps
 
-print(collatz_steps(27))   # 111
+print(collatz_steps(27))  # 111
 ```
 ::
 
-### `while True` with `break` — loop until the exit is found inside
+## `for` Loops: Iterating Objects, Not Indices
+
+Python has no `for (int i = 0; i < n; i++)`. Instead, `for` iterates directly over any iterable, while `enumerate()` supplies indices and `range(start, stop, step)` yields numbers lazily in $O(1)$ memory:
 
 ::code-wrapper{language="python"}
 ```python
-commands = ["ls", "pwd", "", "never-read"]
-i = 0
-while True:
-    cmd = commands[i]
-    i += 1
-    if not cmd:           # empty string → stop
-        break
-    print("run", cmd)
-# run ls
-# run pwd
+fruits = ["apple", "banana", "cherry"]
+for idx, fruit in enumerate(fruits, start=1):
+    print(f"{idx}. {fruit}")
+
+print(list(range(10, 0, -3)))  # [10, 7, 4, 1] — negative step counts down
 ```
 ::
 
-**Tricky**: a `while` condition is re-checked only at the **top** of each pass:
+### Parallel Iteration with `zip(..., strict=True)`
+
+`zip()` pairs elements across multiple iterables, but **by default it silently stops at the shortest input**! Pass `strict=True` (Python 3.10+) whenever unequal lengths indicate corrupted data:
+
+❌ **Naive** (`"Linus"` is silently dropped with zero warning):
 
 ::code-wrapper{language="python"}
 ```python
-n = 3
-while n > 0:
-    n -= 1
-    print(n)    # prints 2, 1, 0 — the 0 prints because the check happens AFTER
+names = ["Ada", "Grace", "Linus"]
+scores = [98, 95]
+print(list(zip(names, scores)))  # [('Ada', 98), ('Grace', 95)]
 ```
 ::
 
-## `for` Loops — Iterating, Not Counting
-
-Python's `for` iterates over any **iterable** (chapter 19 covers the protocol in depth) — there is no C-style `for (i = 0; i < n; i++)`.
+✅ **Pro** (`strict=True` catches length mismatches immediately):
 
 ::code-wrapper{language="python"}
 ```python
-for fruit in ["apple", "banana", "cherry"]:
-    print(fruit)
-
-# Need an index too? Use enumerate — don't manually track a counter
-for i, fruit in enumerate(["apple", "banana", "cherry"], start=1):
-    print(f"{i}. {fruit}")
-
-# Need a numeric range? range() is lazy — doesn't build a list
-for i in range(5):          # 0, 1, 2, 3, 4
-    print(i)
-for i in range(2, 10, 2):    # 2, 4, 6, 8 — start, stop, step
-    print(i)
-for i in range(10, 0, -1):     # counts down: 10, 9, ..., 1
-    print(i)
+names = ["Ada", "Grace", "Linus"]
+scores = [98, 95]
+list(zip(names, scores, strict=True))  # ValueError: zip() argument 2 is shorter
 ```
 ::
 
-### Iterating multiple sequences together with `zip`
+If you actually want shorter iterables padded with defaults, use `itertools.zip_longest(names, scores, fillvalue=0)`.
+
+## Loop `else`: Think "No-Break"
+
+Both `for` and `while` accept an `else:` block that runs **if and only if the loop finished without hitting `break`**. It eliminates `found = False` boilerplate flags in search loops:
 
 ::code-wrapper{language="python"}
 ```python
-names = ["Ada", "Grace", "Alan"]
-scores = [98, 95, 87]
-
-for name, score in zip(names, scores):
-    print(f"{name}: {score}")
-
-# zip stops at the SHORTEST iterable — silent truncation, not an error
-extra = ["Ada", "Grace", "Alan", "Linus"]
-for name, score in zip(extra, scores):
-    print(name)   # Linus is silently dropped — no error, no warning
-```
-::
-
-Use `itertools.zip_longest(names, scores, fillvalue=None)` from the standard library when mismatched lengths should be padded rather than silently truncated.
-
-## `break`, `continue`, and the Rarely-Known `else` on Loops
-
-`break` exits a loop immediately. `continue` skips to the next iteration. Both work identically to C/JS. What's unique to Python: **`for` and `while` loops can have an `else` clause**, which runs only if the loop completed **without hitting a `break`**.
-
-::code-wrapper{language="python"}
-```python
-def find_first_prime_factor(n):
-    for candidate in range(2, int(n ** 0.5) + 1):
-        if n % candidate == 0:
-            print(f"Found factor: {candidate}")
+def verify_prime(n):
+    for d in range(2, int(n ** 0.5) + 1):
+        if n % d == 0:
+            return f"{n} = {d} * {n // d}"
             break
     else:
-        # Runs ONLY if the loop never broke — i.e., n is prime
-        # (or n < 4, where the range is empty and the loop trivially "completes")
-        print(f"{n} is prime")
+        return f"{n} has no factors in range"
 
-find_first_prime_factor(15)   # Found factor: 3
-find_first_prime_factor(17)   # 17 is prime
+print(verify_prime(15), "|", verify_prime(17))
 ```
 ::
 
-The mental model: **`else` on a loop means "no-break."** It is most useful for search loops where you need to distinguish "found it, handled inside the loop" from "searched everything, found nothing" — without a separate `found = False` flag variable.
+Remember: if the iterable is **empty** (`for x in []:`), `break` never fires, so the `else:` block **still runs**!
 
-::code-wrapper{language="python"}
-```python
-# WITHOUT for-else — needs an extra flag variable
-def contains_duplicate_verbose(items):
-    seen = set()
-    found = False
-    for item in items:
-        if item in seen:
-            found = True
-            break
-        seen.add(item)
-    if not found:
-        print("No duplicates")
-    else:
-        print(f"Duplicate: {item}")
+## Mutating a List While Iterating Over It
 
-# WITH for-else — no flag needed, and scope is naturally clearer
-def contains_duplicate(items):
-    seen = set()
-    for item in items:
-        if item in seen:
-            print(f"Duplicate: {item}")
-            break
-        seen.add(item)
-    else:
-        print("No duplicates")
-```
-::
+Never add or remove items from a list while iterating over that exact list. Internally, Python's list iterator tracks a numeric position (`0, 1, 2...`); deleting index `1` shifts index `2` down into slot `1`, and the iterator steps right past it to `2`:
 
-`while ... else` follows the same rule and is far less commonly used in practice, but behaves identically — the `else` runs unless a `break` fired.
-
-## Structural Pattern Matching — `match` / `case` (3.10+)
-
-[PEP 634](https://peps.python.org/pep-0634/) added `match`/`case`. It looks like a `switch` statement but is dramatically more powerful — it does **structural destructuring**, not just value equality.
-
-### Basic literal matching
-
-::code-wrapper{language="python"}
-```python
-def http_status_message(code):
-    match code:
-        case 200:
-            return "OK"
-        case 404:
-            return "Not Found"
-        case 500 | 502 | 503:              # OR-pattern
-            return "Server Error"
-        case _ if 400 <= code < 500:        # guard clause
-            return "Client Error"
-        case _:                              # wildcard — like `default`
-            return "Unknown"
-
-print(http_status_message(404))    # Not Found
-print(http_status_message(503))     # Server Error
-print(http_status_message(422))      # Client Error
-```
-::
-
-### Structural destructuring — matching shape, not just value
-
-::code-wrapper{language="python"}
-```python
-def handle_event(event):
-    match event:
-        case {"type": "click", "x": x, "y": y}:
-            return f"Click at ({x}, {y})"
-        case {"type": "keypress", "key": str(key)}:
-            return f"Key pressed: {key}"
-        case {"type": "resize", "width": w, "height": h} if w <= 0 or h <= 0:
-            return "Invalid resize dimensions"
-        case {"type": "resize", **rest}:
-            return f"Resized: {rest}"
-        case _:
-            return "Unknown event"
-
-print(handle_event({"type": "click", "x": 10, "y": 20}))
-print(handle_event({"type": "resize", "width": 800, "height": 600}))
-print(handle_event({"type": "resize", "width": -1, "height": 600}))
-```
-::
-
-### Matching classes structurally
-
-::code-wrapper{language="python"}
-```python
-from dataclasses import dataclass
-
-@dataclass
-class Point:
-    x: int
-    y: int
-
-def describe(point):
-    match point:
-        case Point(x=0, y=0):
-            return "Origin"
-        case Point(x=0, y=y):
-            return f"On the Y-axis at {y}"
-        case Point(x=x, y=0):
-            return f"On the X-axis at {x}"
-        case Point(x=x, y=y) if x == y:
-            return "On the diagonal"
-        case Point():
-            return "Somewhere else"
-        case _:
-            return "Not a point"
-
-print(describe(Point(0, 0)))     # Origin
-print(describe(Point(3, 3)))       # On the diagonal
-print(describe(Point(0, 5)))         # On the Y-axis at 5
-```
-::
-
-### Sequence patterns with unpacking and "the rest"
-
-::code-wrapper{language="python"}
-```python
-def process_command(parts):
-    match parts:
-        case []:
-            return "empty command"
-        case [cmd]:
-            return f"run {cmd} with no args"
-        case [cmd, *args] if cmd == "echo":
-            return " ".join(args)
-        case ["move", x, y]:
-            return f"move to {x}, {y}"
-        case [cmd, *_]:
-            return f"unrecognized command: {cmd}"
-
-print(process_command(["echo", "hello", "world"]))   # hello world
-print(process_command(["move", 3, 4]))                 # move to 3, 4
-print(process_command([]))                               # empty command
-```
-::
-
-## Mutating a List While Looping
+❌ **Naive** (the second `2` shifts left and escapes deletion!):
 
 ::code-wrapper{language="python"}
 ```python
@@ -345,21 +144,62 @@ nums = [1, 2, 2, 3]
 for n in nums:
     if n == 2:
         nums.remove(n)
-print(nums)    # [1, 2, 3]  ← one 2 survived!
+print(nums)  # [1, 2, 3] <- BUG!
 ```
 ::
 
-**Why**: the loop keeps an index. Removing item 1 shifts the second `2` into index 1, and the loop moves on to index 2 — it skips it.
+✅ **Pro** (build a filtered list with a comprehension, or iterate over a slice copy `nums[:]`):
 
 ::code-wrapper{language="python"}
 ```python
 nums = [1, 2, 2, 3]
-nums = [n for n in nums if n != 2]   # build a new list
-print(nums)    # [1, 3]
+nums = [n for n in nums if n != 2]
+print(nums)  # [1, 3]
 ```
 ::
 
-## The `match` Capture Trap
+## Structural Pattern Matching: `match` / `case` (3.10+)
+
+`match`/`case` goes far beyond a C `switch`—it matches data **shapes** (mappings, sequences, dataclasses, types) and binds inner fields in one declarative block:
+
+::code-wrapper{language="python"}
+```python
+def handle_event(event):
+    match event:
+        case {"type": "click", "pos": [int(x), int(y)]}:
+            return f"Clicked ({x}, {y})"
+        case {"type": "resize", "w": w, "h": h} if w > 0 and h > 0:
+            return f"Resized {w}x{h}"
+        case {"type": "quit" | "exit"}:
+            return "Shutting down"
+        case _:
+            return "Ignored"
+```
+::
+
+Sequence patterns support `*rest` unpacking, and `@dataclass` instances match both positional and keyword fields automatically:
+
+::code-wrapper{language="python"}
+```python
+from dataclasses import dataclass
+
+@dataclass
+class Point: x: int; y: int
+
+def axis(pt):
+    match pt:
+        case Point(0, 0): return "origin"
+        case Point(0, y): return f"y={y}"
+        case Point(x, y) if x == y: return "diagonal"
+        case _: return "other"
+```
+::
+
+### The Infamous `match` Bare-Name Capture Trap
+
+In a `case` pattern, **any bare variable name is a capture target (assignment), NEVER a value comparison**!
+
+❌ **Naive** (`case OK:` does NOT compare against `200`—it matches *every* input and rebinds local `OK`!):
 
 ::code-wrapper{language="python"}
 ```python
@@ -367,60 +207,57 @@ OK = 200
 
 def check(code):
     match code:
-        case OK:            # NOT a comparison — captures ANY value into a new name `OK`
-            return "ok"
+        case OK: return "success"  # matches 404 and sets OK = 404!
 
-print(check(404))           # 'ok'  ← every code "matches"!
-# Add any `case` after it → SyntaxError: name capture 'OK' makes remaining patterns unreachable
+print(check(404))  # 'success' <- BUG!
+```
+::
 
-# Correct: use a dotted name (compared by value)
+✅ **Pro** (use **dotted names** like `Enum` or class constants, which `match` always compares by value):
+
+::code-wrapper{language="python"}
+```python
 class Status:
     OK = 200
 
 def check(code):
     match code:
-        case Status.OK:     # dotted → compares with ==
-            return "ok"
-        case _:
-            return "other"
+        case Status.OK: return "success"  # dotted name -> compares == 200
+        case _: return "error"
 
-print(check(200), check(404))   # ok other
+print(check(200), check(404))  # success error
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **`for...else` for search loops eliminates flag variables** — anywhere you'd write `found = False` before a loop just to check it after, reach for `for...else` instead; it reads as "did I search everything without finding it."
-- **`case _:` must be last, and a bare name in `case` always matches (and binds!) — not compares** — `case x:` (no literal, no structure) always matches and binds the value to `x`; to match against an existing variable's *value*, use a dotted name or guard: `case value if value == existing_var:` or `case SomeEnum.MEMBER:`.
-- **`itertools.zip_longest` avoids `zip`'s silent truncation** — whenever mismatched-length inputs should be an explicit case (padding or erroring), don't reach for the builtin `zip`.
-- **`sorted(..., key=...)` beats writing manual comparison loops** — most "loop to find the max/min/sorted order" code is better expressed with `max(items, key=...)`, `min(items, key=...)`, or `sorted(items, key=...)` than a hand-rolled `for` loop.
-- **Guard clauses (`if` inside `case`) let you avoid deeply nested `if` inside `case` bodies** — keep matching logic flat by pushing conditions into the `case` line itself.
+- **Safety**: Pass `strict=True` to `zip(a, b, strict=True)` whenever paired sequences are supposed to have identical lengths.
+- **Idiom**: Test container emptiness directly via truthiness (`if items:` / `if not items:`) rather than `if len(items) > 0:`.
+- **Idiom**: Replace nested `if` statements inside loops or `match` arms with flat guard clauses (`if not valid: continue` or `case [x, y] if x < y:`).
+- **Performance**: Prefer `any(x > 100 for x in data)` over manual `for` + `break` loops when checking predicates—`any()` and `all()` short-circuit immediately on the first decisive item.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **A bare name pattern in `match` always matches and shadows — it never compares to an existing variable** — `case status:` inside a `match status:` block does NOT mean "matches if status equals status" (that's a no-op tautology anyway) — more subtly, `case some_variable:` where `some_variable` was defined *outside* the match block still just binds a new local, it does not compare against the outer variable's value. Use `case value if value == some_variable:` or wrap in `case SomeClass.CONSTANT:` (dotted/attribute patterns compare, bare names bind).
-- **`zip()` silently truncates to the shortest iterable — no error, no warning** — a length mismatch between two lists you expected to be equal-length produces quietly wrong output rather than a crash, which makes it a debugging trap in data-pipeline code.
-- **`range(start, stop)` never includes `stop`, and negative steps require `stop` to be reachable in the negative direction** — `range(5, 0)` (no step) is an *empty* range, not an error and not a descending range — you must pass `range(5, 0, -1)` explicitly to count down.
-- **`while`/`for` `else` is one of the most misread pieces of syntax in the language** — many experienced developers coming from other languages assume `else` on a loop means "if the loop body never executed" (like an empty-collection check); it actually means "if the loop was not exited via `break`," which is a materially different condition especially for loops with zero iterations (the `else` still runs in that case, since no `break` occurred).
-- **Mutating a list while iterating over it with a `for` loop skips elements** — `for x in lst: if cond: lst.remove(x)` silently skips every other matching element, because removal shifts subsequent elements into the position the iterator has already passed. Iterate over a copy (`for x in lst[:]:`) or build a new list via a comprehension instead.
+- **Vacuous `all([])`**: `all([])` returns `True`! Never gate permissions or batch validations on `all(checks)` without ensuring `checks` is non-empty.
+- **Empty descending `range`**: `range(5, 0)` yields **nothing** (`[]`) because the default step is `+1`. You must pass `range(5, 0, -1)` to count backward.
+- **Bare names in `match`**: `case NOT_FOUND:` binds a variable named `NOT_FOUND` and makes every subsequent `case` a `SyntaxError` (unreachable). Always use `http.HTTPStatus.NOT_FOUND` (dotted attribute) or a guard (`case c if c == NOT_FOUND:`).
+- **Dict `match` allows extra keys**: `case {"type": "click"}:` matches `{"type": "click", "extra": 99}`! Partial matching is intentional for JSON payloads; capture `**rest` and check `if not rest:` if you require exact keys.
+- **Loop variable persistence**: Python has no block scope—after `for x in [10, 20]: pass`, `x` remains bound to `20` in the enclosing function (unless the iterable was empty, in which case reading `x` raises `UnboundLocalError`!).
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-What does this print?
+A developer writes `find_negative` using `for ... else`. What does the first call print, and why?
 
 ::code-wrapper{language="python"}
 ```python
 def find_negative(numbers):
     for n in numbers:
         if n < 0:
-            result = "found a negative"
-            break
+            return "found negative"
     else:
-        result = "all non-negative"
-    return result
+        return "verified positive"
 
 print(find_negative([]))
-print(find_negative([1, 2, 3]))
 print(find_negative([1, -2, 3]))
 ```
 ::
@@ -428,16 +265,6 @@ print(find_negative([1, -2, 3]))
 <details>
 <summary>Answer</summary>
 
-Prints `all non-negative`, `all non-negative`, `found a negative`. The first case surprises many readers: an **empty list** never executes the loop body at all, so `break` never runs — and since the `else` clause's condition is precisely "the loop finished without `break`," it fires even though the loop body ran zero times. `for...else`'s `else` is not an "if nothing matched after searching" clause in the intuitive sense — it is purely "no `break` occurred," and a loop over an empty (or already-satisfied-before-entry) iterable trivially satisfies that.
-
-**The lesson**: `for...else`'s `else` fires whenever a `break` statement did not execute, including when the loop body never ran — treat it as "no-break", not as "search exhausted with a non-trivial search."
+`find_negative([])` prints `"verified positive"` (and `find_negative([0])` would too, since `0` isn't negative!). An empty list executes zero iterations, so the loop exits normally without hitting `break` or `return`, running the `else` branch. Also note: because the loop body uses `return` instead of `break`, the `else:` wrapper is redundant—a plain `return` after the loop does the exact same thing, and an explicit `if not numbers:` guard should handle empty inputs upfront.
 
 </details>
-
-## Key Takeaways
-
-- Python has no `switch`/ternary in the C sense — use `if`/`elif`/`else`, the `x if cond else y` conditional expression, or (3.10+) `match`/`case` for structural matching.
-- `for` iterates over iterables, not indices — use `enumerate()` for index+value and `zip()` for parallel iteration (remembering `zip` silently truncates to the shortest input).
-- `for`/`while` loops support an `else` clause that runs unless a `break` occurred — useful for search loops, but easy to misread as "loop found nothing."
-- `match`/`case` does structural destructuring (dicts, sequences, classes via `__match_args__`), not just value comparison — a bare name in a `case` always binds, it never compares against an outer variable.
-- Never mutate a list while iterating over it directly — iterate a copy or build a new collection instead.

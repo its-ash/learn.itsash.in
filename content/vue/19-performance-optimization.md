@@ -7,6 +7,8 @@ tags: ["performance", "optimization"]
 
 # 19 — Performance Optimization
 
+Vue 3 is fast out of the box because its template compiler analyzes static vs dynamic bindings at build time, stamping every virtual node with bitmask hints so the runtime skips static subtrees. Performance bottlenecks in real Vue apps rarely come from the Virtual DOM diff itself—they come from **over-proxying** (wrapping 20,000 immutable API rows in deep `Proxy` traps) and **over-recreating VNodes** when one tiny field changes in a massive list. A pro fixes slow renders by cutting reactive proxy depth with `shallowRef` and short-circuiting list subtrees with `v-memo` or virtualization.
+
 **Practice goal** · Update one row in a shallow collection and trigger a render.
 
 ## Quick prediction
@@ -22,378 +24,183 @@ const rows = shallowRef([{ id: 1 }]); rows.value[0].id++
 <details>
 <summary>Check your reasoning</summary>
 
-Does not notify shallow subscribers. Replace the outer array or trigger the ref explicitly.
+Nothing re-renders. `shallowRef` only tracks `.value` reassignment—nested objects are plain unproxied JS objects. Replace the array (`rows.value = [...]`) or call `triggerRef(rows)` to notify subscribers.
 
 </details>
 
-## Compiler Patch Flags — How Vue Minimizes DOM Diffing
+## Compiler Patch Flags — Build-Time Diff Hints
 
-::code-wrapper{language="typescript" filename="patch-flags.ts"}
+When `@vitejs/plugin-vue` compiles an SFC `<template>`, it hoists static HTML nodes outside the render function and tags dynamic VNodes with bitmask **PatchFlags**:
+
+| PatchFlag | Value | What the Runtime Diffs |
+|---|---|---|
+| `TEXT` | `1` | Text content only (`{{ msg }}`) — skips all attributes |
+| `CLASS` / `STYLE` | `2` / `4` | Only `:class` or `:style` bindings |
+| `PROPS` | `8` | Only the explicit dynamic prop names recorded by the compiler |
+| `FULL_PROPS` | `16` | Dynamic key (`v-bind="obj"`) — falls back to full prop diff |
+| `HOISTED` | `-1` | Static subtree hoisted once at module load — zero diff cost |
+
+::code-wrapper{language="html"}
+```html
+<!-- Compiler tags this VNode with PatchFlag 3 (TEXT | CLASS): -->
+<div :class="{ active: isActive }" data-role="badge">{{ count }}</div>
+```
+::
+
+Avoid spreading `v-bind="dynamicAttrs"` onto hot-path list items unless needed—it forces `FULL_PROPS` (`16`) and disables targeted prop fast-paths.
+
+## `v-memo` — Subtree Memoization for Large Lists
+
+In a 10,000-row list, mutating one row's selection state re-runs the parent's `v-for` loop and allocates 10,000 fresh VNodes unless you guard each row with `v-memo`.
+
+❌ **Naive `v-for` (selecting 1 row recreates all 10,000 row VNodes)**:
+
+::code-wrapper{language="html"}
+```html
+<div v-for="item in items" :key="item.id" :class="{ selected: item.id === selectedId }">
+  {{ item.name }} — {{ item.status }}
+</div>
+```
+::
+
+✅ **Pro fix — cache VNodes until exact dependencies change**:
+
+::code-wrapper{language="html" filename="FastList.vue"}
+```html
+<div
+  v-for="item in items"
+  :key="item.id"
+  v-memo="[item.status, item.id === selectedId]"
+  :class="{ selected: item.id === selectedId }"
+>
+  {{ item.name }} — {{ item.status }}
+</div>
+```
+::
+
+When `selectedId` changes from `4` to `5`, `item.id === selectedId` flips for only **two** rows (`4` and `5`). Vue reuses the cached VNodes for the other 9,998 rows with zero subtree diffing.
+
+❌ **Trap — unstable `v-memo` dependencies**:
+
+::code-wrapper{language="html"}
+```html
+<!-- ❌ updatedAt changes on every tick → memo cache misses 100% of the time -->
+<div v-for="item in items" :key="item.id" v-memo="[item.updatedAt]">{{ item.name }}</div>
+```
+::
+
+Comparing `v-memo` dependency arrays adds CPU overhead if dependencies change on every render. Only memoize against stable primitives or booleans.
+
+## `shallowRef` — Big Data Without Deep Proxy Tax
+
+`ref()` wraps arrays and nested objects recursively in `reactive()` ES6 Proxies (`O(N × depth)` memory and initialization overhead). For large read-heavy datasets—chart points, GeoJSON maps, 10,000-row API payloads—use `shallowRef()`.
+
+❌ **Naive deep `ref` on 20,000 API records**:
+
+::code-wrapper{language="typescript"}
 ```typescript
-// ── The Vue compiler analyzes templates at build time and tags each VNode ──
-// with a PatchFlag — a hint that tells the runtime exactly which properties
-// to diff. This avoids full property diffing on every re-render.
-
-// PatchFlags (bitmask):
-//   1  = TEXT          — only text content changes
-//   2  = CLASS         — only class binding changes
-//   4  = STYLE         — only style binding changes
-//   8  = PROPS         — only listed props change (compiler lists them)
-//   16 = FULL_PROPS    — dynamic props (full prop diff needed)
-//   32 = HYDRATE_EVENTS — event listeners need patching (SSR)
-//   64 = STABLE_FRAGMENT — children order doesn't change (skip reorder)
-//   128 = KEYED_FRAGMENT — children have keys (diff by key)
-//   256 = UNKEYED_FRAGMENT — children no keys (diff by position)
-//   512 = NEED_PATCH    — needs patching (ref, directives, etc.)
-//   -1 = FULL_PATCH     — no hints, diff everything
-//   -2 = HOISTED        — static subtree, skip entirely on re-render
-
-// ── Example: compiled render function ──
-// Template:
-//   <div :class="{ active: isActive }">{{ msg }}</div>
-//
-// Compiles to (simplified):
-function render(_ctx) {
-  return h('div', {
-    class: { active: _ctx.isActive },
-    // PatchFlag 2 (CLASS) — runtime only diffs class, skips everything else
-  }, _ctx.msg, 2)
-}
-
-// ── Why this matters: ────────────────────────────────────
-// Without PatchFlags, every re-render diffs ALL props on ALL nodes.
-// With PatchFlags, the runtime only checks the flagged property.
-// For a 1000-node list with only class changing: 1000 class checks, not 1000 full diffs.
+const dataset = ref(await fetch20kRows()) // ❌ allocates 20,000+ nested Proxy wrappers
 ```
 ::
 
-## v-memo — Skip Re-render for Expensive List Items
+✅ **Pro fix — `shallowRef` with immutable replacement or `triggerRef`**:
 
-::code-wrapper{language="vue" filename="VMemoList.vue"}
-```vue
-<script setup>
-import { ref } from 'vue'
-
-// ── v-memo: skip re-render of a subtree unless listed deps change ──
-// The compiler hoists the VNode — if deps haven't changed, reuse the cached VNode.
-// Critical for large lists where only a few items change at a time.
-
-const items = ref(
-  Array.from({ length: 10_000 }, (_, i) => ({
-    id: i,
-    name: `Item ${i}`,
-    status: 'active',
-    updatedAt: Date.now(),
-  }))
-)
-
-function updateItem(id, patch) {
-  const item = items.value.find(i => i.id === id)
-  if (item) Object.assign(item, patch, { updatedAt: Date.now() })
-}
-</script>
-
-<template>
-  <!-- ── v-memo deps: only re-render if id OR status changes ── -->
-  <!-- If updatedAt changes but id/status don't: VNode is reused, NO re-render -->
-  <!-- For 10,000 items where 1 changes: 1 re-render, not 10,000 -->
-  <div
-    v-for="item in items"
-    :key="item.id"
-    v-memo="[item.id, item.status]"
-    class="item"
-  >
-    {{ item.name }} — {{ item.status }}
-  </div>
-</template>
-```
-::
-
-### Anti-Pattern: v-memo with Changing Deps
-
-::code-wrapper{language="vue" filename="VMemoAntiPattern.vue"}
-```vue
-<template>
-  <!-- ❌ WRONG: v-memo deps that change every render make v-memo useless -->
-  <div v-memo="[item.updatedAt]" v-for="item in items" :key="item.id">
-    {{ item.name }}
-  </div>
-  <!-- updatedAt changes on every update → VNode is never cached → full re-render -->
-  <!-- The overhead of v-memo (dep comparison) is ADDED without the benefit. -->
-</template>
-```
-::
-
-## shallowRef — Large Data Without Deep Tracking
-
-::code-wrapper{language="typescript" filename="shallow-ref-performance.ts"}
+::code-wrapper{language="typescript" filename="shallowDataset.ts"}
 ```typescript
-import { ref, reactive, shallowRef, triggerRef, type ShallowRef } from 'vue'
+import { shallowRef, triggerRef } from 'vue'
 
-// ── reactive() deeply proxies every nested property ──
-// For a 10,000-item array of objects: 10,000+ Proxies created at init.
-// Init cost: O(n × depth). Memory: one Proxy per nested object.
+const dataset = shallowRef<Row[]>(await fetch20kRows()) // O(1) — zero nested Proxies
 
-// ── shallowRef: no deep proxying — only .value access is tracked ──
-// Init cost: O(1). Memory: one ref wrapper, zero nested Proxies.
+// Pattern A: immutable replacement triggers render automatically
+dataset.value = dataset.value.filter(r => r.active)
 
-// ── When to use shallowRef for large data: ──────────────
-// - API responses (fetched once, replaced wholesale)
-// - Chart datasets (mutated externally, not reactively)
-// - Large tables (10,000+ rows)
-// - Binary data (ArrayBuffer, ImageData)
-
-const largeDataset: ShallowRef<Record<string, any>[]> = shallowRef([])
-
-// ✅ Replacing .value triggers re-render:
-largeDataset.value = newArray
-
-// ❌ In-place mutation does NOT trigger:
-largeDataset.value.push(newItem)  // array changed, no re-render
-
-// ✅ Force trigger after in-place mutation:
-largeDataset.value.push(newItem)
-triggerRef(largeDataset)  // manually notify dependents
-
-// ── Benchmark: reactive vs shallowRef on 10,000 items ──
-// reactive: ~50ms init (proxying), ~5ms per deep mutation check
-// shallowRef: ~0.1ms init (no proxy), ~0ms per mutation (not tracked)
-// For read-heavy, write-rare data: shallowRef wins by orders of magnitude.
+// Pattern B: in-place mutation requires manual triggerRef()
+dataset.value[0].active = false
+triggerRef(dataset)
 ```
 ::
 
-## v-once — Static Content, Rendered Forever
+## `v-once` — Render Once, Freeze Forever
 
-::code-wrapper{language="vue" filename="VOnceStatic.vue"}
-```vue
-<script setup>
-import { computed } from 'vue'
+`v-once` tells Vue to render an element or component on initial mount and treat it as a static hoisted node on every future update—ignoring all reactive changes inside it.
 
-// ── v-once: render the element/subtree ONCE, skip on all future re-renders ──
-// The VNode is hoisted — Vue reuses the exact same VNode forever.
-// Zero re-render cost for that subtree, regardless of state changes.
-
-// ── Use cases: ──────────────────────────────────────────
-// - Markdown rendered to HTML (static after first render)
-// - Terms of service text (never changes)
-// - Logo, header, footer (static markup)
-
-const markdownHtml = computed(() => renderMarkdown(rawMarkdown.value))
-</script>
-
-<template>
-  <!-- Rendered once, never re-rendered even if rawMarkdown changes -->
-  <div v-once v-html="markdownHtml" />
-
-  <!-- ── v-once on a subtree: the entire subtree is hoisted ── -->
-  <div v-once>
-    <header>
-      <h1>My App</h1>
-      <nav>...</nav>
-    </header>
-  </div>
-  <!-- This entire block is compiled as a static hoisted VNode. -->
-  <!-- Even if the component re-renders, this block is skipped entirely. -->
-</template>
+::code-wrapper{language="html" filename="StaticTerms.vue"}
+```html
+<article v-once class="prose" v-html="compiledLegalHtml" />
 ```
 ::
 
-## Manual Chunk Splitting — Vite Configuration
+Use `v-once` only for genuinely immutable content (rendered changelogs, SVG icon sprites, static footers). Never slap `v-once` onto dynamic UI to "fix" slowness—it silently freezes stale data.
 
-::code-wrapper{language="typescript" filename="vite.config.ts"}
+## Code Splitting & Runtime Profiling
+
+Split heavy route views with dynamic `import()` and group stable framework dependencies into cacheable chunks in `vite.config.ts`:
+
+::code-wrapper{language="typescript" filename="router.ts"}
 ```typescript
-import { defineConfig } from 'vite'
-import vue from '@vitejs/plugin-vue'
-
-export default defineConfig({
-  build: {
-    target: 'esnext',
-    sourcemap: true,
-    // ── rollupOptions: manual chunk splitting ──
-    rollupOptions: {
-      output: {
-        // ── manualChunks: split vendor code into separate files ──
-        // Prevents one mega-bundle; enables long-term browser caching
-        // (vendor code changes less often than app code).
-        manualChunks: {
-          'vendor-vue': ['vue', 'vue-router', 'pinia'],
-          'vendor-ui': ['@vueuse/core', '@vueuse/integrations'],
-          'vendor-charts': ['chart.js'],
-        },
-        // ── chunkFileNames: deterministic names for cache stability ──
-        chunkFileNames: 'assets/js/[name]-[hash].js',
-        entryFileNames: 'assets/js/[name]-[hash].js',
-        assetFileNames: 'assets/[ext]/[name]-[hash].[ext]',
-      },
-    },
-    // ── chunkSizeWarningLimit: raise if vendor chunks are large ──
-    chunkSizeWarningLimit: 600,
-  },
-  // ── cssCodeSplit: false — bundle all CSS into one file (fewer requests) ──
-  // cssCodeSplit: false,  // enable for small apps; disable for large (parallel CSS load)
-})
-```
-::
-
-::code-wrapper{language="typescript" filename="lazy-routes.ts"}
-```typescript
-import { createRouter } from 'vue-router'
-
-// ── Route-level code splitting: each route is a separate chunk ──
-// Only the visited route's code downloads — smaller initial bundle.
 const routes = [
-  {
-    path: '/',
-    // Eager import: part of main bundle (critical, above-the-fold)
-    component: () => import('@/views/Home.vue'),
-  },
-  {
-    path: '/dashboard',
-    // Lazy import: separate chunk, loaded on first navigation
-    component: () => import(/* webpackChunkName: "dashboard" */ '@/views/Dashboard.vue'),
-    // ── Prefetch: start loading on hover (before navigation) ──
-    // Reduces perceived latency — chunk is loading while user decides.
-  },
-  {
-    path: '/admin',
-    // ── Conditional loading: only for admins ──
-    component: () => import('@/views/Admin.vue'),
-    meta: { requiresAuth: true, role: 'admin' },
-  },
+  { path: '/', component: () => import('@/views/HomeView.vue') },
+  { path: '/analytics', component: () => import('@/views/HeavyChartsView.vue') },
 ]
 ```
 ::
 
-## Runtime Profiler — app.config.performance
+Enable Vue's component-level User Timing marks in development before chasing micro-optimizations:
 
-::code-wrapper{language="typescript" filename="profiler.ts"}
+::code-wrapper{language="typescript" filename="main.ts"}
 ```typescript
-import { createApp } from 'vue'
-import App from './App.vue'
-
-// ── app.config.performance: adds performance marks in dev ──
-// Must be set BEFORE mount. Only works in development mode.
 const app = createApp(App)
-app.config.performance = true  // enables Vue-specific performance marks
+if (import.meta.env.DEV) app.config.performance = true // emits Marks to Chrome DevTools Timeline
 app.mount('#app')
-
-// ── Marks visible in Chrome DevTools → Performance → Timeline: ──
-// "vue:component:init" — component setup time
-// "vue:component:compile" — template compile time (first render only)
-// "vue:component:render" — render function execution
-// "vue:component:patch" — DOM patch time
-//
-// ── Identifying slow components: ──
-// 1. Record a Performance profile while interacting with the app
-// 2. Search for "vue:" marks in the timeline
-// 3. Components with long "render" or "patch" times are optimization targets
-// 4. Common fixes: v-memo, shallowRef, computed caching, v-once for static parts
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-// ── 1. Avoid deep watchers on large objects (O(n) traversal) ──
-// watch(state, cb, { deep: true })  — walks EVERY property to track them.
-// For 1000-key objects: 1000 track calls. Use specific path watchers instead.
-
-// ── 2. Use computed for derived values (cached, lazy) ──
-// Don't recalculate in methods — computed only re-evaluates when deps change.
-
-// ── 3. v-show for frequently toggled elements (no unmount/mount cost) ──
-// v-if for rarely shown elements (zero cost when hidden)
-
-// ── 4. Key by stable ID, never by index (see chapter 02) ──
-// Index keys cause unnecessary DOM reuse → incorrect state, wasted patches.
-
-// ── 5. Large lists: virtualize (only render visible items) ──
-// Use vue-virtual-scroller or @tanstack/vue-virtual for 10,000+ item lists.
-// Renders only 20-50 visible items, not 10,000 — O(visible) not O(total).
-```
-::
+- **Performance**: Virtualize lists exceeding ~500 complex DOM rows with `@tanstack/vue-virtual` or `vue-virtual-scroller`—even `v-memo` cannot save the browser layout engine from painting 50,000 real DOM nodes at once.
+- **Performance**: Replace `watch(bigState, cb, { deep: true })` (which walks every nested key on every trigger in `O(N)`) with targeted getter watchers like `watch(() => bigState.filter.query, cb)`.
+- **Idiom**: Prefer `v-show` (toggles `display: none`) for tabs or popovers toggled dozens of times per minute; prefer `v-if` (destroys/mounts VNodes) for heavy modals that stay closed 95% of the session.
+- **Vapor Mode (Vue 3.6+)**: For extreme low-overhead widgets, `<script setup vapor>` compiles templates straight to fine-grained DOM operations without allocating Virtual DOM nodes at all.
+- **Caching**: Wrap pure derived filters and sorts in `computed()` rather than template method calls (`{{ formatRows(rows) }}`), which re-run whenever any unrelated ref in the component updates.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
-```typescript
-// ── 1. v-memo adds overhead — only use when deps are stable ──
-// v-memo with frequently-changing deps: dep comparison + full re-render = slower.
-// Only use when deps change rarely compared to other state in the component.
+- **Gotcha (`shallowRef` + `v-model`)**: Binding `v-model="shallowForm.name"` mutates `.name` in place without reassigning `shallowForm.value`, leaving dependent `computed` properties and sibling views completely out of sync. Use standard `ref()` for interactive forms.
+- **Gotcha (Index Keys)**: Using `:key="index"` on a filtered or sorted `v-for` tricks Vue into patching DOM nodes by array position—leaking `<input>` focus, CSS transitions, and component state onto the wrong item.
+- **Gotcha (Over-Chunking)**: Splitting every tiny npm package into its own `manualChunks` entry creates dozens of parallel HTTP Waterfall requests that load slower than one compressed chunk. Only split genuinely heavy, rarely changed libraries (e.g., Chart.js, Monaco, Three.js).
+- **Gotcha (Impure `computed`)**: Reading non-reactive values like `localStorage.getItem()` or `Date.now()` inside `computed()` caches the initial result forever because Vue tracks zero reactive dependencies inside the getter.
 
-// ── 2. shallowRef + v-model breaks two-way binding ──
-// v-model on a shallowRef's nested property doesn't trigger re-render.
-// Use ref() for form state (needs deep tracking); shallowRef for display data.
+## 🔍 Spot the Bug
 
-// ── 3. v-once makes content PERMANENTLY static ──
-// If the content depends on reactive state that changes later, v-once
-// freezes the first render — subsequent state changes are ignored.
+Clicking "Highlight" on one row takes 90ms in a 10,000-row table even though `v-memo` is attached. Why does `v-memo` fail to skip the other 9,999 rows?
 
-// ── 4. Manual chunks can cause initial load delay ──
-// If the entry chunk depends on a vendor chunk, the browser waits for both.
-// Critical-path vendor code should be in the entry chunk, not a separate chunk.
-
-// ── 5. Computed getters with side effects break caching ──
-// A getter that reads a non-reactive external value won't re-compute
-// when that value changes — stale result, no re-trigger.
-
-// ── 6. deep: true on watch is O(n), not O(1) ──
-// For deeply nested objects, deep traversal is expensive.
-// Prefer watching specific paths: () => state.user.profile.name.
-```
-::
-
-## 🧠 Spot the Bug
-
-A list of 10,000 items re-renders entirely when one item's status changes.
-
-::code-wrapper{language="vue" filename="PerfBug.vue"}
-```vue
-<script setup>
-import { ref } from 'vue'
-const items = ref(Array.from({ length: 10000 }, (_, i) => ({
-  id: i, name: `Item ${i}`, status: 'active',
-})))
-function toggleStatus(id) {
-  const item = items.value.find(i => i.id === id)
-  if (item) item.status = item.status === 'active' ? 'inactive' : 'active'
-}
-</script>
-
-<template>
-  <div v-for="item in items" :key="item.id" class="item">
-    {{ item.name }} — {{ item.status }}
-    <button @click="toggleStatus(item.id)">Toggle</button>
-  </div>
-</template>
+::code-wrapper{language="html" filename="SlowTable.vue"}
+```html
+<tr
+  v-for="row in rows"
+  :key="row.id"
+  v-memo="[{ active: row.id === activeId }]"
+>
+  <td>{{ row.title }}</td>
+</tr>
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-When `toggleStatus` mutates one item, Vue's reactivity triggers a re-render of the entire component. The `v-for` re-evaluates, creating new VNodes for all 10,000 items. Even though only one item changed, the diff algorithm still processes all 10,000 VNodes (each is cheap, but 10,000 × cheap adds up).
+`v-memo` compares each item in its dependency array using shallow `Object.is` equality (`===`). Passing an inline object literal `{ active: row.id === activeId }` allocates a **brand-new object reference** on every render, so `prevDep === nextDep` is always `false` and all 10,000 rows re-render every time!
 
-**Fix** — add `v-memo` with the item's status as a dependency:
+Pass primitive values directly in the `v-memo` array:
 
-::code-wrapper{language="vue" filename="PerfFixed.vue"}
-```vue
-<template>
-  <!-- v-memo: skip re-render unless id or status changes -->
-  <div
-    v-for="item in items"
-    :key="item.id"
-    v-memo="[item.id, item.status]"
-    class="item"
-  >
-    {{ item.name }} — {{ item.status }}
-    <button @click="toggleStatus(item.id)">Toggle</button>
-  </div>
-</template>
+::code-wrapper{language="html"}
+```html
+<tr v-for="row in rows" :key="row.id" v-memo="[row.id === activeId]">
+  <td>{{ row.title }}</td>
+</tr>
 ```
 ::
 
-Now, when one item's status changes, only that item's VNode is re-created. The other 9,999 VNodes are reused from the cache — the diff skips them entirely. **The lesson**: `v-memo` with stable deps prevents the VNode from being recreated, turning an O(n) re-render into O(1) for unchanged items.
+Booleans, numbers, and strings compare by value, allowing Vue to skip 9,998 unchanged rows in `O(1)`.
 
 </details>

@@ -1,292 +1,182 @@
 ---
 title: "07 — Ownership"
 description: "Move semantics, `Drop`, `Copy`."
-section: "Intermediate"
+section: "Ownership & Borrowing"
 tags: ["ownership"]
 ---
 
 # 07 — Ownership
 
-**Practice goal** · Print a string after lending it to a helper.
+Ownership is Rust's core breakthrough: it achieves deterministic, zero-pause memory management without a garbage collector and without manual `free()` bugs. Picture a `String` or `Vec<T>` in memory as a tiny **24-byte stack header** (`ptr`, `len`, `capacity`) pointing to an owned **heap buffer**. Rust enforces three compile-time laws: every value has **one owner**, transferring that value **moves** the 24-byte header and invalidates the old variable (preventing double-free), and when the single owner exits scope, Rust inserts `Drop` automatically.
+
+**Practice goal** · Distinguish `Copy`, move, and `.clone()` in memory, extract values safely from structs and collections, and predict exact `Drop` timing.
 
 ## Quick prediction
 
-What happens here, and why?
+What happens if you try to print `a` on the next line, and what actually got copied in RAM during `let b = a;`?
 
 ::code-wrapper{language="rust"}
 ```rust
-let a = String::from("id"); let b = a;
+let a = String::from("id");
+let b = a;
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Moves the string. Borrow a instead when both names need access.
+Using `a` afterward fails to compile (`error[E0382]: borrow of moved value: a`). At runtime, `let b = a;` copied **only the 24-byte stack header** (`ptr`, `len`, `cap`) into `b` — zero heap allocation occurred! Marking `a` invalid at compile time guarantees only `b` frees the heap buffer at the end of scope.
 
 </details>
 
-Ownership is how Rust frees memory without a garbage collector. Three rules:
+## Stack `Copy` vs Heap Move
 
-1. Every value has exactly **one owner**.
-2. When the owner goes out of scope, the value is **dropped** (freed).
-3. Ownership can be **moved** to another variable or function.
-
-## Move vs Copy
+Types whose entire representation lives in fixed stack bytes with no cleanup hook can implement `Copy` (integers, floats, `bool`, `char`, shared references `&T`, and tuples/arrays of `Copy` types). Assigning a `Copy` type duplicates its stack bits so both bindings stay valid; assigning a non-`Copy` type (`String`, `Vec`, `Box`, `File`) **moves** ownership:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let a = 5;
-    let b = a;              // i32 is Copy → a is copied
-    println!("{a} {b}");    // 5 5
+    let x = 42;
+    let y = x; // i32 is Copy -> both x and y are valid
+    println!("{x} {y}");
 
-    let s1 = String::from("hi");
-    let s2 = s1;            // String is NOT Copy → ownership MOVES to s2
-    // println!("{s1}");    // error[E0382]: borrow of moved value: `s1`
+    let s1 = String::from("heap");
+    let s2 = s1; // String is NOT Copy -> ownership moves to s2
+    // println!("{s1}"); // error[E0382]: borrow of moved value: `s1`
     println!("{s2}");
 }
 ```
 ::
 
-**Why**: a `String` is a small header (pointer, length, capacity) pointing at heap memory. If both `s1` and `s2` owned it, both would free it at the end — a double free. Moving makes `s1` unusable instead.
-
-**Copy types**: integers, floats, `bool`, `char`, shared references `&T`, and tuples/arrays made only of Copy types.
+**Tricky**: Custom structs are **never `Copy` automatically**, even if every single field is an `i32`! Keeping `Copy` opt-in prevents accidentally committing your API's future versions to remain cheaply bitwise-copyable:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let t = (1, 2.0, 'c');
-    let u = t;                     // all parts are Copy → the tuple is Copy
-    println!("{t:?} {u:?}");
+#[derive(Debug, Clone, Copy)] // explicit opt-in required!
+struct Point { x: i32, y: i32 }
 
-    let s = String::from("hi");
-    let r = &s;
-    let r2 = r;                    // &String is Copy — copying a reference, not the String
-    println!("{r} {r2}");
+fn main() {
+    let p1 = Point { x: 1, y: 2 };
+    let p2 = p1; // copied cleanly because we derived `Copy`
+    println!("{p1:?} {p2:?}");
 }
 ```
 ::
 
-**Tricky**: your own structs are **not** Copy, even if every field is:
+## Moves Across Functions, Loops & `.clone()`
+
+Passing a non-`Copy` value to `fn consume(s: String)` moves it into the callee, where it drops when `consume` returns. Moving an outer variable inside a loop body fails because iteration 2 would use a value already moved in iteration 1!
+
+**❌ Naive**: Cloning a `String` on every loop iteration just to satisfy a function that only reads it. `.clone()` allocates fresh heap memory and copies every byte ($O(n)$):
 
 ::code-wrapper{language="rust"}
 ```rust
-struct Point { x: i32 }
+fn log_tag(tag: String) { println!("{tag}"); }
 
 fn main() {
-    let a = Point { x: 1 };
-    let b = a;                  // moved
-    // println!("{}", a.x);     // error[E0382]: borrow of moved value: `a`
-}
-```
-::
-
-Add `#[derive(Clone, Copy)]` to opt in (only possible when all fields are Copy).
-
-## Moving Into Functions
-
-::code-wrapper{language="rust"}
-```rust
-fn take(s: String) -> usize {
-    s.len()
-}                               // s is dropped here
-
-fn take_and_give_back(s: String) -> String {
-    s                           // ownership returned to the caller
-}
-
-fn main() {
-    let s = String::from("hello");
-    let s = take_and_give_back(s);   // moved out, then back in
-    println!("{}", take(s));         // 5
-    // println!("{s}");              // error — moved into take()
-}
-```
-::
-
-**Tricky**: moving inside a loop fails on the **second** pass:
-
-::code-wrapper{language="rust"}
-```rust
-fn take(_s: String) {}
-
-fn main() {
-    let s = String::from("x");
-    for _ in 0..2 {
-        // take(s);   // error[E0382]: use of moved value: `s`
-        //            // note: value moved here, in previous iteration of loop
-        take(s.clone());   // fine — each pass gets its own copy
+    let tag = String::from("prod-eu");
+    for _ in 0..3 {
+        log_tag(tag.clone()); // allocates and frees on EVERY pass!
     }
 }
 ```
 ::
 
-Usually the better fix is to borrow: `fn take(s: &str)` — see chapter 08.
-
-## Clone — an Explicit, Real Copy
+**✅ Pro**: Pass a lean `&str` borrow when the callee doesn't need to keep ownership (zero heap allocations):
 
 ::code-wrapper{language="rust"}
 ```rust
+fn log_tag(tag: &str) { println!("{tag}"); }
+
 fn main() {
-    let a = vec![1, 2, 3];
-    let mut b = a.clone();     // allocates new heap memory and copies the data
-    b.push(4);
-    println!("{a:?} {b:?}");   // [1, 2, 3] [1, 2, 3, 4]
-}
-```
-::
-
-A move copies only the small header (24 bytes for a `String` or `Vec`). A clone copies **all** the data. Don't add `.clone()` just to silence the compiler — usually a borrow is what you want.
-
-## Moving Out of Collections and Options
-
-**Tricky**: you cannot move a non-Copy item out of a `Vec` by indexing:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let mut v = vec![String::from("a"), String::from("b")];
-    // let first = v[0];            // error[E0507]: cannot move out of index of `Vec<String>`
-    let first_ref = &v[0];          // borrow it
-    println!("{first_ref}");        // use the borrow BEFORE changing v (chapter 08)
-    let first_copy = v[0].clone();  // copy it
-    let first_owned = v.remove(0);  // take it out (shifts the rest)
-    println!("{first_copy} {first_owned} {v:?}");   // a a ["b"]
-}
-```
-::
-
-**Tricky**: `if let Some(s) = opt` moves the inner value out:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let opt = Some(String::from("a"));
-    if let Some(s) = &opt {          // borrow — opt still usable
-        println!("{s}");
+    let tag = String::from("prod-eu");
+    for _ in 0..3 {
+        log_tag(&tag); // zero allocations; `tag` stays owned by `main`
     }
-    // if let Some(s) = opt { }      // moves the String out of opt
-    // println!("{opt:?}");          // error[E0382]: borrow of partially moved value: `opt`
-    println!("{opt:?}");
 }
 ```
 ::
 
-## Partial Moves
+## Moving Out of Collections, `Option` & Structs
+
+You **cannot** move an element out of `v[0]` by indexing (`let s = v[0];` fails with `E0507`), because doing so would leave an uninitialized hole inside `Vec`! Instead, borrow (`&v[0]`), remove (`v.swap_remove(0)` / `v.pop()`), or swap in a default value with `std::mem::take`:
 
 ::code-wrapper{language="rust"}
 ```rust
-struct Person { name: String, age: u32 }
+fn main() {
+    let mut names = vec![String::from("Ada"), String::from("Grace")];
+    let taken = std::mem::take(&mut names[0]); // moves "Ada" out, leaves "" (String::default) in slot 0!
+    let last = names.pop();                    // moves Some("Grace") out cleanly
+    println!("taken={taken}, left={names:?}, last={last:?}");
+}
+```
+::
+
+With structs, Rust tracks **partial moves** per field: moving `user.email` out invalidates `user` *as a whole* and `user.email`, while leaving `user.id` and other untouched fields completely usable!
+
+::code-wrapper{language="rust"}
+```rust
+struct User { id: u64, email: String }
 
 fn main() {
-    let p = Person { name: String::from("Ada"), age: 36 };
-    let name = p.name;          // move ONE field out
-    println!("{}", p.age);      // fine — age is untouched (and Copy)
-    // println!("{}", p.name);  // error — that field was moved
-    // let q = p;               // error — p as a whole is partially moved
-    println!("{name}");
+    let u = User { id: 7, email: String::from("a@b.io") };
+    let mail = u.email;          // partial move of `u.email` only
+    println!("{} {mail}", u.id); // `u.id` still works! (`u` as a whole cannot be passed now)
 }
 ```
 ::
 
-## Drop Order
+## Deterministic `Drop` Order & Reassignment
+
+Local variables drop in **reverse declaration order** (last created, first dropped), while struct fields drop in **declaration order** (top to bottom). Also remember: reassigning a `mut` variable (`slot = new_val;`) **immediately drops the old value** sitting in `slot`!
 
 ::code-wrapper{language="rust"}
 ```rust
-struct Noisy(&'static str);
-impl Drop for Noisy {
+struct Guard(&'static str);
+impl Drop for Guard {
     fn drop(&mut self) { println!("drop {}", self.0); }
 }
 
 fn main() {
-    let _a = Noisy("a");
-    let _b = Noisy("b");
-    {
-        let _c = Noisy("c");
-    }                            // drop c — inner scope ends
-    println!("end of main");
-}                                // drop b, then drop a — REVERSE order of creation
+    let mut g = Guard("old");
+    g = Guard("new"); // "old" is dropped RIGHT HERE before assignment finishes!
+    println!("after assign");
+} // "new" drops here
 ```
 ::
-
-You can drop early with `drop(value)`. You cannot call `value.drop()` directly (error E0040).
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — take `&str` / `&[T]` in function parameters unless the function needs to keep the value.
-- **Idiom** — `std::mem::take(&mut field)` moves a value out and leaves `Default` (e.g. an empty `Vec`) behind, without cloning.
-- **Lint** — `clippy::redundant_clone` finds clones you don't need.
-- **Debug** — `std::mem::size_of::<String>()` is 24 no matter how long the string is — that is what a move copies.
-- **Idiom** — `Vec::remove`, `Vec::swap_remove`, `Option::take` are the standard ways to move items out of containers.
+- **Performance**: Reach for `std::mem::take(&mut x)` (replaces `x` with `T::default()`) or `std::mem::replace(&mut x, new_val)` to extract owned fields from `&mut self` without cloning!
+- **Performance**: An empty `String::new()` or `Vec::new()` performs **zero heap allocations** (capacity is `0`, pointer is dangling non-null) — making `std::mem::take` on strings and vectors virtually free.
+- **Idiom**: Use `opt.take()` on an `Option<T>` to move the `Some(val)` out while leaving `None` behind in place.
+- **Safety**: Call `drop(lock_guard)` (which is just `pub fn drop<T>(_x: T) {}` in the prelude!) to release locks, sockets, or large buffers early before slow I/O.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Structs** — not Copy by default, even with only `i32` fields; `#[derive(Clone, Copy)]` is opt-in.
-- **Loops** — moving a value inside a loop body errors with "moved in previous iteration of loop".
-- **Indexing** — `v[0]` cannot move a `String` out; use `&v[0]`, `.clone()` or `.remove(0)`.
-- **Patterns** — `if let Some(x) = opt` moves `x` out of `opt`; match on `&opt` to borrow.
-- **Assignment** — assigning a new value to a variable **drops the old value immediately** (see below).
-- **Panics** — with `panic = "abort"`, `Drop` code does not run on panic.
-
-## 🧠 Spot the Bug
-
-What does this print?
-
-::code-wrapper{language="rust"}
-```rust
-struct Logger(&'static str);
-
-impl Drop for Logger {
-    fn drop(&mut self) {
-        println!("drop {}", self.0);
-    }
-}
-
-fn main() {
-    let mut first = Logger("first");
-    let second = Logger("second");
-    first = second;
-    println!("end");
-}
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-::code-wrapper{language="bash"}
-```bash
-drop first
-end
-drop second
-```
-::
-
-`first = second;` must get rid of the value `first` already owns, so `"first"` is dropped **right at the assignment**, not at the end of `main`. Then `second`'s value moves into `first`. At the end of scope only one `Logger` is left — the one named `"second"`.
-
-**The lesson**: assigning over a variable runs the old value's `Drop` immediately.
-
-</details>
+- **Pattern Matching Moves**: `if let Some(s) = opt` **moves** `s` out of `opt`, rendering `opt` unusable afterward! Write `if let Some(s) = &opt` (or `opt.as_ref()`) when you only want to inspect it.
+- **`&mut T` is NOT `Copy`**: Shared references `&T` implement `Copy`, so you can duplicate pointers freely, whereas mutable references `&mut T` **move** (or reborrow) so two active mutable aliases can never coexist.
+- **Calling `.drop()` Directly**: `x.drop()` is a compile error (`E0040`) to prevent double-dropping when `x` exits scope — always pass by value to `drop(x)`.
+- **`panic = "abort"`**: Standard unwinding runs `Drop` destructors up the call stack on panic, but setting `panic = "abort"` in `Cargo.toml` (or calling `std::process::exit`) terminates the OS process immediately **without running `Drop`**.
 
 ## 🧠 Quick Quiz
 
-Which lines fail to compile?
+Which single `println!` line in this program fails to compile, and why do the other two succeed?
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let a = [1, 2, 3];
-    let b = a;
-    println!("{a:?}");                // 1
+    let arr = [10, 20, 30];
+    let arr2 = arr;
+    println!("{arr:?} {arr2:?}"); // Line A
 
-    let v = vec![1, 2, 3];
-    let w = v;
-    println!("{v:?}");                // 2
+    let vec1 = vec![10, 20, 30];
+    let vec2 = vec1;
+    println!("{vec1:?} {vec2:?}"); // Line B
 
-    let s = "hello";
-    let t = s;
-    println!("{s}");                  // 3
+    let lit = "hello";
+    let lit2 = lit;
+    println!("{lit} {lit2}"); // Line C
 }
 ```
 ::
@@ -294,12 +184,10 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-Only **line 2**. `[i32; 3]` is Copy, and `"hello"` is a `&str` (a reference — Copy). A `Vec` is moved, so `v` cannot be used.
+Only **Line B** fails (`error[E0382]: borrow of moved value: vec1`).
+
+- **Line A succeeds** because `[i32; 3]` is a fixed-size stack array of `Copy` elements, so `[i32; 3]` is itself `Copy`.
+- **Line B fails** because `Vec<i32>` owns a heap allocation and does **not** implement `Copy` — `let vec2 = vec1;` moved ownership to `vec2`.
+- **Line C succeeds** because string literals have type `&'static str` (a shared reference), and **every `&T` is `Copy`**.
 
 </details>
-
-## Summary
-
-Each value has one owner. Assignment and function calls **move** non-Copy values; Copy types (numbers, `bool`, `char`, `&T`) are duplicated. Use `.clone()` when you truly need two copies, and borrowing (next chapter) when you only need to look.
-
-Next: References & Borrowing.

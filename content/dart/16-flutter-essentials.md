@@ -7,6 +7,8 @@ tags: ["flutter", "essentials"]
 
 # Dart — Flutter Widget Architecture & State Lifecycle
 
+In Flutter, a `Widget` is not a heavy UI view—it is an immutable, disposable blueprint that can be reconstructed 60 to 120 times per second during animations. Beginners treat widgets like mutable DOM controllers, triggering accidental frame drops, lost form inputs on list reorder, and `"setState() called after dispose()"` crashes. A pro pictures Flutter's three-tree architecture under the hood: lightweight `Widget` configs diffed against persistent `Element` nodes that own long-lived `State` and `RenderObject` layout data.
+
 **Practice goal** · Reorder rows without moving a draft between records.
 
 ## Quick prediction
@@ -15,515 +17,291 @@ What happens here, and why?
 
 ::code-wrapper{language="dart"}
 ```dart
-const ValueKey<int>(1) == const ValueKey<String>('1')
+print(const ValueKey<int>(1) == const ValueKey<String>('1'));
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Is false. Flutter keys include the value type. Normalize identifiers before rendering.
+Prints `false`. `ValueKey<T>.operator ==` compares both the runtime generic type `ValueKey<T>` and the underlying value (`other.runtimeType == runtimeType && other.value == value`). Always normalize key types (e.g., `ValueKey<String>(id)`) before rendering dynamic lists.
 
 </details>
 
-## Widget Tree — `const` Canonicalization & Rebuild Performance
+## `const` Canonicalization & Element Short-Circuiting
 
-::code-wrapper{language="dart"}
-```dart
-import 'package:flutter/material.dart';
+When a parent widget rebuilds, Flutter walks its children calling `Widget.canUpdate(oldWidget, newWidget)`. If a child is marked `const`, Dart canonicalizes it into a **single compile-time singleton** in memory. During reconciliation, `identical(oldWidget, newWidget)` returns `true` in $O(1)$ pointer time—Flutter skips rebuilding that entire subtree!
 
-// ── const widgets are canonicalized — zero allocation, zero rebuild ──
-// The framework reuses the same instance. Mark every static widget const.
-
-// ❌ Anti-pattern: non-const widgets in hot paths (rebuilds allocate + diff).
-class BadList extends StatelessWidget {
-  const BadList({super.key});
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      children: [
-        Text('Header'),        // ← allocates a new Text each build
-        Text('Item 1'),        // ← allocates again
-        Icon(Icons.star),      // ← allocates again
-      ],
-    );
-  }
-}
-
-// ✓ Correct: const widgets — canonicalized, reused, zero rebuild cost.
-class GoodList extends StatelessWidget {
-  const GoodList({super.key});
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      children: const [
-        Text('Header'),        // ← same instance every build (const)
-        Text('Item 1'),        // ← same instance
-        Icon(Icons.star),      // ← same instance
-      ],
-    );
-  }
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── const constructors enable const widgets ──
-// A widget with a const constructor can be instantiated as const
-// if all arguments are const-eligible.
-class Greeting extends StatelessWidget {
-  final String name;
-  const Greeting({super.key, required this.name});  // const constructor
-
-  @override
-  Widget build(BuildContext context) {
-    return Text('Hello, $name');
-  }
-}
-
-// const usage — all args are compile-time constants:
-const greeting = Greeting(name: 'World');  // canonicalized
-
-// Non-const — runtime value, allocates:
-final dynamicGreeting = Greeting(name: DateTime.now().toString());  // can't be const
-```
-::
-
-## `StatefulWidget` Lifecycle — The Two-Class Design
-
-::code-wrapper{language="dart"}
-```dart
-import 'package:flutter/material.dart';
-
-// ── Why two classes? ──
-// StatefulWidget (immutable): configuration. A new instance is created on
-//   each parent rebuild.
-// State (mutable, persisted): the mutable state + lifecycle. Flutter REUSES
-//   the same State across widget rebuilds (matched by type + key).
-
-class Counter extends StatefulWidget {
-  final int initialCount;  // configuration — immutable, may change on rebuild
-  const Counter({super.key, this.initialCount = 0});
-
-  @override
-  State<Counter> createState() => _CounterState();
-}
-
-class _CounterState extends State<Counter> {
-  late int _count;  // mutable state — persists across parent rebuilds
-
-  // ── Lifecycle methods (in order) ──
-
-  @override
-  void initState() {
-    super.initState();
-    // Runs ONCE when the State is created. Access widget.initialCount here.
-    _count = widget.initialCount;
-    // Start async work, subscribe to streams, etc. HERE (not in build).
-    _startListening();
-  }
-
-  @override
-  void didUpdateWidget(Counter oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    // Runs when the parent rebuilds with a NEW widget configuration.
-    // widget.initialCount may have changed.
-    if (widget.initialCount != oldWidget.initialCount) {
-      _count = widget.initialCount;  // react to config changes
-    }
-  }
-
-  @override
-  void dispose() {
-    // Runs ONCE when the State is removed from the tree. Cleanup HERE.
-    _subscription.cancel();  // cancel stream subscriptions
-    _controller.dispose();  // dispose TextEditingControllers
-    super.dispose();
-  }
-
-  void _startListening() {
-    _subscription = someStream.listen((event) {
-      if (mounted) setState(() => _lastEvent = event);  // check mounted before setState
-    });
-  }
-
-  late StreamSubscription _subscription;
-  String? _lastEvent;
-
-  void _increment() {
-    // setState marks this State as dirty → triggers a rebuild of build().
-    // The framework schedules a rebuild (not immediate).
-    setState(() {
-      _count++;
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    // ── build() MUST be pure ──
-    // No side effects, no async work, no setState. It can be called many times.
-    // It reads widget (config) and _count (state), returns a widget tree.
-    return Column(
-      children: [
-        Text('Count: $_count'),
-        if (_lastEvent != null) Text('Event: $_lastEvent'),
-        ElevatedButton(
-          onPressed: _increment,
-          child: const Text('Increment'),
-        ),
-      ],
-    );
-  }
-}
-```
-::
-
-## `build()` Purity — The Side-Effect Trap
-
-::code-wrapper{language="dart"}
-```dart
-import 'package:flutter/material.dart';
-
-// ❌ Anti-pattern: side effects in build() — infinite loop or crash.
-class BadWidget extends StatefulWidget {
-  const BadWidget({super.key});
-  @override
-  State<BadWidget> createState() => _BadWidgetState();
-}
-
-class _BadWidgetState extends State<BadWidget> {
-  String? _data;
-
-  @override
-  Widget build(BuildContext context) {
-    // Side effect in build: starts a fetch on every rebuild.
-    fetchData().then((data) {
-      setState(() => _data = data);  // ← triggers rebuild → fetch again → loop!
-    });
-    return Text(_data ?? 'Loading...');
-  }
-}
-
-// ✓ Correct: start async work in initState, check mounted before setState.
-class GoodWidget extends StatefulWidget {
-  const GoodWidget({super.key});
-  @override
-  State<GoodWidget> createState() => _GoodWidgetState();
-}
-
-class _GoodWidgetState extends State<GoodWidget> {
-  String? _data;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadData();  // runs once
-  }
-
-  Future<void> _loadData() async {
-    final data = await fetchData();
-    if (mounted) {  // ← the widget may have been disposed during the await
-      setState(() => _data = data);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Text(_data ?? 'Loading...');  // pure — reads state, returns tree
-  }
-}
-
-Future<String> fetchData() async {
-  await Future.delayed(Duration(seconds: 1));
-  return 'Hello';
-}
-```
-::
-
-## `BuildContext` — The `mounted` Check After Await
-
-::code-wrapper{language="dart"}
-```dart
-import 'package:flutter/material.dart';
-
-// After `await`, the widget may have been removed from the tree (navigated away,
-// parent rebuilt without this child, etc.). Using `context` or `setState`
-// after dispose throws ("setState/mounted called after dispose()").
-
-class DetailPage extends StatefulWidget {
-  const DetailPage({super.key});
-  @override
-  State<DetailPage> createState() => _DetailPageState();
-}
-
-class _DetailPageState extends State<DetailPage> {
-  User? _user;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadUser();
-  }
-
-  Future<void> _loadUser() async {
-    _user = await fetchUser();  // may take seconds
-
-    // ❌ Anti-pattern: using context or setState without checking mounted.
-    // if (_user != null) setState(() {});  // ✗ may throw if disposed
-
-    // ✓ Correct: check `mounted` (State property — true if still in the tree).
-    if (!mounted) return;  // widget was disposed during await — abort
-    setState(() {});  // safe — widget is still mounted
-  }
-
-  Future<void> _refresh() async {
-    _user = await fetchUser();
-    // Or use `context.mounted` (BuildContext property, Dart 3.7+):
-    if (!context.mounted) return;
-    setState(() {});  // safe
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    // ❌ Anti-pattern: using context across an async gap inside build.
-    // build() should be sync. But if you have a callback:
-    return ElevatedButton(
-      onPressed: () async {
-        await Navigator.push(context, MaterialPageRoute(
-          builder: (_) => const EditPage(),
-        ));
-        // After await: context may be unmounted if the user navigated away.
-        if (!context.mounted) return;
-        _refresh();  // safe to use context now
-      },
-      child: const Text('Edit'),
-    );
-  }
-}
-
-Future<User> fetchUser() async => User('Alice');
-class User { final String name; User(this.name); }
-class EditPage extends StatelessWidget {
-  const EditPage({super.key});
-  @override
-  Widget build(BuildContext context) => const Scaffold(body: Text('Edit'));
-}
-```
-::
-
-## `ListView.builder` — Lazy Building for Long Lists
-
-::code-wrapper{language="dart"}
-```dart
-import 'package:flutter/material.dart';
-
-// ❌ Anti-pattern: ListView with all children — builds everything eagerly.
-class BadListView extends StatelessWidget {
-  final List<String> items;
-  const BadListView({super.key, required this.items});
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      children: items.map((item) => ListTile(title: Text(item))).toList(),
-    );
-    // For 10,000 items, this builds 10,000 ListTiles upfront — slow, memory-heavy.
-  }
-}
-
-// ✓ Correct: ListView.builder — builds only visible items (lazy).
-class GoodListView extends StatelessWidget {
-  final List<String> items;
-  const GoodListView({super.key, required this.items});
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView.builder(
-      itemCount: items.length,
-      itemBuilder: (context, index) {
-        return ListTile(title: Text(items[index]));
-        // Only ~10-15 items are built (visible + a few cached). Scrolling builds more.
-      },
-    );
-  }
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Keys for state preservation ──
-// When items reorder, Flutter matches by type by default — state can jump
-// to the wrong item. Use ValueKey to preserve state per item identity.
-class KeyedListView extends StatelessWidget {
-  final List<Item> items;
-  const KeyedListView({super.key, required this.items});
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView.builder(
-      itemCount: items.length,
-      itemBuilder: (context, index) {
-        final item = items[index];
-        return ListTile(
-          key: ValueKey(item.id),  // ← preserves state if this item reorders
-          title: Text(item.title),
-          leading: Checkbox(
-            value: item.checked,
-            onChanged: (val) => item.checked = val ?? false,
-          ),
-        );
-      },
-    );
-  }
-}
-
-class Item {
-  final String id;
-  final String title;
-  bool checked;
-  Item(this.id, this.title, {this.checked = false});
-}
-```
-::
-
-## State Management — Provider/Riverpod
-
-::code-wrapper{language="dart"}
-```dart
-import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-
-// ── Riverpod: compile-safe, no BuildContext needed ──
-
-// A provider holds state and notifies listeners on change.
-final counterProvider = StateNotifierProvider<CounterNotifier, int>((ref) {
-  return CounterNotifier();
-});
-
-class CounterNotifier extends StateNotifier<int> {
-  CounterNotifier() : super(0);
-
-  void increment() => state++;
-  void decrement() => state--;
-  void reset() => state = 0;
-}
-
-// Consuming in a widget:
-class CounterScreen extends ConsumerWidget {
-  const CounterScreen({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final count = ref.watch(counterProvider);  // rebuilds when count changes
-
-    return Scaffold(
-      body: Center(child: Text('Count: $count')),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => ref.read(counterProvider.notifier).increment(),
-        child: const Icon(Icons.add),
-      ),
-    );
-  }
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── AsyncValue for async state (loading, data, error) ──
-final userProvider = FutureProvider<User>((ref) async {
-  return fetchUser();  // returns AsyncValue<User>
-});
-
-class UserWidget extends ConsumerWidget {
-  const UserWidget({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final asyncUser = ref.watch(userProvider);
-
-    return asyncUser.when(
-      loading: () => const CircularProgressIndicator(),
-      error: (err, stack) => Text('Error: $err'),
-      data: (user) => Text('Hello, ${user.name}'),
-    );
-  }
-}
-```
-::
-
-## 💡 Tips & Tricks
-
-- **Performance**: mark every static widget `const` — `const Text('hello')` is canonicalized (one instance, reused across rebuilds). Zero allocation, zero diffing. Mark constructors `const` and use `const` at call sites. This is the #1 Flutter performance optimization.
-- **Idiom**: `build()` must be pure — no side effects, no async work, no `setState`. It can be called many times (every rebuild). Start async work in `initState`, check `mounted` before `setState` (the widget may have been disposed while awaiting).
-- **Idiom**: use `ListView.builder` (not `ListView` with all children) for long lists — it builds items lazily (only visible ones), efficient for 1000s of items. `ListView(children: [...])` builds all, slow for long lists.
-- **Idiom**: use `ValueKey` for items that can reorder — Flutter matches by type by default, so state can jump to the wrong item on reorder. `key: ValueKey(item.id)` preserves state per item identity.
-- **Idiom**: use `Theme.of(context)` for styling — `Theme.of(context).colorScheme.primary` instead of hardcoding colors. Adapts to light/dark mode and centralizes the design system. Access in `build` (reactive to theme changes).
-
-## ⚠️ Edge Cases & Gotchas
-
-- **`build()` must be pure**: `build` can be called many times (every rebuild). Don't start async work, mutate state, or do I/O in `build`. Use `initState` for setup.
-- **`setState` in `build` or `initState`**: `setState` in `build` causes an infinite loop. In `initState`, use `WidgetsBinding.instance.addPostFrameCallback` to defer.
-- **`const` widgets are canonicalized**: `const Text('hi')` is the same instance everywhere. Good for perf. But a `const` widget can't use runtime values — only compile-time constants.
-- **`BuildContext` across async gaps**: after `await`, the `context` may be unmounted (the widget was disposed). Check `if (!context.mounted) return;` before using `context` after `await` (Dart 3.7+). Or check `mounted` (State property).
-- **`StatefulWidget`'s state persists across widget rebuilds**: a new `MyWidget` instance on parent rebuild, but Flutter reuses the `State` (matched by type/key). The state isn't lost.
-- **`Key` for state preservation**: when a widget's position in the tree changes (e.g., list reorders), Flutter matches by type by default — state can be lost. Use `key: ValueKey(id)` to preserve state across reorders.
-- **`ListView.builder` for long lists**: `ListView(children: [...])` builds all children eagerly — slow for 1000s of items. `ListView.builder` is lazy (only visible items).
-- **`MediaQuery.of(context)` for screen size**: `MediaQuery.of(context).size.width` — access screen dimensions. Call in `build` (reactive to orientation/size changes).
-- **Platform channels for native code**: most native features (camera, sensors) are in packages. Use platform channels only for custom native code. It's verbose (Kotlin/Swift handler).
-- **Hot reload vs state**: hot reload preserves state (great for iteration). But some changes (e.g., `initState` logic) need a hot restart (`R`) to take effect.
-
-## 🧠 Spot the Bug
-
-A developer fetches data in `build()` and calls `setState` when it completes, but the app loops:
+**❌ Naive dynamic allocation in `build()` (allocates & diffs every frame)**
 
 ::code-wrapper{language="dart"}
 ```dart
 @override
 Widget build(BuildContext context) {
-  fetchData().then((data) {
-    setState(() => _data = data);
-  });
-  return Text(_data ?? 'Loading...');
+  return Column(
+    children: [Text('Profile'), Icon(Icons.person)], // New instances on every build!
+  );
 }
 ```
 ::
 
-Two problems — what are they?
+**✅ Pro `const` canonicalization (zero heap allocation, $O(1)$ subtree skip)**
 
-<details>
-<summary>Answer</summary>
+::code-wrapper{language="dart"}
+```dart
+@override
+Widget build(BuildContext context) {
+  return const Column(
+    children: [Text('Profile'), Icon(Icons.person)], // Reused singleton subtree
+  );
+}
+```
+::
 
-1. **Infinite loop**: `build()` calls `fetchData()`. When the fetch completes, `setState` triggers a rebuild. `build()` runs again, calling `fetchData()` again. The fetch completes, `setState` fires, `build()` runs, fetch starts... infinite loop.
+Give every custom `StatelessWidget` and `StatefulWidget` a `const` constructor so callers can canonicalize it whenever its arguments are compile-time constants:
 
-2. **`setState` after dispose**: if the widget is unmounted (navigated away) before the fetch completes, `setState` throws `"setState() called after dispose()"`.
+::code-wrapper{language="dart"}
+```dart
+class BadgeLabel extends StatelessWidget {
+  final String text;
+  const BadgeLabel({super.key, required this.text});
 
-The fix — start the fetch in `initState` (runs once), and check `mounted` before `setState`:
+  @override
+  Widget build(BuildContext context) => Text(text);
+}
+```
+::
+
+## `StatefulWidget` Lifecycle — Why Two Classes?
+
+Flutter splits stateful components into an **immutable `StatefulWidget`** (re-created freely by parents with fresh parameters) and a **persistent `State<T>`** stored on the `StatefulElement` across rebuilds:
+
+| Lifecycle Hook | When the Engine Calls It | Primary Pro Responsibility |
+| :--- | :--- | :--- |
+| **`initState()`** | Exact once when `StatefulElement` mounts in tree | Initialize controllers, subscribe to streams, kick off one-shot async loads |
+| **`didUpdateWidget(old)`** | Parent rebuilt with a new `Widget` of same `runtimeType` & `key` | Compare `widget.prop != old.prop`; re-bind controllers or reset derived state |
+| **`build(context)`** | After `initState`, `didUpdateWidget`, `setState`, or `InheritedWidget` change | Pure synchronous function returning `Widget` blueprints—**zero side effects** |
+| **`dispose()`** | Permanently unmounted from the `Element` tree | Cancel `StreamSubscription`s, dispose `ChangeNotifier` / `TextEditingController`s |
+
+### Reacting to Parent Config Changes (`didUpdateWidget`)
+
+Initializing state in `initState()` runs only **once**. If a parent later passes a new `userId` to the same slot, `_CounterState` keeps stale data unless you reconcile it in `didUpdateWidget`:
+
+::code-wrapper{language="dart"}
+```dart
+class _UserHeaderState extends State<UserHeader> {
+  late Future<String> _nameFuture = fetchUserName(widget.userId);
+
+  @override
+  void didUpdateWidget(covariant UserHeader oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.userId != oldWidget.userId) {
+      _nameFuture = fetchUserName(widget.userId); // Re-fetch only when ID changes!
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(future: _nameFuture, builder: _render);
+}
+```
+::
+
+Always dispose owned resources in `dispose()` before calling `super.dispose()`:
+
+::code-wrapper{language="dart"}
+```dart
+@override
+void dispose() {
+  _subscription.cancel();
+  _textController.dispose();
+  super.dispose();
+}
+```
+::
+
+## `build()` Purity & The Async `mounted` Guard
+
+Calling an async function or mutating state inside `build()` creates an infinite render loop because every `setState` marks the `Element` dirty for the next vsync frame, which calls `build()` again.
+
+**❌ Naive fetch inside `build()` (infinite network loop + unmounted crash)**
+
+::code-wrapper{language="dart"}
+```dart
+@override
+Widget build(BuildContext context) {
+  fetchGreeting().then((msg) => setState(() => _msg = msg)); // Fires EVERY frame!
+  return Text(_msg ?? 'Loading...');
+}
+```
+::
+
+**✅ Pro lifecycle-driven fetch with `mounted` / `context.mounted` guard**
 
 ::code-wrapper{language="dart"}
 ```dart
 @override
 void initState() {
   super.initState();
-  _loadData();  // runs once, not on every build
+  _load();
 }
 
-Future<void> _loadData() async {
-  final data = await fetchData();
-  if (mounted) {  // widget may have been disposed during the await
-    setState(() => _data = data);
-  }
-}
-
-@override
-Widget build(BuildContext context) {
-  return Text(_data ?? 'Loading...');  // pure — reads state, returns tree
+Future<void> _load() async {
+  final msg = await fetchGreeting();
+  if (!mounted) return; // Element may have unmounted while awaiting network!
+  setState(() => _msg = msg);
 }
 ```
 ::
 
-`initState` runs once when the State is created. `if (mounted)` checks the widget is still in the tree before `setState` (avoids the "setState after dispose" error). `build()` is now pure — no side effects.
+When using `BuildContext` inside an event callback across an `await` gap (such as showing a `SnackBar` or popping navigation after a save), check `context.mounted` immediately after the `await`:
+
+::code-wrapper{language="dart"}
+```dart
+Future<void> _onSavePressed(BuildContext context) async {
+  await saveDraft();
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved')));
+}
+```
+::
+
+## Sliver Virtualization & Keys for Reorderable State
+
+### Eager `ListView` vs Lazy `ListView.builder`
+
+Passing `children: [...]` instantiates every widget upfront even if 9,980 rows sit off-screen. `ListView.builder` delegates to a `SliverChildBuilderDelegate` that inflates only the visible viewport plus ~250 logical pixels of `cacheExtent`.
+
+**❌ Naive eager list (allocates all 10,000 subtrees before first paint)**
+
+::code-wrapper{language="dart"}
+```dart
+ListView(children: items.map((e) => ListTile(title: Text(e.title))).toList());
+```
+::
+
+**✅ Pro lazy viewport builder ($O(\text{visible})$ memory and frame time)**
+
+::code-wrapper{language="dart"}
+```dart
+ListView.builder(
+  itemCount: items.length,
+  itemBuilder: (context, i) => ListTile(
+    key: ValueKey<String>(items[i].id),
+    title: Text(items[i].title),
+  ),
+);
+```
+::
+
+### Why Stateful Rows Lose Drafts Without a `Key`
+
+When children reorder, Flutter matches old `Element`s to new `Widget`s in order by **`runtimeType` and `key`**. Without keys, deleting or moving row `0` causes Flutter to reuse row `0`'s `State` (such as an active `TextField` draft or checkbox state) for whichever item shifted into index `0`! Attaching `ValueKey<String>(item.id)` binds the `Element` (and its `State`) to the domain identity across reorders.
+
+## Reactive State Management — Riverpod `Notifier`
+
+For cross-screen or async business state, modern Riverpod (`Notifier` / `AsyncNotifier`) decouples state from the widget tree without requiring `BuildContext` plumbing:
+
+::code-wrapper{language="dart"}
+```dart
+class CounterNotifier extends Notifier<int> {
+  @override
+  int build() => 0;
+  void increment() => state++;
+}
+
+final counterProvider = NotifierProvider<CounterNotifier, int>(CounterNotifier.new);
+```
+::
+
+Watch providers inside `build()` to subscribe to granular rebuilds, and use `ref.read` inside button callbacks so event handlers never trigger unnecessary subscriptions:
+
+::code-wrapper{language="dart"}
+```dart
+class CounterView extends ConsumerWidget {
+  const CounterView({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final count = ref.watch(counterProvider);
+    return FilledButton(
+      onPressed: () => ref.read(counterProvider.notifier).increment(),
+      child: Text('Count: $count'),
+    );
+  }
+}
+```
+::
+
+For async state, `AsyncValue` models loading, error, and data states exhaustively with pattern matching or `.when()`:
+
+::code-wrapper{language="dart"}
+```dart
+return switch (ref.watch(profileProvider)) {
+  AsyncData(:final value) => Text('Hello, ${value.name}'),
+  AsyncError(:final error) => Text('Failed: $error'),
+  _ => const CircularProgressIndicator(),
+};
+```
+::
+
+## 💡 Tips & Tricks
+
+- **Performance**: Extract reusable UI chunks into **separate `StatelessWidget` classes** rather than `_buildHeader()` helper methods—Flutter can skip rebuilding a `const` widget class boundary, whereas helper methods re-execute on every parent rebuild.
+- **Performance**: Scope `ref.watch` or `InheritedWidget` lookups as deep in the widget tree as possible (e.g., `MediaQuery.sizeOf(context)` instead of `MediaQuery.of(context)`), so keyboard insets don't rebuild widgets that only care about screen size!
+- **Idiom**: Use `ValueNotifier<T>` + `ValueListenableBuilder<T>` for simple local ephemeral state (tab index, password visibility toggle) when full Riverpod/Bloc wiring is overkill.
+- **Safety**: Enable `use_build_context_synchronously` in `analysis_options.yaml` so the analyzer flags every unguarded `context` usage after an `await` at compile time.
+- **Design**: Read `Theme.of(context).colorScheme` rather than hardcoding hex `Color` literals so dark mode and Material 3 tonal palettes adapt automatically.
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Gotcha (`GlobalKey` vs `ValueKey` cost)**: Never use `GlobalKey` just to preserve list row state—`GlobalKey` registers globally in a framework map and makes reparenting/diffing expensive. Use `ValueKey` or `ObjectKey` scoped to the parent list.
+- **Gotcha (`Key` placed on the wrong wrapper)**: Keys are matched among **direct children** of the multi-child parent (`Column`, `Row`, `SliverList`). Putting `ValueKey` inside a custom widget's `build()` instead of on the custom widget instance itself fails to preserve state!
+
+::code-wrapper{language="dart"}
+```dart
+// ❌ Key buried inside DraftRow.build() — Row/ListView can't see it!
+// ✅ Key placed directly on the list child:
+ListView(children: [for (final item in items) DraftRow(key: ValueKey(item.id), item: item)]);
+```
+::
+
+- **Gotcha (`InheritedWidget` access in `initState`)**: Calling `Theme.of(context)` or `MediaQuery.sizeOf(context)` inside `initState()` throws an exception because `initState` cannot register dependency subscriptions yet. Move inherited lookups into `didChangeDependencies()` or `build()`.
+- **Gotcha (Hot Reload skips `initState`)**: Hot reload (`r`) re-runs `build()` while preserving existing `State` fields—meaning edits inside `initState()` will not execute until you trigger a full **Hot Restart** (`R`).
+
+## 🔍 Spot the Bug
+
+A developer renders a removable list of editable note cards. Every card holds an internal `TextEditingController` inside `_NoteCardState`. When the user deletes the **first** note, the second note moves up—but still displays the deleted first note's typed text!
+
+::code-wrapper{language="dart"}
+```dart
+ListView.builder(
+  itemCount: notes.length,
+  itemBuilder: (context, index) => NoteCard(note: notes[index]),
+)
+```
+::
+
+Why did the deleted card's text survive on the remaining card, and how do you fix it?
+
+<details>
+<summary>Answer</summary>
+
+Without a `Key`, Flutter reconciles `Element` slots positionally by `runtimeType`. When `notes[0]` is removed, the list shrinks from $N$ to $N-1$: Flutter sees `NoteCard` at index `0` both before and after, **reuses index `0`'s existing `_NoteCardState` (and its `TextEditingController`)** for the new `notes[0]`, and disposes the *last* `Element` at index $N-1$!
+
+Attach a stable `ValueKey` tied to each note's unique ID on `NoteCard`:
+
+::code-wrapper{language="dart"}
+```dart
+ListView.builder(
+  itemCount: notes.length,
+  itemBuilder: (context, index) => NoteCard(
+    key: ValueKey<String>(notes[index].id),
+    note: notes[index],
+  ),
+)
+```
+::
+
+With `ValueKey`, Flutter matches elements by identity during reconciliation: index `0`'s removed key unmounts cleanly, and the surviving `NoteCard` keeps its own `_NoteCardState` and `TextEditingController`.
 
 </details>

@@ -7,6 +7,8 @@ tags: ["async", "await"]
 
 # 17 — async/await Internals: Generator Semantics, Error Handling & Concurrency
 
+`async/await` lets you write non-blocking asynchronous logic that reads like ordinary top-to-bottom synchronous code, complete with `try/catch/finally` and loops. Under the hood, V8 compiles an `async function` as a resumable state machine (originally modeled on Generators + Promises): everything **before** the first `await` runs synchronously on the active call stack, and hitting `await` snapshots the function's local registers onto the heap, returns a pending `Promise` to the caller, and schedules the remainder as a microtask reaction. Knowing exactly where suspension boundaries sit prevents accidental latency waterfalls and silent `forEach` race conditions.
+
 **Practice goal** · Preserve successful records when one async conversion fails.
 
 ## Quick prediction
@@ -22,7 +24,7 @@ console.log(await [1, 2].map(async n => n * 2))
 <details>
 <summary>Check your reasoning</summary>
 
-Logs an array of promises. Await sees an ordinary array. Wrap the mapped result in Promise.all.
+Logs `[ Promise { 2 }, Promise { 4 } ]`. Every `async` callback wraps its return value in a `Promise`, so `.map()` produces a plain `Array` of Promises. `await` only unwraps a top-level Promise/thenable—for an array of Promises, wrap it in `await Promise.all(...)`.
 
 </details>
 
@@ -31,497 +33,216 @@ Logs an array of promises. Await sees an ordinary array. Wrap the mapped result 
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const rows = await Promise.allSettled(['1', 'bad'].map(async s => JSON.parse(s)))
+const rows = await Promise.allSettled(["1", "bad"].map(async s => JSON.parse(s)));
 ```
 ::
 
-The first record is fulfilled and the second rejected. Check status before reading value.
+Because `JSON.parse("bad")` throws inside an `async` arrow function, it cleanly converts into a rejected Promise instead of crashing `.map()` synchronously, letting `Promise.allSettled` capture `{ status: "fulfilled", value: 1 }` alongside `{ status: "rejected", reason: SyntaxError }`.
 
 </details>
 
-## How `async/await` Desugars to Promises
+## How `async/await` Desugars & Suspends
+
+Two hard invariants govern every `async` function:
+
+1. **Return values always become a `Promise`**: Returning `42` returns a fulfilled Promise (`42`); throwing `err` returns a rejected Promise (`err`).
+2. **Code before the first `await` is 100% synchronous**: Suspension only happens *at* an `await` expression—even `await 42` yields across **one microtask boundary**!
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `async function` always returns a Promise ──
-// If you return a value, it's wrapped in Promise.resolve.
-// If you throw, it's wrapped in Promise.reject.
-
-async function foo() { return 42; }
-foo();  // Promise { <fulfilled>: 42 } (returns a Promise, not 42 directly)
-
-async function bar() { throw new Error("boom"); }
-bar();  // Promise { <rejected>: Error: boom } (throws → rejected Promise)
+async function demo() {
+  console.log("2: sync inside async");
+  const x = await 42; // suspends demo(), queues resumption on microtask queue
+  console.log("4: resumed microtask with", x);
+}
+console.log("1: before call");
+demo();
+console.log("3: caller continues immediately"); // Order: 1 -> 2 -> 3 -> 4
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── `await` suspends the function until the Promise settles ──
-// await is syntactic sugar over .then — it pauses the async function, yielding to the event loop.
+## Sequential Waterfalls vs Concurrent Fan-Out
 
-// async/await:
-async function loadData() {
-    const response = await fetch("/api/data");  // suspends until fetch resolves
-    const data = await response.json();          // suspends until json resolves
-    return data;
-}
+The single most expensive performance bug in modern JS codebases is awaiting **independent** I/O requests one after another.
 
-// Desugared (roughly — simplified):
-function loadDataDesugared() {
-    return fetch("/api/data")
-        .then(response => response.json())
-        .then(data => data);
-}
-```
-::
+**❌ Naive (sequential waterfall — waits 200 ms + 200 ms + 200 ms = 600 ms):**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── await unwraps the Promise value (or throws if rejected) ──
-async function example() {
-    try {
-        const value = await Promise.resolve(42);  // unwraps → 42
-        console.log(value);  // 42
-
-        const error = await Promise.reject(new Error("fail"));  // throws
-    } catch (e) {
-        console.log("caught:", e.message);  // "caught: fail"
-    }
+async function loadDashboardSlow(uid) {
+  const profile = await fetchJson(`/users/${uid}`);   // 200 ms
+  const orders = await fetchJson(`/orders/${uid}`);   // waits for profile first! (+200 ms)
+  const alerts = await fetchJson(`/alerts/${uid}`);   // waits for orders first! (+200 ms)
+  return { profile, orders, alerts };
 }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── await on a non-Promise value ──
-const result = await 42;  // wraps 42 in Promise.resolve(42) → unwraps to 42
-const result2 = await null;  // wraps null → null
-// await on a non-Promise is essentially synchronous (but still yields to the event loop once).
-```
-::
-
-## Sequential vs Concurrent Execution
+**✅ Pro Fix (concurrent fan-out via `Promise.all` — finishes in `max(200, 200, 200)` = 200 ms):**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ❌ SLOW — sequential await (each waits for the previous to finish)
-async function sequential() {
-    const a = await fetch("/api/a");  // waits for A (2s)
-    const b = await fetch("/api/b");  // waits for B (2s) — starts AFTER A finishes
-    const c = await fetch("/api/c");  // waits for C (2s) — starts AFTER B finishes
-    return [a, b, c];
-}
-// Total: 2 + 2 + 2 = 6s (sequential — each request waits for the previous)
-
-// ✅ FAST — concurrent with Promise.all (all start at once)
-async function concurrent() {
-    const [a, b, c] = await Promise.all([
-        fetch("/api/a"),  // starts immediately
-        fetch("/api/b"),  // starts immediately (concurrent)
-        fetch("/api/c"),  // starts immediately (concurrent)
-    ]);
-    return [a, b, c];
-}
-// Total: max(2, 2, 2) = 2s (concurrent — all start at the same time)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Mixed: some sequential, some concurrent ──
-async function mixed() {
-    // Sequential: need the user ID before we can fetch posts
-    const user = await fetch("/api/user").then(r => r.json());
-    // Concurrent: fetch posts and friends in parallel (both need user.id)
-    const [posts, friends] = await Promise.all([
-        fetch(`/api/posts?userId=${user.id}`).then(r => r.json()),
-        fetch(`/api/friends?userId=${user.id}`).then(r => r.json()),
-    ]);
-    return { user, posts, friends };
+async function loadDashboardFast(uid) {
+  const [profile, orders, alerts] = await Promise.all([
+    fetchJson(`/users/${uid}`),
+    fetchJson(`/orders/${uid}`),
+    fetchJson(`/alerts/${uid}`),
+  ]);
+  return { profile, orders, alerts };
 }
 ```
 ::
 
+**Why**: Calling `fetchJson(...)` starts the network socket immediately before `Promise.all` even awaits. Only sequence `await` when step B genuinely needs a value computed by step A (e.g., await `user`, *then* `Promise.all([fetchPosts(user.id), fetchBilling(user.planId)])`).
+
+## Loops & `async/await`: Choosing the Right Construct
+
+Standard higher-order array methods like `.forEach()` are **not async-aware**—they invoke your `async` callback, ignore the returned Promise, and move right on!
+
+| Goal | Right Construct | Why |
+| :--- | :--- | :--- |
+| **Strict Sequential** (each step depends on previous) | `for (const x of list) { await step(x); }` | Suspends the outer function until each turn finishes. |
+| **Full Parallel** (small independent list) | `await Promise.all(list.map(x => step(x)))` | Fires all Promises up front and awaits combined results. |
+| **Batched / Rate-Limited** (large list) | Chunked `for` loop + `Promise.all(batch.map(...))` (or worker pool) | Bounds peak sockets/memory while keeping throughput high. |
+| **Never Use for Async Waiting** | `list.forEach(async x => await step(x))` | **Bug!** `forEach` returns `undefined` immediately and swallows rejections! |
+
+**❌ Naive (`forEach` fires unawaited Promises and logs `"done"` prematurely):**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Start a Promise without awaiting (fire and forget) ──
-async function fireAndForget() {
-    const promise = fetch("/api/log");  // start but don't await (don't block)
-    doOtherWork();  // runs immediately (doesn't wait for fetch)
-    await promise;  // await later (if you need the result)
+items.forEach(async item => { await saveToDb(item); });
+console.log("done!"); // ❌ runs BEFORE a single DB write completes!
+```
+::
+
+**✅ Pro Fix (sequential `for...of` or concurrent `Promise.all`):**
+
+::code-wrapper{language="javascript"}
+```javascript
+// Concurrent:
+await Promise.all(items.map(item => saveToDb(item)));
+console.log("done!"); // ✅ guaranteed all DB writes succeeded
+```
+::
+
+## Error Handling & The `return await` Trap
+
+Inside `async` functions, standard `try / catch / finally` catches both synchronous throws and rejected `await` expressions. However, omitting `await` on a `return` inside a `try` block creates a subtle production bug!
+
+**❌ Naive (`return somePromise` bypasses local `catch` and fires `finally` too early!):**
+
+::code-wrapper{language="javascript"}
+```javascript
+async function queryUser(sql) {
+  const conn = await pool.connect();
+  try {
+    return conn.query(sql); // ❌ returns pending Promise immediately!
+  } catch (err) {
+    logger.error(err);      // NEVER RUNS if conn.query rejects!
+    throw err;
+  } finally {
+    conn.release();         // ❌ releases connection WHILE query is still running!
+  }
 }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── `await` yields to the event loop (microtask boundary) ──
-async function yields() {
-    console.log("A");
-    await Promise.resolve();  // yields — other code can run here
-    console.log("C");  // runs as a microtask (after current sync code)
-}
-console.log("B");
-yields();
-console.log("D");
-// Output: B, A, D, C (await suspends, D runs, then C resumes as a microtask)
-```
-::
-
-## Error Handling with `try/catch`
+**✅ Pro Fix (always `return await` inside `try / catch / finally`):**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── try/catch works with await (unlike Promises where you need .catch) ──
-async function fetchData() {
-    try {
-        const response = await fetch("/api/data");
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return await response.json();
-    } catch (error) {
-        if (error instanceof TypeError) {
-            // Network error (fetch failed entirely)
-            console.error("network error:", error.message);
-        } else {
-            // HTTP error (4xx, 5xx) or JSON parse error
-            console.error("fetch error:", error.message);
-        }
-        throw error;  // re-throw for the caller to handle (or return a default)
-    }
+async function queryUserSafe(sql) {
+  const conn = await pool.connect();
+  try {
+    return await conn.query(sql); // ✅ unwraps inside try before finally runs
+  } finally {
+    conn.release();               // runs ONLY after query settles
+  }
 }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Multiple awaits in one try (all share one catch) ──
-async function pipeline() {
-    try {
-        const user = await getUser();      // any of these can throw
-        const posts = await getPosts(user); // and all are caught here
-        const comments = await getComments(posts[0]);
-        return { user, posts, comments };
-    } catch (error) {
-        console.error("pipeline failed:", error);
-        throw error;
-    }
-}
-```
-::
+**Why**: Without `await`, `try` successfully returns the *pending* `JSPromise` object, runs `finally` synchronously on the way out, and leaves any eventual rejection to explode strictly in the caller. Furthermore, V8's **zero-cost async stack traces** keep `queryUserSafe` in the error stack trace only when suspended at `await`!
+
+## Async Generators & `for await...of`
+
+When consuming paginated REST endpoints, database cursors, or SSE/LLM token streams, loading every record into memory at once with `Promise.all` risks Out-Of-Memory crashes. An **`async function*`** generator pairs `await` (wait for network) with `yield` (push item with automatic backpressure—the generator pauses until the consumer asks for the next item!):
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Catch per await (different handling for each) ──
-async function resilient() {
-    let user;
-    try {
-        user = await getUser();
-    } catch {
-        user = { name: "anonymous" };  // fallback for user
-    }
-
-    let posts;
-    try {
-        posts = await getPosts(user);
-    } catch {
-        posts = [];  // fallback for posts
-    }
-
-    return { user, posts };
-}
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── finally with async/await ──
-async function withCleanup() {
-    const resource = await acquireResource();
-    try {
-        return await useResource(resource);
-    } finally {
-        await releaseResource(resource);  // runs on both success and error
-    }
-}
-```
-::
-
-## Anti-Pattern: `await` in a Loop (Sequential When You Want Concurrent)
-
-::code-wrapper{language="javascript"}
-```javascript
-// ❌ NAIVE — await in a loop (sequential — slow!)
-async function fetchAll(urls) {
-    const results = [];
-    for (const url of urls) {
-        results.push(await fetch(url).then(r => r.json()));  // waits for each, one at a time
-    }
-    return results;  // total time: sum of all requests (very slow for many URLs)
+async function* fetchPages(baseUrl) {
+  for (let page = 1; ; page++) {
+    const res = await fetch(`${baseUrl}?page=${page}`);
+    const items = await res.json();
+    if (!items.length) break;
+    yield* items; // streams item-by-item; fetches next page ONLY when exhausted
+  }
 }
 
-// ✅ CORRECT — Promise.all for concurrent execution
-async function fetchAllConcurrent(urls) {
-    const promises = urls.map(url => fetch(url).then(r => r.json()));  // start all immediately
-    return Promise.all(promises);  // wait for all (total: max time)
-}
-
-// ✅ ALSO CORRECT — for loops that MUST be sequential (each depends on the previous)
-async function processSequentially(items) {
-    const results = [];
-    for (const item of items) {
-        // Must wait for each because the next depends on the previous result
-        const processed = await processItem(item, results.at(-1));
-        results.push(processed);
-    }
-    return results;
-}
-
-// ✅ LIMITED CONCURRENCY — process in batches (avoid overwhelming the server)
-async function fetchInBatches(urls, batchSize = 5) {
-    const results = [];
-    for (let i = 0; i < urls.length; i += batchSize) {
-        const batch = urls.slice(i, i + batchSize);
-        const batchResults = await Promise.all(
-            batch.map(url => fetch(url).then(r => r.json()))
-        );
-        results.push(...batchResults);
-    }
-    return results;
-}
-```
-::
-
-## Top-Level Await (ES2022)
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Top-level await: use await outside an async function (ESM only) ──
-// Only in ES Modules (not CommonJS, not scripts without type:module)
-
-// config.js (ESM):
-// const response = await fetch("/config.json");
-// const config = await response.json();
-// export default config;
-
-// ⚠️ Top-level await blocks all modules that import this one:
-// If another module imports config.js, it waits for the fetch to complete.
-// This can slow down the entire module graph.
-// Use sparingly — prefer dynamic import for lazy loading.
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Workaround for non-ESM (IIFE wrapper) ──
-// In CJS or browser scripts (no top-level await):
-(async () => {
-    const config = await fetch("/config.json").then(r => r.json());
-    initApp(config);
-})();  // async IIFE — runs immediately, doesn't block
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Common top-level await pattern: initialize before export ──
-// db.js:
-let db;
-const dbPromise = initDatabase().then(connection => { db = connection; });
-await dbPromise;  // top-level await — blocks importers until DB is ready
-export { db };
-
-// app.js:
-// import { db } from "./db.js";  // waits for db.js to finish (db is initialized)
-```
-::
-
-## Production Pattern: Async Iterator
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── for await...of: iterate over async iterables (streams, paginated APIs) ──
-async function* paginate(url) {
-    let page = 1;
-    while (true) {
-        const response = await fetch(`${url}?page=${page}`);
-        const data = await response.json();
-        if (data.length === 0) break;  // no more pages
-        yield* data;  // yield each item from the page
-        page++;
-    }
-}
-
-// Consume with for await...of:
-for await (const item of paginate("/api/items")) {
-    console.log(item);  // process each item as it arrives
-}
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Async generator for a stream ──
-async function* readLines(stream) {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop();  // keep the last partial line in the buffer
-        for (const line of lines) yield line;
-    }
-    if (buffer) yield buffer;  // yield the last line
-}
-
-// Consume a fetch response line by line:
-const response = await fetch("/api/stream");
-for await (const line of readLines(response.body)) {
-    console.log("line:", line);
+for await (const item of fetchPages("/api/events")) {
+  if (item.stop) break; // breaking early cleanly stops fetching further pages!
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── `await` on a non-Promise (wraps in Promise.resolve) ──
-const value = await 42;  // Promise.resolve(42) → 42 (effectively synchronous but yields once)
-
-// ── `Promise.all` with map (concurrent mapping) ──
-const results = await Promise.all(items.map(async item => {
-    return await processItem(item);  // all items processed concurrently
-}));
-```
-::
+- **Latency**: Start independent Promises early into variables, run synchronous setup work, and `await` them only when their values are needed—just ensure you attach error handling if intervening code could throw!
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `Promise.allSettled` for "try all, report failures" ──
-const results = await Promise.allSettled(items.map(item => processItem(item)));
-results.forEach((r, i) => {
-    if (r.status === "fulfilled") console.log(`item ${i}: ok`);
-    else console.log(`item ${i}: failed -`, r.reason.message);
-});
+// Better yet, wrap independent branches in Promise.all so rejections never go unhandled:
+const [config, session] = await Promise.all([loadConfig(), getSession()]);
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── AbortController for cancellable async ──
-const controller = new AbortController();
-setTimeout(() => controller.abort(), 5000);  // 5s timeout
-try {
-    const data = await fetch(url, { signal: controller.signal });
-} catch (err) {
-    if (err.name === "AbortError") console.log("cancelled");
-}
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── `await` in any expression (not just statements) ──
-const result = (await getData()).filter(x => x.active).map(x => x.name);
-// ⚠️ await has lower precedence than .filter/.map — it waits for getData() first,
-// then the chain runs on the result. Wrap in parens if needed: await (getData().then(...)).
-
-// ── `async` arrow functions ──
-const asyncArrow = async (x) => { return await fetch(`/${x}`); };
-const asyncArrow2 = async (x) => fetch(`/${x}`);  // fetch returns a Promise → await is optional
-```
-::
+- **Precedence**: `await` binds tighter than assignments (`=`), ternary (`?:`), and binary operators (`+`), but **looser** than member access/calls (`.`). Wrap `(await getItems()).filter(...)` in parentheses to filter the resolved array rather than calling `.filter` on the Promise!
+- **Top-Level `await` (ESM)**: Great for CLI scripts and test harnesses (`const db = await connect()`), but avoid it in shared UI modules because it blocks evaluation of parent modules in the import graph.
+- **Cancellation**: Thread an `AbortSignal` through your `async` functions (`async function syncData(opts = { signal })`) and check `opts.signal?.throwIfAborted()` before expensive steps so aborted tasks stop doing wasted work after an `await` resumes.
 
 ## ⚠️ Edge Cases & Gotchas
 
+- **Start-Early Unhandled Rejection Hazard**: If you start two Promises (`const p1 = failSlow(); const p2 = failFast();`) and `await p1` first without `Promise.all`, if `p2` rejects *while* you are still awaiting `p1`, Node.js fires `UnhandledPromiseRejection` and crashes before your code ever reaches `await p2`! Always group concurrent Promises inside `Promise.all` or `Promise.allSettled` immediately.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `await` in a regular `for` loop is sequential (not concurrent) ──
-for (const url of urls) {
-    await fetch(url);  // waits for each URL one at a time (slow)
+// ❌ DANGEROUS if fetchB rejects before fetchA finishes:
+// const pA = fetchA(), pB = fetchB(); const a = await pA; const b = await pB;
+// ✅ SAFE — Promise.all attaches rejection handlers to BOTH immediately:
+const [a, b] = await Promise.all([fetchA(), fetchB()]);
+```
+::
+
+- **Thenable Assimilation Trap**: `await obj` checks whether `obj` has a callable `.then` property! Returning a dynamic Proxy or an object that happens to define `{ then(fn) { ... } }` from an async pipeline causes `await` to invoke `obj.then(resolve, reject)` and potentially hang forever!
+- **`Array.fromAsync()` (ES2024)**: Need to collect an `async` iterable into an array? Use `const all = await Array.fromAsync(fetchPages("/api/events"))`—note that unlike `Promise.all`, `Array.fromAsync` awaits elements **sequentially** one by one!
+- **Stale State Across `await` (Read-Modify-Write Race)**: Because `await` yields to the event loop, outer variables may be mutated by another concurrent call while your function is paused!
+
+## 🔍 Spot the Bug
+
+Suppose `balance` starts at `100`, and two calls `deposit(50)` and `deposit(30)` fire concurrently at the same millisecond. What is `balance` afterward, and why?
+
+::code-wrapper{language="javascript"}
+```javascript
+let balance = 100;
+
+async function deposit(amount) {
+  const current = balance;
+  const fee = await fetchFee(amount); // takes 20 ms (fee = 0)
+  balance = current + amount - fee;
 }
-// Use Promise.all for concurrency: await Promise.all(urls.map(fetch));
 
-// ── `await` in `.map` doesn't work without `async` ──
-urls.map(url => await fetch(url));  // ✗ SyntaxError: await in non-async function
-urls.map(async url => await fetch(url));  // ✓ async callback — but returns an array of Promises!
-// Must await Promise.all: await Promise.all(urls.map(async url => await fetch(url)));
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── `forEach` doesn't await (it's not async-aware) ──
-items.forEach(async item => {
-    await process(item);  // forEach doesn't wait — all items start at once (fire and forget)
-});
-console.log("done");  // logs before any process() completes (forEach doesn't await)
-// Fix: use for...of (sequential) or Promise.all (concurrent)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Unhandled rejection in async function ──
-async function f() { throw new Error("oops"); }
-f();  // UnhandledPromiseRejection (no .catch, no try/catch in caller)
-// Fix: f().catch(console.error) or try { await f() } catch { ... }
-
-// ── Top-level await is ESM-only ──
-// In CommonJS or non-module scripts, top-level await is a SyntaxError.
-// Use async IIFE: (async () => { await ... })();
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── `return await` vs `return Promise` (minor performance difference) ──
-async function f1() { return Promise.resolve(42); }  // returns the Promise directly (no await overhead)
-async function f2() { return await Promise.resolve(42); }  // awaits first, then wraps in Promise.resolve
-// `return await` adds an extra microtask tick (negligible, but matters for stack traces and finally blocks)
-// `return await` ensures finally blocks run before the Promise resolves (important for cleanup).
-```
-::
-
-## 🧠 Quick Quiz
-
-What's the output order?
-
-::code-wrapper{language="javascript"}
-```javascript
-async function test() {
-    console.log("A");
-    await Promise.resolve();
-    console.log("C");
-}
-console.log("B");
-test();
-console.log("D");
+await Promise.all([deposit(50), deposit(30)]);
+console.log(balance);
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
-B
-A
-D
-C
-```
-::
+Logs `130` (or `150` if the first call took longer)—**losing one of the deposits instead of `180`**!
 
-1. `B` — `console.log("B")` runs first (synchronous, before `test()` is called)
-2. `A` — `test()` is called: `console.log("A")` runs synchronously inside `test`
-3. `test` hits `await` — **suspends** (returns control to the caller)
-4. `D` — `console.log("D")` runs (back in the main thread, `test` is suspended)
-5. `C` — `test` resumes as a microtask (after the current synchronous code finishes): `console.log("C")`
+Even though JavaScript is single-threaded, **concurrency bugs still happen across `await` boundaries**! Both calls run synchronously up to `await fetchFee(...)` and snapshot `current = 100`. Whoever finishes second overwrites `balance` using its stale `current` (`100 + 30 = 130`), wiping out the `+50` write!
 
-**The lesson**: `await` suspends the async function and yields control back to the caller. The code after `await` runs as a **microtask** (after the current synchronous code completes). This is why `D` prints before `C` even though `C` appears earlier in the source.
+Fix it by reading `balance` **after** the `await` (`balance += amount - fee` synchronously with no `await` inside the update expression), or serialize mutations through an async mutex/database transaction.
 
 </details>

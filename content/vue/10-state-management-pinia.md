@@ -7,6 +7,8 @@ tags: ["state", "management", "pinia"]
 
 # 10 — State Management with Pinia
 
+When unrelated parts of your application—a top navbar badge, a slide-out cart drawer, and a checkout route guard—all read and mutate the same domain state, prop drilling and ad-hoc singletons quickly break down. Pinia is Vue's official state layer: it eliminates Vuex's verbose string mutations, gives you full TypeScript inference out of the box, hooks directly into Vue DevTools time-travel, and isolates state per HTTP request during SSR. Under the hood, every Pinia store is a reactive object mounted inside an app-level `effectScope` managed by `createPinia()`, automatically unwrapping internal `ref`s and `computed`s on the store instance.
+
 **Practice goal** · Keep a store field reactive after extraction.
 
 ## Quick prediction
@@ -22,362 +24,185 @@ const { count } = useCartStore()
 <details>
 <summary>Check your reasoning</summary>
 
-Loses reactivity for primitive state. Use storeToRefs for state and getters.
+`count` loses all reactivity! Because a Pinia store instance is wrapped in `reactive()`, plain object destructuring copies the current primitive number (`0`) once. Always extract state and getters with `const { count } = storeToRefs(useCartStore())`, while destructuring actions directly from `useCartStore()`.
 
 </details>
 
-## Setup Store — Composition API Style
+## Setup Stores vs Options Stores
 
-::code-wrapper{language="typescript" filename="stores/user.ts"}
-```typescript
-import { defineStore, ref, computed } from '#imports'  // Nuxt auto-import; else from 'pinia'
+Pinia supports two store definitions. Modern Vue 3 & Pinia 3 codebases strongly favor **Setup Stores** because they let you use any composable (`useLocalStorage`, watchers, injected dependencies) directly inside the store.
 
-// ── defineStore with setup function (Composition API style) ──
-// More flexible than Options API stores: can use any composable, watcher, etc.
-export const useUserStore = defineStore('user', () => {
-  // ── State: refs ────────────────────────────────────────
-  const user = ref<{ id: number; name: string; email: string } | null>(null)
-  const token = ref<string | null>(null)
-  const loading = ref(false)
-
-  // ── Getters: computed ───────────────────────────────────
-  const isAuthenticated = computed(() => !!token.value && !!user.value)
-  const displayName = computed(() => user.value?.name ?? 'Guest')
-
-  // ── Actions: plain functions (can be async) ─────────────
-  async function login(credentials: { email: string; password: string }) {
-    loading.value = true
-    try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify(credentials),
-      })
-      const data = await res.json()
-      user.value = data.user
-      token.value = data.token
-      localStorage.setItem('token', data.token)  // persistence
-    } finally {
-      loading.value = false
-    }
-  }
-
-  function logout() {
-    user.value = null
-    token.value = null
-    localStorage.removeItem('token')
-  }
-
-  // ── Everything returned is part of the store's public API ──
-  // State (refs), getters (computed), and actions (functions) all exposed.
-  return { user, token, loading, isAuthenticated, displayName, login, logout }
-})
-```
-::
-
-## Options Store — The Alternative
+| Store Concept | Options Store (`{ state, getters, actions }`) | Setup Store (`() => { ... }`) |
+|---|---|---|
+| **State** | `state: () => ({ count: 0 })` | `const count = ref(0)` |
+| **Getters** | `getters: { double: (s) => s.count * 2 }` | `const double = computed(() => count.value * 2)` |
+| **Actions** | `actions: { inc() { this.count++ } }` | `function inc() { count.value++ }` |
+| **Built-in `$reset()`** | Automatic (re-runs `state()`) | Must define a custom `reset()` function (or plugin) |
+| **Composables / Watchers** | Awkward / limited | Native Composition API ergonomics |
 
 ::code-wrapper{language="typescript" filename="stores/cart.ts"}
 ```typescript
 import { defineStore } from 'pinia'
+import { ref, computed } from 'vue'
 
-// ── Options API style store: state/getters/actions separated ──
-// More structured, less flexible. Similar to Vue's Options API.
-export const useCartStore = defineStore('cart', {
-  // ── State: a function returning the initial state (like data()) ──
-  // MUST be a function (not a plain object) — fresh copy per store instance.
-  state: () => ({
-    items: [] as Array<{ id: number; name: string; price: number; qty: number }>,
-    couponCode: null as string | null,
-  }),
+export const useCartStore = defineStore('cart', () => {
+  const items = ref<{ id: string; price: number; qty: number }[]>([])
+  const count = computed(() => items.value.reduce((n, i) => n + i.qty, 0))
+  const total = computed(() => items.value.reduce((s, i) => s + i.price * i.qty, 0))
 
-  // ── Getters: like computed, access state via `this` ──
-  getters: {
-    count: (state) => state.items.reduce((sum, i) => sum + i.qty, 0),
+  function addItem(item: { id: string; price: number }) {
+    const found = items.value.find((i) => i.id === item.id)
+    found ? found.qty++ : items.value.push({ ...item, qty: 1 })
+  }
+  function reset() { items.value = [] }
 
-    // ── Getter with parameter: return a function from a getter ──
-    itemPrice: (state) => (id: number) =>
-      state.items.find(i => i.id === id)?.price ?? 0,
-
-    // ── Getter using another getter: access via `this` ──
-    total: (state) => {
-      return state.items.reduce((sum, i) => sum + i.price * i.qty, 0)
-    },
-    // For getters referencing other getters, use `this`:
-    // totalWithTax() { return this.total * 1.08 }
-  },
-
-  // ── Actions: methods, mutate state via `this` ──
-  actions: {
-    addItem(item: { id: number; name: string; price: number }) {
-      const existing = this.items.find(i => i.id === item.id)
-      if (existing) {
-        existing.qty++  // direct mutation — Pinia allows it
-      } else {
-        this.items.push({ ...item, qty: 1 })
-      }
-    },
-
-    removeItem(id: number) {
-      this.items = this.items.filter(i => i.id !== id)
-    },
-
-    // ── Actions can be async ──
-    async checkout() {
-      const res = await fetch('/api/checkout', {
-        method: 'POST',
-        body: JSON.stringify({ items: this.items, coupon: this.couponCode }),
-      })
-      if (res.ok) this.$reset()  // reset to initial state
-    },
-  },
+  return { items, count, total, addItem, reset }
 })
 ```
 ::
 
-## $patch — Batch Mutations for Performance
+## Extracting State Safely (`storeToRefs`) & Batching (`$patch`)
 
-::code-wrapper{language="typescript" filename="patch-mutations.ts"}
+Destructuring a store directly breaks reactivity for state and getters, while updating five store fields one by one emits five separate DevTools/subscriber events.
+
+**❌ Naive Store Usage — Broken Destructuring & Fragmented Mutations**
+
+::code-wrapper{language="typescript" filename="cart-bad.ts"}
 ```typescript
-import { useUserStore } from './stores/user'
-
-const store = useUserStore()
-
-// ── $patch with object: batch multiple state changes into one mutation ──
-// Triggers ONE re-render for all changes, not one per property.
-store.$patch({
-  user: { id: 1, name: 'Ada', email: 'ada@example.com' },
-  token: 'xyz',
-  loading: false,
-})
-
-// ── $patch with function: for complex mutations (arrays, nested objects) ──
-// The function receives `state` and can mutate it freely.
-// Pinia batches all mutations inside the function into one update.
-store.$patch((state) => {
-  state.user.name = 'Grace'
-  state.user.email = 'grace@example.com'
-  // Multiple mutations, single re-render batch.
-})
-
-// ── Direct mutation: also valid, triggers per-property ──
-store.user.name = 'Ada'       // one update
-store.token = 'abc'            // another update → two re-renders
-// Use $patch to batch when updating multiple properties simultaneously.
+const cart = useCartStore()
+const { count, total, addItem } = cart // ❌ count & total are dead number snapshots!
+cart.items.push({ id: '1', price: 10, qty: 1 })
+cart.items.push({ id: '2', price: 20, qty: 1 }) // fires two separate $subscribe mutations
 ```
 ::
 
-## Cross-Store Dependencies — Composing Stores
+**✅ Pro Fix — `storeToRefs` for State/Getters + `$patch` for Grouped Updates**
+
+::code-wrapper{language="typescript" filename="cart-good.ts"}
+```typescript
+import { storeToRefs } from 'pinia'
+
+const cart = useCartStore()
+const { count, total } = storeToRefs(cart) // ✅ Live reactive Refs
+const { addItem } = cart                   // ✅ Actions destructure directly
+
+cart.$patch((state) => {
+  state.items.push({ id: '1', price: 10, qty: 1 }, { id: '2', price: 20, qty: 1 })
+})
+```
+::
+
+**Why**: `storeToRefs()` skips methods/non-reactive keys and wraps every state property and getter in a linked `Ref`. `store.$patch(fn)` groups arbitrarily complex array mutations into a single atomic DevTools entry and single `$subscribe` flush.
+
+## Composing Multiple Stores Without Circular Deadlocks
+
+One store can read state or call actions from another store, provided you follow two rules: never call `useOtherStore()` at module top-level (before `createPinia()` mounts), and if two stores depend on *each other*, call the peer store **inside an action or getter**, not at the top of the setup function.
 
 ::code-wrapper{language="typescript" filename="stores/checkout.ts"}
 ```typescript
 import { defineStore } from 'pinia'
 import { useCartStore } from './cart'
-import { useUserStore } from './user'
+import { useAuthStore } from './auth'
 
-// ── One store can use another — call useXxxStore() inside actions ──
-// Don't call at store definition time (circular dependency risk).
-// Call inside actions or setup function body.
 export const useCheckoutStore = defineStore('checkout', () => {
-  const cart = useCartStore()
-  const user = useUserStore()
-
-  async function processPayment(paymentMethod: string) {
-    if (!user.isAuthenticated) throw new Error('Must be logged in')
-
-    const res = await fetch('/api/checkout', {
-      method: 'POST',
-      body: JSON.stringify({
-        items: cart.items,
-        userId: user.user?.id,
-        paymentMethod,
-      }),
-    })
-
-    if (res.ok) {
-      cart.$reset()  // clear cart after successful checkout
-    }
-
-    return res.json()
+  async function pay() {
+    const auth = useAuthStore()
+    const cart = useCartStore()
+    if (!auth.token) throw new Error('Unauthenticated')
+    await fetch('/api/pay', { method: 'POST', body: JSON.stringify(cart.items) })
+    cart.reset()
   }
-
-  return { processPayment }
+  return { pay }
 })
 ```
 ::
 
-## Store Persistence — Plugin Pattern
+## Pinia Plugins — Declarative Persistence & Telemetry
+
+`pinia.use()` runs a plugin hook once per store right as it initializes, letting you hydrate state from `localStorage`, attach `$subscribe` persistence, or wrap `$onAction` error telemetry across your entire app in 15 lines.
 
 ::code-wrapper{language="typescript" filename="plugins/persist.ts"}
 ```typescript
 import type { PiniaPluginContext } from 'pinia'
 
-// ── Pinia plugin: runs for every store, persists state to localStorage ──
-export function persistPlugin({ store, options }: PiniaPluginContext) {
-  // ── Opt-in: only persist stores with `persist: true` in options ──
-  if (!options.persist) return
-
-  const key = `pinia:${store.$id}`
-
-  // ── Hydrate from storage on store creation ──
+export function persistPlugin({ store }: PiniaPluginContext) {
+  if (typeof window === 'undefined') return // guard SSR
+  const key = `app:${store.$id}`
   const saved = localStorage.getItem(key)
-  if (saved) {
-    store.$patch(JSON.parse(saved))  // restore saved state
-  }
+  if (saved) store.$patch(JSON.parse(saved))
 
-  // ── Subscribe to state changes — save on every mutation ──
-  store.$subscribe((mutation, state) => {
-    // Debounce localStorage writes in production (mutations can be frequent)
+  store.$subscribe((_mutation, state) => {
     localStorage.setItem(key, JSON.stringify(state))
-  }, { detached: true })  // detached: keep subscription even after store disposed
-
-  // ── Alternative: use $onAction to persist only after specific actions ──
-  // store.$onAction(({ name, after }) => {
-  //   if (name === 'addToCart') after(() => localStorage.setItem(key, JSON.stringify(store.$state)))
-  // })
+  }, { detached: true })
 }
 ```
 ::
 
-::code-wrapper{language="typescript" filename="main.ts"}
+Passing `{ detached: true }` keeps the `$subscribe` callback alive even after the first component that instantiated the store unmounts.
+
+## SSR Hydration & Request Isolation
+
+On a Node/Edge SSR server, calling `createPinia()` once at module scope shares a single store dictionary across every concurrent visitor—leaking private cart and auth state! Always create a **fresh** `createPinia()` instance per incoming HTTP request, serialize `pinia.state.value` into the HTML response, and hydrate it on the client before mounting.
+
+::code-wrapper{language="typescript" filename="entry-client.ts"}
 ```typescript
+import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import { persistPlugin } from './plugins/persist'
+import App from './App.vue'
 
 const pinia = createPinia()
-pinia.use(persistPlugin)  // register plugin — applies to all stores
-
-app.use(pinia)
-```
-::
-
-## SSR Hydration — Request-Scoped State
-
-::code-wrapper{language="typescript" filename="ssr-hydration.ts"}
-```typescript
-import { createPinia } from 'pinia'
-
-// ── SSR: create a FRESH Pinia instance per request ──────
-// Module-scoped Pinia leaks state across requests (security bug).
-// Each request gets its own Pinia → stores are request-scoped.
-export function createApp() {
-  const pinia = createPinia()  // fresh per request
-
-  // ── On server: serialize state into HTML for client hydration ──
-  // After all onServerPrefetch hooks resolve:
-  const state = pinia.state.value  // all store states
-  // Inject into HTML: <script>window.__PINIA__ = ${JSON.stringify(state)}</script>
-
-  // ── On client: hydrate from serialized state ──
-  if (typeof window !== 'undefined' && window.__PINIA__) {
-    pinia.state.value = window.__PINIA__  // replace initial state with server state
-  }
-
-  return { pinia }
+if (window.__PINIA_STATE__) {
+  pinia.state.value = window.__PINIA_STATE__ // hydrate before any useXxxStore() call
 }
+createApp(App).use(pinia).mount('#app')
 ```
 ::
+
+*(Note: Nuxt's `@pinia/nuxt` module handles per-request isolation and `devalue` payload serialization automatically.)*
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-import { storeToRefs } from 'pinia'
-import { useUserStore } from './stores/user'
-
-// ── 1. storeToRefs — destructure store without losing reactivity ──
-// Direct destructuring breaks reactivity (same as reactive() destructuring).
-const store = useUserStore()
-const { user, isAuthenticated } = storeToRefs(store)  // ✅ refs, reactive
-const { login, logout } = store                      // ✅ actions are stable, no ref needed
-
-// ── 2. $reset — restore to initial state (Options API stores only) ──
-// Setup stores don't have $reset by default — implement manually:
-function reset() {
-  user.value = null
-  token.value = null
-  loading.value = false
-}
-
-// ── 3. $subscribe — watch all state changes ──
-store.$subscribe((mutation, state) => {
-  // mutation.type: 'direct' | 'patch object' | 'patch function'
-  console.log(mutation.type, state)
-})
-
-// ── 4. $onAction — hook into actions (before/after/error) ──
-store.$onAction(({ name, args, after, onError }) => {
-  console.log(`action ${name} started`, args)
-  after((result) => console.log(`${name} succeeded`, result))
-  onError((err) => console.error(`${name} failed`, err))
-})
-```
-::
+- **DevTools**: Return **every** state `ref` from a Setup Store—even private internal state! Pinia cannot track, SSR-serialize, or DevTools-inspect `ref`s hidden inside a setup closure that aren't returned.
+- **Testing**: Use `@pinia/testing`'s `createTestingPinia()` in Vitest component tests—it stubs all actions by default so components render against initial state without firing real API calls.
+- **Observability**: Hook `store.$onAction(({ name, after, onError }) => ...)` in a Pinia plugin to stream failed store actions and durations directly to Sentry or OpenTelemetry.
+- **Performance**: Do not replicate server cache pagination manually in Pinia if TanStack Query (`@tanstack/vue-query`) or Nuxt `useAsyncData` already manages deduplication, stale-while-revalidate, and cache eviction.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
+- **Gotcha — Calling `useXxxStore()` Outside `setup()` Before `app.use(pinia)`**: Calling `const auth = useAuthStore()` at the top level of `router/index.ts` throws `"getActivePinia() was called with no active Pinia"`. Always call `useAuthStore()` *inside* the `router.beforeEach(() => { ... })` callback.
+- **Trap — `$reset()` Throws on Setup Stores**: Calling `store.$reset()` on a function-based Setup Store throws a runtime error because Pinia cannot re-execute your closure without duplicating watchers. Either expose an explicit `reset()` action or register a 5-line `cloneDeep` reset plugin.
+- **Gotcha — Parameterized Getters Are Not Cached**: A getter that returns a function (`const byId = computed(() => (id: string) => items.value.find(...))`) caches only the outer function wrapper—every call `store.byId('42')` in a template `v-for` re-runs `.find()` from scratch. Build a `computed` `Map<string, Item>` lookup instead!
+- **Security — `JSON.stringify(pinia.state.value)` XSS in Raw SSR**: Embedding raw `JSON.stringify(state)` inside an HTML `<script>` tag lets a user whose name contains `</script><script>alert(1)` break out of the script block. Always serialize SSR state with `devalue` (as Nuxt does) or escape `<` as `\u003c`.
+
+## 🔍 Spot the Bug
+
+Why does this application crash on startup when importing the router in `main.ts`?
+
+::code-wrapper{language="typescript" filename="router/index.ts"}
 ```typescript
-// ── 1. Destructuring a store breaks reactivity ──
-// const { user } = useUserStore()  → user is a snapshot, not reactive
-// Fix: const { user } = storeToRefs(store)
+import { createRouter, createWebHistory } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 
-// ── 2. $reset only works on Options API stores ──
-// Setup (function) stores don't have $reset — Pinia can't know initial state.
-// Implement your own reset() action in setup stores.
-
-// ── 3. State must be serializable for persistence ──
-// localStorage stores strings — Date, Map, Set, class instances don't survive.
-// Use a custom replacer/reviver in JSON.stringify/parse, or avoid non-serializable state.
-
-// ── 4. Cross-store calls inside setup() body risk circular deps ──
-// Store A's setup calls useB(), Store B's setup calls useA() → infinite loop.
-// Call useXxxStore() inside ACTIONS, not at store definition time.
-
-// ── 5. SSR: module-scoped Pinia leaks state across requests ──
-// createPinia() must be called per-request, not at module scope.
-// Nuxt handles this automatically; custom SSR setups must do it manually.
-
-// ── 6. Getters with parameters are NOT cached ──
-// itemPrice(id) returns a function → recomputes every call.
-// Only parameter-less getters are cached (like computed).
-```
-::
-
-## 🧠 Spot the Bug
-
-A component destructures a Pinia store and the UI stops updating when the store changes.
-
-::code-wrapper{language="typescript" filename="StoreDestructureBug.ts"}
-```typescript
-import { useUserStore } from './stores/user'
-
-const store = useUserStore()
-const { user, isAuthenticated } = store  // ← destructured: no longer reactive
-const { login } = store                  // ← actions are fine to destructure
-
-// user is a plain object snapshot, not a ref.
-// When store.user changes, this `user` variable doesn't update.
+const auth = useAuthStore() // 💥 Crashes immediately at import time!
+export const router = createRouter({ history: createWebHistory(), routes: [] })
+router.beforeEach((to) => (to.meta.auth && !auth.token ? '/login' : true))
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Destructuring a store copies the current values out of the reactive state. Like destructuring a `reactive()` object, the local variables are snapshots — they don't track future store changes.
+ES module `import` statements are hoisted and evaluated *before* `main.ts` runs `app.use(createPinia())`. Calling `useAuthStore()` at module top-level fails immediately because no active Pinia instance exists yet (and in SSR, module-level store references leak state across requests).
 
-**Fix** — use `storeToRefs()` for state/getters, destructure actions directly:
+**Fix** — defer `useAuthStore()` until inside the `router.beforeEach` navigation callback, which runs after `app.use(pinia)`:
 
-::code-wrapper{language="typescript" filename="StoreDestructureFixed.ts"}
+::code-wrapper{language="typescript"}
 ```typescript
-import { storeToRefs } from 'pinia'
-import { useUserStore } from './stores/user'
-
-const store = useUserStore()
-const { user, isAuthenticated } = storeToRefs(store)  // refs — reactive
-const { login } = store  // actions are stable functions, safe to destructure
+router.beforeEach((to) => {
+  const auth = useAuthStore()
+  return to.meta.auth && !auth.token ? '/login' : true
+})
 ```
 ::
-
-**The lesson**: `storeToRefs()` converts store state and getters to refs (like `toRefs()` for reactive objects). Actions are plain functions and don't need wrapping — destructure them directly.
 
 </details>

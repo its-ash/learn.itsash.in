@@ -7,460 +7,217 @@ tags: ["reactivity", "fundamentals"]
 
 # 03 — Reactivity Fundamentals
 
-**Practice goal** · Keep a destructured count reactive.
+Reactivity in Vue is a runtime publish-subscribe dependency graph (`WeakMap<target, Map<key, Set<ReactiveEffect>>>`). Whenever a component render function, `computed`, or watcher runs, Vue sets it as the currently active effect; every reactive property it reads calls `track()` to subscribe, and every property write calls `trigger()` to re-run only those exact subscribers. Once you picture reactivity as **intercepted property access on a container**, every rule around `.value`, destructuring, reassignment, and `shallowRef` becomes obvious rather than magical.
+
+**Practice goal** · Destructure properties from a `reactive()` object without severing their live connection to the Proxy.
 
 ## Quick prediction
 
-What happens in this Vue example?
+What does `console.log(n)` output here?
 
 ::code-wrapper{language="typescript"}
 ```typescript
-const state = reactive({ n: 0 }); const { n } = state; state.n++; console.log(n)
+const state = reactive({ n: 0 })
+const { n } = state
+state.n++
+console.log(n)
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 0. Destructuring copies a primitive. Use toRefs for a live binding.
+It logs **`0`**. JavaScript primitives (`number`, `string`, `boolean`) are copied by value. `const { n } = state` reads `state.n` once (`0`) and stores a plain primitive number in `n`, completely disconnected from `state`'s Proxy. Use `const { n } = toRefs(state)` and read `n.value` to keep a live link.
 
 </details>
 
-## Dependency Tracking — How Vue Knows What to Re-render
+## `ref()` vs `reactive()` — Choosing the Right Container
 
-::code-wrapper{language="typescript" filename="reactivity-core.ts"}
+JavaScript `Proxy` can only wrap **objects**, never primitives like `0` or `'hello'`. Vue solves this with two primitives:
+
+| API | How It Tracks | Whole-Value Replacement | Best Default Choice |
+|---|---|---|---|
+| `ref(val)` | Wraps any value in an object with getter/setter on `.value` (objects inside become `reactive()` automatically) | ✅ `data.value = nextObj` triggers subscribers | **Primary default** for primitives, replaceable API payloads, and composable returns |
+| `reactive(obj)` | Wraps an object directly in a `Proxy` (no `.value` needed) | ❌ Reassigning `let s = reactive(...)` breaks tracking | Tightly grouped mutable form fields or local state objects never replaced wholesale |
+
+### The `reactive()` Reassignment Trap
+
+**❌ Naive — Reassigning a `reactive` variable when new data arrives:**
+
+::code-wrapper{language="typescript"}
 ```typescript
-import { reactive, effect, track, trigger, targetMap } from 'vue'
-
-// ── Simplified Vue 3 reactivity core (the actual implementation) ──
-// Internally Vue maintains a WeakMap<targetObject, Map<key, Set<Effect>>>
-// called targetMap. This is the dependency graph.
-
-// ── effect(fn): runs fn, registers fn as a dependency of every reactive
-//    property it READS during this execution. Re-runs fn when any of those
-//    properties are WRITTEN to. ──
-
-const state = reactive({ count: 0 })
-
-effect(() => {
-  // During this fn's execution, reading state.count calls track(state, 'count')
-  // track() adds this effect to the Set at targetMap.get(state).get('count')
-  console.log(state.count)
-})
-
-state.count = 1  // trigger(state, 'count') → re-runs the effect above → logs 1
-
-// ── The dependency graph after the effect runs: ──────────
-// targetMap = WeakMap {
-//   { count: 0 } => Map {
-//     'count' => Set { [effectFn] }
-//   }
-// }
-// Multiple effects reading the same property → all in the same Set.
-// Writing triggers ALL effects in that Set, in creation order.
+let user = reactive({ name: 'Ada' })
+// ❌ Orphans the original Proxy! Templates still bound to old Proxy never update:
+user = reactive({ name: 'Grace' })
 ```
 ::
 
-## ref vs reactive — When to Use Which
+**✅ Pro Fix — Use `ref()` whenever you replace the entire object, or `Object.assign` into `reactive`:**
 
-::code-wrapper{language="typescript" filename="ref-vs-reactive.ts"}
+::code-wrapper{language="typescript"}
 ```typescript
-import { ref, reactive, computed, watch, type Ref } from 'vue'
-
-// ── ref(): wraps a single value in { value: T } ──
-// Required for primitives (string, number, boolean) — can't Proxy a primitive.
-// Also works for objects, but adds an extra .value dereference.
-const count = ref(0)          // { value: 0 } with reactive get/set on .value
-count.value++                 // mutation via .value
-const doubled = computed(() => count.value * 2)  // read via .value
-
-// ── reactive(): wraps an object in a Proxy ──
-// No .value needed — property access is directly reactive.
-// Best for grouped state (a form, a config object, a user record).
-const form = reactive({
-  email: '',
-  password: '',
-  rememberMe: false,
-})
-form.email = 'ada@example.com'  // direct mutation, no .value
-
-// ── Rule of thumb: ─────────────────────────────────────
-// Single primitive          → ref()
-// Grouped object state      → reactive()
-// Replacing the entire value → ref() (reactive() can't be reassigned)
-
-// ── The reassignment trap with reactive(): ─────────────
-let config = reactive({ theme: 'dark' })
-// config = reactive({ theme: 'light' })  // ❌ replaces the binding,
-//   old Proxy is orphaned, components still bound to the OLD Proxy don't update.
-// Use ref for anything that needs full replacement:
-const configRef = ref({ theme: 'dark' })
-configRef.value = { theme: 'light' }      // ✅ ref.value reassignment triggers
+const user = ref({ name: 'Ada' })
+user.value = { name: 'Grace' } // ✅ .value setter triggers every subscriber cleanly
 ```
 ::
 
-## Template Unwrapping — Where .value Disappears
+**Why:** Reactivity lives on the `Proxy` reference, not the local JavaScript `let` variable binding. Reassigning a `let` variable points your local variable to a brand-new Proxy while the component's render effect remains subscribed to the old Proxy.
 
-::code-wrapper{language="vue" filename="Unwrapping.vue"}
-```vue
-<script setup lang="ts">
-import { ref, reactive, computed, type Ref } from 'vue'
+## Destructuring Without Losing Reactivity (`toRefs` & `toRef`)
 
-const count = ref(0)
-const user = reactive({ name: 'Ada', roles: ['admin'] })
-// ── Refs inside reactive objects are auto-unwrapped ──
-// Accessing state.count gives 0, not the ref object.
-const state = reactive({
-  count,           // ref → unwrapped to .value automatically
-  label: 'Total',
-})
+Destructuring a `reactive()` object (or returning `{ ...state }` from a composable) copies values out and kills reactivity. Repair the link with `toRefs()` or `toRef()`:
 
-// ── But refs in arrays/Maps are NOT unwrapped ──
-const mixed = ref<Ref<number>[]>([ref(1), ref(2)])
-// mixed.value[0] is a Ref<number>, not 1 — must use .value
-
-// ── Computed returns a ref-like (readonly ref) ──
-const upper = computed(() => user.name.toUpperCase())
-</script>
-
-<template>
-  <!-- Templates auto-unwrap top-level refs: count.value → count -->
-  <p>{{ count }}</p>           <!-- 0, not [object Object] -->
-  <p>{{ upper }}</p>           <!-- "ADA" -->
-
-  <!-- Reactive object properties accessed directly: -->
-  <p>{{ user.name }}</p>      <!-- "Ada" -->
-  <p>{{ state.count }}</p>     <!-- 0 (unwrapped from the ref inside reactive) -->
-</template>
-```
-::
-
-### Anti-Pattern: Destructuring Reactive Objects
-
-::code-wrapper{language="typescript" filename="destructuring-trap.ts"}
+::code-wrapper{language="typescript"}
 ```typescript
-import { reactive, watchEffect } from 'vue'
+import { reactive, toRefs, toRef } from 'vue'
 
-const state = reactive({ count: 0, label: 'Total' })
+const form = reactive({ email: 'ada@dev.io', role: 'admin' })
+const { email, role } = toRefs(form) // each key becomes a linked Ref<T>
+const missingKey = toRef(form, 'role') // links a single key (even optional ones)
 
-// ❌ WRONG: destructuring breaks reactivity
-const { count, label } = state
-// `count` is now a plain number (0), disconnected from the Proxy.
-// Mutating state.count does NOT update the local `count` variable.
-watchEffect(() => {
-  console.log(count)  // logs 0 once, never again — count is not reactive
-})
-state.count = 5  // the effect does NOT re-run; local `count` is still 0
+form.email = 'grace@dev.io'
+console.log(email.value) // 'grace@dev.io' — reads directly through form's Proxy!
 ```
 ::
 
-::code-wrapper{language="typescript" filename="destructuring-fix.ts"}
+## Automatic Ref Unwrapping Rules
+
+For ergonomics, Vue unwraps `.value` automatically in **two specific places** — and deliberately does **not** unwrap in collections:
+
+1. **Templates (top-level refs only)**: `const count = ref(0)` renders via `{{ count }}` with no `.value`.
+2. **Direct properties inside `reactive({})`**: `const state = reactive({ count: ref(0) })` unwraps `state.count` as a `number`.
+3. **Arrays, `Map`, and `Set` do NOT auto-unwrap**:
+
+::code-wrapper{language="typescript"}
 ```typescript
-import { reactive, toRefs, toRef, watchEffect } from 'vue'
-
-const state = reactive({ count: 0, label: 'Total' })
-
-// ✅ FIX 1: toRefs() — converts each property to a ref linked to the source
-// Each ref's .value reads/writes through the original reactive object's Proxy.
-const { count, label } = toRefs(state)
-// count is Ref<number>; count.value === 0; state.count = 5 → count.value === 5
-
-// ✅ FIX 2: toRef() — single property (lazy, doesn't evaluate until .value read)
-const countRef = toRef(state, 'count')
-// Useful when the property may not exist yet on the reactive object.
-
-watchEffect(() => {
-  console.log(count.value)  // re-runs when state.count changes
-})
-state.count = 5  // effect re-runs, logs 5
+const list = reactive([ref(10), ref(20)])
+console.log(list[0].value) // ✅ 10 — arrays do NOT auto-unwrap nested refs!
 ```
 ::
 
-## Custom Ref — Factory Pattern for Debounced Search
+## `shallowRef()` — Fast Updates for Large Immutable Data
+
+By default, `ref(hugeArray)` recursively converts every nested object into a deep `reactive()` Proxy on access. For a 10,000-row API payload, chart dataset, or GeoJSON feature list, deep Proxy wrapping wastes memory and CPU when you never mutate nested fields in place.
+
+`shallowRef()` tracks **only `.value` replacement** and leaves inner objects untouched:
+
+::code-wrapper{language="typescript"}
+```typescript
+import { shallowRef, triggerRef } from 'vue'
+
+const rows = shallowRef<{ id: number; score: number }[]>([])
+rows.value = await fetchTenThousandRows() // ✅ triggers UI update, zero deep Proxies
+
+rows.value[0].score = 99 // ⚠️ silent: nested mutation is NOT tracked
+triggerRef(rows)         // ✅ escape hatch if you must mutate in place
+```
+::
+
+## `customRef()` — Fine-Grained Track/Trigger Control
+
+`customRef` gives you direct control over `track()` and `trigger()`, making patterns like a debounced `v-model` ref clean and reusable:
 
 ::code-wrapper{language="typescript" filename="useDebouncedRef.ts"}
 ```typescript
 import { customRef, type Ref } from 'vue'
 
-// ── customRef: gives manual control over track/trigger ──
-// Factory: lets you intercept reads and writes to a ref.
-// Use cases: debounce, lazy evaluation, sync with external storage.
-export function useDebouncedRef<T>(initial: T, delay = 200): Ref<T> {
-  let value = initial
+export function useDebouncedRef<T>(value: T, delay = 250): Ref<T> {
   let timer: ReturnType<typeof setTimeout>
-
-  return customRef<T>((track, trigger) => ({
-    get() {
-      // track(): register the reading effect as a dependency
-      // Without this, the effect won't re-run when the ref changes.
-      track()
-      return value
-    },
-    set(newValue: T) {
+  return customRef((track, trigger) => ({
+    get() { track(); return value },
+    set(next) {
       clearTimeout(timer)
-      timer = setTimeout(() => {
-        value = newValue
-        // trigger(): notify all registered effects to re-run
-        // Without this, the value changes but no one re-renders.
-        trigger()
-      }, delay)
+      timer = setTimeout(() => { value = next; trigger() }, delay)
     },
   }))
 }
-
-// ── Usage in a component: ──────────────────────────────
-// const searchQuery = useDebouncedRef('', 300)
-// <input v-model="searchQuery" /> — input updates immediately,
-// but reactive consumers (computed, watch, template) only see
-// changes 300ms after the last keystroke.
 ```
 ::
 
-## shallowRef — Large Data Without Deep Tracking
+## Immutability & Escapes: `readonly()`, `markRaw()`, `effectScope()`
 
-::code-wrapper{language="typescript" filename="shallow-ref.ts"}
+- **`readonly(state)`**: Wraps an object or ref in a read-only Proxy so consumers can read reactively without mutating store/composable internals directly:
+
+::code-wrapper{language="typescript"}
 ```typescript
-import { shallowRef, watch, triggerRef } from 'vue'
-
-// ── shallowRef: only .value access is reactive ──
-// The object inside is NOT made reactive — no deep Proxy.
-// Mutating nested properties does NOT trigger effects.
-// Only replacing .value (or calling triggerRef) triggers updates.
-const hugeList = shallowRef<{ id: number; data: ArrayBuffer }[]>([])
-
-// ✅ Replacing .value triggers re-render:
-hugeList.value = newArray
-
-// ❌ Mutating in place does NOT trigger:
-hugeList.value.push(newItem)  // array changes, but Vue doesn't know
-
-// ✅ Force-trigger after in-place mutation:
-hugeList.value.push(newItem)
-triggerRef(hugeList)  // manually notifies all dependents
-
-// ── Why use shallowRef for large data: ──────────────────
-// reactive() walks every nested property and installs Proxies recursively.
-// For 10,000-item arrays of objects, that's 10,000+ Proxies — expensive init.
-// shallowRef avoids this: one ref wrapper, zero nested Proxies.
-// Use for: API response data, chart datasets, WebGL buffers, large table rows.
-```
-::
-
-## readonly and shallowReadonly — Immutable Views
-
-::code-wrapper{language="typescript" filename="readonly-state.ts"}
-```typescript
-import { reactive, readonly, shallowReadonly, isReadonly } from 'vue'
-
-const state = reactive({
-  user: { name: 'Ada', prefs: { theme: 'dark' } },
-  tokens: ['abc', 'def'],
-})
-
-// ── readonly(): deep — every nested property becomes read-only ──
-// Writing to any level throws in dev (silently fails in prod).
-const protectedState = readonly(state)
-// protectedState.user.name = 'X' → TypeError in dev
-// protectedState.user is also readonly (deep recursion)
-
-// ── shallowReadonly(): only top-level keys are locked ──
-// Nested objects remain mutable — cheaper for large trees.
-const shallowProtected = shallowReadonly(state)
-// shallowProtected.user = {}          → TypeError (top-level)
-// shallowProtected.user.name = 'X'      → ✅ allowed (nested not locked)
-
-// ── Use case: provide readonly to components, keep mutable internally ──
-// Parent owns the mutable reactive state; passes readonly() to children.
-// Children can read but can't mutate — forces event-based updates.
-export function useUserStore() {
-  const state = reactive({ user: null as User | null })
-  return {
-    state: readonly(state),    // consumers get immutable view
-    setUser: (u: User) => { state.user = u },  // mutations via explicit API
-  }
+export function useCounter() {
+  const count = ref(0)
+  return { count: readonly(count), inc: () => count.value++ }
 }
 ```
 ::
 
-## markRaw — Permanently Exclude from Reactivity
-
-::code-wrapper{language="typescript" filename="mark-raw.ts"}
-```typescript
-import { reactive, markRaw, isReactive } from 'vue'
-
-// ── markRaw(): marks an object so reactive() will NEVER wrap it ──
-// The object is stored as-is, no Proxy created, no tracking installed.
-const mapInstance = markRaw(new Map([['key', 'value']]))
-const state = reactive({ map: mapInstance })
-console.log(isReactive(state.map))  // false — raw, not reactive
-
-// ── When to use: ────────────────────────────────────────
-// 1. Third-party class instances (Map, Set, Date, custom classes)
-//    that have their own internal state — Proxy wrapping can break them.
-// 2. Large binary data (ArrayBuffer, ImageData) — no point in tracking.
-// 3. Renderer objects (WebGL contexts, chart instances).
-
-// ⚠️ markRaw is PERMANENT — once marked, the object can never be made reactive.
-// Use reactive() first if you need tracking, markRaw only for true escapes.
-```
-::
-
-## effectScope — Lifecycle-Managed Effect Grouping
-
-::code-wrapper{language="typescript" filename="effect-scope.ts"}
-```typescript
-import { effectScope, ref, watchEffect, onScopeDispose } from 'vue'
-
-// ── effectScope: groups multiple effects for collective cleanup ──
-// When the scope is stopped, ALL effects inside are auto-disposed.
-// Critical for composables that create effects that must be cleaned up
-// when the hosting component unmounts (or when the scope is manually stopped).
-
-function useMouseTracker() {
-  const x = ref(0)
-  const y = ref(0)
-
-  const scope = effectScope()
-
-  scope.run(() => {
-    // All effects created inside run() are registered with this scope.
-    watchEffect(() => {
-      window.addEventListener('mousemove', (e) => {
-        x.value = e.clientX
-        y.value = e.clientY
-      })
-    })
-
-    // onScopeDispose: runs when the parent scope stops — cleanup listeners.
-    onScopeDispose(() => {
-      window.removeEventListener('mousemove', handler)
-    })
-  })
-
-  return { x, y, stop: () => scope.stop() }
-  // scope.stop() tears down ALL effects and runs all onScopeDispose callbacks.
-}
-
-// ── In a component, <script setup> creates an effectScope automatically ──
-// All watch/watchEffect created in setup() are bound to the component's scope.
-// Component unmount → scope.stop() → all effects disposed. No manual cleanup needed.
-```
-::
+- **`markRaw(instance)`**: Permanently tags an object so `reactive()` will **never** wrap it in a Proxy. Essential for class instances with private `#fields`, WebGL contexts, Monaco Editor instances, or Vue component definitions stored inside state.
+- **`effectScope()`**: Groups multiple `computed` and `watch` effects so a single `scope.stop()` disposes all of them at once (used internally by `<script setup>` and Pinia stores, and ideal for shared singleton composables).
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
+- **Idiom (`toValue` in composables)**: Accept `MaybeRefOrGetter<T>` (`T | Ref<T> | (() => T)`) in your composables and normalize with `toValue(input)` (Vue 3.3+). Callers can pass a plain value, a `ref`, or a getter `() => props.id` seamlessly:
+
+::code-wrapper{language="typescript"}
 ```typescript
-import { ref, unref, toValue, isRef, isReactive, isProxy, toRaw } from 'vue'
-
-// ── 1. unref() vs toValue() — normalize refs to values ──
-const r = ref(42)
-unref(r)           // 42 — unwraps if ref, returns value as-is if not
-toValue(r)         // 42 — also unwraps refs AND getters (computed-like)
-// toValue is newer (3.3+), handles: ref, computed, getter function, plain value.
-
-// ── 2. toRaw() — get the underlying object behind a reactive Proxy ──
-const state = reactive({ a: 1 })
-toRaw(state)  // { a: 1 } — the original object, no Proxy wrapper
-// Useful for passing reactive state to libraries that don't expect Proxies.
-
-// ── 3. isProxy() / isReactive() / isReadonly() — type guards ──
-isProxy(state)      // true — it's a reactive or readonly proxy
-isReactive(state)   // true — it's a reactive proxy
-isReadonly(state)   // false
-
-// ── 4. ref unwrapping in reactive() is shallow at one level ──
-// reactive({ count: ref(0) }).count → 0 (unwrapped)
-// But reactive({ nested: { count: ref(0) } }).nested.count → ref(0) (NOT unwrapped)
-// Unwrapping only happens at the direct property level, not nested.
+import { toValue, type MaybeRefOrGetter } from 'vue'
+function useUrl(path: MaybeRefOrGetter<string>) {
+  return computed(() => `https://api.example.com${toValue(path)}`)
+}
 ```
 ::
+
+- **Performance**: Prefer `shallowRef` over `ref` whenever storing immutable data structures, Redux/XState snapshots, or large JSON responses that are always replaced via `.value = newPayload`.
+- **Debug (`onTrack` / `onTrigger`)**: Pass `{ onTrigger(e) { debugger } }` to `computed` or `watch` in development to pause the exact moment a rogue mutation dirties your state and inspect `e.key`, `e.oldValue`, and `e.newValue`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
+- **Gotcha (Private `#fields` break inside `reactive()`)**: JavaScript private class fields (`#secret`) check brand identity on `this`. Accessing a method through a `Proxy` without binding or `markRaw` throws `TypeError: Cannot read private member from an object whose class did not declare it` (for example, native `Date` or custom SDK classes). Store third-party SDK instances in `shallowRef()` or wrap them with `markRaw()`.
+- **Gotcha (Proxy identity `!==` raw object)**: Wrapping an object in `reactive(raw)` returns a *different* identity (`proxy !== raw`). Calling `reactiveArray.includes(rawItem)` checks securely in Vue 3 because Vue overrides array search methods (`includes`, `indexOf`, `lastIndexOf`), **but** `Set.prototype.has` or strict `===` comparisons between raw and proxied references can still mismatch if you mix raw and reactive references!
+
+::code-wrapper{language="typescript"}
 ```typescript
-import { ref, reactive, computed, watch } from 'vue'
-
-// ── 1. reactive() + destructuring = lost reactivity ──
-const s = reactive({ a: 1 })
-const { a } = s  // a is now 1 (plain number), NOT reactive
-s.a = 2          // the local `a` is still 1 — no connection
-// Fix: use toRefs() before destructuring.
-
-// ── 2. ref() in reactive arrays is NOT unwrapped ──
-const arr = reactive([ref(1), ref(2)])
-arr[0]  // ref(1), NOT 1 — arrays don't unwrap nested refs
-// Only direct properties of reactive objects unwrap. Arrays, Maps don't.
-
-// ── 3. Reassigning a reactive() variable breaks the Proxy ──
-let state = reactive({ count: 0 })
-state = reactive({ count: 1 })  // old Proxy orphaned, bindings lost
-// Fix: use ref() if you need to replace the whole value.
-
-// ── 4. computed() is lazy — won't run until read ──
-const expensive = computed(() => heavyCalc(state.count))
-// If nothing reads expensive.value, heavyCalc never runs.
-// To force eager evaluation, use watchEffect (immediate, not lazy).
-
-// ── 5. Circular references in reactive objects ──
-const a = reactive({})
-const b = reactive({ parent: a })
-a.child = b  // circular ref — Vue handles this fine (Proxy doesn't recurse on creation)
-// But watch with deep:true on a circular structure can cause infinite loops.
-
-// ── 6. Map/Set inside reactive() — methods return reactive versions ──
-const map = reactive(new Map([['k', { v: 1 }]]))
-map.get('k')  // returns a REACTIVE proxy of the stored object
-// This is why Map/Set work with reactivity in Vue 3 — Vue wraps values on get.
+const raw = { id: 1 }
+const proxy = reactive(raw)
+console.log(proxy === raw) // false! Use toRaw(proxy) === raw when comparing identity
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha (Nested ref in template object)**: In Vue 3.1+, top-level refs unwrap anywhere in templates (`{{ count + 1 }}`), *except* if a ref is nested inside a plain non-reactive JS object (`const obj = { count: ref(0) }`). Doing `{{ obj.count + 1 }}` evaluates `"[object Object]1"` unless `obj` is reactive or `obj.count` is destructured at top level!
 
-A developer destructures a reactive form object and loses reactivity in the extracted fields.
+## 🔍 Spot the Bug
 
-::code-wrapper{language="typescript" filename="DestructuringBug.ts"}
+A composable tracks network status, yet components calling `const { isOnline } = useNetwork()` never re-render when the browser goes offline.
+
+::code-wrapper{language="typescript" filename="useNetwork.ts"}
 ```typescript
-import { reactive, watchEffect } from 'vue'
+import { reactive, onMounted, onUnmounted } from 'vue'
 
-const form = reactive({ email: '', password: '' })
-
-function handleSubmit() {
-  const { email, password } = form  // plain strings — disconnected from Proxy
-  api.login(email, password)        // always sees initial '' values
+export function useNetwork() {
+  const state = reactive({ isOnline: true })
+  const update = () => { state.isOnline = navigator.onLine }
+  onMounted(() => window.addEventListener('offline', update))
+  onUnmounted(() => window.removeEventListener('offline', update))
+  return { ...state }
 }
-
-watchEffect(() => {
-  // This effect reads `form.email` directly — still reactive
-  console.log('email changed:', form.email)
-})
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Destructuring a reactive object copies the *current values* out of the Proxy. The local `email` and `password` are plain strings with no connection to the reactive system — they're snapshots, not live references.
+`return { ...state }` uses object spread on a `reactive()` object! Spread copies `state.isOnline`'s current boolean value (`true`) into a **plain, non-reactive JavaScript object**, severing the Proxy connection before the caller even receives it.
 
-**Fix** — use `toRefs()` to create refs that read/write through the original Proxy:
+**Fix** — either use individual `ref()`s (the recommended Vue composable convention) or return `toRefs(state)`:
 
-::code-wrapper{language="typescript" filename="DestructuringFixed.ts"}
+::code-wrapper{language="typescript" filename="useNetwork.ts"}
 ```typescript
-import { reactive, toRefs } from 'vue'
+import { ref, readonly, onMounted, onUnmounted } from 'vue'
 
-const form = reactive({ email: '', password: '' })
-
-// toRefs creates ref wrappers that delegate to the original reactive object
-const { email, password } = toRefs(form)
-
-function handleSubmit() {
-  // email.value and password.value read through the Proxy — always current
-  api.login(email.value, password.value)
+export function useNetwork() {
+  const isOnline = ref(true)
+  const update = () => { isOnline.value = navigator.onLine }
+  onMounted(() => window.addEventListener('offline', update))
+  onUnmounted(() => window.removeEventListener('offline', update))
+  return { isOnline: readonly(isOnline) }
 }
 ```
 ::
-
-**The lesson**: destructuring a `reactive()` object severs the reactive link. `toRefs()` repairs it by creating per-property refs that proxy through to the original object's getters/setters.
 
 </details>

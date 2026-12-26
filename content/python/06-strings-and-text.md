@@ -1,379 +1,221 @@
 ---
 title: "06 — Strings & Text"
 description: "`str` methods, f-strings, encodings, `bytes` vs `str`, `re`."
-section: "Intermediate"
+section: "Foundations"
 tags: ["strings", "text"]
 ---
 
 # 06 — Strings & Text
 
-**Practice goal** · Compare identifiers while retaining their display spelling.
+Human text is far trickier than ASCII arrays of 1-byte characters. In Python 3, **`str` is an immutable sequence of Unicode code points**, strictly separated from **`bytes` (raw binary octets)**. Under the hood, CPython stores each `str` compactly (1, 2, or 4 bytes per code point depending on the highest character present, per PEP 393) and requires an explicit codec like UTF-8 whenever text crosses a network, file, or database boundary. Thinking clearly about **code points vs. visual graphemes vs. encoded bytes** prevents corrupted text, broken string stripping, and regex security bypasses.
+
+**Practice goal** · Manipulate, format, normalize, encode, and validate Unicode strings safely without off-by-one byte assumptions or regex traps.
 
 ## Quick prediction
 
-What happens here, and why?
+What does this print, and why is `.casefold()` stronger than `.lower()`?
 
 ::code-wrapper{language="python"}
 ```python
-print("Straße".casefold() == "STRASSE".casefold())
+print("Straße".lower() == "STRASSE".lower(), "Straße".casefold() == "STRASSE".casefold())
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints True. Case folding expands sharp s. Keep the original for display.
+It prints `False True`. `"Straße".lower()` keeps `'ß'`, whereas `.casefold()` performs full Unicode case-insensitive folding (`'ß'` → `'ss'`), making `.casefold()` the right tool for case-insensitive identifier or search matching (while keeping the original string for UI display).
 
 </details>
 
-## Strings Are Immutable Sequences of Code Points
+## Code Points, Bytes & Unicode Normalization
+
+`str` objects are **immutable**—every transformation returns a new `str`. Crucially, `len(s)` counts **Unicode code points**, which is neither the byte length nor always the number of visual characters (grapheme clusters) on screen:
 
 ::code-wrapper{language="python"}
 ```python
-s = "hello"
-# s[0] = "H"          # TypeError: 'str' object does not support item assignment
-s = "H" + s[1:]       # build a NEW string instead
-print(s)              # Hello
-
-t = s
-s += "!"              # s points to a new string; t still points to the old one
-print(t, s)           # Hello Hello!
+print(len("café"), len("café".encode("utf-8")))  # 4 code points vs 5 UTF-8 bytes
+print(len("🇺🇸"), "🇺🇸"[::-1])                     # 2 code points (U+S); reversed -> '🇸🇺'!
 ```
 ::
 
-`len()` counts **code points**, not bytes and not "what you see":
+Even worse, two strings can render identically on screen yet compare `False` with `==` if one uses a single precomposed code point (`é` = `U+00E9`) and the other uses `e` + a combining acute accent (`U+0065 U+0301`, standard on macOS filenames!):
 
 ::code-wrapper{language="python"}
 ```python
-print(len("café"))                  # 4 code points
-print(len("café".encode("utf-8")))  # 5 bytes — é takes 2 bytes in UTF-8
-print(len("🇺🇸"))                   # 2 — a flag is TWO code points
-print(ord("A"), chr(97))            # 65 'a'
-```
-::
-
-**Tricky**: two strings can look identical but not be equal:
-
-::code-wrapper{language="python"}
-```python
-a = "café"            # é as ONE code point (U+00E9)
-b = "cafe\u0301"      # e + combining accent (TWO code points)
-print(a, b)           # café café  — same on screen
-print(a == b)         # False
-print(len(a), len(b)) # 4 5
-
 import unicodedata
-print(unicodedata.normalize("NFC", b) == a)   # True — normalize user input before comparing
+
+a, b = "caf\u00e9", "cafe\u0301"
+print(a == b, len(a), len(b))  # False 4 5 — visually identical!
+print(unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b))  # True
 ```
 ::
 
-And reversing a flag gives a different flag:
+Always `unicodedata.normalize("NFC", text)` user-supplied strings before hashing, deduplicating, or comparing them in auth and search layers.
+
+## Indexing & Slicing
+
+Direct indexing (`s[i]`) returns a 1-character `str` and raises `IndexError` out of bounds, whereas **slicing (`s[start:stop:step]`) clamps silently and never raises `IndexError`**:
 
 ::code-wrapper{language="python"}
 ```python
-print("🇺🇸"[::-1])     # 🇸🇺 — the code points U,S became S,U
+s = "Hello, Python!"
+print(s[0], s[-1], s[7:13])    # 'H' '!' 'Python'
+print(s[::-1], s[999:1005])    # '!nohtyP ,olleH' '' (clamped safely)
 ```
 ::
 
-## Indexing and Slicing
+## Essential String Methods & Classic Traps
+
+### Prefix / Suffix Stripping Trap
+
+`strip(chars)`, `lstrip(chars)`, and `rstrip(chars)` treat their argument as a **bag of individual characters to strip in any order**—NOT an exact prefix or suffix!
+
+❌ **Naive** (`.rstrip(".txt")` eats the trailing `'t'` off `"report"`!):
 
 ::code-wrapper{language="python"}
 ```python
-s = "Hello, World!"
-print(s[0])          # 'H'
-print(s[-1])           # '!'          — negative indices count from the end
-print(s[7:12])           # 'World'
-print(s[:5])                # 'Hello'
-print(s[7:])                  # 'World!'
-print(s[::-1])                  # '!dlroW ,olleH'  — reverse via step -1
-print(s[::2])                     # 'Hlo ol!'        — every other character
-print(s[100:200])                   # ''  — out-of-range slices never raise, just return empty/partial
+print("report.txt".rstrip(".txt"))        # 'repor' <- BUG!
 ```
 ::
 
-**Best practice**: slicing never raises `IndexError`, even for wildly out-of-range bounds — it clamps silently. Direct indexing (`s[100]`) *does* raise `IndexError`. This asymmetry is worth internalizing: if you need bounds-safety, prefer slicing or explicit length checks over bare indexing.
-
-## Essential String Methods
+✅ **Pro** (use `removeprefix()` and `removesuffix()`, added in Python 3.9):
 
 ::code-wrapper{language="python"}
 ```python
-s = "  Hello, World!  "
-
-print(s.strip())            # "Hello, World!"      — trims whitespace both sides
-print(s.lower())               # "  hello, world!  "
-print(s.upper())                  # "  HELLO, WORLD!  "
-print(s.replace("World", "Python"))  # "  Hello, Python!  "
-print(s.strip().split(", "))            # ['Hello', 'World!']
-print("-".join(["a", "b", "c"]))          # "a-b-c"
-print("Hello".startswith("He"))              # True
-print("Hello".endswith("lo"))                  # True
-print("Hello".find("l"))                         # 2  — index of first match, -1 if absent
-print("Hello".index("z"))                          # ValueError: substring not found (raises!)
-print("hello world".title())                          # "Hello World"
-print("  ".isspace())                                    # True
-print("42".isdigit())                                      # True
-print("Hello123".isalnum())                                   # True
+print("report.txt".removesuffix(".txt"))  # 'report'
+print("unhappy".removeprefix("un"))       # 'happy'
 ```
 ::
 
-### Method gotchas
+### `split()` vs. `split(" ")` and `.find()` vs. `.index()`
+
+Calling `.split()` with **no argument** collapses runs of any whitespace and drops leading/trailing empties, whereas `.split(" ")` splits on every single space literally:
 
 ::code-wrapper{language="python"}
 ```python
-# strip() removes a SET OF CHARACTERS, not a substring
-print("report.txt".rstrip(".txt"))       # 'repor'  ← the 't' of 'report' is gone too!
-print("report.txt".removesuffix(".txt")) # 'report' — correct (3.9+)
-
-# split() vs split(" ")
-print(" a  b ".split())        # ['a', 'b']               — any whitespace, drops empties
-print(" a  b ".split(" "))     # ['', 'a', '', 'b', '']   — exact separator, keeps empties
-print("".split(","))           # ['']   ← one empty string, not []
-print("".split())              # []
-# "abc".split("")              # ValueError: empty separator
-
-# The empty string is "inside" every string
-print("" in "abc")             # True
-print("abc".count(""))         # 4 — before a, b, c and at the end
-
-# title() treats ' as a word break
-print("they're".title())       # "They'Re"
-
-# upper() can change length
-print("ß".upper())             # 'SS'
-
-# Comparison is by code point: all capitals come before all lowercase
-print("Zebra" < "apple")       # True
-print("10" < "9")              # True — compares '1' vs '9', not numbers
-print(sorted(["b", "A", "a"])) # ['A', 'a', 'b']
-print(sorted(["b", "A", "a"], key=str.lower))   # ['A', 'a', 'b'] (case-insensitive)
+print("  a   b \n".split())     # ['a', 'b']
+print("a,,b".split(","))        # ['a', '', 'b']
+print("".split(), "".split(",")) # [] vs [''] <- watch empty CSV lines!
 ```
 ::
 
-`.find()` returns `-1` on failure; `.index()` raises `ValueError` on failure. Choosing between them is choosing between EAFP (`.index()` + `try`/`except`) and a manual sentinel check (`.find()` + `if result == -1`).
+For substring lookup, `"abc".find("z")` returns `-1` when missing (careful: `-1` is truthy in Python, and `s[-1]` is a valid slice index!), whereas `"abc".index("z")` raises `ValueError` cleanly. Prefer `'z' in s` when you only need a boolean check.
 
-## f-strings — The Modern Standard for Formatting
+## f-strings vs. `.format()`
+
+f-strings evaluate inline expressions at runtime and support format specifiers, `!r` (`repr()`), and `=` self-debugging output:
 
 ::code-wrapper{language="python"}
 ```python
-name = "Ada"
-age = 36
-pi = 3.14159265
-
-print(f"{name} is {age} years old")             # Ada is 36 years old
-print(f"{name!r}")                                 # 'Ada'  — !r calls repr()
-print(f"{pi:.2f}")                                    # 3.14  — format spec: 2 decimal places
-print(f"{1234567:,}")                                    # 1,234,567 — thousands separator
-print(f"{age:>5}")                                          # "   36" — right-aligned, width 5
-print(f"{age:<5}|")                                            # "36   |" — left-aligned
-print(f"{age:^5}|")                                                # " 36  |" — centered
-
-# Self-documenting expressions (3.8+) — the = specifier
-print(f"{name=}")                                                     # name='Ada'
-print(f"{age * 2=}")                                                    # age * 2=72
-
-# Nested expressions and method calls work directly inside braces
-items = ["apple", "banana"]
-print(f"Items: {', '.join(items).upper()}")                              # Items: APPLE, BANANA
+user, total, ratio = "Ada", 1234567, 0.8765
+print(f"{user!r} | ${total:,} | {ratio:.1%}")  # 'Ada' | $1,234,567 | 87.6%
+print(f"{user=} {total // 1000=}")             # user='Ada' total // 1000=1234
 ```
 ::
 
-### f-strings vs `.format()` vs `%` — know all three, prefer f-strings
+Use f-strings for every literal template in source code (Python 3.12+ even allows nested quotes and multiline expressions inside `{...}`). Reach for `template.format(**data)` (or Python 3.14 t-strings) only when the template string comes from external config/i18n data—**and never call `.format()` on untrusted user templates**, which can leak object attributes (`"{user.__class__.__init__.__globals__}"`).
+
+## The Unicode Sandwich: `bytes` ↔ `str`
+
+Follow the **Unicode Sandwich** architecture: decode `bytes` → `str` immediately at your input boundary, process pure `str` everywhere inside your application, and encode `str` → `bytes` right at the output boundary:
 
 ::code-wrapper{language="python"}
 ```python
-name, score = "Ada", 98
-
-# %-formatting — legacy, still seen in logging calls and old codebases
-print("%s scored %d" % (name, score))
-
-# .format() — flexible, verbose, used when the template is data (not a literal)
-print("{} scored {}".format(name, score))
-template = "{n} scored {s}"      # e.g. loaded from a config file or translation string
-print(template.format(n=name, s=score))
-
-# f-strings — fastest, clearest, the default choice for literal templates (3.6+)
-print(f"{name} scored {score}")
+raw: bytes = "café".encode("utf-8")   # b'caf\xc3\xa9'
+print(raw[0], raw[:3])                # 99 (int!) vs b'caf' (bytes!)
+text: str = raw.decode("utf-8")       # 'café'
 ```
 ::
 
-**Important distinction**: f-strings require the template to be a literal known at the point of writing the code — they can't be built from a runtime string loaded from a file or database, because the interpolation happens at parse time. `.format()` and `%` operate on *any* string value at runtime, which is why templating systems, translation files, and logging format strings still use them.
+Notice a sharp `bytes` quirk above: **indexing a `bytes` object (`raw[0]`) returns an `int` (`0..255`), not a 1-byte `bytes` object!** Use a 1-byte slice (`raw[0:1] == b"c"`) if you need `bytes`. And always pass `encoding="utf-8"` explicitly to `open()` and `Path.read_text()` so Windows locale defaults (`cp1252`) never corrupt your files.
 
-## Bytes vs `str` — The Encoding Boundary
+## Building Strings: `"".join()` Over Loop `+=`
 
-`str` is text (Unicode code points); `bytes` is raw binary data. Converting between them requires an explicit **encoding**.
+Because strings are immutable, repeated `+=` inside a loop allocates growing intermediate buffers ($O(n^2)$ in the general case; CPython's refcount-1 resize optimization is fragile and absent on PyPy). Always collect chunks in a list or generator and join once in $O(n)$:
 
 ::code-wrapper{language="python"}
 ```python
-text = "café"                    # str — a sequence of Unicode code points
-encoded = text.encode("utf-8")     # bytes — b'caf\xc3\xa9', é takes 2 bytes in UTF-8
-print(encoded)                       # b'caf\xc3\xa9'
-print(len(text))                       # 4 — 4 code points
-print(len(encoded))                      # 5 — 5 bytes (é is 2 bytes in UTF-8)
-
-decoded = encoded.decode("utf-8")           # back to str
-print(decoded == text)                        # True
-
-# Wrong encoding raises or corrupts silently depending on the codec
-try:
-    encoded.decode("ascii")
-except UnicodeDecodeError as e:
-    print(f"Failed: {e}")
+parts = [f"item-{i}" for i in range(5)]
+csv_line = ",".join(parts)
+print(csv_line)  # item-0,item-1,item-2,item-3,item-4
 ```
 ::
 
-::code-wrapper{language="python"}
-```python
-# Mixing str and bytes is a TypeError — Python 3 refuses to silently coerce
-try:
-    "hello" + b"world"
-except TypeError as e:
-    print(e)   # can only concatenate str (not "bytes") to str
-```
-::
+## Regular Expressions (`re`) & the `$` Newline Security Trap
 
-Python 2 blurred this line (its `str` was really bytes); Python 3's hard separation is one of the most important — and most disruptive to ported code — changes in the 2-to-3 migration.
-
-### Default encoding pitfalls
-
-::code-wrapper{language="python"}
-```python
-# BAD — relies on the platform's default encoding, which varies!
-# (open() without encoding= uses locale.getpreferredencoding(), which is
-#  UTF-8 on most modern Linux/macOS but can be cp1252 on some Windows setups)
-with open("data.txt") as f:      # DANGEROUS: implicit encoding
-    content = f.read()
-
-# GOOD — always specify encoding explicitly for portable, reproducible I/O
-with open("data.txt", encoding="utf-8") as f:
-    content = f.read()
-```
-::
-
-## Regular Expressions with `re`
+Pre-compile patterns used in hot paths with `re.compile()`, and use raw strings (`r"..."`) so backslashes aren't eaten by Python string escapes:
 
 ::code-wrapper{language="python"}
 ```python
 import re
+TAG_RE = re.compile(r"(?P<key>[a-z]+)=(?P<val>\d+)")
 
-text = "Contact: alice@example.com or bob@work.org"
-
-# search — first match anywhere
-match = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text)
-print(match.group())          # alice@example.com
-
-# findall — all non-overlapping matches
-emails = re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", text)
-print(emails)                   # ['alice@example.com', 'bob@work.org']
-
-# sub — replace matches
-redacted = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "[REDACTED]", text)
-print(redacted)                    # Contact: [REDACTED] or [REDACTED]
-
-# Named groups for structured extraction
-pattern = re.compile(r"(?P<user>[\w.+-]+)@(?P<domain>[\w.-]+)")
-m = pattern.search("alice@example.com")
-print(m.group("user"), m.group("domain"))   # alice example.com
-print(m.groupdict())                            # {'user': 'alice', 'domain': 'example.com'}
+if (m := TAG_RE.search("timeout=30 retries=3")):
+    print(m.groupdict())  # {'key': 'timeout', 'val': '30'}
 ```
 ::
 
-### Compiling patterns for reuse — a real performance consideration
+**Critical validation trap**: In Python regexes, `$` matches the end of the string **OR right before a trailing `\n`**! Using `re.match(r"^[a-z]+$", user_input)` lets `"admin\n<injected>"` slip right past validation:
+
+❌ **Naive** (`^...$` passes strings containing a trailing newline!):
 
 ::code-wrapper{language="python"}
 ```python
-# Compile once, reuse many times, in hot paths (loops, per-request validation)
-EMAIL_RE = re.compile(r"^[\w.+-]+@[\w-]+\.[\w.-]+$")
-
-def is_valid_email(s: str) -> bool:
-    return bool(EMAIL_RE.match(s))    # match() anchors at the START only, not the end!
-
-print(is_valid_email("alice@example.com"))     # True
-print(is_valid_email("alice@example.com\nmalicious"))   # True in re.match with $!
+import re
+print(bool(re.match(r"^[a-z]+$", "alice\nDROP TABLE")))  # False, BUT:
+print(bool(re.match(r"^[a-z]+$", "alice\n")))            # True! Trailing \n sneaks in!
 ```
 ::
 
-**Gotcha**: `$` in a regex matches the end of the string **or just before a trailing newline** — it is not a strict end-of-string anchor. `"alice@example.com\nmalicious"` matches `^[\w.+-]+@[\w-]+\.[\w.-]+$` because `$` allows a trailing `\n` before the true end. For strict whole-string validation (security-sensitive contexts especially — see chapter 27), use `\Z` instead of `$`, or `re.fullmatch()`.
+✅ **Pro** (use `re.fullmatch()`, or `\A` and `\Z` anchors which strictly match string boundaries):
 
 ::code-wrapper{language="python"}
 ```python
-STRICT_EMAIL_RE = re.compile(r"^[\w.+-]+@[\w-]+\.[\w.-]+\Z")
-
-def is_valid_email_strict(s: str) -> bool:
-    return bool(STRICT_EMAIL_RE.match(s))
-
-print(is_valid_email_strict("alice@example.com\nmalicious"))   # False — correctly rejected
-
-# Or, more idiomatically:
-def is_valid_email_fullmatch(s: str) -> bool:
-    return bool(re.fullmatch(r"[\w.+-]+@[\w-]+\.[\w.-]+", s))
-
-print(is_valid_email_fullmatch("alice@example.com\nmalicious"))   # False
+import re
+print(bool(re.fullmatch(r"[a-z]+", "alice\n")))          # False — strictly whole string!
+print(bool(re.fullmatch(r"[a-z]+", "alice")))            # True
 ```
 ::
-
-## String Building — Concatenation Performance
-
-::code-wrapper{language="python"}
-```python
-# BAD in a loop — each += creates a brand-new string (strings are immutable),
-# making naive concatenation O(n^2) for n appends in the worst case
-result = ""
-for i in range(10000):
-    result += str(i)   # allocates a new string of growing size EVERY iteration
-
-# GOOD — collect pieces, join once (join is O(n))
-parts = [str(i) for i in range(10000)]
-result = "".join(parts)
-```
-::
-
-CPython has an optimization (`str` concatenation in a loop can sometimes resize in place when the left operand has refcount 1) that mitigates this in some cases, but it is a CPython implementation detail, not a language guarantee — `"".join(...)` is the portable, always-correct-and-fast idiom, and is what experienced Python developers reach for reflexively.
 
 ## 💡 Tips & Tricks
 
-- **`str.format_map` and f-strings with `=` for debugging** — `f"{some_expr=}"` prints both the source expression text and its value, replacing manual `print("some_expr:", some_expr)` debug lines.
-- **`textwrap.dedent` cleans up triple-quoted strings indented to match code** — writing a multi-line string inside an indented function body normally bakes in the indentation; `textwrap.dedent(s)` strips the common leading whitespace.
-- **`str.translate` + `str.maketrans` for fast bulk character replacement** — replacing many individual characters is far faster via a translation table than chained `.replace()` calls.
-- **`re.VERBOSE` for readable complex patterns** — `re.compile(r"""\d{3} -\d{4}""", re.VERBOSE)` lets you add whitespace and comments inside a pattern for maintainability; whitespace in the pattern is ignored unless escaped or in a character class.
-- **`unicodedata.normalize` before comparing user-supplied Unicode text** — visually identical strings can have different underlying code point sequences (`"é"` as one composed code point vs. `"e" + combining acute accent`); normalize with `NFC` before equality checks or lookups.
+- **Debug**: Print `f"{expr=}"` during debugging to log both the expression text and its `repr()` value in one keystroke.
+- **Readability**: Wrap multiline indented doc/SQL templates with `textwrap.dedent("""...""").strip()` so source indentation doesn't leak into your string.
+- **Performance**: Bulk-strip or swap characters using `s.translate(str.maketrans({"-": "", "_": ""}))`—it runs in a single C pass and beats chained `.replace()` calls by wide margins.
+- **Clarity**: `startswith()` and `endswith()` accept a **tuple** of prefixes/suffixes: `filename.endswith((".png", ".jpg", ".webp"))`.
+- **Logging**: Inside `logger.debug("User %s failed: %s", uid, err)`, stick to `%s` lazy arguments so Python skips string formatting entirely when `DEBUG` logging is disabled.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`len()` counts code points, not "characters" as a human perceives them, and not bytes** — a single visually-perceived emoji or accented character can be one code point, multiple combining code points, or (in UTF-8 bytes) up to 4 bytes — `len("café")` is `4` but `len("café".encode())` is `5`, and something like a flag emoji built from regional indicator pairs can have `len() == 2` for what looks like one glyph.
-- **`str.format()`/f-strings silently call `__format__`, which can differ wildly from `__str__`** — custom objects that define `__format__` (e.g., for locale-aware number formatting) can produce output in an f-string that doesn't match `print(obj)`; this is rare but confusing when it happens.
-- **Regex `$` matches before a trailing `\n`, not strictly "end of string"** — as shown above, naive `^...$` "validation" patterns can be bypassed by appending a newline plus arbitrary content; use `\Z` or `re.fullmatch()` for security-sensitive validation.
-- **Implicit default encoding varies by platform** — omitting `encoding=` in `open()` relies on `locale.getpreferredencoding()`, which is usually UTF-8 on modern Linux/macOS but historically defaulted to something like `cp1252` on Windows — always pass `encoding="utf-8"` explicitly for reproducible cross-platform behavior.
-- **String concatenation with `+=` in a loop is O(n²) in the general case, despite sometimes appearing fast in CPython due to an internal optimization** — that optimization only triggers when the string has a reference count of exactly 1 and is CPython-specific (not guaranteed by the language, and absent in PyPy/Jython) — always use `"".join(...)` for building strings from many pieces in production code.
+- **Implicit string literal concatenation**: Adjacent string literals with no comma between them merge silently at compile time! Forgetting a comma in a list (`["host1" "host2", "host3"]`) silently creates a 2-item list `['host1host2', 'host3']` instead of 3 items.
+- **`.isdigit()` vs. Unicode numerals**: `"²".isdigit()` and `"٤".isdigit()` (Arabic-Indic 4) are `True`, yet `int("²")` raises `ValueError`! Use `s.isascii() and s.isdigit()` (or `try: int(s)`) when validating ASCII digits.
+- **Truthy `.find()` failure**: `if text.find("admin"):` is **`True` when `"admin"` is missing** (because `-1` is truthy!) AND **`False` when `"admin"` sits at index `0`**! Always write `if "admin" in text:`.
+- **Lexicographical string ordering**: `"10" < "9"` is `True` (code point `'1'` < `'9'`), and `"Zebra" < "apple"` is `True` (`'Z'` is 90, `'a'` is 97). Sort case-insensitively with `key=str.casefold`.
+- **`bytes` indexing returns `int`**: `b"ABC"[0] == b"A"` is **`False`** (`65 == b"A"` is `False`)! Compare against `65` (`ord("A")`) or slice `b"ABC"[0:1] == b"A"`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-What does this print, and why does the count look wrong to a beginner?
+Why does this access check **block** `"admin_root"` and **allow** `"guest"`?
 
 ::code-wrapper{language="python"}
 ```python
-flag = "🇺🇸"
-name = "café"
+def is_admin_handle(handle: str) -> bool:
+    if handle.find("admin_"):
+        return True
+    return False
 
-print(len(flag))
-print(len(name))
-print(name[3])
-print(name.encode("utf-8")[3])
+print(is_admin_handle("admin_root"), is_admin_handle("guest"))
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`len(flag)` is `2` — the US flag emoji is not one code point; it's two "regional indicator symbol" code points (🇺 + 🇸) that renderers combine visually into a single flag glyph. `len(name)` is `4` — `"café"` has 4 Unicode code points (`c`, `a`, `f`, `é`), each counted as one, regardless of how many bytes they take when encoded. `name[3]` is `'é'` — indexing operates on code points, giving the whole accented character as one unit. `name.encode("utf-8")[3]` is `169` — an integer, because indexing a `bytes` object returns an `int` (the byte value), not a length-1 `bytes` object, and it's the *second* byte of é's 2-byte UTF-8 encoding (`0xc3 0xa9` = 195, 169), not the character itself.
+It prints `False True`—completely inverted!
+1. `"admin_root".find("admin_")` matches at the very start and returns index `0`, which is **falsy**, returning `False`!
+2. `"guest".find("admin_")` fails to match and returns `-1`, which is **truthy** (only `0` is falsy for ints), returning `True`!
 
-**The lesson**: `len()` and indexing on `str` operate on Unicode code points, which don't correspond 1:1 with either "user-perceived characters" (grapheme clusters, which may span multiple code points) or bytes (which vary 1–4 per code point in UTF-8) — never assume any of the three counts match.
+For prefix checks, always use `handle.startswith("admin_")` (or `"admin_" in handle` for containment).
 
 </details>
-
-## Key Takeaways
-
-- Strings are immutable sequences of Unicode code points; every "modification" method returns a new string.
-- f-strings are the preferred formatting mechanism for literal templates known at write-time; `.format()`/`%` remain necessary for runtime-supplied templates (config files, i18n).
-- `str` (text) and `bytes` (binary data) are strictly separate types in Python 3 — conversion requires an explicit `.encode()`/`.decode()` with a named codec; never rely on the platform default encoding.
-- `re.compile()` your patterns once and reuse them in hot paths; use `\Z`/`re.fullmatch()` instead of `$`/`re.match()` when validating untrusted input, since `$` tolerates a trailing newline.
-- Build strings from many pieces with `"".join(parts)`, not repeated `+=` in a loop — the latter is O(n²) in the general case and relies on a non-portable CPython optimization to ever be fast.

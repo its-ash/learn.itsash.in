@@ -7,6 +7,8 @@ tags: ["tooling", "ecosystem"]
 
 # Dart — Tooling, Code Generation & CI/CD Pipeline
 
+Because Dart forbids runtime reflection (`dart:mirrors`) on Flutter AOT and web targets to keep tree-shaken binaries tiny, production Dart moves metaprogramming to **compile-time static analysis and AST code generation**. Beginners fight mysterious `dynamic` runtime crashes and manual JSON boilerplate; pros lock down the analyzer's three strict type-inference gates, let `build_runner` synthesize immutable `freezed` / `json_serializable` `part` files, manage monorepos with native Dart Pub Workspaces, and enforce zero-warning gates in CI.
+
 **Practice goal** · Check formatting without touching the working tree.
 
 ## Quick prediction
@@ -22,400 +24,274 @@ dart format --output=none --set-exit-if-changed .
 <details>
 <summary>Check your reasoning</summary>
 
-Returns a failure status for formatting changes without editing files. Use it in CI.
+Scans every `.dart` file without writing changes to disk (`--output=none`) and exits with code `1` if any file differs from canonical Dart formatting (`--set-exit-if-changed`). Use this exact one-liner as your first CI check so unformatted PRs fail fast without dirtying the runner's git tree.
 
 </details>
 
-## `analysis_options.yaml` — Strict Analysis Configuration
+## Strict Static Analysis — `analysis_options.yaml`
 
-::code-wrapper{language="yaml"}
+By default, the Dart analyzer still permits subtle `dynamic` leaks—such as declaring `List items = []` (raw type defaults to `List<dynamic>`) or omitting return types on callbacks. Professionals enable all three strict language modes and exclude generated `*.g.dart` / `*.freezed.dart` artifacts:
+
+| Language Flag | What Naive Code It Blocks | Runtime Failure Prevented |
+| :--- | :--- | :--- |
+| **`strict-casts: true`** | Implicit downcasts from `Object?` / `dynamic` without explicit `as` or `is` | Silent runtime `TypeError` on unchecked JSON values |
+| **`strict-inference: true`** | Unconstrained `var x;` or generic calls where type falls back to `dynamic` | Accidental `NoSuchMethodError` on inferred `dynamic` |
+| **`strict-raw-types: true`** | Bare `List` or `Map` annotations without `<T>` type arguments | Erased `List<dynamic>` bypassing collection type safety |
+
+Configure `analysis_options.yaml` at your workspace root:
+
+::code-wrapper{language="yaml" filename="analysis_options.yaml"}
 ```yaml
-# Include a rule set: core (minimal), recommended (balanced), strict (aggressive).
-include: package:lints/strict.yaml
+include: package:lints/recommended.yaml
 
 analyzer:
-  # Exclude generated files from analysis (they may not pass strict rules).
   exclude:
-    - 'build/**'
-    - '**/*.g.dart'        # json_serializable, etc.
-    - '**/*.freezed.dart'  # freezed
-    - '**/*.mocks.dart'    # mockito
-
-  # Language modes — enforce stricter type checking at analysis time.
+    - "build/**"
+    - "**/*.g.dart"
+    - "**/*.freezed.dart"
   language:
-    strict-casts: true      # no implicit casts (num → int requires explicit `as`)
-    strict-inference: true  # flags `var x;` (no initializer → infers dynamic)
-    strict-raw-types: true  # flags `List` without type args (requires List<T>)
-
-  # Strong mode (legacy, mostly subsumed by `language:` above):
-  strong-mode:
-    implicit-casts: false    # no automatic downcasts (num → int)
-    implicit-dynamic: false # no implicit `dynamic` (var x; → error)
-
-linter:
-  rules:
-    # ── Style ──
-    - prefer_const_constructors       # use const where possible
-    - prefer_const_constructors_in_immutables
-    - prefer_const_declarations
-    - prefer_final_locals             # use final for non-reassigned locals
-    - prefer_final_in_for_each         # use final in for-in loop variables
-    - require_trailing_commas         # trailing commas in multi-line collections
-    - avoid_print                     # no print() in production code
-
-    # ── Safety ──
-    - unawaited_futures               # flags `future();` without await/unawaited()
-    - cancel_subscriptions             # flags StreamSubscription not cancelled
-    - close_sinks                      # flags StreamSink not closed
-    - avoid_dynamic_calls              # flags x.foo() on dynamic (NoSuchMethodError risk)
-
-    # ── Performance ──
-    - avoid_returning_null_for_future  # return Future.value(), not null
-    - prefer_is_empty                  # use isEmpty, not length == 0
-    - prefer_iterable_whereType        # use whereType<T>(), not where((e) => e is T)
+    strict-casts: true
+    strict-inference: true
+    strict-raw-types: true
 ```
 ::
 
-## Code Generation — `build_runner`
+Layer high-signal safety and performance lints directly below `analyzer:`:
+
+::code-wrapper{language="yaml" filename="analysis_options.yaml"}
+```yaml
+linter:
+  rules:
+    - avoid_dynamic_calls
+    - unawaited_futures
+    - cancel_subscriptions
+    - close_sinks
+    - prefer_const_constructors
+    - prefer_final_locals
+```
+::
+
+> **Legacy cleanup**: Remove `strong-mode: implicit-casts: false` if you see it in older repos—it was deprecated in Dart 3 in favor of `analyzer.language.strict-*`.
+
+## Code Generation — `build_runner`, `json_serializable`, & `freezed`
+
+`build_runner` reads source AST annotations (`@JsonSerializable`, `@freezed`, `@riverpod`) and emits companion `part` files compiled straight into the same library scope—giving AOT binaries full reflection-like power with zero runtime overhead.
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── build_runner: runs code generators from annotations ──
-# Generators: json_serializable, freezed, mockito, drift, riverpod_generator.
-
-# Install as a dev dependency:
-# dart pub add dev:build_runner
-
-# One-shot generation (CI, before commit):
-dart run build_runner build
-
-# Watch mode (dev — regenerates on file save):
-dart run build_runner watch
-
-# Force (delete conflicting outputs — use when generated files are stale):
 dart run build_runner build --delete-conflicting-outputs
-
-# ── Performance ──
-# build_runner can be slow on large projects (minutes). Use `watch` for
-# incremental dev. Or use no-codegen alternatives (mocktail instead of mockito).
+dart run build_runner watch -d
 ```
 ::
 
-### `json_serializable` — Typed JSON Serialization
+### Typed JSON with `json_serializable`
 
-::code-wrapper{language="dart"}
+Link the generated file with `part 'user.g.dart';` and map wire-format keys via `@JsonKey`:
+
+::code-wrapper{language="dart" filename="lib/user.dart"}
 ```dart
 import 'package:json_annotation/json_annotation.dart';
 
-// The `part` directive includes the generated file (user.g.dart).
-// After `dart run build_runner build`, this file contains:
-//   _$UserFromJson(Map<String, dynamic>) → User
-//   _$UserToJson(User) → Map<String, dynamic>
 part 'user.g.dart';
 
-@JsonSerializable()
+@JsonSerializable(fieldRename: FieldRename.snake)
 class User {
   final int id;
-  final String name;
-  final String? email;  // nullable — optional in JSON
-  @JsonKey(name: 'created_at')  // JSON key differs from Dart field name
-  final DateTime createdAt;
+  final String displayName;
+  const User({required this.id, required this.displayName});
 
-  User({required this.id, required this.name, this.email, required this.createdAt});
-
-  // Generated factory + method — type-safe JSON serialization.
-  factory User.fromJson(Map<String, dynamic> json) => _$UserFromJson(json);
-  Map<String, dynamic> toJson() => _$UserToJson(this);
+  factory User.fromJson(Map<String, Object?> json) => _$UserFromJson(json);
+  Map<String, Object?> toJson() => _$UserToJson(this);
 }
-
-// Usage:
-final user = User(id: 1, name: 'Alice', createdAt: DateTime.now());
-final json = user.toJson();  // {'id': 1, 'name': 'Alice', 'created_at': '...'}
-final parsed = User.fromJson(json);  // type-safe, validated at runtime
 ```
 ::
+
+For non-standard wire formats (like Unix epoch milliseconds), attach a reusable `JsonConverter<DartType, JsonType>`:
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── Custom converters (for non-standard types) ──
-class DateTimeMillisConverter implements JsonConverter<DateTime, int> {
-  const DateTimeMillisConverter();
+class EpochConverter implements JsonConverter<DateTime, int> {
+  const EpochConverter();
   @override
-  DateTime fromJson(int json) => DateTime.fromMillisecondsSinceEpoch(json);
+  DateTime fromJson(int ms) => DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
   @override
-  int toJson(DateTime object) => object.millisecondsSinceEpoch;
-}
-
-@JsonSerializable()
-class Event {
-  final String id;
-  @DateTimeMillisConverter()  // ← custom converter for this field
-  final DateTime timestamp;
-  Event({required this.id, required this.timestamp});
-  factory Event.fromJson(Map<String, dynamic> json) => _$EventFromJson(json);
-  Map<String, dynamic> toJson() => _$EventToJson(this);
+  int toJson(DateTime dt) => dt.millisecondsSinceEpoch;
 }
 ```
 ::
 
-### `freezed` — Immutable Data Classes & Sealed Unions
+### Immutable Models & Sealed Unions with `freezed`
 
-::code-wrapper{language="dart"}
+`freezed` eliminates boilerplate for value equality (`==` / `hashCode`), deep `copyWith`, and exhaustive sealed union types:
+
+::code-wrapper{language="dart" filename="lib/load_state.dart"}
 ```dart
 import 'package:freezed_annotation/freezed_annotation.dart';
 
-// freezed generates: immutable class, ==/hashCode, copyWith, toString,
-// sealed union types, and JSON serialization — all from one annotation.
+part 'load_state.freezed.dart';
 
-part 'result.freezed.dart';
-part 'result.g.dart';  // for JSON (if using @Freezed(toJson: true))
+@freezed
+sealed class LoadState<T> with _$LoadState<T> {
+  const factory LoadState.idle() = Idle<T>;
+  const factory LoadState.ready(T data) = Ready<T>;
+  const factory LoadState.failed(String reason) = Failed<T>;
+}
 ```
 ::
 
+Because `LoadState<T>` is `sealed`, the Dart 3 compiler verifies exhaustive pattern matching across every variant without a fallback `_` branch:
+
 ::code-wrapper{language="dart"}
 ```dart
-// ── Sealed union (like a sealed class with data) ──
-@freezed
-sealed class Result<T> with _$Result<T> {
-  const factory Result.success(T value) = Success<T>;
-  const factory Result.failure(String error) = Failure<T>;
-  const factory Result.loading() = Loading<T>;
-
-  // JSON (optional — requires part 'result.g.dart'):
-  factory Result.fromJson(Map<String, dynamic> json) => _$ResultFromJson(json);
-}
-
-// Usage with exhaustive switch:
-String describe<T>(Result<T> r) => switch (r) {
-  Success(:final value) => 'OK: $value',
-  Failure(:final error) => 'ERR: $error',
-  Loading() => 'Loading...',
+String render<T>(LoadState<T> state) => switch (state) {
+  Idle() => 'Waiting',
+  Ready(:final data) => 'Loaded: $data',
+  Failed(:final reason) => 'Error: $reason',
 };
 ```
 ::
 
-::code-wrapper{language="dart"}
-```dart
-// ── Immutable data class with copyWith ──
-@freezed
-class User with _$User {
-  const factory User({
-    required int id,
-    required String name,
-    required String email,
-    @Default([]) List<String> tags,  // default value
-  }) = _User;
+## Formatting, Fixing & Profiling CLI
 
-  factory User.fromJson(Map<String, dynamic> json) => _$UserFromJson(json);
-}
+Dart ships a batteries-included CLI toolchain (`dart format`, `dart fix`, `dart analyze`, `dart devtools`) so teams never bikeshed Prettier configs or manual lint migrations:
 
-// copyWith creates a new instance with modified fields (original unchanged):
-final user = User(id: 1, name: 'Alice', email: 'alice@ex.com');
-final updated = user.copyWith(name: 'Bob');  // new instance, name changed
-// user.name is still 'Alice' — immutability preserved.
+| Command | What It Does Under the Hood |
+| :--- | :--- |
+| `dart format .` | AST-aware deterministic formatter (Dart 3.7+ auto-manages trailing commas & tall style!) |
+| `dart fix --dry-run` / `--apply` | Automatically rewrites deprecated SDK APIs and mechanical lint violations across the repo |
+| `dart analyze --fatal-infos` | Runs full type-checking + lint rules; fails exit code on warnings *and* info-level lints |
+| `dart run --observe bin/app.dart` | Starts VM Service observatory endpoint for CPU flame charts & heap snapshots in `dart devtools` |
 
-// Value equality is automatic:
-print(User(id: 1, name: 'A', email: 'a@x') == User(id: 1, name: 'A', email: 'a@x'));  // true
+Apply automated lint & SDK migrations in two seconds before opening a PR:
+
+::code-wrapper{language="bash"}
+```bash
+dart fix --apply && dart format . && dart analyze --fatal-infos
 ```
 ::
 
-## CI/CD — GitHub Actions
+## Native Monorepos (Pub Workspaces) & CI Pipeline
 
-::code-wrapper{language="yaml"}
+Dart 3.6+ introduces native **Pub Workspaces**, resolving all sub-packages (`packages/models`, `server`, `client`) into a **single shared `pubspec.lock`** at the repository root:
+
+::code-wrapper{language="yaml" filename="pubspec.yaml"}
 ```yaml
-# .github/workflows/dart.yml
+name: my_workspace
+publish_to: none
+environment:
+  sdk: ^3.6.0
+workspace:
+  - packages/models
+  - server
+  - client
+```
+::
+
+Each member package opts in by adding `resolution: workspace` to its own `pubspec.yaml`.
+
+### Production GitHub Actions CI Pipeline
+
+Verify formatting, generated code freshness, strict static analysis, and test coverage in CI:
+
+::code-wrapper{language="yaml" filename=".github/workflows/ci.yml"}
+```yaml
 name: Dart CI
 on: [push, pull_request]
-
 jobs:
-  analyze-and-test:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
-        with:
-          sdk: stable
-
-      # Install dependencies
       - run: dart pub get
-
-      # ── Format check (fails if files aren't formatted) ──
-      - run: dart format --set-exit-if-changed .
-
-      # ── Static analysis (treat infos/warnings as errors) ──
-      - run: dart analyze --fatal-infos
-
-      # ── Code generation (if using build_runner) ──
+      - run: dart format --output=none --set-exit-if-changed .
       - run: dart run build_runner build --delete-conflicting-outputs
-
-      # ── Tests ──
-      - run: dart test
-
-      # ── Coverage (optional) ──
+      - run: dart analyze --fatal-infos
       - run: dart test --coverage=coverage
-      - run: dart pub global activate coverage
-      - run: dart pub global run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.packages --report-on=lib
-      - uses: codecov/codecov-action@v3
-        with:
-          file: coverage/lcov.info
 ```
 ::
 
-## The Formatter — `dart format`
+Format raw VM coverage JSON into standard `lcov.info` using `package:coverage`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# dart format is opinionated (like gofmt) — it decides the style. Don't argue.
-# Configure your editor to format on save.
-
-# Format all files:
-dart format .
-
-# Custom line length (default is 80):
-dart format --line-length 100 .
-
-# CI check (fails if files aren't formatted — no auto-fix):
-dart format --set-exit-if-changed .
-
-# Format a single file:
-dart format lib/main.dart
-
-# ── The formatter resolves all style debates ──
-# It handles: indentation, line wrapping, trailing commas, spacing.
-# There's no .editorconfig or .prettierrc — `dart format` IS the config.
-# For custom line length, set it in analysis_options.yaml or the CLI flag.
+dart run coverage:test_with_coverage
 ```
 ::
 
-## DevTools — Profiling & Debugging
+## Go-To Ecosystem Reference
 
-::code-wrapper{language="bash"}
-```bash
-# ── Launch DevTools (browser-based debugger/profiler) ──
-dart devtools
-# Opens a browser with: Inspector, Performance, Memory, Network, Logging, Debugger.
-
-# ── For Flutter ──
-flutter run  # then press 'D' in the terminal to open DevTools
-
-# ── VM Service (remote debugging) ──
-dart run --observe bin/server.dart       # starts VM service on default port
-dart run --observe=8181 bin/server.dart  # pin the port
-
-# ── DevTools features ──
-# Inspector: widget tree (Flutter), properties, rendering
-# Performance: frame rendering timeline, CPU flame chart, jank detection
-# Memory: heap snapshots, allocation tracking, leak detection
-# Network: HTTP requests (Flutter), timing, payloads
-# Logging: structured logs, filtering
-# Debugger: breakpoints, step, variables, watch expressions
-```
-::
-
-## Popular Packages — Ecosystem Reference
-
-::code-wrapper{language="yaml"}
-```yaml
-# ── HTTP ──
-dependencies:
-  http: ^1.2.0          # basic HTTP client (cross-platform)
-  dio: ^5.0.0           # advanced (interceptors, cancellation, FormData)
-
-  # ── Server ──
-  shelf: ^1.4.0         # middleware framework
-  shelf_router: ^1.1.0  # routing for shelf
-  dart_frog: ^1.0.0     # file-based web framework
-
-  # ── Database ──
-  postgres: ^3.0.0     # PostgreSQL driver
-  sqlite3: ^2.0.0      # SQLite (sync, native)
-  drift: ^2.0.0         # reactive ORM (SQLite, code generation)
-
-  # ── State Management (Flutter) ──
-  flutter_riverpod: ^2.0.0  # modern, compile-safe
-  provider: ^6.0.0          # simple, official
-  flutter_bloc: ^8.0.0      # event-driven, scalable
-
-  # ── Utilities ──
-  intl: ^0.19.0        # i18n, date/number formatting
-  path: ^1.8.0         # path manipulation (cross-platform)
-  args: ^2.4.0         # CLI argument parsing
-
-  # ── Code Generation ──
-dev_dependencies:
-  build_runner: ^2.4.0     # runs generators
-  json_serializable: ^6.0.0 # JSON codegen
-  freezed: ^2.0.0           # immutable data classes
-  mocktail: ^1.0.0          # mocking (no codegen)
-  test: ^1.25.0             # testing framework
-  lints: ^4.0.0            # lint rule sets
-```
-::
+| Domain | Standard Choice | Why Pros Pick It |
+| :--- | :--- | :--- |
+| **HTTP Client** | `http` / `dio` | `http` for lightweight cross-platform requests; `dio` for interceptors, retries & cancel tokens |
+| **Server / API** | `shelf` / `dart_frog` | Composable functional middleware (`shelf`) or file-based routing + DI (`dart_frog`) |
+| **Database** | `drift` / `postgres` | Type-safe reactive SQLite (`drift`) and binary-protocol PostgreSQL v3 (`postgres`) |
+| **Models & Mocking** | `freezed` / `mocktail` | `freezed` for immutable unions; `mocktail` for type-safe mocks **without** `build_runner` overhead |
+| **Flutter State & Nav** | `flutter_riverpod` / `go_router` | Compile-safe reactive providers and declarative deep-link URL routing |
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: run `dart format` on save and in CI — Dart has an opinionated formatter (like `gofmt`), so code style is automatic and consistent. Configure your editor to format on save; enforce with `dart format --set-exit-if-changed` in CI.
-- **Idiom**: run `dart analyze` in CI with `--fatal-infos` — catches type errors, lints, unused code. Configure rules in `analysis_options.yaml` (start with `package:lints/recommended.yaml`). Treat warnings as errors in production.
-- **Idiom**: use `build_runner watch` during development for code generation — it regenerates `.g.dart`/`.freezed.dart` files on save. Use `build` for CI (one-shot). Run `--delete-conflicting-outputs` if stale files cause issues.
-- **Idiom**: use `json_serializable` + `freezed` for data models — `freezed` for immutable classes, `==`/`hashCode`, `copyWith`, sealed unions; `json_serializable` for JSON. Both use code generation (run `build_runner`).
-- **Idiom**: use DevTools for debugging and profiling — Inspector (widget tree), Performance (frame/CPU), Memory (heap). For Flutter, press `D` in `flutter run` to open DevTools. Invaluable for performance issues.
+- **Build Speed**: Scope `build_runner` in `build.yaml` using `generate_for: ['lib/models/**.dart']`! By default, builders scan *every* `.dart` file in `lib/` and `test/`, cutting large-project codegen times by 5–10x when restricted to model folders.
+
+::code-wrapper{language="yaml" filename="build.yaml"}
+```yaml
+targets:
+  $default:
+    builders:
+      json_serializable:
+        generate_for:
+          - lib/models/**.dart
+```
+::
+
+- **Testing Speed**: Prefer `package:mocktail` over `package:mockito`—`mocktail` uses standard Dart class inheritance with zero `build_runner` `.mocks.dart` generation steps.
+- **Monorepo**: Use native Dart **Pub Workspaces** (`workspace:` + `resolution: workspace`) so `dart pub get` runs once at the root and every package shares identical dependency versions.
+- **CI Safety**: If your team commits `*.g.dart` files to Git, run `git diff --exit-code` right after `build_runner build` in CI to catch PRs where someone edited a model class without regenerating its `.g.dart` file!
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Generated files (`.g.dart`, `.freezed.dart`) shouldn't be edited**: they're regenerated by `build_runner`, overwriting your changes. Add them to `.gitignore` (or commit them — a project choice; committing avoids a build step for consumers).
-- **`build_runner` can be slow**: for large projects, `build_runner build` can take minutes. Use `watch` (incremental) in dev. Or use packages without codegen (`mocktail` instead of `mockito`).
-- **`dart format` line length (default 80)**: configure with `--line-length 100` if 80 is too narrow. Be consistent across the project (configure in `analysis_options.yaml`).
-- **`dart analyze` rules can be strict**: `strict.yaml` may flag style preferences as errors. Start with `recommended.yaml` and add rules as needed. Don't enable all rules blindly.
-- **`dart test --coverage` needs post-processing**: the raw coverage data isn't a report. Use `dart pub global run coverage:format_coverage` to generate LCOV, then `genhtml` for HTML.
-- **`dart pub publish` requires a pub.dev account**: first publish prompts for a confirmation. Once published, a version is permanent (can't be republished; must bump version). Use `--dry-run` to check.
-- **Generated mocks (`mockito`) need rebuild**: if you change the class, run `build_runner build` to regenerate mocks. Stale mocks cause test failures. `mocktail` avoids this (no codegen).
-- **`part 'x.g.dart'` must match the file**: `part 'user.g.dart';` must point to the generated file. A mismatch (typo, wrong path) causes a compile error after `build_runner`.
-- **`analyzer` `exclude` for generated files**: generated files (`.g.dart`) may not pass strict analysis. Exclude them in `analysis_options.yaml` (`exclude: ['**/*.g.dart']`).
-- **DevTools version**: use the DevTools matching your Dart/Flutter version. `dart devtools` launches the bundled version; `dart pub global activate devtools` gets the latest.
+- **Gotcha (Manual edits in `.g.dart` vanish)**: Files ending in `.g.dart` or `.freezed.dart` are completely overwritten on every `build_runner` pass. Fix nullability, defaults (`@JsonKey(defaultValue: 0)`), or custom parsing on the source class annotation—never inside the generated `part` file.
+- **Gotcha (Nested object `toJson()` yields instance instead of `Map`)**: By default, `json_serializable` calls `toJson()` on top-level fields, **not** nested model classes inside lists or fields, causing `JsonUnsupportedObjectError` when passing the map to `jsonEncode`! Enable `explicit_to_json: true` in `build.yaml` or `@JsonSerializable(explicitToJson: true)`.
+- **Gotcha (`pubspec.lock` in apps vs packages)**: Always **commit** `pubspec.lock` for deployable applications (servers, CLIs, Flutter apps) to guarantee reproducible builds, while omitting it from published `pub.dev` libraries so you test against the newest compatible semver range.
+- **Gotcha (`part` filename mismatch)**: `part 'user.g.dart';` inside `user_model.dart` silently fails to generate anything because `build_runner` derives `<source_basename>.g.dart` (`user_model.g.dart`). The `part` prefix must match the source filename character-for-character.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A developer edits a generated file to fix a JSON parsing issue, but the fix disappears after the next build:
+A developer nests an `Address` model inside `Customer`, runs `build_runner`, and calls `jsonEncode(customer.toJson())`—which crashes at runtime with `Converting object to an encodable object failed: Instance of 'Address'`:
 
 ::code-wrapper{language="dart"}
 ```dart
-// user.g.dart (generated by json_serializable)
-User _$UserFromJson(Map<String, dynamic> json) {
-  return User(
-    id: json['id'] as int,        // ← throws if 'id' is null
-    name: json['name'] as String,
-  );
+@JsonSerializable()
+class Customer {
+  final String name;
+  final Address billingAddress;
+  const Customer({required this.name, required this.billingAddress});
+  Map<String, Object?> toJson() => _$CustomerToJson(this);
 }
 ```
 ::
 
-The developer changes `json['id'] as int` to `json['id'] as int? ?? 0`, but after running `dart run build_runner build`, the change is gone. Why?
+Why did `_$CustomerToJson` fail to serialize `billingAddress`, and how do you fix it?
 
 <details>
 <summary>Answer</summary>
 
-`user.g.dart` is a **generated file** — `build_runner` regenerates it from the `@JsonSerializable()` annotation on `User` in `user.dart`. Any manual edits to `user.g.dart` are overwritten on the next `build_runner build`. The generated file is derived from the source annotation, not editable.
+By default, `json_serializable` generates `'billingAddress': instance.billingAddress` (leaving the raw `Address` Dart object inside the returned `Map`) rather than calling `instance.billingAddress.toJson()`. When `jsonEncode` traverses the map, it encounters an unknown `Address` instance and throws `JsonUnsupportedObjectError`.
 
-The fix — change the source (`user.dart`), not the generated file:
+Enable `explicitToJson: true` on the annotation (or globally under `json_serializable` options in `build.yaml`) and re-run `build_runner`:
 
 ::code-wrapper{language="dart"}
 ```dart
-// user.dart
-@JsonSerializable()
-class User {
-  final int id;  // ← change to int? for nullable, or use @JsonKey(defaultValue: 0)
+@JsonSerializable(explicitToJson: true)
+class Customer {
   final String name;
-
-  User({this.id = 0, required this.name});  // default value for missing id
-
-  factory User.fromJson(Map<String, dynamic> json) => _$UserFromJson(json);
-  Map<String, dynamic> toJson() => _$UserToJson(this);
+  final Address billingAddress;
+  const Customer({required this.name, required this.billingAddress});
+  Map<String, Object?> toJson() => _$CustomerToJson(this);
 }
 ```
 ::
 
-Then run `dart run build_runner build` — the regenerated `user.g.dart` will handle `id` as nullable or with a default (from the annotation).
-
-Never edit generated files (`.g.dart`, `.freezed.dart`, `.mocks.dart`). They're derived from annotations/source. Change the source, regenerate. Add them to `.gitignore` (and regenerate in CI) or commit them (avoiding a build step for consumers) — but never edit them.
+Now `_$CustomerToJson` emits `'billingAddress': instance.billingAddress.toJson()`, producing pure JSON-encodable maps and primitives all the way down.
 
 </details>

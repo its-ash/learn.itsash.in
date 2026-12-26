@@ -7,11 +7,13 @@ tags: ["floats", "positioning"]
 
 # 10 — Floats, z-index & the Stacking Context Model
 
+Developers waste hours escalating `z-index: 999999` because they picture `z-index` as one flat global number across the entire page. Under the hood, the browser paints the DOM as a **tree of nested stacking contexts**—atomic composited layers flattened into their parent before competing with outside siblings. A `z-index: 9999` modal trapped inside a `z-index: 1` (or `transform`) parent can *never* paint above an outside sibling at `z-index: 2`, and mastering what spawns a stacking context makes layering 100% deterministic.
+
 **Practice goal** · Contain a float without clipping a dropdown.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+What problem does `display: flow-root` solve on `.article` when it contains a floated pull-quote and an overflowing tooltip?
 
 ::code-wrapper{language="css"}
 ```css
@@ -22,158 +24,152 @@ Which style takes effect, and why?
 <details>
 <summary>Check your reasoning</summary>
 
-Contains floated children even without regular text. The new formatting context includes their height.
+`display: flow-root` establishes a clean **Block Formatting Context (BFC)**, forcing `.article` to expand its height around floated children and contain internal child margins—*without* the clipping or unexpected scrollbars caused by the old `overflow: hidden` / `overflow: auto` clearfix workarounds.
 
 </details>
 
-`z-index` doesn't work the way most developers think. It's not a global number — it's local to a *stacking context*. A `z-index: 9999` inside a `z-index: 1` parent loses to a `z-index: 2` sibling of that parent. The stacking context is the cage. This chapter engineers the model so z-index becomes predictable.
+## Floats & Modern BFC Containment (`flow-root`)
 
-## Floats — legacy, but `flow-root` is the modern clear
-
-::code-wrapper{language="css"}
-```css
-/* Floats were the layout tool before flex/grid. Now: only for text wrapping around an image. */
-img { float: inline-start; margin-inline-end: 1rem; margin-block-end: 1rem; }
-
-/* Floated children don't contribute to parent height (out of flow) → parent collapses. */
-/* Modern clear: display: flow-root (establishes BFC, contains floats, no overflow clipping). */
-.parent { display: flow-root; }  /* replaces the clearfix hack */
-```
-::
-
-## `z-index` — only on positioned elements
+Floats belong strictly to **editorial text wrapping** around inline figures (never multi-column page layouts—that's Flexbox and Grid). Because floated boxes leave normal block flow, a parent containing only floated children collapses to `0px` height unless it establishes a Block Formatting Context.
 
 ::code-wrapper{language="css"}
 ```css
-/* z-index applies ONLY to positioned (relative/absolute/fixed/sticky) elements. */
-/* z-index: 10 on position: static does NOTHING. Set position: relative first. */
-.modal { position: fixed; z-index: 100; }   /* positioned + z-index → works */
+.article { display: flow-root; } /* modern zero-side-effect clearfix */
+.pull-figure {
+  float: inline-start;           /* logical: left in LTR, right in RTL */
+  margin-inline-end: 1.25rem;
+  margin-block-end: 0.75rem;
+}
 ```
 ::
 
-## Stacking Contexts — the cage model
+## `z-index` & What Spawns a Stacking Context
 
-A stacking context is a group of elements stacked together. A child's `z-index` is **relative to its stacking context** — it can't escape the parent's z-order.
+`z-index` is ignored on `position: static` elements—Wait: **flex and grid items** are an exception! Direct children of `display: flex` or `display: grid` honor `z-index` even when `position: static`.
 
-::code-wrapper{language="text"}
-```text
-Properties that CREATE a stacking context:
-  - position: absolute/relative + z-index ≠ auto
-  - position: fixed/sticky (ALWAYS, regardless of z-index)
-  - opacity < 1
-  - transform, filter, perspective, clip-path, mask
-  - will-change (with one of the above values)
-  - isolation: isolate
-  - mix-blend-mode ≠ normal
-  - contain: layout/paint/strict/content
-```
-::
+More importantly, over a dozen CSS properties silently spawn a brand-new **stacking context**, flattening all descendants into one sealed layer:
 
-### The #1 z-index bug: ancestor context traps children
+| Trigger Category | Exact CSS Properties That Create a Stacking Context |
+| :--- | :--- |
+| **Positioned + explicit z** | `position: relative \| absolute` with `z-index` other than `auto` |
+| **Viewport/scroll pinned** | `position: fixed` or `position: sticky` (**always**, even with `z-index: auto`!) |
+| **Flex / Grid child + z** | Flex or Grid item with `z-index` other than `auto` |
+| **Compositor effects** | `opacity < 1`, `transform ≠ none`, `translate`, `scale`, `rotate`, `filter`, `backdrop-filter` |
+| **Clipping & blending** | `clip-path`, `mask`, `mix-blend-mode ≠ normal`, `perspective` |
+| **Explicit containment** | `isolation: isolate`, `contain: layout \| paint \| strict \| content`, `container-type: size \| inline-size` |
+| **Pre-promotion** | `will-change` naming any property above (e.g., `will-change: transform`) |
 
-::code-wrapper{language="text"}
-```text
-  root stacking context
-  ├── .app (transform → creates context, z-index: auto → treated as 0)
-  │     └── .modal (z-index: 9999 → trapped inside .app's context)
-  └── .dropdown (z-index: 100 → at root level)
+## The #1 Bug: Ancestor Context Traps `z-index: 9999`
 
-  .dropdown (100) beats .app (0) → .dropdown renders ABOVE .modal, despite .modal's 9999.
-  The child's 9999 only competes with siblings INSIDE .app's context, not outside.
-```
-::
+Consider a DOM where `.app` uses `transform` (spawning a stacking context at effective root level `0`), `.modal` sits inside `.app` with `z-index: 9999`, and `.header` is a sibling outside `.app` with `z-index: 10`:
 
-### Anti-pattern: transform ancestor traps a high z-index child
+- **Root context** compares `.app` (layer `0`) vs `.header` (layer `10`) → **`.header` wins**.
+- `.modal`'s `9999` only orders it against siblings *inside* `.app`. Because `.app` as a whole paints below `.header`, `.header` covers `.modal`!
+
+### ❌ Naive: Escalating Child `z-index` Inside a Transformed Ancestor
 
 ::code-wrapper{language="css"}
 ```css
-/* ❌ .app has transform → creates a stacking context. .modal's z-index:9999 is trapped inside.
-   .dropdown (outside .app, z-index:100 at root) renders above .modal. */
-.app { transform: translateZ(0); }  /* "GPU acceleration" → creates context */
-.modal { position: fixed; z-index: 9999; }    /* inside .app in DOM → trapped */
-.dropdown { position: fixed; z-index: 100; }  /* outside .app → at root level → wins */
+.app    { transform: translateZ(0); }         /* creates stacking context at z-order 0 */
+.modal  { position: fixed; z-index: 99999; }  /* trapped inside .app! */
+.header { position: sticky; top: 0; z-index: 10; } /* outside .app: 10 > 0, covers .modal */
 ```
 ::
+
+### ✅ Pro: Portal Overlays to `<body>` (or `<dialog>` Top Layer)
 
 ::code-wrapper{language="css"}
 ```css
-/* ✓ Raise .app's z-index above .dropdown, OR move .modal outside .app in the DOM. */
-.app { transform: translateZ(0); position: relative; z-index: 1000; }  /* .app (1000) > .dropdown (100) */
+/* Native <dialog>.showModal() or [popover] renders in the browser Top Layer,
+   bypassing EVERY ancestor z-index, transform, and overflow: hidden cage! */
+dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 ```
 ::
 
-## `isolation: isolate` — create a context without positioning
+**Why**: Rendering modals via `<dialog>` (`showModal()`) or the Popover API promotes them to the browser's **Top Layer**, completely outside the document's stacking-context tree. When portals aren't used, remove unnecessary `transform` / `opacity` on layout wrappers or elevate the ancestor wrapper's own `z-index`.
+
+## `isolation: isolate` & Semantic `z-index` Scales
+
+When a component uses negative `z-index: -1` for a decorative glow behind text, that `-1` can slip *behind* an ancestor's opaque background and vanish. `isolation: isolate` creates a clean stacking boundary with zero positioning or transform side effects:
 
 ::code-wrapper{language="css"}
 ```css
-/* Creates a stacking context WITHOUT position/z-index/transform.
-   Traps a component's z-index within itself — children's z-index don't leak out. */
-.widget { isolation: isolate; }
-/* Use for components that shouldn't interact with the page's stacking order. */
+.hero-btn { position: relative; isolation: isolate; } /* seals z-index: -1 inside .hero-btn */
+.hero-btn::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  z-index: -1; /* guaranteed to paint above parent canvas, behind button label */
+}
 ```
 ::
 
-## z-index Token Scale — avoid the 9999 arms race
+Replace magic numbers (`999`, `9999`) with a flat, documented token scale on `:root` used only at top-level layout layers:
 
 ::code-wrapper{language="css"}
 ```css
 :root {
-  /* Documented, spaced scale. Never ad-hoc 9999. */
-  --z-base: 0;
-  --z-dropdown: 100;
-  --z-sticky: 200;
+  --z-sticky: 100;
+  --z-dropdown: 200;
   --z-overlay: 300;
   --z-modal: 400;
   --z-toast: 500;
 }
-.modal { z-index: var(--z-modal); }
-.toast { z-index: var(--z-toast); }  /* toast above modal — one source of truth */
 ```
 ::
 
-## Clipping — `overflow` vs `clip-path` vs `mask`
+## Clipping Mechanisms Compared: `overflow` vs `clip-path`
+
+| Technique | Creates BFC / Scroll Container? | Shape Support | Clips Shadows & Outlines? |
+| :--- | :--- | :--- | :--- |
+| `overflow: hidden` | Yes (programmatic scroll still works!) | Box (`border-radius`) | Yes |
+| `overflow: clip` | **No** (forbids all scrolling; allows `overflow-clip-margin`) | Box (`border-radius`) | Yes (expandable via `overflow-clip-margin`) |
+| `clip-path: ...` | Creates **stacking context** (no BFC) | Any polygon, circle, inset, SVG path | Yes, along exact vector contour |
 
 ::code-wrapper{language="css"}
 ```css
-.box { overflow: hidden; }                    /* rectangular clip + creates BFC (clears floats, clips shadows) */
-.box { overflow: clip; }                      /* rectangular clip, NO BFC, NO scroll container (modern) */
-.img { clip-path: circle(50%); }              /* non-rectangular: circles, polygons, SVG paths. Animatable. */
-.img { clip-path: polygon(0 0, 100% 0, 100% 100%); }  /* triangle */
-
-/* overflow:hidden clips child shadows. Use overflow:clip (no BFC side effects) or restructure. */
+.card-shell {
+  overflow: clip;
+  overflow-clip-margin: 4px; /* gives 2px focus outlines room without enabling scroll */
+}
+.angled-badge { clip-path: polygon(0 0, 100% 0, 92% 100%, 0 100%); }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: `isolation: isolate` to trap a component's z-index — no positioning side effects, just a context boundary. Prevents z-index leaks from widgets into the page.
-- **Idiom**: a z-index token scale (`--z-modal: 400`) is the only sustainable z-index strategy. Documented, spaced, one source of truth. No `9999` arms race.
-- **Idiom**: `display: flow-root` is the modern clearfix — contains floats and child margins without `overflow: hidden`'s clipping. Use when you must use floats (text-wrap).
-- **Idiom**: `clip-path` for non-rectangular clipping (circles, polygons) — animatable, unlike `overflow: hidden`. Use `mask` for soft/alpha-based fades.
-- **Debug**: when `z-index: 9999` isn't on top, walk the ancestor chain for stacking-context creators (`transform`, `opacity<1`, `filter`, `position: fixed`). The ancestor's z-index (or auto=0) is the ceiling.
+- **Idiom**: Use `isolation: isolate` on self-contained UI widgets so internal `z-index: 1`, `2`, or `-1` layers never collide with neighboring components on the page.
+- **Idiom**: Prefer native `<dialog>` + `showModal()` or HTML `popover` for modals, menus, and tooltips—the browser's **Top Layer** sits above every `z-index` on the page automatically.
+- **Idiom**: Prefer `overflow: clip` over `overflow: hidden` when you purely want visual clipping; `overflow: clip` lets `position: sticky` work on ancestors along the unclipped axis (`overflow-x: clip` doesn't break vertical `sticky`!).
+- **Debug**: Chrome and Edge DevTools have a **Layers** panel (and CSS `z-index` badges in Elements) that tells you the exact ancestor responsible for trapping an element's stacking context.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`position: fixed` always creates a stacking context**: regardless of z-index. Fixed elements trap their children's z-index.
-- **`opacity < 1` creates a stacking context**: `opacity: 0.99` on a parent traps children — a surprise when fading in a parent changes z-order.
-- **`transform` creates a stacking context** AND a containing block for fixed descendants — double surprise.
-- **Negative `z-index`**: `z-index: -1` puts the element behind its parent's background (if the parent doesn't create a context). Useful for decorative layers.
-- **`clip-path` doesn't affect layout**: the element's box is unchanged; only the visible area is clipped. It still takes its normal space.
-- **`overflow: hidden` clips child shadows and transforms**: a child's `box-shadow` extending outside is cut. Use `overflow: clip` (no scroll container) or restructure.
+- **`transform` hijacks `position: fixed` too**: Any ancestor with `transform`, `filter`, `backdrop-filter`, or `perspective` becomes the containing block for `position: fixed` descendants—pinning your "viewport modal" to a small card instead of the screen!
+- **Fading an ancestor changes z-order mid-animation**: Animating a parent from `opacity: 0` to `opacity: 1` spawns a temporary stacking context while `opacity < 1` and destroys it at `1`, causing children to abruptly jump behind or in front of siblings at animation end.
+- **Flex & Grid items obey `z-index` without `position: relative`**: Setting `z-index: 2` on a flex child creates a stacking context immediately, even with `position: static`.
+- **`overflow-x: hidden` forces `overflow-y: auto`**: Per CSS spec, pairing `visible` on one axis with `hidden` on the other computes `visible` to `auto`, breaking `position: sticky` inside. Use `overflow-x: clip` instead, which leaves `overflow-y: visible` intact!
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does `.glow` completely disappear behind `.dark-section`'s solid `#111` background?
 
 ::code-wrapper{language="css"}
 ```css
-.app { transform: translateZ(0); }
-.modal { position: fixed; z-index: 9999; }
-.dropdown { position: fixed; z-index: 100; }
+.dark-section { background: #111; }
+.cta-button   { position: relative; }
+.cta-button .glow {
+  position: absolute;
+  inset: -6px;
+  z-index: -1;
+  background: hotpink;
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`.app` has `transform: translateZ(0)` → creates a stacking context. `.modal` is inside `.app` (DOM) → its `z-index: 9999` is trapped within `.app`'s context. `.dropdown` is outside `.app`, at the root level with `z-index: 100`. The root context compares `.app` (z-index: auto → 0) vs `.dropdown` (100) → `.dropdown` wins, rendering above `.app` and all its descendants including `.modal`. Fix: give `.app` a z-index higher than `.dropdown` (`z-index: 1000`), or move `.modal` outside `.app` in the DOM. The lesson: a stacking-context-creating ancestor traps descendants' z-index within the ancestor's context.
+`.cta-button` has `position: relative`, **without** an explicit `z-index` (`z-index: auto`), so it does **not** create a stacking context! Therefore `.glow`'s `z-index: -1` participates in the root/ancestor stacking context and paints *behind* `.dark-section`'s opaque `#111` background. Adding `isolation: isolate` (or `z-index: 0`) to `.cta-button` establishes a stacking context on the button so `z-index: -1` stops above `.dark-section` and directly behind `.cta-button`'s text.
 
 </details>

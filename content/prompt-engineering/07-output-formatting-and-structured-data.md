@@ -1,375 +1,265 @@
 ---
 title: "07 — Output Formatting & Structured Data"
-description: "Prompted vs. API-enforced schemas, function calling as structured output, and parsing failure modes."
+description: "Designing leak-proof output templates, choosing the right structured text representation, suppressing chatty preambles, preserving fragile values, and contrasting prompted formats with schema-enforced generation."
 section: "Intermediate"
 tags: ["output", "formatting", "structured", "data"]
 ---
 
 # 07 — Output Formatting & Structured Data
 
-**Practice goal** · Preserve a leading zero in a schema and an example.
+When a human reads a model's summary and sees *"Sure thing! Here are the three invoice details you asked for—hope this helps!"*, their eyes effortlessly skip the pleasantries and read the numbers. When an automated spreadsheet importer, workflow router, or database pipeline reads that exact same reply, **the entire workflow crashes**. Once model output feeds into downstream automation, dashboards, or strict operational trackers, formatting stops being cosmetic polish and becomes a **hard correctness contract**.
 
-## Quick prediction
+Yet beginners constantly fight language models over formatting. They write *"Give me a clean table"* and get chatty introductions, inconsistent column names, mangled dates (`March 5th` on row one, `03/05/26` on row two), dropped leading zeros (`0042` turned into `42`), and cut-off endings. Why? Because conversational models were post-trained for thousands of hours to act like polite, helpful chat partners—so every bare structured response feels "unnaturally abrupt" to their default probability distribution unless you reshape that distribution deliberately. In this chapter, you will master how to choose the right output representation for the job, write airtight structural templates, suppress unwanted preambles and postambles, and understand the vital boundary between **prompted formatting** and **platform-enforced schemas**.
 
-What would a reliable answer look like?
+::request-flow{steps="Raw Unstructured Text/Field Contract & Types/Preamble Suppression/Validated Record" actions="Specify,Constrain,Verify" notes="Start with messy human input such as emails, transcripts, medical notes, or vendor invoices.|Define exact field names, allowed values, null fallbacks, and string preservation rules.|Eliminate conversational greetings, markdown wrappers, and trailing commentary.|Verify structural completeness AND semantic truth before passing data downstream."}
+::
 
-> Extract the ID from “Account 0042”. Preserve the original representation.
+## Quick Prediction
+
+An operations analyst builds a prompt to extract employee badge IDs and access levels from onboarding emails into `FIELD: VALUE` records. Look at the prompt and email below. What subtle data corruption will happen on **at least two fields**, even if the model obeys the layout?
+
+> Extract `BADGE_ID`, `START_DATE`, and `CLEARANCE` from the email below. Output only those three lines, nothing else.
+>
+> Onboarding Email: "Please provision temporary contractor badge 008412 for Mei Lin starting next Tuesday (4/7). She doesn't have a clearance tier assigned yet—leave it blank until security signs off."
 
 <details>
 <summary>Check your reasoning</summary>
 
-Return a string. A numeric field drops the leading zeros.
+Even when the model outputs three neat lines, **all three fields are under-specified traps**:
+
+1. **Leading-Zero Corruption (`008412` → `8412`)**: Without specifying that `BADGE_ID` is an exact verbatim identifier string (preserving leading zeros), models frequently normalize numeric-looking IDs, postal codes (`02138`), or account numbers into bare integers.
+2. **Relative & Ambiguous Date Formats (`4/7`)**: Does `4/7` mean **April 7** (US `MM/DD`) or **7 April** (international `DD/MM`), and which year? Without anchoring a reference date and demanding `YYYY-MM-DD`, every extraction run formats dates differently (`April 7`, `04/07`, `2026-04-07`).
+3. **Ambiguous Missing-Value Sentinel ("leave it blank")**: Does "blank" mean `CLEARANCE: `, `CLEARANCE: None`, `CLEARANCE: N/A`, `CLEARANCE: null`, or omitting the line altogether? Downstream rules checking for `UNASSIGNED` break silently when five runs invent five different ways to say "empty."
+
+Structural reliability requires specifying **field names + value representations + exact missing-value tokens**.
 
 </details>
 
-## Why Structured Output Matters
+---
 
-When output is consumed by *code* rather than a human, format stops being cosmetic and becomes a correctness requirement. A summary that's "close enough" is fine; a JSON response that's "almost valid" breaks your parser.
+## 1. Choosing the Right Output Representation for the Job
 
-## Prompted JSON with Explicit Schema
+Amateur prompt writers force every structured task into one hammer—either loose bullet lists for everything, or deeply nested key-value syntax for long multi-paragraph essays where quotation marks and line breaks turn escaping into a nightmare.
 
-::code-wrapper{language="markdown" filename="prompted_json.md"}
-```markdown
-Extract the following fields from the job posting below and return them as
-a JSON object with exactly these keys: "title" (string), "company" (string),
-"salary_min" (number or null if not stated), "salary_max" (number or null
-if not stated), "remote" (boolean), "required_skills" (array of strings).
+Staff Prompt Engineers match the output representation to **who (or what) consumes it** and **how much free-form prose lives inside the fields**:
 
-Return only the JSON object. Do not include any explanation, markdown code
-fences, or additional text before or after it.
+| Representation | Best Use Case | Hidden Weakness to Watch |
+|---|---|---|
+| **Single Label / Enum Token** (`BILLING_DISPUTE`) | Routing, triage, sentiment, binary gates | Chatty models want to add punctuation (`BILLING_DISPUTE.`) or explanations |
+| **Tagged Blocks** (`[SUMMARY] ... [/SUMMARY]`) | Mixing rich multi-paragraph prose, quotes, and distinct sections | Requires unambiguous closing tags that never appear naturally inside the source text |
+| **Strict Key-Value / Schema Objects** | Fixed-field extraction (`title`, `amount`, `currency`, `is_urgent`) | Deeply nested prose with internal quotes or newlines breaks fragile syntax if unescaped |
+| **Markdown Tables** (`\| Risk \| Severity \| Owner \|`) | Human-facing executive comparisons, audit matrices, side-by-side diffs | Terrible for cells exceeding ~25 words or cells containing line breaks / pipe characters (`\|`) |
+| **Consistent Heading Cards** | Multi-item human reports (e.g., 5 candidate scorecards in exact repeatable order) | Drift across long lists unless every sub-label is pinned verbatim |
 
-Job posting:
-"Senior Backend Engineer at Fintech Startup Co. Fully remote. $140k-$180k
-DOE. Must have 5+ years with distributed systems, Kafka, and PostgreSQL."
-```
-::
+Let us look at a classic mismatch—trying to cram rich, quote-heavy customer feedback analysis into fragile inline punctuation—and see how clean **Tagged Block Architecture** eliminates parser failures.
 
-::code-wrapper{language="json" filename="expected_output.json"}
-```json
-{
-  "title": "Senior Backend Engineer",
-  "company": "Fintech Startup Co.",
-  "salary_min": 140000,
-  "salary_max": 180000,
-  "remote": true,
-  "required_skills": ["distributed systems", "Kafka", "PostgreSQL"]
-}
-```
-::
+**❌ Weak Prompt**
 
-## Prompted vs. API-Enforced: The Critical Distinction
+> Analyze this customer review and return `sentiment, top_themes, exact_quotes, action_needed` separated by commas on one line.
+>
+> Review: "Love the new offline sync, seriously fast! Two headaches though: CSV exports drop commas inside quoted addresses, and billing charged us $49, twice, on May 1."
 
-::code-wrapper{language="python" filename="schema_enforced.py"}
-```python
-import json
-from anthropic import Anthropic
+**🔎 What the Model Sees & Predicts**
 
-client = Anthropic()
+Look at the review text: it contains literal commas (`"$49, twice, on May 1"`) and even talks about commas! Asking for a single comma-separated line forces a collision between **field delimiters** and **content characters**. Every standard splitter sees 7+ columns instead of 4, corrupting the row immediately.
 
-# PROMPTED JSON: you ask nicely with a schema description in prompt text.
-# No hard guarantee — model can produce invalid JSON, add prose, wrong types.
-# Reliable MOST of the time, but "most of the time" breaks unattended production.
+**✅ Pro Prompt**
 
-# API-ENFORCED JSON: the API constrains token sampling so only valid JSON
-# matching your schema CAN be generated. Guarantee by construction, not by
-# the model "choosing" to comply.
+> Analyze the customer review below and respond using these exact four tagged blocks in this order. Output nothing before `[SENTIMENT]` and nothing after `[/RECOMMENDED_ACTION]`.
+>
+> [SENTIMENT]
+> Exactly one word: `POSITIVE`, `NEGATIVE`, or `MIXED`
+> [/SENTIMENT]
+>
+> [THEMES]
+> One short phrase (max 6 words) per line, prefixed with `- `, maximum 3 lines
+> [/THEMES]
+>
+> [VERBATIM_QUOTES]
+> Exact substrings copied from the review, one per line, enclosed in double quotes
+> [/VERBATIM_QUOTES]
+>
+> [RECOMMENDED_ACTION]
+> One imperative sentence (max 25 words) naming the engineering or billing fix required
+> [/RECOMMENDED_ACTION]
+>
+> ---
+> Review: "Love the new offline sync, seriously fast! Two headaches though: CSV exports drop commas inside quoted addresses, and billing charged us $49, twice, on May 1."
 
-JOB_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "title": {"type": "string"},
-        "company": {"type": "string"},
-        "salary_min": {"type": ["number", "null"]},
-        "salary_max": {"type": ["number", "null"]},
-        "remote": {"type": "boolean"},
-        "required_skills": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["title", "company", "salary_min", "salary_max", "remote", "required_skills"],
-    "additionalProperties": False,  # ← prevents the model from inventing extra keys
-}
+**💡 Why This Works**
 
-response = client.messages.create(
-    model="claude-opus-5",
-    max_tokens=1024,
-    output_config={"format": {"type": "json_schema", "schema": JOB_SCHEMA}},
-    messages=[{"role": "user", "content":
-        "Extract fields from: Senior Backend Engineer at Fintech Startup Co. "
-        "Fully remote. $140k-$180k DOE."
-    }],
-)
+Commas, quotation marks, dollar signs, and multi-line lists inside `[VERBATIM_QUOTES]` or `[THEMES]` can never collide with `[SENTIMENT]` or `[/RECOMMENDED_ACTION]`. Even if an output truncates halfway through the fourth block, blocks 1–3 remain 100% recoverable.
 
-data = json.loads(response.content[0].text)  # ← GUARANTEED valid; no try/except needed
-# The exact API surface (output_config.format, response_format, etc.) differs by
-# provider and changes over time — always check current docs for your specific model.
-```
-::
+---
 
-::code-wrapper{language="python" filename="prompted_vs_enforced.py"}
-```python
-# ANTI-PATTERN: relying on prompted JSON for production parsing
-def parse_prompted_json_naive(response_text: str) -> dict:
-    """This WILL fail in production — the model adds prose, code fences, etc."""
-    return json.loads(response_text)  # crashes on "Sure! Here's the JSON:\n```json\n{...}\n```"
+## 2. Defining Bulletproof Field Contracts (Types, Enums & Nulls)
 
-# PRODUCTION: layered defense — try clean parse, fall back to extraction, then validate
-import re
+Naming the fields you want (`Extract urgency, amount, and Renewal Date`) is only half a contract. Whenever two humans could format a valid answer differently, a language model will drift across every variation in production.
 
-def parse_model_json_robust(response_text: str, schema: dict) -> dict:
-    """Extract JSON from model output with multiple fallback strategies."""
-    # Strategy 1: direct parse (works if API-enforced or model was clean)
-    try:
-        return validate_schema(json.loads(response_text), schema)
-    except json.JSONDecodeError:
-        pass
+Every field in a professional extraction prompt specifies **four properties**:
+1. **Exact Field Identifier** (spelling and casing: `renewal_date`, never "Renewal Date" on one run and `renewalDate` on the next).
+2. **Value Type & Canonical Format** (`YYYY-MM-DD` ISO date; integer cents or decimal without currency symbols; verbatim string preserving leading zeros).
+3. **Closed Enum Vocabulary** (for categories: `LOW | MEDIUM | HIGH | CRITICAL`—never open-ended adjectives, otherwise you get `Urgent`, `High-Priority`, `P1`, and `Severe`).
+4. **Explicit Missing / Uncertain Sentinel** (`UNKNOWN` or `NOT_STATED`—forbidding guessed defaults).
 
-    # Strategy 2: extract from code fence
-    fence_match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', response_text, re.DOTALL)
-    if fence_match:
-        try:
-            return validate_schema(json.loads(fence_match.group(1)), schema)
-        except (json.JSONDecodeError, SchemaError):
-            pass
+Compare these two vendor-invoice extraction prompts:
 
-    # Strategy 3: find first { ... } in the text
-    brace_match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', response_text, re.DOTALL)
-    if brace_match:
-        try:
-            return validate_schema(json.loads(brace_match.group(0)), schema)
-        except (json.JSONDecodeError, SchemaError):
-            pass
+**❌ Weak Prompt**
 
-    raise JSONExtractionError(f"Could not extract valid JSON from response: {response_text[:200]}")
+> Pull the vendor name, invoice number, total amount, currency, due date, and payment status from this email into a structured record.
+>
+> Email: "Hi AP team — attaching Inv #0094-B from Nordik Cloud GmbH for €12.450,00. Net-30 from invoice date Oct 4, 2026. Let us know once scheduled!"
 
-def validate_schema(data: dict, schema: dict) -> dict:
-    """Lightweight schema validation — check required fields and types."""
-    for field in schema.get("required", []):
-        if field not in data:
-            raise SchemaError(f"Missing required field: {field}")
-    return data
+**🔎 What the Model Sees & Predicts**
 
-# BUT: if your provider offers API-enforced structured output, USE THAT INSTEAD.
-# The robust parser is a fallback for when enforcement isn't available, not a
-# replacement for it. Prompted JSON is "most of the time"; API-enforced is "always."
-```
-::
+Look at the traps waiting inside that three-line email:
+- `€12.450,00` uses European continental formatting (`.` as thousands separator, `,` as decimal separator)—twelve thousand four hundred fifty euros, **not** twelve euros and forty-five cents! Without canonical number rules, some runs emit `€12.450,00`, others `12.45`, others `12,450.00`.
+- `Due date` is not written explicitly; it says `Net-30 from invoice date Oct 4, 2026` (October has 31 days, so +30 days is **November 3**, not November 4!).
+- `Payment status` is unstated (`"Let us know once scheduled"` implies unpaid/unscheduled, which models arbitrarily label `Pending`, `Unpaid`, `Awaiting Schedule`, or `Open`).
 
-## XML Output for Mixed Structured-and-Prose Content
+**✅ Pro Prompt**
 
-::code-wrapper{language="markdown" filename="xml_output.md"}
-```markdown
-Analyze the following customer feedback. Respond using this exact XML
-structure:
+> Extract the invoice metadata from the email below using this exact six-line field contract. Output only the six lines—no greeting, no commentary, no blank lines.
+>
+> Field Contract:
+> - `VENDOR_NAME`: Exact legal entity name as written, or `NOT_STATED`.
+> - `INVOICE_ID`: Verbatim identifier string preserving all leading zeros, hyphens, and letters, or `NOT_STATED`.
+> - `AMOUNT_NUMERIC`: Plain decimal number using `.` for decimals and NO thousands separators or currency symbols (convert European `12.450,00` notation to `12450.00`), or `NOT_STATED`.
+> - `CURRENCY_ISO`: 3-letter ISO 4217 code (`EUR`, `USD`, `GBP`, `INR`, etc.), or `NOT_STATED`.
+> - `DUE_DATE_ISO`: `YYYY-MM-DD` only if an explicit calendar due date is written in the text; if only relative payment terms like `Net-30` appear without an explicit due date, output `COMPUTE_FROM_TERMS (<exact term & base date>)`.
+> - `PAYMENT_STATUS`: Must be one of `PAID`, `SCHEDULED`, `UNSCHEDULED`, or `DISPUTED`.
+>
+> ---
+> Email: "Hi AP team — attaching Inv #0094-B from Nordik Cloud GmbH for €12.450,00. Net-30 from invoice date Oct 4, 2026. Let us know once scheduled!"
 
-<analysis>
-  <sentiment>positive|negative|mixed</sentiment>
-  <key_themes>
-    <theme>...</theme>
-    <!-- one <theme> element per distinct theme identified, at most 5 -->
-  </key_themes>
-  <recommended_action>...</recommended_action>
-</analysis>
+**💡 Why This Works**
 
-Do not include anything outside the <analysis> tags.
+Every ambiguity has an explicit deterministic landing spot: `0094-B` keeps its leading zeros, `12450.00` avoids European decimal inversion, `EUR` replaces `€`, `PAYMENT_STATUS` lands cleanly on `UNSCHEDULED`, and notice the pro move on `DUE_DATE_ISO`: instead of trusting token prediction to remember whether October has 30 or 31 days while doing calendar arithmetic silently, it captures `COMPUTE_FROM_TERMS (Net-30 from 2026-10-04)` so deterministic date logic never slips by a day!
 
-Feedback: "The app is fast and the design is beautiful, but I've lost work
-twice now because it doesn't autosave. Please fix this before I recommend
-it to my team."
-```
-::
+---
 
-XML is often better than JSON when the structure includes variable-length lists of rich content, mixed prose and structure, or nested sections that would require awkward escaping in JSON strings.
+## 3. Suppressing Chatty Preambles, Postambles & Wrapper Drift
 
-## Function Calling / Tool Use as Structured Output
+Why does a model write *"Sure! Here is the extracted record you requested:"* even after you asked for structured data?
 
-::code-wrapper{language="json" filename="tool_definition.json"}
-```json
-{
-  "name": "extract_job_posting",
-  "description": "Extract structured fields from a job posting.",
-  "input_schema": {
-    "type": "object",
-    "properties": {
-      "title": {"type": "string"},
-      "company": {"type": "string"},
-      "salary_min": {"type": ["number", "null"]},
-      "salary_max": {"type": ["number", "null"]},
-      "remote": {"type": "boolean"},
-      "required_skills": {"type": "array", "items": {"type": "string"}}
-    },
-    "required": ["title", "company", "salary_min", "salary_max", "remote", "required_skills"]
-  }
-}
-```
-::
+In instruction-tuning datasets, roughly 90% of assistant turns open with a polite acknowledgement (*"Certainly! Here's..."*) and end with a helpful offer (*"Let me know if you'd like me to adjust anything!"*). When generation begins at token position 0 of the assistant reply, `[Sure]` and `[Here]` have massive prior probability.
 
-::code-wrapper{language="python" filename="tool_vs_schema.py"}
-```python
-# Tool use and structured-output extraction are the SAME underlying mechanism,
-# applied to two framings:
-#   - Schema-constrained extraction: "here's a schema for the object you should return"
-#   - Tool use: "here's a schema for the function you should call"
-#
-# The JSON is identical. The difference is SEMANTIC:
-#   - Extraction: the task is "produce this data shape"
-#   - Tool use: the task is "decide WHETHER and HOW to invoke an external capability"
-#
-# When the task is genuinely "extract this data" → use schema-constrained output.
-# When the task is "the model needs to decide to search/query/send" → use tool use,
-# because it also carries semantics (name + description) that help the model reason
-# about WHEN to invoke, not just what shape to produce.
-```
-::
+Weak negative scolding (*"Don't chat with me!"*) often fails. Pros combine **three positive structural anchors** to drop preamble errors near zero:
 
-## Common Failure Modes
+1. **First-Token & Last-Token Pinning**: Name the exact literal characters that must open and close the response (*"Begin your response immediately with `[RECORD]` as the very first characters and end with `[/RECORD]` as the very last characters"*).
+2. **One Clean Demonstration Beat**: Including even a tiny 3-line sample output (from [03 — Zero-Shot & Few-Shot Prompting](/prompt-engineering/03-zero-shot-and-few-shot-prompting)) that starts immediately with the data shape teaches silence far better than three sentences complaining about preambles.
+3. **Output Prefilling (Where Supported)**: Many chat interfaces and model workflows allow pre-populating the start of the assistant turn with the opening delimiter (e.g., starting the assistant message at `[RECORD]`). Once token 1 is already `[RECORD]`, the conversational preamble window is physically closed!
 
-### The Unwanted Preamble
+---
 
-::code-wrapper{language="markdown" filename="unwanted_preamble.md"}
-```markdown
-<!-- ANTI-PATTERN: what the model produces without explicit suppression -->
-Sure! Here's the JSON object you requested:
+## 4. Prompted Formats vs. Platform-Enforced Structured Outputs
 
-~~~json
-{"title": "Senior Backend Engineer", ...}
-~~~
+Here is a critical distinction that separates hobbyists from production engineers: **Prompted formatting and platform-enforced structured outputs operate at completely different layers.**
 
-Let me know if you need anything else!
-```
-::
+- **Prompted Formatting** works by *persuasion* inside the prompt text. You describe your fields clearly, pin the start/end tokens, and get ~97%–99.5% format compliance. On 100 calls, that feels rock-solid. On 100,000 automated nightly document extractions, a 1% slip still means **1,000 broken records** every single night.
+- **Platform-Enforced Structured Output (Constrained Decoding)** works at the *token-sampling layer* outside the prompt. During generation, the serving engine masks out every vocabulary token that would violate the target grammar or schema—making a missing required key, an invalid enum label, or a chatty preamble mathematically impossible (0% syntax failure). And **Tool / Function Calling** (which we cover in [13 — Tool Use & Function Calling](/prompt-engineering/13-tool-use-and-function-calling)) uses the exact same structured-schema machinery when the model needs to invoke an external action rather than just format an answer.
 
-::code-wrapper{language="markdown" filename="preamble_fix.md"}
-```markdown
-<!-- PRODUCTION: explicit suppression + API enforcement -->
-Return only the JSON object, no other text, no code fences, no preamble,
-no postamble. Begin your response with { and end it with }.
-```
-::
+Does platform schema enforcement mean your prompt instructions no longer matter? **Not at all!** That misconception causes catastrophic production bugs.
 
-### Overly Rigid Format Causing Truncation
+| Failure Type | Prevented by Platform Schema Enforcement? | Prevented by Pro Prompt Engineering? |
+|---|---|---|
+| Extra conversational preamble / trailing prose | **Yes (100% blocked)** | Mostly (~98%–99.5%) |
+| Missing required field or invalid enum spelling | **Yes (100% blocked)** | Mostly (~98%–99.5%) |
+| **Semantic Hallucination** (inventing a salary when unstated because field wasn't nullable) | **NO — schema forces *some* number!** | **Yes — nullable design + `NOT_STATED` grounding rules** |
+| **Wrong Value Interpretation** (`€12.450,00` parsed as `12.45` instead of `12450.00`) | **NO — `12.45` is a 100% valid number!** | **Yes — explicit domain normalization rules in prompt** |
+| **Reasoning Collapse** (emitting a locked verdict field before thinking through edge cases) | **NO — makes accuracy *worse* if verdict field is first!** | **Yes — ordering a `reasoning_summary` field *before* `final_verdict`** |
 
-::code-wrapper{language="python" filename="truncation_anti_pattern.py"}
-```python
-# ANTI-PATTERN: a format spec so verbose it consumes the output budget
-BAD_FORMAT_SPEC = """
-Respond with a JSON object containing exactly 15 keys: title, subtitle,
-introduction (minimum 200 words), background (minimum 300 words), methodology
-(minimum 250 words), findings (minimum 400 words, must include at least 3
-numbered sub-points each with its own citation), implications (minimum 200 words)...
-[continues for 15 total sections with individually specified minimum lengths]
-"""
+Look closely at that last row—it connects [05 — Chain-of-Thought Prompting](/prompt-engineering/05-chain-of-thought-prompting) directly to structured data! Because tokens inside any structured record are still generated **top-to-bottom**, placing `final_decision` as Field 1 and `reasoning` as Field 2 forces the model to guess the decision before reasoning. Always design your field order so **`evidence_quotes` → `step_by_step_check` → `final_decision`** flow in causal order!
 
-# The format spec itself is so demanding that the actual CONTENT gets cut short
-# to fit the mandated structure — especially with a tight max_tokens limit.
-# The model spends its budget complying with the format, not producing substance.
+---
 
-# PRODUCTION: bound the format complexity to the output budget
-GOOD_FORMAT_SPEC = """
-Respond with a JSON object: {"summary": string, "key_points": array of
-strings (max 5), "recommendation": string}. Keep "summary" under 100 words.
-"""
-# Simple enough that the model can produce real content within the budget.
-```
-::
+## 5. Human-Facing Structured Formats: Scannable Executive Templates
+
+Not every structured prompt feeds a machine. Half of prompt engineering involves producing consistent, high-signal reports for busy humans—incident postmortems, candidate debriefs, sales call summaries, or clinical handoffs—where walls of meandering paragraphs waste everyone's time.
+
+**❌ Weak Prompt**
+
+> Summarize these three database options (PostgreSQL, DuckDB, Redis) nicely with pros, cons, and recommendations in Markdown so our team can pick one for our analytics dashboard.
+
+**🔎 What the Model Sees & Predicts**
+
+"Nicely with pros, cons, and recommendations" produces wildly uneven sections: 6 bullets for PostgreSQL, 3 bullets for DuckDB, generic filler like *"Pros: Fast and popular; Cons: Has a learning curve,"* and a wishy-washy conclusion saying *"Ultimately, the best choice depends on your specific needs!"*
+
+**✅ Pro Prompt**
+
+> Compare PostgreSQL, DuckDB, and Redis for a single-node internal analytics dashboard querying 40 million historical order rows updated nightly in batch.
+>
+> For each database, follow this exact repeatable card template with no introductory or concluding filler paragraphs:
+>
+> ### [Database Name] — Verdict: `RECOMMENDED` | `VIABLE_WITH_CAVEATS` | `WRONG_FIT`
+> - **Workload Fit (1 sentence)**: How its storage engine handles 40M-row analytical aggregations (`GROUP BY` / window scans).
+> - **Operational Footprint (1 sentence)**: Memory/disk requirements on a single 16 GB RAM server.
+> - **Dealbreaker Trap (1 sentence)**: The exact failure mode our team will hit first if misused here.
+
+**💡 Why This Works**
+
+Pinning the **workload numbers** (`40 million rows`, `nightly batch`, `16 GB RAM single node`), enforcing a **3-enum verdict right in the heading**, and bounding each sub-bullet to **one sharp sentence** forces crisp architectural judgment (`Redis — Verdict: WRONG_FIT` due to RAM cost on 40M rows; `DuckDB — Verdict: RECOMMENDED` for columnar single-node batch scans) in 180 words of pure signal.
+
+---
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="python" filename="tips.py"}
-```python
-# [Performance] Prefer API-enforced structured output over prompted JSON
-# whenever available. The enforced-shape guarantee transfers better across
-# model swaps (Chapter 16) and eliminates the entire class of "model added
-# prose around my JSON" failures.
+- **Causal Field Ordering**: Inside any structured output or schema, place `extracted_evidence` and `reasoning_check` fields **above** `classification_label` or `approved_boolean`. Autoregressive generation processes fields top-to-bottom—putting the label last gives you free Chain-of-Thought accuracy inside structured outputs!
+- **String-First Identifiers**: Treat every ZIP/postal code (`02138`), phone number (`+1-555-0199`), account ID (`0042`), SKU, and version number (`3.10`, which numeric fields collapse into `3.1`!) as **verbatim text strings**, never numeric types.
+- **Escape-Valve Enum Values**: Never give a classifier only positive domain buckets (`BILLING`, `TECHNICAL`, `SALES`). Always add `OTHER` and `INSUFFICIENT_CONTEXT` so off-topic spam or blank messages are not forcefully shoehorned into `SALES`.
+- **Budget-Proportional Templates**: Match template complexity to output length limits. Demanding 14 mandatory sections with minimum word counts inside a tight token cap guarantees truncated, unparseable output on long inputs.
+- **Verbatim Quote Anchoring**: Add a `source_quote` field next to every extracted attribute (`renewal_date` + `renewal_date_quote`). Forcing the model to copy the exact 5–12 word span first cuts hallucinated field values dramatically.
+- **Raw Failure Logging**: Whenever downstream parsing rejects a model output, log the **complete raw model text** alongside the input. Seeing whether failures come from markdown wrappers, trailing commentary, or token cutoff tells you the exact 1-line fix immediately.
 
-# [Idiom] For human-readable structured output, Markdown is the right tool.
-# Specify exact heading level, exact labels, exact ordering:
-# "## [Database name]\n**Best for:** one sentence\n**Watch out for:** one sentence"
-
-# [Debug] If JSON parsing fails in production, log the RAW response text before
-# attempting to parse. "The model returned invalid JSON" is less useful than
-# "the model returned 'Sure! Here's the JSON:\n```json\n{...}\n```' — add
-# 'return only the JSON object, no code fences' to the prompt."
-
-# [Idiom] When mixing reasoning and structured output, separate them:
-# <reasoning> ...free-form reasoning... </reasoning>
-# <answer> ...JSON only... </answer>
-# Then parse only the <answer> block. See Chapter 5 for the two-call pipeline
-# alternative, which cleanly avoids mixing the two concerns in one response.
-```
-::
+---
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="python" filename="edge_cases.py"}
-```python
-# [Gotcha] API-enforced JSON guarantees SYNTACTIC validity but not SEMANTIC
-# correctness. The JSON will parse, but the model can still put the wrong value
-# in a field — salary_min as a string of digits, or "remote": "yes" instead of
-# true if the schema allows strings. The schema enforces shape, not truth.
+- **Mandatory Non-Nullable Hallucination Pressure**: If your template or schema demands a numeric value for `BUDGET_USD` and gives no `NOT_STATED` / nullable option, the model *must* invent a number (`0` or a "typical" figure like `10000`) when the customer email never mentioned budget! *Fix*: Every optional real-world fact must explicitly allow `NOT_STATED` (or null), paired with *"Never use `0` to represent an unknown amount."*
+- **Version & Decimal Truncation (`3.10` → `3.1`)**: Asking for software versions, section numbers (`Clause 4.20`), or monetary strings as unquoted numbers causes `"3.10"` (version three-dot-ten) to collapse into `3.1` (three-dot-one). *Fix*: Specify *"Format versions and clause numbers as exact text strings preserving trailing zeros."*
+- **Delimiter Collision Inside Untrusted Input**: If your output uses `</SUMMARY>` to mark the end of a field, and a user submits text containing literal `</SUMMARY>`, naive splitters cut early—or worse, allow output-spoofing injection (see [18 — Prompt Injection & Security](/prompt-engineering/18-prompt-injection-and-security)). *Fix*: Use distinctive multi-word uppercase section markers or platform-enforced schemas for untrusted user inputs, and validate field counts strictly.
+- **Mid-Record Token Limit Cutoff**: Even platform-enforced schema decoding fails if generation hits the maximum output token ceiling halfway through item 28 of a 35-item list—producing a chopped, incomplete structure. *Fix*: Cap maximum list sizes per prompt (*"Extract at most the top 10 highest-dollar line items; set `HAS_MORE_ITEMS: TRUE` if more exist"*) or chunk large documents ([10 — Decomposition & Task Breakdown](/prompt-engineering/10-decomposition-and-task-breakdown)).
+- **Locale & Currency Ambiguity (`$`, `1.200`, `05/06/2026`)**: Bare `$` could be `USD`, `CAD`, `AUD`, or `SGD`; `05/06/2026` flips May 6 vs. June 5 across locales. *Fix*: Pass the document's origin locale explicitly in context and instruct: *"If month/day order is ambiguous (`<= 12` for both) and no locale is stated, output `AMBIGUOUS_DATE (05/06/2026)` rather than guessing."*
+- **Persona-Format Tug-of-War**: Pairing *"Be a warm, conversational helpful assistant"* in the system prompt with *"Output strictly 4 tagged fields and zero prose"* in the user turn creates a 2%–5% preamble leak rate under emotional user messages. *Fix*: Keep backend data-extraction system prompts completely neutral and task-focused.
 
-# [Gotcha] "Additional properties: false" in a JSON schema prevents extra keys,
-# but doesn't prevent the model from putting the RIGHT key with the WRONG value.
-# Always validate semantic content, not just structural validity.
+---
 
-# [Gotcha] Schema-constrained output can still truncate at max_tokens. A valid
-# JSON object that's cut off mid-generation is invalid JSON. Ensure max_tokens
-# is large enough for the LARGEST expected valid response, not just the average.
+## 🧠 Spot the Prompt Flaw
 
-# [Gotcha] JSON-mode guarantees differ across providers. Some enforce schema
-# validation; others only guarantee JSON syntax validity (valid JSON, but
-# any structure); others are best-effort. Check what "structured output" actually
-# means for YOUR provider before relying on it for production parsing.
+An HR automation team uses the prompt below to extract candidate screening records from recruiter call notes. In testing on 200 notes, 6% crash the parser with extra chatter, leading zeros vanish from requisition IDs (`0079` becomes `79`), candidates who didn't mention salary get recorded with `$0` expected pay, and borderline candidates frequently receive misclassified `RECOMMEND_INTERVIEW` verdicts! Identify **four flaws** in this prompt and write the corrected version.
 
-# [Safety] Function-calling / tool-use output containing untrusted external content
-# is a direct injection vector (Chapter 18). A tool result that looks like a
-# function call instruction can manipulate the model — validate tool calls against
-# your registered tool list before execution.
-```
-::
-
-## 🧠 Spot the Bug
-
-A team extracts structured data using prompted JSON (no API enforcement). The prompt says "return a JSON object." In production, ~2% of responses fail to parse. Investigation shows the model sometimes wraps the JSON in a code fence or adds a one-line preamble like "Here are the extracted fields:". What's the fix?
+> You are a super friendly, enthusiastic recruiting coordinator! Read the recruiter call note below and extract a clean structured summary with these fields in this exact order:
+> 1. `RECOMMEND_INTERVIEW` (`YES` or `NO` — candidate must have 4+ years of warehouse logistics experience AND willingness to work night shifts)
+> 2. `REQ_ID` (number)
+> 3. `EXPECTED_HOURLY_RATE` (number in dollars)
+> 4. `SHIFT_NOTES` (brief summary)
+>
+> Call Note: "Spoke with Devon Brooks for Req 0079. Strong 6 years running regional cold-storage warehouse floors! Didn't bring up hourly pay expectations yet. Said nights are tough right now because of childcare—only available 6am to 4pm shifts."
 
 <details>
 <summary>Answer</summary>
 
-Prompted JSON has no hard guarantee — the model *usually* complies but can add prose, code fences, or conversational framing any time. The 2% failure rate is the exact failure mode API-enforced structured output exists to eliminate. Two fixes, in order of preference:
+**The Four Production Flaws:**
 
-1. **Use the provider's native structured-output feature** (schema-constrained generation). The output is valid JSON by construction — the 2% failure rate drops to 0% because the API constrains which tokens can be generated.
-2. If API enforcement isn't available for your model, add an explicit suppression instruction ("Return only the JSON object, no code fences, no preamble, no explanation. Begin with { and end with }.") AND implement a robust parser with fallback extraction strategies (see `prompted_vs_enforced.py`).
+1. **Verdict Placed First (`RECOMMEND_INTERVIEW` on Line 1)**: Putting the binary `YES/NO` decision at the very top—*before* extracting `SHIFT_NOTES`—forces the model to commit to a verdict before writing down `"only available 6am to 4pm shifts"`. Impressed by `"Strong 6 years..."`, it predicts `YES` too early!
+2. **Numeric Type on Identifier (`REQ_ID (number)`)**: Labeling `REQ_ID` a number strips leading zeros (`0079` → `79`), breaking requisition lookups in the ATS database.
+3. **No Sentinel for Unstated Salary (`EXPECTED_HOURLY_RATE (number)`)**: Because Devon `"Didn't bring up hourly pay expectations yet"`, demanding a number with no `NOT_STATED` fallback pressures the model into writing `0` (corrupting compensation analytics) or guessing a market rate like `25`.
+4. **Chatty Persona + Zero Preamble Pinning**: `"You are a super friendly, enthusiastic recruiting coordinator!"` invites conversational wrappers (*"Happy to help! Here are Devon's details:"*) that break the 4-line parser.
 
-The deeper lesson: "most of the time" is not good enough for unattended production parsing. Always prefer enforced guarantees over prompted requests when the feature is available.
+**Corrected Pro Prompt:**
+
+> Extract a structured screening record from the recruiter call note below. Output ONLY the five lines defined in the contract—begin immediately with `REQ_ID:` and include zero greeting, explanation, or trailing text.
+>
+> Field Contract (in exact causal order):
+> - `REQ_ID`: Verbatim requisition identifier string preserving all leading zeros, or `NOT_STATED`.
+> - `YEARS_LOGISTICS_EXP`: Extracted years of warehouse logistics experience as a number, or `NOT_STATED`.
+> - `NIGHT_SHIFT_AVAILABLE`: Exactly one of `YES`, `NO`, or `NOT_STATED` (followed in parentheses by the exact supporting quote from the note).
+> - `EXPECTED_HOURLY_RATE_USD`: Plain number without `$` (e.g., `28.50`) ONLY if explicitly stated; otherwise `NOT_STATED` (never output `0` for missing data).
+> - `RECOMMEND_INTERVIEW`: Output `YES` strictly if `YEARS_LOGISTICS_EXP >= 4` AND `NIGHT_SHIFT_AVAILABLE` is `YES`; output `NEEDS_FOLLOWUP` if either field is `NOT_STATED`; otherwise output `NO`.
+>
+> ---
+> Call Note: "Spoke with Devon Brooks for Req 0079. Strong 6 years running regional cold-storage warehouse floors! Didn't bring up hourly pay expectations yet. Said nights are tough right now because of childcare—only available 6am to 4pm shifts."
+
+Now the output begins cleanly at character 0, preserves `0079`, records `EXPECTED_HOURLY_RATE_USD: NOT_STATED`, extracts `NIGHT_SHIFT_AVAILABLE: NO ("only available 6am to 4pm shifts")` *before* evaluating the decision, and lands deterministically on `RECOMMEND_INTERVIEW: NO`.
 
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="python" filename="key_takeaways.py"}
-```python
-"""
-Output formatting & structured data — reliability for downstream code.
-"""
-
-# 1. The moment output is consumed by CODE, format is a correctness requirement,
-#    not a cosmetic preference. "Almost valid JSON" breaks your parser.
-
-# 2. Prompted JSON = "most of the time." API-enforced JSON = "always."
-#    Prefer API-level schema-constrained output for anything parsed programmatically.
-#    prompted: "return a JSON object with these keys..." → ~98% reliable
-#    enforced:  output_config={"format": {"type": "json_schema", ...}} → 100% valid
-
-# 3. Tool use / function calling IS structured output, with semantic framing.
-#    Extraction: "produce this data shape" → schema-constrained output
-#    Tool use: "decide whether/how to invoke a capability" → tool definition
-#    Same JSON schema; different purpose. Match the mechanism to the task.
-
-# 4. XML is better than JSON for mixed prose-and-structure, variable-length
-#    content, and nested sections needing no escaping. Tag boundaries are
-#    visually obvious even in malformed output, aiding partial recovery.
-
-# 5. Common failure modes: unwanted preamble (fix with explicit suppression +
-#    API enforcement), truncation from rigid format specs (fix by bounding
-#    format complexity to the output budget), and semantic-vs-syntactic errors
-#    (API enforces valid JSON; it doesn't enforce correct VALUES — validate both).
-```
-::

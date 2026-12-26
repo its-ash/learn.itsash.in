@@ -7,488 +7,273 @@ tags: ["hello", "world", "go", "command"]
 
 # 02 — Package Anatomy & the go Command
 
-**Practice goal** · Move a helper to a sibling file and build the package.
+In Go, the unit of compilation, visibility, and encapsulation is not a single `.go` file — it is the **directory**. Every `.go` file inside a folder belongs to one shared package namespace, compiled together into a single archive before the linker wires the dependency graph into an executable. A pro visualizes startup as a strict topological cascade: imported packages initialize depth-first, package-level variables evaluate, `init()` functions run, and only then does `main.main()` take control.
+
+**Practice goal** · Split a package across sibling files, inspect the compiled binary's embedded build metadata, and wire clean CLI exit paths without skipping `defer` cleanup.
 
 ## Quick prediction
 
-What happens here, and why?
+Suppose a folder has `main.go` (which calls `greet()`) and `helper.go` (which defines `greet()`). What happens if you run `go run main.go` versus `go run .`?
 
 ::code-wrapper{language="bash"}
 ```bash
-go run .
+go run main.go
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Includes all selected package files. Running only main.go can omit a helper in another file.
+`go run main.go` fails with `undefined: greet`! Passing an explicit filename tells Go to compile *only* that single file. Passing a package directory (`go run .`) compiles all non-test `.go` files in the directory matching the active build constraints.
 
 </details>
 
-This chapter goes into package mechanics, the compiler/linker pipeline, `init()` execution order, and the `go` subcommands you use daily in production.
+## The Compilation & Startup Pipeline
 
-## The Compilation Pipeline
+When you run `go build`, the toolchain processes your dependency graph bottom-up (leaves first) in four compiler stages before linking:
 
-::code-wrapper{language="go"}
-```go
-// ┌─────────────────────────────────────────────────────────────────────┐
-// │  source.go                                                         │
-// │    ↓ go tool compile (per package, parallel)                       │
-// │  source.o (object file) + source.a (archive)                      │
-// │    ↓ go tool link (single-threaded, deduplicates archives)         │
-// │  binary (ELF on linux, Mach-O on darwin, PE on windows)            │
-// │    ↓ runtime boots: scheduler, GC, stack growth, netpoller         │
-// │  main.main() runs                                                  │
-// └─────────────────────────────────────────────────────────────────────┘
-//
-// The compiler is split into phases:
-//   1. Parse (go/scanner → go/parser → AST)
-//   2. Type check (go/types — resolves types, checks assignments)
-//   3. SSA (Static Single Assignment — optimization IR)
-//   4. Code generation (machine code per GOARCH)
-//
-// Inter-package dependencies are compiled in topological order.
-// Circular imports are detected in phase 2 → compile error.
-```
-::
+| Stage | What the Toolchain Does | Failure Caught Here |
+|---|---|---|
+| **1. Parse** | `go/scanner` + `go/parser` turn `.go` files in a folder into ASTs | Syntax errors, missing package clauses |
+| **2. Type-Check** | Resolves identifiers across sibling files and checks import DAG | Type mismatches, unused imports/locals, **circular imports** |
+| **3. SSA & Codegen** | Lowers AST to Static Single Assignment IR, optimizes, emits `.a` archive | Compiler bounds/escape analysis diagnostics (`-gcflags='-m'`) |
+| **4. Link & Boot** | `go tool link` merges `.a` archives + Go runtime; at runtime, scheduler & GC boot before `main()` | Missing `main.main` in `package main`, symbol collisions |
 
-### Examining the binary
+You can inspect everything embedded inside a compiled Go binary using standard subcommands:
 
 ::code-wrapper{language="bash"}
 ```bash
-# What's inside the binary?
-go tool nm bin/myapp | head                  # list all symbols
-go tool nm bin/myapp | grep -c 'runtime\.'   # count runtime symbols
-
-# Disassemble a function (reads the binary, not source):
-go tool objdump -s 'main\.runServer' bin/myapp
-
-# Check if a binary is statically linked (no dynamic deps):
-file bin/myapp
-# bin/myapp: ELF 64-bit LSB executable, x86-64, statically linked, ...
-
-# List dynamic dependencies (should be empty for CGO_ENABLED=0):
-ldd bin/myapp 2>&1
-# not a dynamic executable
-
-# Build info — module versions embedded in the binary:
-go version -m bin/myapp
-#   go1.22.0
-#   path    example.com/myapp
-#   mod     github.com/lib/pq  v1.10.0
-#   dep     golang.org/x/net   v0.20.0
-#   build   -trimpath          (build flag)
-#   build   CGO_ENABLED=0
-#   build   GOOS=linux
+go version -m bin/myapp                        # print Go version, module deps, and build flags
+go tool nm bin/myapp | head -n 5               # inspect symbol table entries
+go tool objdump -s 'main\.main' bin/myapp      # disassemble main.main to native instructions
 ```
 ::
 
-## Package Anatomy
+## Package Anatomy & Capitalization Visibility
 
-::code-wrapper{language="go"}
+Go has no `public`, `private`, or `protected` keywords. Visibility across package boundaries is controlled by a single rule: **an identifier starting with an uppercase letter is exported; lowercase is package-private**.
+
+::code-wrapper{language="go" filename="user/fetch.go"}
 ```go
-// A package = all .go files in one directory with the same `package` clause.
-// Internal structure conventions:
-
-// ---- exported.go ----
-package user                       // package name (matches last import path segment)
-
-import (                           // imports grouped: stdlib, blank line, third-party
-	"context"
-	"database/sql"
-	"errors"
-
-	"github.com/lib/pq"
-)
-
-// Exported types (PascalCase) — visible to importers.
-type User struct {
-	ID    int64
-	Email string
-}
-
-// Exported function.
-func Fetch(ctx context.Context, db *sql.DB, id int64) (*User, error) {
-	// ...
-	return &User{}, nil
-}
-
-// ---- internal.go ---- (same package, same directory)
 package user
 
-var errNotFound = errors.New("user: not found")   // unexported — package-private
+import "errors"
 
-func validateEmail(s string) bool {                // unexported
-	return s != ""
+// User is exported (uppercase U); Email is exported, passwordHash is package-private.
+type User struct {
+	ID           int64
+	Email        string
+	passwordHash string
+}
+
+var errEmptyEmail = errors.New("user: empty email") // visible to all files in package user
+```
+::
+
+A sibling file in the exact same directory shares private types, variables, and helpers automatically — no local file import needed:
+
+::code-wrapper{language="go" filename="user/validate.go"}
+```go
+package user
+
+func New(id int64, email string) (*User, error) {
+	if email == "" {
+		return nil, errEmptyEmail // accesses private var from fetch.go directly
+	}
+	return &User{ID: id, Email: email}, nil
 }
 ```
 ::
 
-### Package naming rules
+### Package Naming & Import Modifiers
 
-::code-wrapper{language="go"}
-```go
-// The package name should be:
-//   - short, lowercase, single word (no underscores, no mixedCase)
-//   - NOT "util", "common", "helpers" (too generic — what's inside?)
-//   - NOT the same as a common variable name (avoids shadowing)
-//
-// Good:   user, httpclient, ratelimiter, config, migrator
-// Bad:    util, common, lib, myPackage, data_structures
-
-// Import path vs package name can differ — but shouldn't:
-//   import "github.com/x/y/user"   →  package user ✅
-//   import "github.com/x/y/users"  →  package user ✅ (path plural, name singular)
-//   import "github.com/x/y/foo"    →  package bar   ❌ (confusing — rename)
-```
-::
-
-### Import aliases
+Name packages with short, lowercase singular nouns describing *what they provide* (`user`, `ratelimiter`, `postgres`) — never catch-all drawers like `util`, `common`, or `helpers`. When imports collide or exist solely for registration side effects, use import modifiers sparingly:
 
 ::code-wrapper{language="go"}
 ```go
 import (
-	// Alias when the package name collides or is unclear:
-	stdjson "encoding/json"          // stdjson.Marshal — avoids collision with a var
-	_ "github.com/lib/pq"            // blank import — runs init() for side effects only
-	. "github.com/stretchr/testify/assert"  // dot import — assert.Equal(t, ...) (tests only!)
+	stdjson "encoding/json" // alias: disambiguates colliding package names
+	_ "time/tzdata"         // blank import: runs package init() to embed timezone DB
 )
-
-// Blank import pattern — registers a database/sql driver:
-//   import _ "github.com/lib/pq"
-// pq's init() calls sql.Register("postgres", &Driver{}), making it available
-// to sql.Open("postgres", ...) without referencing pq directly.
-
-// Dot import — DANGEROUS in production code (pollutes namespace, unclear origin).
-// Acceptable ONLY in test files for assertion libraries.
 ```
 ::
 
-## `init()` — Execution Order and Why It's Dangerous
+## `init()` Execution Order — and Why Pros Avoid It
+
+Before `main()` runs, Go initializes every package in the import DAG once, single-threaded, in this exact sequence:
+
+1. Imported packages initialize recursively (depth-first).
+2. Package-level `var` declarations evaluate in dependency/declaration order.
+3. `init()` functions execute (multiple `init()` functions are legal even in one file).
+
+**❌ Naive Beginner Pattern** — Performing file I/O or network connections inside `init()`:
 
 ::code-wrapper{language="go"}
 ```go
-// ┌─────────────────────────────────────────────────────────────────────┐
-// │ init() execution order (guaranteed by the runtime):                │
-// │   1. All imported packages' init()s run first (depth-first)        │
-// │   2. Package-level var initializers run (in declaration order)     │
-// │   3. All init() functions in THIS package run (in file order,      │
-// │      then declaration order within a file)                         │
-// │   4. main() runs                                                   │
-// │                                                                    │
-// │ ⚠️ Cross-file init() order = alphabetical by filename (not         │
-// │    guaranteed by spec, but this is what the toolchain does).       │
-// │    NEVER rely on cross-file init() order — merge into one init()   │
-// │    if order matters.                                               │
-// └─────────────────────────────────────────────────────────────────────┘
-
-package database
-
-var (
-	pool    *ConnectionPool    // initialized in init()
-	driver  string
-)
-
 func init() {
-	// Runs ONCE per process, after package vars, before main.
-	// Multiple init()s per file are allowed (run in order).
-	pool = NewConnectionPool(10)
-	driver = "postgres"
-}
-
-func init() {
-	// Second init() in same file — runs after the one above.
-	if pool == nil {
-		panic("database: pool not initialized")  // fail fast at startup
+	cfg, err := os.ReadFile("/etc/myapp/config.json")
+	if err != nil {
+		panic(err) // crashes tests that merely import this package!
 	}
-}
-
-// ❌ ANTI-PATTERN: init() doing I/O (file reads, network calls)
-// func init() {
-//     data, _ := os.ReadFile("config.yaml")  // no error handling, no context
-//     config = parseYaml(data)
-// }
-// Problems: untestable, no error propagation, blocks startup, no way to
-// pass a different config in tests.
-
-// ✅ CORRECT: explicit initialization function called from main()
-func Init(cfg Config) error {
-	var err error
-	pool, err = NewConnectionPool(cfg.PoolSize)
-	return err  // caller handles the error
+	globalConfig = parse(cfg)
 }
 ```
 ::
 
-## The `go` Command — Production Subcommands
+**✅ Pro Fix** — Return an explicit constructor called from `main()` so errors propagate cleanly and unit tests stay isolated:
+
+::code-wrapper{language="go"}
+```go
+func LoadConfig(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	return parse(raw)
+}
+```
+::
+
+**Why**: Hidden `init()` side effects execute the instant *any* test imports the package, making configuration impossible to mock, swallowing structured errors into startup panics, and hiding startup latency. Reserve `init()` strictly for deterministic, zero-I/O registration (like `sql.Register` or compiling static regexes).
+
+## Essential `go` Subcommands & the Test Cache
+
+Daily production workflows rely on a tight set of `go` subcommands:
 
 ::code-wrapper{language="bash"}
 ```bash
-# === BUILD ===
-go build -o bin/myapp ./cmd/myapp              # build specific binary
-go build ./...                                   # compile-check all packages (no binary)
-go build -x ./...                                # print all compile/link commands (debug)
-go build -work ./...                             # keep temp build dir (inspect intermediate)
-
-# === TEST ===
-go test ./...                                    # all packages
-go test -run 'TestUser' ./internal/user/         # regex filter
-go test -count=1 ./...                           # disable test result caching
-go test -shuffle=on ./...                        # randomize test order (Go 1.17+)
-go test -parallel=4 ./...                        # max parallel test packages
-go test -timeout=30s ./...                       # fail if a package exceeds 30s
-go test -fuzz=FuzzParse -fuzztime=1m ./...       # fuzz for 1 minute (Go 1.18+)
-go test -coverprofile=c.out -coverpkg=./... ./...  # cross-package coverage
-
-# === FORMAT & LINT ===
-gofmt -w -s .                                    # -s = simplify (remove redundant ops)
-goimports -w -local example.com/myapp .          # group local imports separately
-
-# === MODULE ===
-go mod tidy -compat=1.22                         # avoid adding go 1.23 to go.mod
-go mod download                                  # pre-fetch deps (CI cache step)
-go mod verify                                    # verify go.sum hashes match cache
-go mod why -m github.com/lib/pq                  # trace why a dep is needed
-go mod graph                                     # full dependency DAG
-go mod edit -go=1.22                             # change go directive (scripting)
-
-# === DOC ===
-go doc -all fmt                                  # all exports including unexported
-go doc -src fmt.Println                          # show source of the function
-go doc -u fmt.printf                             # include unexported methods
+go build ./...                                 # type-check and compile all packages (no output binary)
+gofmt -w -s .                                  # canonical formatting + AST simplifications
+go test -race -shuffle=on ./...                # detect data races and test-order coupling
+go test -run '^TestNew$' -v ./internal/user    # run one specific test regex verbosely
+go doc -src sync.Once.Do                       # read stdlib implementation directly in terminal
 ```
 ::
 
-### The test cache — when tests don't re-run
+### Understanding `(cached)` Test Runs
+
+When you run `go test ./...` twice without changing code, Go prints `(cached)` instead of re-executing the binary. Package-mode test results are cached in `$GOCACHE` keyed by compiled code, test flags, and read environment variables/files.
 
 ::code-wrapper{language="bash"}
 ```bash
-# Go caches test results keyed on: package + source files + build flags + env.
-# If nothing changed, `go test` prints "ok  example.com/myapp/pkg  (cached)"
-# and doesn't re-run. This is fast but can hide flaky tests.
-
-# Force re-run (ignore cache):
-go test -count=1 ./...
-
-# The cache is invalidated by:
-#   - Any source file change in the package
-#   - -race, -tags, -trimpath flag changes
-#   - GOOS/GOARCH changes
-#   - Env vars listed in GODEBUG (and some others)
-
-# Cache lives in $GOCACHE:
-go env GOCACHE    # /Users/you/Library/Caches/go-build
-go clean -testcache   # clear only test results
-go clean -cache       # clear entire build cache (recompile everything next run)
+go test -count=1 ./...       # idiomatic bypass: forces fresh execution without clearing cache
+go clean -testcache          # wipe all cached test results across the workspace
 ```
 ::
 
-## File Naming Conventions (Implicit Build Constraints)
+## Implicit Filename Build Constraints
 
-::code-wrapper{language="go"}
+You do not always need `//go:build` headers. The Go toolchain automatically filters files whose names end with `_$GOOS.go`, `_$GOARCH.go`, `_$GOOS_$GOARCH.go`, or `_test.go`:
+
+| Filename | Compiled When |
+|---|---|
+| `poller_linux.go` | `GOOS=linux` only |
+| `poller_darwin_arm64.go` | Apple Silicon macOS (`GOOS=darwin` and `GOARCH=arm64`) only |
+| `poller_test.go` | `go test` only — completely excluded from production `go build` binaries |
+
+## CLI Arguments (`flag`) & Exit Code Hygiene
+
+For simple CLIs without nested subcommands (`git commit`, `kubectl get` — where `spf13/cobra` shines), the standard `flag` package parses flags cleanly:
+
+::code-wrapper{language="go" filename="cmd/serve/main.go"}
 ```go
-// The Go toolchain applies implicit build constraints based on filename:
-//
-//   foo_linux.go       → only compiled on GOOS=linux
-//   foo_darwin.go      → only compiled on GOOS=darwin
-//   foo_amd64.go       → only compiled on GOARCH=amd64
-//   foo_linux_arm64.go → only on linux/arm64
-//   foo_test.go        → only compiled by `go test` (not in production binary)
-//   foo_unix.go        → only on Unix-like (linux, darwin, etc.) — uses //go:build unix
-//
-// This is a NAMING convention — you don't need a //go:build tag if the
-// filename already encodes the constraint. But explicit tags are clearer
-// for custom tags (production, debug, fastjson).
-
-// File: crypto_linux.go    ← implicit: only on linux
-package crypto
-
-// File: crypto_other.go    ← everything else (needs //go:build !linux)
-//go:build !linux
-package crypto
-```
-::
-
-## `os.Args` vs `flag` vs `cobra`
-
-::code-wrapper{language="go"}
-```go
-// os.Args — raw access, no parsing. Fine for single-positional-arg tools.
-package main
-
-import (
-	"fmt"
-	"os"
-)
-
-func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintf(os.Stderr, "usage: %s <input>\n", os.Args[0])
-		os.Exit(2)  // 2 = usage error (convention), 1 = runtime error
-	}
-	input := os.Args[1]
-	_ = input
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// flag — stdlib flag parser. Good for simple CLIs.
 package main
 
 import (
 	"flag"
 	"fmt"
+)
+
+func main() {
+	port := flag.Int("port", 8080, "HTTP listen port")
+	debug := flag.Bool("debug", false, "enable verbose logs")
+	flag.Parse() // must run before reading *port, *debug, or flag.Args()
+	fmt.Printf("listening on :%d (debug=%v, extra=%v)\n", *port, *debug, flag.Args())
+}
+```
+::
+
+### The `os.Exit` / `log.Fatal` Defer Trap
+
+**❌ Naive Beginner Mistake** — Calling `os.Exit(1)` or `log.Fatalf(...)` inside business logic that relies on `defer`:
+
+::code-wrapper{language="go"}
+```go
+func run() {
+	f, _ := os.Create("audit.log")
+	defer f.Close() // NEVER RUNS if log.Fatal or os.Exit executes below!
+
+	if err := process(f); err != nil {
+		log.Fatalf("failed: %v", err) // calls os.Exit(1) immediately, losing buffered bytes
+	}
+}
+```
+::
+
+**✅ Pro Fix** — Isolate `os.Exit` to a 5-line `main()` wrapper and return regular `error` values from `run()`:
+
+::code-wrapper{language="go"}
+```go
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+```
+::
+
+**Why**: `os.Exit` terminates the OS process immediately via syscall without unwinding the Go stack, so every pending `defer` (flushing buffers, releasing distributed locks, closing DB pools) is silently skipped.
+
+## 💡 Tips & Tricks
+
+- **Idiom**: Use `-shuffle=on` in `go test` so Go randomizes test execution order and prints the seed — immediately exposing tests that accidentally mutate shared package-level state.
+- **Debug**: Compile with `go build -gcflags="all=-N -l"` before attaching the Delve debugger (`dlv`); disabling optimizations (`-N`) and inlining (`-l`) stops local variables from being optimized out of stack frames.
+- **Performance**: Control parallel package compilation on memory-constrained CI runners via `go build -p 2` if large generics-heavy packages trigger compiler OOM kills.
+- **Clarity**: Keep `cmd/<app>/main.go` under ~25 lines by delegating to `func run(ctx context.Context, args []string, stdout io.Writer) error` — now your entire CLI entry point is unit-testable in memory without spawning subprocesses!
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Gotcha (Stdlib `flag` stops at the first positional argument)**: Running `./serve config.yaml -port=9090` leaves `*port` at its default `8080` and puts `"-port=9090"` inside `flag.Args()`! Always place flags *before* positional args with stdlib `flag`, or use `spf13/pflag` for POSIX interspersed flags.
+- **Gotcha (Cross-file `init()` ordering)**: Within one package, Go passes files to the compiler sorted lexically by filename (`a.go` before `b.go`). Renaming a file can silently reorder two `init()` blocks — never split order-dependent startup logic across files.
+- **Gotcha (Unused imports & local variables fail compilation)**: Go treats unused imports and unread local variables as hard compile errors to prevent dead code accumulation and bloated build times. Configure `goimports` on save so imports manage themselves automatically.
+- **Gotcha (External test packages `package foo_test`)**: A `_test.go` file inside `foo/` can declare `package foo_test` instead of `package foo`. That forces black-box testing against exported APIs only and breaks circular import cycles when tests need helper packages that import `foo`.
+
+## 🔍 Spot the Bug
+
+What gets written to `out.txt` and printed to the terminal when this program runs?
+
+::code-wrapper{language="go"}
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
 	"os"
 )
 
 func main() {
-	// Define flags BEFORE parsing. Defaults are used if flag is absent.
-	port := flag.Int("port", 8080, "port to listen on")
-	host := flag.String("host", "0.0.0.0", "bind address")
-	debug := flag.Bool("debug", false, "enable debug logging")
-	flag.Parse()  // parses os.Args[1:] — flags must come before positional args
-
-	// flag.Args() = positional args (after flags)
-	args := flag.Args()
-	if len(args) > 0 {
-		fmt.Println("positional:", args)
-	}
-
-	fmt.Printf("server: %s:%d (debug=%v)\n", *host, *port, *debug)
+	f, _ := os.Create("out.txt")
+	w := bufio.NewWriter(f)
+	defer f.Close()
+	defer w.Flush()
+	w.WriteString("hello")
+	fmt.Println("flushing...")
+	os.Exit(0)
 }
 ```
 ::
-
-::code-wrapper{language="bash"}
-```bash
-# flag-style invocation:
-./myapp -port=9090 -debug file1.txt file2.txt
-#     port=9090, debug=true, args=[file1.txt file2.txt]
-
-./myapp --port 9090        # -- also works (flag accepts both - and --)
-./myapp -h                 # prints usage (flag generates -h/-help automatically)
-
-# ⚠️ flag stops at the first non-flag arg:
-./myapp file.txt -port=9090   # port=8080 (default!) — -port is treated as positional
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// For production CLIs with subcommands (myapp user create, myapp user delete),
-// use spf13/cobra or urfave/cli. The stdlib `flag` doesn't do subcommands.
-//
-// cobra example (pseudo):
-//   rootCmd := &cobra.Command{Use: "myapp"}
-//   userCmd := &cobra.Command{Use: "user"}
-//   createCmd := &cobra.Command{
-//       Use:   "create",
-//       Args:  cobra.ExactArgs(1),
-//       Run:   func(cmd *cobra.Command, args []string) { createUser(args[0]) },
-//   }
-//   userCmd.AddCommand(createCmd)
-//   rootCmd.AddCommand(userCmd)
-//   rootCmd.Execute()
-```
-::
-
-## Exit Codes
-
-::code-wrapper{language="go"}
-```go
-package main
-
-import "os"
-
-// Exit code conventions (align with sysexits.h where possible):
-//   0  — success
-//   1  — general error (catch-all)
-//   2  — usage error / bad flags
-//   64-78 — sysexits.h codes (EX_USAGE=64, EX_DATAERR=65, EX_NOINPUT=66, ...)
-
-func main() {
-	if err := run(); err != nil {
-		// NEVER call os.Exit from a function that has deferred cleanup —
-		// os.Exit skips all deferred functions! Instead, return the error
-		// and call os.Exit only in main().
-		os.Exit(1)
-	}
-}
-
-func run() error {
-	// deferred functions DO run when this returns an error
-	defer cleanup()
-	// ...
-	return nil
-}
-
-func cleanup() {
-	// This runs. If os.Exit(1) were called inside run(), this would NOT run.
-}
-```
-::
-
-## 💡 Tips & Tricks
-
-- **Performance**: `go build -p N` controls parallelism (N packages compiled simultaneously). Default = GOMAXPROCS. On CI with limited cores, `-p 1` serializes to reduce memory pressure.
-- **Idiom**: `go test -race -count=1 -shuffle=on ./...` in CI — race detection, no cache, randomized order catches order-dependent test bugs.
-- **Debug**: `go build -gcflags='all=-N -l'` disables optimizations and inlining for the entire build — required for debugging with Delve (`dlv`). Without `-N -l`, the debugger shows incorrect line numbers due to inlining.
-- **Debug**: `go test -run 'TestX' -v -count=1` always re-runs with verbose output — use when debugging a single flaky test.
-- **Idiom**: `go install tool@version` (Go 1.16+) installs to `$GOBIN` without modifying your module — use for developer tools (`golangci-lint`, `goimports`, `dlv`, `mockery`).
-- **Portability**: `go env -w GOFLAGS=-mod=readonly` sets a persistent env var — prevents accidental go.mod modification during builds. Override per-command with `-mod=mod` when you intentionally want to add deps.
-- **Debug**: `go tool trace trace.out` opens the execution tracer (requires `runtime/trace` in your code) — shows goroutine scheduling, GC pauses, and syscall blocking in a visual timeline.
-
-## ⚠️ Edge Cases & Gotchas
-
-- **Unused imports = compile error**: `import "fmt"` without using `fmt` fails. `goimports` fixes this automatically on save.
-- **Unused local variables = compile error**: `x := 5` without reading `x` fails. (Unused *package-level* variables are fine — they might be used by other files.)
-- **`go run main.go` vs `go run .`**: `go run main.go` compiles only `main.go` — fails if `main` calls functions in other files. `go run .` compiles the whole package. Always use `go run .` for multi-file packages.
-- **`init()` order across files**: within a package, `init()` functions run in alphabetical filename order (toolchain behavior, not spec). Don't rely on it — merge into one `init()` if order matters.
-- **`os.Exit` skips deferred functions**: calling `os.Exit` inside any function skips all deferred calls in the call stack. Always return an error to `main` and call `os.Exit` there.
-- **`flag` stops at first positional arg**: `./myapp file.txt -port=9090` → `-port` is treated as positional, not parsed. Reorder: `./myapp -port=9090 file.txt`. Or use `pflag`/`cobra` which intermix.
-- **Capitalization = visibility**: `Println` (capital) is exported; `println` (lowercase) is package-private. The only visibility mechanism — no `public`/`private` keywords.
-- **Multiple `main` files in one directory**: fine — they compile together. But you can't have two `func main()` in the same package (compile error).
-- **`go build` output name**: `go build` in `myapp/` produces `myapp` (named after the directory, not the module). `go build -o name` overrides.
-- **Test binary vs production binary**: `_test.go` files are excluded from `go build` but included in `go test`. Test-only helpers go in `_test.go` files (they won't bloat the production binary).
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="go"}
-```go
-package main
-
-import "fmt"
-
-func main() {
-	defer fmt.Println("A")
-	defer fmt.Println("B")
-	defer fmt.Println("C")
-	fmt.Println("D")
-}
-```
-::
-
-What's the output order?
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
-D
-C
-B
-A
-```
-::
+The terminal prints `flushing...`, and **`out.txt` is completely empty (0 bytes)**!
 
-Deferred functions run in **LIFO order** (last deferred runs first). `D` prints immediately, then defers unwind: `C`, `B`, `A`. This is critical for resource cleanup — if you `defer f.Close()` then `defer g.Close()`, `g` closes before `f` (reverse order). For nested resources, open in order, defer in the same order, and they close in reverse (innermost first) — which is what you want.
+Even though the two `defer` statements were stacked in the right LIFO order (`defer w.Flush()` registered second so it runs *before* `defer f.Close()`), calling `os.Exit(0)` terminates the process immediately without running **any** deferred functions. Because `"hello"` was sitting in `bufio.Writer`'s user-space RAM buffer, it was never flushed to the OS file descriptor. Remove `os.Exit(0)` and let `main()` return naturally so the stack unwinds.
 
 </details>
 
 ## 📚 What's Next
 
-→ [03 — Variables, Constants & Types](/go/03-variables-constants-and-types) — zero-value semantics, untyped constants, `iota` bit flags, named types, and the shadowing trap.
+→ [03 — Variables, Constants & Types](/go/03-variables-constants-and-types) — zero-value memory layout, arbitrary-precision untyped constants, `iota` bitmask flags, named domain types, and the `:=` shadowing trap.

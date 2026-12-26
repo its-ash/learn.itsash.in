@@ -7,7 +7,9 @@ tags: ["performance", "tuning"]
 
 # 15 — Performance & Tuning
 
-**Practice goal** · Identify reclaimable memory before diagnosing a leak.
+When a production server crawls, guessing and pasting random `sysctl` snippets from blogs usually makes latency worse. Every slowdown comes down to saturation or contention in one of four physical subsystems: **CPU**, **Memory**, **Disk I/O**, or **Network**. Under the hood, a pro treats the Linux kernel as an accounting engine—reading run queues, page-cache reclaim stats, block-layer wait queues, and TCP socket buffers first so they isolate the exact bottleneck before turning a single tuning knob.
+
+**Practice goal** · Separate reclaimable page cache from real memory exhaustion and distinguish CPU saturation from blocked disk I/O.
 
 ## Quick prediction
 
@@ -22,337 +24,196 @@ free -h
 <details>
 <summary>Check your reasoning</summary>
 
-Can show little free RAM alongside substantial available RAM because caches are reclaimable.
+`free` often looks alarmingly near zero on healthy Linux servers because the kernel borrows unused RAM for disk page cache (`buff/cache`). Always read **`available`**, which measures free RAM plus cache pages the kernel can reclaim instantly when applications need memory.
 
 </details>
 
-Linux performance tuning is about finding the **bottleneck** (CPU, memory, disk I/O, network) and addressing it — without making things worse. This chapter covers the tools to identify bottlenecks, the tuning knobs, and the kernel's built-in responses (OOM killer, swappiness).
+## The Four Bottlenecks at a Glance
 
-## The Four Resources
+Measure first, tune second. Start every investigation by checking which subsystem is actually saturated:
 
-| Resource | Symptom | Tool |
+| Subsystem | Red-Flag Symptom | First Diagnostic Command | Key Metric to Watch |
+|---|---|---|---|
+| **CPU** | Run queue > core count, sluggish compute | `uptime`, `vmstat 1`, `perf top` | `r` (runnable), `us`, `sy`, `st` |
+| **Memory** | Latency spikes, swapping, sudden kills | `free -h`, `vmstat 1`, `dmesg` | `available`, `si`/`so` (swap in/out) |
+| **Disk I/O** | High load average with mostly idle CPU | `iostat -xz 1`, `iotop -o` | `%util`, `await`, `vmstat` `b` & `wa` |
+| **Network** | Packet drops, retransmits, accept drops | `ss -s`, `ip -s link`, `mtr` | `retrans`, RX/TX `dropped`, RTT |
+
+## CPU & The Linux Load Average Trap
+
+Unlike other Unixes, Linux's **load average** counts both runnable CPU tasks (`R`) **and** tasks stuck in uninterruptible sleep (`D`, usually waiting on disk or NFS).
+
+**❌ Naive**: Seeing `load average: 16.20` on a 4-core machine and immediately scaling up CPU cores without checking `vmstat`.
+
+**✅ Pro**: Compare `nproc` against `vmstat 1`'s runnable (`r`), blocked (`b`), and I/O-wait (`wa`) columns to see whether tasks are fighting for CPU or stalled on storage.
+
+::code-wrapper{language="bash"}
+```bash
+uptime && nproc
+vmstat 1 5   # r = runnable CPU tasks; b = D-state blocked tasks; wa = % I/O wait
+```
+::
+
+Decode `vmstat` / `mpstat` CPU time percentages immediately:
+
+| Column | Meaning | When High |
 |---|---|---|
-| **CPU** | High load, slow response | `top`, `mpstat`, `perf` |
-| **Memory** | OOM, swapping, slow | `free`, `vmstat`, `/proc/meminfo` |
-| **Disk I/O** | High `await`, `%util`, slow apps | `iostat`, `iotop`, `pidstat -d` |
-| **Network** | High latency, low throughput | `iftop`, `nethogs`, `ss`, `mtr` |
+| `us` | User-space code | Application compute bottleneck — profile with `perf` |
+| `sy` | Kernel space (`>20%` is high) | Excessive syscalls, lock contention, or context switches |
+| `wa` | Idle while waiting on disk I/O | Storage saturation (CPU is actually waiting, not working!) |
+| `st` | Stolen by hypervisor | Noisy neighbor or throttled burstable cloud VM (e.g., `t3`) |
 
-**Find the bottleneck first, then tune.** Tuning the wrong resource is at best useless and at worst harmful.
-
-## CPU
-
-### Load Average
+When `us` or `sy` is genuinely pegged, use `perf` to pinpoint the exact hot C/Go/Rust/kernel function, and push background batch jobs out of the way with `nice` + `ionice`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: interpret load average correctly
-uptime
-# ... load average: 1.45, 0.92, 0.78
-#                   1m   5m   15m
-
-nproc                           # CPU count
-# Load = 4 on a 4-core system = fully utilized (good)
-# Load = 8 on a 4-core system = overloaded (processes waiting)
+sudo perf top                                   # live symbol-level CPU flame list
+sudo perf record -F 99 -p 1234 -g -- sleep 10   # sample call graphs at 99 Hz for 10s
+nice -n 19 ionice -c 3 tar -czf /tmp/bkp.tgz /var/log
 ```
 ::
 
-### Edge Case: High Load Isn't Always CPU
+## Memory, Swappiness & The OOM Killer
+
+Linux optimistically allows processes to request more virtual memory than physical RAM (`vm.overcommit_memory = 0`). If actual resident usage exhausts both RAM and swap, the kernel invokes the **OOM Killer**, scoring processes by memory footprint (`oom_score`) and shooting the largest consumer with `SIGKILL`—which is often PostgreSQL rather than the leaking worker!
+
+Inspect active swap activity (`si`/`so` in `vmstat 1` should stay `0` under normal load) and lower `vm.swappiness` from default `60` so the kernel prefers reclaiming page cache over swapping application heap:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: diagnose "high load but CPU looks fine"
-uptime                          # load average: 16.20, 15.85, 15.70
-top -b -n 1 | head -5           # CPU: 20% us, 80% id (mostly idle!)
-nproc                           # 4 cores → load 16 = 4x overloaded
-
-# But CPU is idle — where's the bottleneck?
-vmstat 1                        # check the "b" and "wa" columns
-#  r b  ... wa
-#  0 14 ... 65
-# b=14 (14 processes in D state = uninterruptible I/O wait)
-# wa=65 (65% I/O wait)
-# → The bottleneck is DISK I/O, not CPU!
-# Load average includes D-state processes, so high load + low CPU = disk bottleneck
-```
-::
-
-### CPU States (from `vmstat` / `mpstat`)
-
-| State | Meaning |
-|---|---|
-| `us` | User space (applications) |
-| `sy` | System/kernel (syscalls, drivers) |
-| `id` | Idle |
-| `wa` | I/O wait (waiting for disk) |
-| `st` | Stolen (hypervisor took it — VM only) |
-
-- High `us` = CPU-bound app (optimize the app or scale).
-- High `sy` (>20%) = too many syscalls, kernel work, or driver issue.
-- High `wa` = disk bottleneck (not CPU!).
-- High `st` = noisy neighbor on the VM host.
-
-### CPU Priority
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: low-priority backup job (CPU + I/O)
-nice -n 19 ionice -c 3 tar -czf backup.tar.gz /home
-# nice: low CPU priority (19 = lowest)
-# ionice -c 3: idle I/O class (only uses disk when no one else does)
-```
-::
-
-### `perf` — Profiling
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: find the exact function using CPU
-sudo perf top                    # live function-level profiling
-sudo perf record -p 1234 -- sleep 10   # record for 10s
-sudo perf report                 # analyze the recording
-sudo perf stat command           # counter stats (cache misses, branches)
-```
-::
-
-`perf` shows *which function* is using the CPU — essential for optimizing a slow app.
-
-## Memory
-
-### Understanding `free -h`
-
-::code-wrapper{language="bash"}
-```bash
-free -h
-#               total   used    free   shared  buff/cache  available
-# Mem:           15G     4.2G    2.1G   210M    9.3G         10G
-# Swap:         2.0G     0B     2.0G
-```
-::
-
-- **available** — estimate of RAM available for new apps (free + reclaimable cache). **This is the number to watch**, not `free`.
-- **free** — completely unused RAM. Linux uses free RAM for cache (making things faster). `free` near 0 is normal and fine.
-
-### Edge Case: Low `free` Is Normal
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: panic at low free RAM and add swap (unnecessary)
-# "free is only 200 MB! We need more swap!"
-# PRODUCTION: check "available" instead
-# available = 10 GB → plenty of memory. free is low because Linux uses RAM for cache.
-```
-::
-
-### Swap
-
-::code-wrapper{language="bash"}
-```bash
-swapon --show                   # active swap
-cat /proc/sys/vm/swappiness     # tendency to swap (0-100, default 60)
-vmstat 1                        # si/so columns = swap in/out (should be 0)
-
-# Tune swappiness:
-sudo sysctl vm.swappiness=10    # servers: 10, databases: 1
+cat /proc/sys/vm/swappiness
+sudo sysctl -w vm.swappiness=10
 echo "vm.swappiness = 10" | sudo tee /etc/sysctl.d/99-swappiness.conf
 ```
 ::
 
-### OOM Killer
+Protect critical stateful daemons from OOM assassination and check kernel logs whenever a process vanishes without a crash trace:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: protect critical services from OOM killer
-# The OOM killer picks the process with the highest oom_score (biggest memory consumer)
-# — which might be your database, not the misbehaving app
-
-# Check a process's OOM score:
-cat /proc/<pid>/oom_score
-
-# Protect a service (in systemd unit):
-# [Service]
-# OOMScoreAdjust=-500      # protect this service (lower = less likely killed)
-
-# Check OOM kills:
-journalctl -k | grep -i "out of memory"
-journalctl -k | grep -i "killed process"
+cat /proc/1234/oom_score
+journalctl -k | grep -iE "out of memory|killed process"
 ```
 ::
 
-### `overcommit`
-
-::code-wrapper{language="bash"}
-```bash
-cat /proc/sys/vm/overcommit_memory
-# 0 = heuristic (default — allow reasonable overcommit)
-# 1 = always (allow any allocation — dangerous)
-# 2 = strict (never overcommit — safer for databases)
-
-# For databases (PostgreSQL, Oracle): set vm.overcommit_memory=2
-# to get predictable allocation failures instead of OOM kills
+::code-wrapper{language="ini"}
+```ini
+# /etc/systemd/system/postgresql.service.d/oom.conf
+[Service]
+OOMScoreAdjust=-500
 ```
 ::
 
-## Disk I/O
+For dedicated database hosts, set `vm.overcommit_memory = 2` so `malloc()` returns a clean allocation error instead of triggering sudden mid-transaction OOM kills.
 
-### `iostat -x` Key Columns
+## Disk I/O Diagnostics (`iostat` & `pidstat`)
+
+Run `iostat -xz 1` (always ignore the first summary line, which averages since boot; read sample 2 onward):
 
 ::code-wrapper{language="bash"}
 ```bash
-Device  r/s  w/s  rkB/s  wkB/s  %util  await
-sda     50   100  800    1600    85     15.2
+iostat -xz 1 3        # watch %util (saturation) and await (ms per I/O request)
+sudo iotop -oPa       # show only processes actively performing disk I/O
+pidstat -d 1 3        # per-PID kB_rd/s and kB_wr/s without needing root curses UI
 ```
 ::
 
-| Column | Meaning | Concerning |
-|---|---|---|
-| `%util` | % of time the device was busy | near 100% = saturated |
-| `await` | Average time (ms) for I/O to complete | > 10-20 ms (SSD), > 50 ms (HDD) |
-| `r/s`, `w/s` | Reads/writes per second | compare to device specs |
+- **`await`**: Average end-to-end I/O latency (queue time + device service time) in milliseconds. NVMe SSDs should stay `< 2–5 ms`; sustained `> 15–20 ms` on SSD or `> 50 ms` on HDD signals heavy queueing.
+- **`%util`**: Percentage of wall time at least one I/O request was in flight. Note that modern parallel NVMe drives can hit `100%` `%util` at queue depth 1 while still having spare parallel channel throughput—always pair `%util` with `await`!
 
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: disk bottleneck diagnosis
-iostat -x 1 5                   # 5 samples, 1s apart — watch for sustained high %util
-iotop -o                        # which process is doing the I/O?
-pidstat -d 1                    # per-process disk I/O
-```
-::
+## Network & TCP BBR Tuning
 
-### I/O Priority: `ionice`
+High-concurrency gateways drop bursts when kernel listen backlogs (`somaxconn`) overflow, and default `cubic` TCP congestion control throttles aggressively on minor packet loss over WAN links. Enable Google's **BBR** congestion control paired with Fair Queueing (`fq`) and raise socket backlogs:
 
-::code-wrapper{language="bash"}
-```bash
-# Classes:
-# 1 (realtime) — highest, can starve others (NEVER on shared systems)
-# 2 (best-effort, default) — priority 0-7 (0 highest)
-# 3 (idle) — only when no one else is using the disk
-
-ionice -c 3 -n 7 tar -czf backup.tar.gz /home    # idle (safe)
-ionice -c 2 -n 0 command                          # best-effort, high priority
-```
-::
-
-## Network
-
-### Network Tuning
-
-::code-wrapper{language="bash"}
-```bash
-# /etc/sysctl.d/99-network.conf — high-traffic server
+::code-wrapper{language="ini"}
+```ini
+# /etc/sysctl.d/99-network-tuning.conf
 net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_max_syn_backlog = 65535
+net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 ```
 ::
 
-### Enable BBR
-
 ::code-wrapper{language="bash"}
 ```bash
-# BBR (Bottleneck Bandwidth and RTT) — often better than cubic on high-latency links
-echo "net.core.default_qdisc = fq" | sudo tee /etc/sysctl.d/99-bbr.conf
-echo "net.ipv4.tcp_congestion_control = bbr" | sudo tee -a /etc/sysctl.d/99-bbr.conf
-sudo sysctl --system
+sudo sysctl --system && sysctl net.ipv4.tcp_congestion_control
 ```
 ::
 
-## `cgroups` — Resource Limits
+## `cgroups` v2 via `systemd`
 
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: limit a service's resources via systemd
-# In a unit file:
+Instead of letting one noisy service starve the entire host, fence CPU, memory, and PID limits directly in `systemd` (which programs kernel **cgroups v2** under the hood):
+
+::code-wrapper{language="ini"}
+```ini
+# /etc/systemd/system/worker.service.d/limits.conf
 [Service]
-CPUQuota=50%              # max 50% CPU
-MemoryMax=512M            # hard memory limit (OOM-kill if exceeded)
-TasksMax=100              # max PIDs
-IOWeight=100              # I/O weight (1-10000)
-
-# Ad-hoc:
-sudo systemd-run --unit=test --CPUQuota=25% --MemoryMax=256M stress --cpu 4
+CPUQuota=50%
+MemoryHigh=450M
+MemoryMax=512M
+TasksMax=128
 ```
 ::
 
-## Quick Diagnostic Flow
+Test ad-hoc cgroup sandboxes on the fly with `systemd-run`:
 
-1. **Is it CPU?** `uptime` (high load?), `vmstat 1` (high `us`/`sy`?).
-2. **Is it memory?** `free -h` (low `available`?), `vmstat 1` (si/so non-zero?).
-3. **Is it disk?** `iostat -x 1` (high `%util`/`await`?), `iotop` (which process?).
-4. **Is it network?** `iftop` (bandwidth?), `mtr` (latency/loss?).
-
-**Don't tune until you've identified the bottleneck.**
+::code-wrapper{language="bash"}
+```bash
+sudo systemd-run --scope -p CPUQuota=25% -p MemoryMax=256M ./heavy-import
+```
+::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `free -h` and watch `available` (not `free`) — Linux uses free RAM for cache (good). `available` is what apps can actually use. Low `available` = memory pressure.
-- **Idiom**: use `iostat -x 1` and watch `%util` + `await` — `%util` near 100% = disk saturated. This is the #1 cause of "the app is slow" — usually disk, not CPU.
-- **Idiom**: use `nice -n 19` + `ionice -c3` for non-urgent heavy jobs — backups, `find /`, indexing. Prevents heavy jobs from disrupting interactive work.
-- **Idiom**: set `vm.swappiness=10` on servers (1 for databases) — default 60 swaps too eagerly for production.
-- **Idiom**: use systemd `MemoryMax=` to limit service memory — prevents a buggy service from eating all RAM and triggering OOM killer (which might kill the *wrong* process).
-- **Debug**: use `vmstat 1` and check `wa` (I/O wait) + `b` (blocked) — if load is high but `us` (user CPU) is low, the bottleneck is disk I/O, not CPU. This is the most common "high load but CPU looks fine" mystery.
-- **Debug**: use `perf top` to find the exact function using CPU — `top` shows which *process* is busy, `perf top` shows which *function* within it.
-- **Debug**: use `journalctl -k | grep -i oom` after a mysterious process death — the OOM killer logs which process it killed and why.
+- **Debug**: Always discard line 1 of `vmstat 1` and `iostat -xz 1` — the first report is the historical average since system boot, whereas line 2+ shows real-time per-second deltas.
+- **Performance**: Pair `MemoryHigh=` (soft throttle that triggers aggressive reclaim) just below `MemoryMax=` (hard cgroup OOM kill) in `systemd` units so memory spikes get a chance to GC before dying.
+- **Idiom**: Combine `nice -n 19` *and* `ionice -c 3` on backup/compression cron jobs — `nice` only lowers CPU scheduling priority, leaving a `tar` job free to saturate disk I/O unless `ionice` is also set.
+- **Operations**: On cloud VMs, check `%st` (steal time) in `top`/`vmstat` first during mysterious latency spikes — if `%st > 5–10%`, your cloud credit bucket is empty or the physical hypervisor is oversubscribed, and no OS tuning will fix it.
+- **Debug**: Check `ss -lnt` (`Recv-Q` vs `Send-Q` on listening sockets) — in `LISTEN` state, `Send-Q` shows the socket's max accept backlog and `Recv-Q` shows queued unaccepted connections (`Recv-Q >= Send-Q` means dropped SYNs!).
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **High load average isn't always CPU**: load includes processes in `D` state (uninterruptible I/O wait). High load + low CPU = disk bottleneck. Check `vmstat` — `b` (blocked) and `wa` (I/O wait) reveal the true cause.
-- **`free` being low is normal**: Linux uses free RAM for page cache. `free` near 0 is expected. Watch `available` — if *that's* low, you're out of memory.
-- **Swapping kills performance silently**: even small `si`/`so` in `vmstat` causes huge latency spikes (disk is ~1000x slower than RAM). If `si`/`so` is non-zero, you have memory pressure.
-- **OOM killer may kill the wrong process**: it picks the highest `oom_score` (biggest memory user) — which might be your database. Protect with `OOMScoreAdjust=-1000`.
-- **`nice` doesn't affect I/O or memory**: a `nice 19` process still hammers the disk. Use `ionice -c3` for I/O and `cgroups`/`MemoryMax` for memory. `nice` is CPU-only.
-- **`ionice -c1` (realtime) can starve the disk**: it blocks all other I/O. Never use on a shared system. Use `-c3` (idle).
-- **`noatime` can break some apps**: a few apps (like `mutt`) rely on access times. `relatime` (default) is safer.
-- **`barrier=0` risks data corruption on power loss**: faster but risks filesystem corruption. Don't use in production unless you have a battery-backed cache.
-- **Tuning can make things worse**: changing `tcp_tw_reuse`, `dirty_ratio`, scheduler without measuring can degrade performance. Always benchmark before and after. Keep changes small and test one at a time.
-- **BBR can hurt on some networks**: great on high-latency/lossy links but can be aggressive on local networks. Test before deploying.
+- **Load Average Misdiagnosis**: High load average + 80% idle CPU (`id`) is almost always tasks stuck in `D` state waiting on slow disk or hung NFS mounts, never a CPU shortage.
+- **Panic Over Low `free` RAM**: Flushing page cache (`echo 3 > /proc/sys/vm/drop_caches`) in production to "free up RAM" destroys disk read cache and causes an immediate I/O latency storm.
+- **Silent Swap Death**: Even `50 MB/s` of active `si`/`so` swapping in `vmstat` can multiply p99 API latency by 100x because disk access is orders of magnitude slower than DRAM.
+- **`ionice -c 1` Starvation**: Realtime I/O class (`-c 1`) can completely starve journal commits and SSH logins on shared disks; stick to `-c 2` (best-effort) or `-c 3` (idle).
+- **`%util` Illusion on NVMe/RAID**: Because `%util` only measures whether *at least one* request was active, a 32-queue NVMe SSD can show `100%` `%util` at 15% of its true IOPS ceiling; confirm real saturation via rising `await` and queue depth (`aqu-sz`).
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Flaw
 
-A server is slow. The admin checks `uptime`:
+An SRE gets paged for slow API responses. They check `uptime` and `top`, then propose upgrading the VM from 4 vCPUs to 16 vCPUs:
 
-::code-wrapper{language="bash"}
-```bash
-load average: 16.20, 15.85, 15.70
+::code-wrapper{language="shell"}
+```shell
+$ uptime
+ 14:22:01 up 41 days,  load average: 18.40, 17.95, 17.50
+$ nproc
+4
+$ vmstat 1 2
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 1  0      0 412000  92000 8400000   0    0    12    40  400  900  8  2 89  1  0
+ 0 17      0 408000  92000 8404000   0    0   840 19400 1200 3100  6  3 18 73  0
 ```
 ::
 
-They check `top` — CPU usage is 20% (`us` 15%, `sy` 5%, `id` 80%). They conclude "the load is wrong, CPU is mostly idle." They check CPU count: 4 cores. What's actually happening, and what should they check next?
+Why will upgrading from 4 vCPUs to 16 vCPUs waste money and fail to fix latency, and what command pinpoints the real culprit?
 
 <details>
 <summary>Answer</summary>
 
-**The load average includes processes in `D` state (uninterruptible I/O wait), not just CPU-bound processes.** Load 16 on a 4-core system with 80% idle CPU means ~14 processes are stuck in I/O wait (state `D`), not waiting for CPU.
+Look at sample 2 of `vmstat`: `r=0` (zero threads waiting for CPU!) while `b=17` (17 threads stuck in uninterruptible `D` sleep) and `wa=73` (73% of CPU capacity sitting idle waiting on disk writes, `bo=19400`). Linux includes `D`-state I/O-blocked threads in the load average, creating a `18.40` load even though `us+sy` CPU usage is only `9%`.
 
-The bottleneck is **disk I/O**, not CPU.
-
-**Check:**
+Adding 12 more idle vCPUs will do nothing. Inspect disk latency and the offending writer process instead:
 
 ::code-wrapper{language="bash"}
 ```bash
-vmstat 1
-#  r  b  swpd  free  buff  cache  si  so  bi  bo  in  cs  us  sy  id  wa  st
-#  0  14     0 200M   1G    8G     0   0  40  80  ...  ...  15   5  20  60   0
-#                    ↑                                                ↑
-#  b=14 (14 processes in D state)                      wa=60 (60% I/O wait)
-
-iostat -x 1
-# Device  %util  await
-# sda      98     45.2
-# → disk is 98% utilized, 45ms average wait = saturated
-
-iotop -o
-# → find which process is doing the I/O
+iostat -xz 1 3   # check await and %util per block device
+sudo iotop -oPa  # identify the exact PID saturating disk writes
 ```
 ::
 
-The fix depends on the cause:
-- **Disk too slow**: upgrade to SSD, add more disks (RAID), or use a faster filesystem.
-- **One process hogging I/O**: `ionice -c3` the offender, or use `cgroups` to limit I/O.
-- **Memory pressure causing swap I/O**: check `free -h` and `vmstat si/so` — add RAM or reduce memory usage.
-- **Too many concurrent I/O operations**: tune the application to batch writes or use async I/O.
-
-The key insight: **load average is not a CPU metric — it's a "processes waiting for resources" metric. High load + low CPU = I/O bottleneck.**
 </details>

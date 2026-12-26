@@ -7,167 +7,148 @@ tags: ["architecture", "methodology"]
 
 # 18 — Architecture: BEM, OOCSS, ITCSS, Atomic & Cascade Layers
 
-**Practice goal** · Override a vendor rule using layer order alone.
+Small stylesheets rarely fail; 50,000-line multi-team stylesheets collapse under "append-only CSS" — where engineers are terrified to delete dead rules and escalate every conflict with deeper selectors or `!important`. Under the hood, every CSS architecture methodology solves two problems: **bounding selector specificity** so cascade order stays predictable, and **isolating component scope** so editing a card never breaks a checkout modal. Today, pros combine battle-tested naming patterns with native `@layer` and `@scope` primitives so the browser engine enforces those boundaries automatically.
+
+**Practice goal** · Override a vendor or component rule cleanly using flat specificity and `@layer` order alone.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+If `@layer components` is filled *after* `@layer utilities` later in the file, which background color wins on `<div class="card bg-muted">`?
 
 ::code-wrapper{language="css"}
 ```css
-@layer reset, components;
+@layer reset, components, utilities;
+@layer utilities  { .bg-muted { background: #f4f4f5; } }
+@layer components { .card     { background: #ffffff; } }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Sets priority before either layer has rules. Normal components win ties across these layers even if loaded first.
+**`#f4f4f5` (`.bg-muted`) wins!** The very first `@layer reset, components, utilities;` statement locks the layer priority order permanently (`utilities` > `components` > `reset`). No matter where individual `@layer components` blocks appear later across bundled files, rules in `utilities` always take precedence over normal rules in `components`.
 
 </details>
 
-Without architecture, CSS rots: specificity wars, dead code, inconsistent naming. Methodologies bring order through naming conventions and organizational rules. The modern approach: BEM for flat specificity + `@layer` for explicit precedence. This is the architecture that scales.
+## Architecture Methodologies Compared
 
-## BEM — Block, Element, Modifier
+Every major CSS methodology makes a deliberate trade-off between HTML class verbosity and stylesheet growth:
+
+| Methodology | Core Mechanism | Specificity Profile | Best Fit |
+| :--- | :--- | :--- | :--- |
+| **BEM** (`block__elem--mod`) | Flat single-class naming contract | Constant `(0, 1, 0)` | Design-system component libraries & Vanilla/SSR apps |
+| **OOCSS** | Splits layout **structure** from visual **skin** | Low `(0, 1, 0)` | Reusable layout primitives (`.stack`, `.surface-elevated`) |
+| **ITCSS** | Inverted Triangle ordered from generic → explicit | Strictly ascending | Multi-file global stylesheets (now native via `@layer`) |
+| **Utility-First** (Tailwind) | Single-purpose immutable token classes | Constant `(0, 1, 0)` | Component frameworks (React/Vue/Svelte) where JSX owns reuse |
+| **Native `@scope`** | DOM-tree upper & lower donut boundaries | Scoped proximity | Isolating rich-text slots without polluting nested children |
+
+## BEM — Flat Specificity by Convention
+
+BEM (**Block**, **Element** `__`, **Modifier** `--`) flattens every component selector to a single class `(0, 1, 0)` so nested DOM depth never inflates CSS specificity:
+
+::code-wrapper{language="css"}
+```css
+.card { padding: 1.5rem; background: var(--surface-1); }
+.card--featured { outline: 2px solid var(--accent); }
+.card__title { font-size: 1.125rem; font-weight: 600; }
+```
+::
+
+**❌ Naive — Reflecting DOM nesting in BEM or omitting the base class**:
 
 ::code-wrapper{language="html"}
 ```html
-<!-- Block: standalone component. Element: part of the block (__). Modifier: variation (--). -->
-<div class="card card--featured">
-  <img class="card__image" src="...">
-  <h3 class="card__title">Title</h3>
-  <button class="card__button card__button--disabled">Click</button>
+<!-- Missing base "btn" class, and deep __chain__nesting -->
+<div class="card__header__title">
+  <button class="btn--danger">Delete</button>
 </div>
 ```
 ::
 
-::code-wrapper{language="css"}
-```css
-.card { /* ... */ }                    /* (0,0,1,0) — block */
-.card--featured { /* ... */ }          /* (0,0,1,0) — modifier (used WITH the block) */
-.card__image { /* ... */ }            /* (0,0,1,0) — element */
-.card__button { /* ... */ }           /* (0,0,1,0) — element */
-.card__button--disabled { /* ... */ } /* (0,0,1,0) — element modifier */
-/* Every selector is a SINGLE class → flat specificity (0,0,1,0). No specificity wars.
-   No nesting: .card .card__title is WRONG (creates (0,0,2,0)). Use .card__title alone. */
-```
-::
-
-### Anti-pattern: modifier without the base
+**✅ Pro — Flat element names + base class paired with modifier**:
 
 ::code-wrapper{language="html"}
 ```html
-<!-- ❌ Only btn--disabled — missing the base btn. Modifier only sets DIFFERENCES. -->
-<button class="btn--disabled">Click</button>
+<div class="card__title">
+  <button class="btn btn--danger">Delete</button>
+</div>
 ```
 ::
+
+**Why**: BEM element names represent *ownership by the block*, not DOM depth (`.card__title`, never `.card__header__title`), so rearranging HTML tags doesn't break selectors. Modifiers (`btn--danger`) only declare *deltas* (like `background`), relying on the base `btn` class for padding, typography, and focus rings.
+
+## OOCSS — Separating Structure from Skin
+
+Object-Oriented CSS prevents duplicate layout boilerplate by keeping geometry independent of colors and borders:
 
 ::code-wrapper{language="css"}
 ```css
-/* The modifier only overrides; it doesn't carry base styles. Button is unstyled (no padding, no color). */
-.btn { padding: 0.5rem 1rem; background: blue; color: white; }
-.btn--disabled { background: gray; }  /* only the difference */
+.cluster { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+.surface-card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; }
 ```
 ::
 
-::code-wrapper{language="html"}
-```html
-<!-- ✓ Both classes: base provides the foundation, modifier overrides. -->
-<button class="btn btn--disabled">Click</button>
-```
-::
+You can now apply `.cluster` to a header toolbar, tag list, or modal footer without dragging card backgrounds along for the ride.
 
-## OOCSS — separate structure from skin
+## ITCSS Formalized Natively with `@layer`
+
+Harry Roberts's Inverted Triangle CSS (Settings → Generic → Elements → Objects → Components → Utilities) maps 1:1 onto native Cascade Layers, turning a fragile file-import convention into a browser-enforced rule:
 
 ::code-wrapper{language="css"}
 ```css
-/* Structure (layout) and skin (visual) are separate classes → compose, don't couple. */
-.media { display: flex; }              /* structure */
-.media__img { margin-inline-end: 1rem; }
-.media__body { flex: 1; }
-.skin-card { background: white; border-radius: 8px; box-shadow: ...; }  /* skin */
-.skin-dark { background: #333; color: #eee; }                            /* skin */
+@layer reset, tokens, base, objects, components, utilities;
+
+@layer reset      { *, *::before, *::after { box-sizing: border-box; } }
+@layer objects    { .container { max-inline-size: 72rem; margin-inline: auto; } }
+@layer components { .alert { padding: 1rem; border-radius: 8px; } }
+@layer utilities  { .sr-only { position: absolute; inline-size: 1px; overflow: hidden; clip-path: inset(50%); } }
 ```
 ::
 
-::code-wrapper{language="html"}
-```html
-<!-- Combine a structure class with a skin class — same layout, any visual. -->
-<div class="media skin-card"><img class="media__img"><div class="media__body">...</div></div>
-```
-::
+## Donut Scoping with `@scope`
 
-## ITCSS — the inverted triangle by specificity
-
-::code-wrapper{language="text"}
-```text
-Settings    → variables (--color, --font)           least specific
-Tools       → mixins, functions
-Generic     → resets, box-sizing
-Elements    → bare element selectors (body, a)
-Objects     → layout patterns (.media, .container)
-Components  → UI components (.card, .nav)
-Utilities   → single-purpose (.text-center, .mt-4)   most specific
-```
-::
-
-Each layer is more specific/explicit than the one above. Import in order → later layers override earlier. Maps directly to `@layer`.
-
-## Atomic / Utility-First (Tailwind)
-
-::code-wrapper{language="html"}
-```html
-<button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">Button</button>
-```
-::
-
-No naming — compose utilities in HTML. Small file size with purging. Verbose HTML. Best for component-heavy apps (React/Vue) with a design system.
-
-## `@layer` — the native architecture primitive
+When a component wraps arbitrary children (like a `.card` containing a nested `.card` or rich Markdown), descendant selectors leak inward. Native `@scope` defines both an **upper root** and a **lower hole** ("donut scope"):
 
 ::code-wrapper{language="css"}
 ```css
-@layer reset, base, layout, components, utilities;
-
-@layer reset { * { box-sizing: border-box; margin: 0; } }
-@layer base { body { font-family: sans-serif; } }
-@layer layout { .container { max-width: 1200px; margin-inline: auto; } }
-@layer components { .card { /* ... */ } .btn { /* ... */ } }
-@layer utilities { .text-center { text-align: center; } .mt-4 { margin-block-start: 1rem; } }
-/* Layer order = precedence. utilities (last) beats components regardless of specificity.
-   This is the modern ITCSS, native and reliable. */
+@scope (.panel) to (.panel__slot) {
+  p { color: var(--text-muted); } /* styles panel text, stops before .panel__slot! */
+}
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: BEM (`.block`, `.block__element`, `.block--modifier`) for most projects — flat specificity (all 0,0,1,0), clear ownership, no specificity wars. Double underscore (element), double hyphen (modifier).
-- **Idiom**: `@layer` to formalize architecture — `@layer reset, base, components, utilities;` makes precedence explicit: utilities beat components regardless of specificity. The end of `!important`.
-- **Idiom**: separate structure from skin (OOCSS) — a `.media` layout class + a `.skin-card` visual class → same layout, any skin; same skin, any layout. Compose, don't couple.
-- **Idiom**: state classes (`.is-active`, `.is-loading`) for JS-driven state — a clear contract: JS toggles state classes, CSS styles them. Reserve `.is-`/`.has-` for state, not presentation.
-- **Idiom**: pick ONE methodology and be consistent. BEM + `@layer` is the solid default for most projects. Tailwind is valid for component-heavy apps. Mixing methodologies creates inconsistency.
+- **Architecture**: Fence third-party stylesheets inside a low-priority layer on import (`@import url("datepicker.css") layer(vendor);`) so your single-class `@layer components` overrides vendor `.dp-wrap .dp-cell.active` selectors effortlessly.
+- **Idiom**: Use `:where()` inside base resets (`:where(ul, ol)[class] { list-style: none; padding: 0; }`) to guarantee **zero `(0, 0, 0)` specificity**, ensuring any component class wins even without layers.
+- **Safety**: Separate JavaScript hooks from styling hooks (`data-js="copy-btn"` or `aria-expanded="true"` instead of overloading `.btn-primary`) so redesigning visual classes never breaks click listeners or E2E tests.
+- **Clarity**: Prefer styling semantic ARIA states directly (`.tab[aria-selected="true"]`, `details[open]`) over inventing custom `.is-open` classes that can drift out of sync with accessibility trees.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **BEM element names shouldn't nest**: `.card__title__text` is wrong (a chain). Use `.card__text` (flat) or split into a sub-block.
-- **BEM modifiers are used WITH the base**: `class="btn btn--disabled"`, not `class="btn--disabled"` alone. The modifier only sets differences.
-- **Specificity still matters in BEM**: `.card .card__title` (0,0,2,0) beats `.card__title` (0,0,1,0). BEM's rule: don't nest — use `.card__title` alone.
-- **Unlayered rules beat layered rules**: if your utilities are in `@layer utilities` and your override is unlayered, the override wins. Layer everything or nothing.
-- **State classes shouldn't have global visual styles**: `.is-active { display: block; }` as a global rule is wrong — the component should style it (`.tab.is-active { }`).
-- **Atomic CSS needs purging**: Tailwind generates thousands of utilities. Without purging (via `content` config), the CSS file is huge. Always configure purging.
-- **`@apply` in Tailwind couples CSS to Tailwind**: `@apply mt-4;` makes your CSS dependent on Tailwind's utilities. Use sparingly; prefer composing in JSX/HTML.
+- **Accidental BEM Specificity Inflation**: Writing `.card .card__title` `(0, 2, 0)` defeats BEM's entire purpose — a modifier like `.card__title--muted` `(0, 1, 0)` will silently fail to override it! Keep BEM selectors single-class unless reacting to a block modifier (`.card--compact .card__title`).
+- **Global State Class Collisions**: Writing bare `.is-active { color: blue; }` in global scope leaks onto tabs, dropdown rows, and pagination pills simultaneously. Always qualify state classes to their owning component (`.nav-link.is-active`).
+- **Tailwind `@apply` Re-Bloat**: Overusing `@apply` inside dozens of custom CSS classes duplicates utility declarations across your bundle and re-introduces specificity ordering bugs. Compose utilities in component templates ( React/Vue ) or extract real CSS custom properties.
+- **Dynamic Utility Purging**: Construct utility classes as complete static strings (`isError ? 'text-red-600' : 'text-zinc-600'`), never dynamic string interpolation (`` `text-${color}-600` ``), because build-time scanners strip any class name they cannot see verbatim in source text.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-::code-wrapper{language="html"}
-```html
-<button class="btn--disabled">Click</button>
+Why does `.card__title--highlight` stay `#18181b` (dark gray) instead of turning brand blue?
+
+::code-wrapper{language="css"}
+```css
+.card .card__title {
+  color: #18181b;
+}
+.card__title--highlight {
+  color: oklch(0.62 0.18 245);
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-The button only has `btn--disabled` — it's missing the base `btn` class. In BEM, a modifier is used *with* the base: `class="btn btn--disabled"`. The modifier only sets the *differences* (`background: gray`); it doesn't include the base styles (padding, color, the original background). With only `btn--disabled`, the button gets `background: gray` but no padding, no `color: white`, no base styling → broken. Fix: `class="btn btn--disabled"`. The base provides the foundation; the modifier overrides. Always include the base class with a modifier.
+`.card .card__title` combines **two** classes for a specificity of `(0, 2, 0)`, whereas `.card__title--highlight` is a single class with specificity `(0, 1, 0)`. Even though the modifier comes later in the file, `(0, 2, 0)` always beats `(0, 1, 0)`. Fix the base rule to flat BEM — `.card__title { color: #18181b; }` `(0, 1, 0)` — so single-class modifiers override it cleanly by source order.
 
 </details>

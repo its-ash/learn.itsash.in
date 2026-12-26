@@ -7,375 +7,202 @@ tags: ["dynamic", "async", "components"]
 
 # 14 — Dynamic & Async Components
 
+Real dashboards, tabbed workspaces, and plugin-driven editors rarely know at compile time which view sits on screen—or want to ship every heavy chart library in the initial JavaScript bundle. Vue solves runtime view switching with `<component :is="...">`, preserves off-screen component instances in an in-memory LRU cache via `<KeepAlive>`, and splits lazy chunks on demand with `defineAsyncComponent`. Under the hood, Vue swaps VNode component definitions, moves detached DOM subtrees into a hidden storage container instead of destroying them, and coordinates chunk promises before mounting.
+
 **Practice goal** · Switch panels while preserving a draft for each ID.
 
 ## Quick prediction
 
-What happens in this Vue example?
+A user types unsaved text inside `<EditorPanel>`, then switches `recordId` from `'doc-1'` to `'doc-2'` and back to `'doc-1'`. Is `'doc-1'`'s draft preserved?
 
-::code-wrapper{language="vue"}
-```vue
-<component :is="panel" :key="recordId" />
+::code-wrapper{language="html"}
+```html
+<component :is="EditorPanel" :key="recordId" />
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Remounts when the key changes. Keep the key stable to preserve local edits.
+**No.** Changing `:key` without `<KeepAlive>` tells Vue's patch algorithm to completely unmount and destroy the `'doc-1'` instance (wiping its local refs) and mount a brand-new `'doc-2'` instance. Wrap `<component :is="..." :key="recordId" />` inside `<KeepAlive>` if you want Vue to cache separate component instances per key!
 
 </details>
 
-## component :is — Runtime Component Switching
+## `<component :is>` & the `reactive()` Proxy Trap
 
-::code-wrapper{language="vue" filename="DynamicComponent.vue"}
-```vue
-<script setup>
-import { shallowRef, markRaw, ref, computed } from 'vue'
-import HomeView from './HomeView.vue'
-import ProfileView from './ProfileView.vue'
-import SettingsView from './SettingsView.vue'
+`<component :is="activeView" />` renders whichever imported component object `activeView` holds. When `activeView` changes, Vue unmounts the previous component and mounts the new one.
 
-// ── shallowRef: hold component definitions without deep reactivity ──
-// Components are complex objects — reactive() wrapping them is wasteful
-// and can break Vue's internal compilation caches. Use shallowRef or markRaw.
-const components = shallowRef({
-  home: markRaw(HomeView),
-  profile: markRaw(ProfileView),
-  settings: markRaw(SettingsView),
-})
+Never store component definitions inside `ref()` or `reactive()`! Deep reactivity wraps every internal property of the component object (`render`, `setup`, `__vccOpts`) in ES `Proxy` traps—wasting memory and triggering a Vue runtime warning.
 
-const activeTab = ref('home')
-const currentComponent = computed(() => components.value[activeTab.value])
+**❌ Naive Reactive Component Map (Deep Proxy Overhead & Warning)**
+
+::code-wrapper{language="typescript"}
+```typescript
+// ⚠️ [Vue warn]: Vue received a Component that was made a reactive object.
+const currentTab = ref(OverviewTab)
+```
+::
+
+**✅ Pro Fix (`shallowRef` or `markRaw`)**
+
+::code-wrapper{language="html" filename="WorkspaceTabs.vue"}
+```html
+<script setup lang="ts">
+import { shallowRef } from 'vue'
+import OverviewTab from './OverviewTab.vue'
+import BillingTab from './BillingTab.vue'
+
+const tabs = { Overview: OverviewTab, Billing: BillingTab } as const
+const currentTab = shallowRef<typeof OverviewTab | typeof BillingTab>(OverviewTab)
 </script>
 
 <template>
-  <!-- ── :is binds to: component object | string name | async component ── -->
-  <!-- Vue resolves the component and renders it. -->
-  <!-- Switching :is unmounts the old component, mounts the new one. -->
-  <component :is="currentComponent" />
-
-  <nav>
-    <button v-for="(comp, name) in components" :key="name" @click="activeTab = name">
-      {{ name }}
-    </button>
-  </nav>
+  <button v-for="(comp, label) in tabs" :key="label" @click="currentTab = comp">
+    {{ label }}
+  </button>
+  <component :is="currentTab" />
 </template>
 ```
 ::
 
-### Anti-Pattern: reactive() on Component Definitions
+`shallowRef` tracks `.value` reassignment to trigger re-renders without proxying the component definition itself.
 
-::code-wrapper{language="typescript" filename="anti-pattern.ts"}
-```typescript
-import { reactive } from 'vue'
-import HomeView from './HomeView.vue'
+## `<KeepAlive>` — In-Memory LRU Instance Caching
 
-// ❌ WRONG: reactive() wraps the component in a deep Proxy
-// This breaks Vue's internal component caching and causes subtle render bugs.
-const components = reactive({
-  home: HomeView,  // Proxy-wrapped — internal compilation cache misses
-})
+Wrapping dynamic components in `<KeepAlive>` detaches inactive DOM nodes into memory rather than destroying their state, and `:max` evicts the **least-recently activated** instance when the cache fills up:
 
-// ✅ CORRECT: shallowRef or markRaw
-import { shallowRef, markRaw } from 'vue'
-const components = shallowRef({
-  home: markRaw(HomeView),  // raw — no Proxy wrapping
-})
-```
-::
-
-## defineAsyncComponent — Code Splitting with States
-
-::code-wrapper{language="typescript" filename="async-components.ts"}
-```typescript
-import { defineAsyncComponent } from 'vue'
-import LoadingSpinner from './LoadingSpinner.vue'
-import ErrorDisplay from './ErrorDisplay.vue'
-
-// ── Basic async component: loaded on first use ──
-// Dynamic import creates a separate chunk (code splitting).
-const AsyncDashboard = defineAsyncComponent(() => import('./Dashboard.vue'))
-
-// ── Full configuration: loading/error states, delay, timeout ──
-const AsyncChart = defineAsyncComponent({
-  // loader: returns a promise that resolves to the component
-  loader: () => import('./Chart.vue'),
-
-  // loadingComponent: shown while the chunk downloads
-  loadingComponent: LoadingSpinner,
-
-  // errorComponent: shown if the chunk fails to load
-  errorComponent: ErrorDisplay,
-
-  // delay: ms before showing loadingComponent (avoid flicker for fast loads)
-  delay: 200,
-
-  // timeout: ms before showing errorComponent (chunk took too long)
-  timeout: 10_000,
-
-  // suspensible: defer to <Suspense> boundary (true by default)
-  // If false, shows loadingComponent instead of using Suspense fallback
-  suspensible: true,
-
-  // ── onError: retry logic for failed loads ──
-  onError(error, retry, fail, attempts) {
-    // error: the load error
-    // retry(): call to retry loading
-    // fail(): call to give up (show errorComponent)
-    // attempts: number of attempts so far
-    if (error.message.includes('Network') && attempts <= 3) {
-      setTimeout(retry, 1000 * attempts)  // exponential-ish backoff
-    } else {
-      fail()  // give up — show errorComponent
-    }
-  },
-})
-```
-::
-
-## KeepAlive — LRU Caching of Component Instances
-
-::code-wrapper{language="vue" filename="KeepAlivePattern.vue"}
-```vue
-<script setup>
-import { ref, computed, KeepAlive } from 'vue'
-import { useRoute } from 'vue-router'
-
-const route = useRoute()
-
-// ── KeepAlive caches component instances when they're toggled out ──
-// Instead of destroying + recreating (losing state), the instance is
-// detached from the DOM and cached in memory. Re-activation restores state.
-//
-// Hooks: onActivated (re-attached), onDeactivated (detached, not destroyed)
-</script>
-
+::code-wrapper{language="html" filename="CachedTabs.vue"}
+```html
 <template>
-  <!-- ── include/exclude: cache only specific components by name ── -->
-  <!-- Component name comes from: defineOptions({ name: 'X' }) or .vue filename -->
-  <KeepAlive
-    :include="['UserList', 'SearchResults']"
-    :exclude="['HeavyChart']"
-    :max="5"
-  >
-    <!-- ── max: LRU eviction — keep at most 5 instances ── -->
-    <!-- When 6th is cached, the least recently used is destroyed -->
-    <component :is="route.meta.component" />
+  <KeepAlive :include="['OverviewTab', 'DraftEditor']" :max="5">
+    <component :is="currentTab" :key="activeDocId" />
   </KeepAlive>
 </template>
 ```
 ::
 
-::code-wrapper{language="vue" filename="KeepAliveTab.vue"}
-```vue
-<script setup>
-import { ref, onMounted, onActivated, onDeactivated, onUnmounted, defineOptions } from 'vue'
+Cached components shift from standard mount/unmount lifecycles to activation hooks:
 
-defineOptions({ name: 'UserList' })  // required for KeepAlive include/exclude
+| Lifecycle Hook | Without `<KeepAlive>` | Inside `<KeepAlive>` |
+|---|---|---|
+| `onMounted` | Every tab visit | **Once** on initial creation |
+| `onActivated` | Never fires | Every visit (**including** initial mount) |
+| `onDeactivated` | Never fires | Every time switched away (cached in RAM) |
+| `onUnmounted` | Every time switched away | Only on `:max` LRU eviction or parent unmount |
 
-const searchQuery = ref('')
+::code-wrapper{language="typescript" filename="LiveTickerTab.ts"}
+```typescript
+defineOptions({ name: 'OverviewTab' }) // matches KeepAlive :include
 
-// ── onMounted fires ONCE even with KeepAlive ──
-onMounted(() => console.log('mounted — fires once'))
-
-// ── onActivated fires on EVERY activation (including first mount) ──
-onActivated(() => {
-  // ── Resume polling, re-attach event listeners, refresh data ──
-  // This is the "resume" hook — component is visible again.
-  startPolling()
-})
-
-// ── onDeactivated fires when cached (detached from DOM, NOT destroyed) ──
-onDeactivated(() => {
-  // ── Pause polling, remove event listeners — component is hidden ──
-  // State (searchQuery, scroll position) is PRESERVED for re-activation.
-  stopPolling()
-})
-
-// ── onUnmounted fires only when KeepAlive evicts (max exceeded) or is removed ──
-onUnmounted(() => console.log('truly destroyed'))
-</script>
+let timer: ReturnType<typeof setInterval>
+onActivated(() => { timer = setInterval(pollPrices, 3000) })
+onDeactivated(() => clearInterval(timer)) // pause background work while hidden!
 ```
 ::
 
-## Suspense — Async Component Orchestration
+## `defineAsyncComponent` — Code Splitting & Retry Control
 
-::code-wrapper{language="vue" filename="SuspensePattern.vue"}
-```vue
-<script setup>
-import { ref, onErrorCaptured, defineAsyncComponent } from 'vue'
+Bundlers (Vite/Rolldown) split dynamic `import('./HeavyChart.vue')` calls into separate `.js` chunks downloaded only when rendered. `defineAsyncComponent` adds anti-flicker delays, timeouts, and retry hooks:
 
-// ── Suspense: coordinates multiple async child components ──
-// Shows fallback until ALL async children's setup() promises resolve.
-const AsyncHeader = defineAsyncComponent(() => import('./AsyncHeader.vue'))
-const AsyncMain = defineAsyncComponent(() => import('./AsyncMain.vue'))
-const AsyncFooter = defineAsyncComponent(() => import('./AsyncFooter.vue'))
+::code-wrapper{language="typescript" filename="AsyncChart.ts"}
+```typescript
+import { defineAsyncComponent } from 'vue'
+import ChartSkeleton from './ChartSkeleton.vue'
+import ChartError from './ChartError.vue'
 
-const error = ref(null)
-
-// ── Error handling: Suspense doesn't handle errors itself ──
-// Use onErrorCaptured in the parent to catch async setup errors.
-onErrorCaptured((err) => {
-  error.value = err
-  return false  // prevent error from propagating further
+export const AsyncChart = defineAsyncComponent({
+  loader: () => import('./HeavyChart.vue'),
+  loadingComponent: ChartSkeleton,
+  delay: 200, // wait 200ms before showing skeleton to avoid flash on fast Wi-Fi
+  errorComponent: ChartError,
+  timeout: 8000,
+  onError(err, retry, fail, attempts) {
+    attempts <= 3 ? setTimeout(retry, attempts * 1000) : fail()
+  },
 })
-</script>
-
-<template>
-  <div v-if="error" class="error">
-    <p>Failed to load: {{ error.message }}</p>
-    <button @click="error = null">Retry</button>
-  </div>
-
-  <!-- ── Suspense shows #fallback until ALL children resolve ── -->
-  <Suspense v-else>
-    <template #default>
-      <AsyncHeader />
-      <AsyncMain />
-      <AsyncFooter />
-      <!-- All three must resolve before #default renders -->
-    </template>
-    <template #fallback>
-      <div class="loading-skeleton">Loading page…</div>
-    </template>
-  </Suspense>
-</template>
 ```
 ::
 
-::code-wrapper{language="vue" filename="AsyncChild.vue"}
-```vue
-<script setup>
-import { ref } from 'vue'
+## Lazy Hydration Strategies (Vue 3.5+ SSR)
 
-const data = ref(null)
+In SSR apps (Nuxt 4 / Vue 3.5+), downloading and hydrating below-the-fold interactive widgets on page load hurts Interaction to Next Paint (INP). Vue 3.5+ builds hydration triggers directly into `defineAsyncComponent`:
 
-// ── Top-level await makes this an async component ──
-// Suspense waits for this promise before rendering the child.
-const res = await fetch('/api/data')
-data.value = await res.json()
-</script>
+::code-wrapper{language="typescript" filename="LazyHydrateComments.ts"}
+```typescript
+import { defineAsyncComponent, hydrateOnVisible, hydrateOnIdle } from 'vue'
 
-<template>
-  <div>{{ data }}</div>
-</template>
+export const CommentsSection = defineAsyncComponent({
+  loader: () => import('./CommentsSection.vue'),
+  hydrate: hydrateOnVisible({ rootMargin: '100px' }), // hydrates when scrolled near
+})
+
+export const AnalyticsDrawer = defineAsyncComponent({
+  loader: () => import('./AnalyticsDrawer.vue'),
+  hydrate: hydrateOnIdle(4000), // hydrates during browser requestIdleCallback
+})
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
+- **Performance**: Prefetch async component chunks on pointer hover/focus (`@pointerenter="() => import('./HeavyChart.vue')"`) so the browser caches the module ~150ms before the user finishes clicking.
+- **Safety**: Always set `:max="5"` (or a bounded integer) on `<KeepAlive>` around parameterized views (`:key="route.fullPath"`). Unbounded `<KeepAlive>` caches every visited record forever, creating a steady DOM + closure memory leak.
+- **Idiom**: Declare `defineOptions({ name: 'ExactName' })` explicitly whenever you rely on `<KeepAlive include="...">` so minifiers or file renames never silently break cache matching.
+- **Suspense Control**: By default, `defineAsyncComponent` is `suspensible: true`, meaning an outer `<Suspense>` overrides its `loadingComponent`. Pass `suspensible: false` when a widget should manage its own local spinner independently of page-level `<Suspense>`:
+
+::code-wrapper{language="typescript"}
 ```typescript
-// ── 1. markRaw vs shallowRef for component refs ──
-// markRaw(comp): marks a single component as non-reactive
-// shallowRef({ a: compA, b: compB }): the whole object is shallow (non-deep)
-
-// ── 2. Async component + Suspense + error boundary ──
-// Wrap <Suspense> in a parent with onErrorCaptured for full error handling.
-// Suspense handles loading, parent handles errors.
-
-// ── 3. KeepAlive include can be a regex ──
-// <KeepAlive :include="/^(User|Profile)/"> → caches any component starting with User or Profile
-
-// ── 4. Prefetch async components on hover ──
-// <RouterLink @mouseover="() => import('./NextPage.vue')">Next</RouterLink>
-// Triggers chunk download before navigation — faster perceived load.
-
-// ── 5. defineAsyncComponent onError for CDN fallback ──
-onError(err, retry, fail) {
-  // Try loading from a backup CDN if the primary fails
-  if (primaryCDNFailed) { retryWithBackupCDN() } else { fail() }
-}
+const SelfContainedWidget = defineAsyncComponent({
+  loader: () => import('./Widget.vue'),
+  loadingComponent: MiniSpinner,
+  suspensible: false, // opts out of parent <Suspense>
+})
 ```
 ::
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
-```typescript
-// ── 1. :is with string name requires global registration ──
-// <component :is="'MyComponent'" /> — only works if MyComponent is globally
-// registered via app.component(). With <script setup>, import the component
-// object directly: <component :is="MyComponent" />
+- **String `:is` Trap**: `<component :is="'MyButton'" />` looks up `'MyButton'` in `app.component()` global registrations—it **cannot** find components locally imported in `<script setup>`! Pass the imported identifier `:is="MyButton"`, or pass native HTML tag strings like `:is="href ? 'a' : 'button'"`.
+- **Single-Child Rule**: `<KeepAlive>` requires **at most one** active child component VNode at any moment (`v-if`/`v-else-if` or `<component :is>`). Wrapping multiple sibling components or a `v-for` inside `<KeepAlive>` throws a runtime compilation error.
+- **Chunk Load Errors After Deploy**: When you deploy a new build with fresh content hashes (`HeavyChart.9f2a.js`), users with an old tab open will request the deleted old hash (`HeavyChart.1b4c.js`) and get a `404` / MIME error. Handle `vite:preloadError` or `onError` to trigger a clean navigation reload.
+- **Background Watchers in `<KeepAlive>`**: Reactive `watch` effects attached to global Pinia stores **stay active while a component is deactivated** inside `<KeepAlive>`! Pause expensive watchers or heavy subscriptions in `onDeactivated` if off-screen tabs shouldn't recompute on store changes.
 
-// ── 2. KeepAlive + onMounted fires only once ──
-// Common bug: event listeners in onMounted with KeepAlive.
-// onDeactivated should remove them, onActivated should re-add.
-// Putting cleanup in onUnmounted means listeners persist while cached.
+## 🔍 Spot the Bug
 
-// ── 3. Async component timeout doesn't cancel the import ──
-// If timeout fires, errorComponent shows, but the import promise still resolves
-// later. The component is cached — next render uses it without re-loading.
+Why does `<KeepAlive include="UserEditor">` fail to preserve form inputs when switching tabs, and why does Vue log a warning on startup?
 
-// ── 4. Suspense fallback shows for ALL async children ──
-// If one child takes 5s and another takes 0.1s, the fast one isn't shown
-// until the slow one resolves. Split into separate Suspense boundaries if needed.
-
-// ── 5. :max on KeepAlive — eviction is LRU, not FIFO ──
-// The least recently ACTIVATED (not created) component is evicted.
-// A component created first but used most recently survives over newer ones.
-
-// ── 6. Suspense can't catch errors in event handlers ──
-// Only catches errors in: render, setup, lifecycle, watchers of async children.
-// Event handler errors go to app.config.errorHandler.
-```
-::
-
-## 🧠 Spot the Bug
-
-A KeepAlive tab's scroll position resets when the user returns to it.
-
-::code-wrapper{language="vue" filename="KeepAliveBug.vue"}
-```vue
-<script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
-
-const scrollPos = ref(0)
-
-onMounted(() => {
-  window.addEventListener('scroll', () => { scrollPos.value = window.scrollY })
-})
-
-onUnmounted(() => {
-  // ⚠️ Doesn't fire on tab switch — only on true destruction (eviction)
-  window.removeEventListener('scroll', handler)
-  window.scrollTo(0, scrollPos.value)  // ← never runs on tab switch
-})
+::code-wrapper{language="html" filename="BrokenSwitcher.vue"}
+```html
+<script setup lang="ts">
+import EditorFile from './user-editor-panel.vue' // no defineOptions({ name })
+const active = ref(EditorFile)
 </script>
+
+<template>
+  <KeepAlive include="UserEditor">
+    <component :is="active" />
+  </KeepAlive>
+</template>
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-With `KeepAlive`, switching tabs fires `onDeactivated` (not `onUnmounted`) and returning fires `onActivated` (not `onMounted`). The scroll restoration code in `onUnmounted` never runs during tab switching — it only runs when the component is truly evicted from cache.
+Two bugs:
+1. **`ref(EditorFile)` proxies a component object**: `ref()` deeply wraps `EditorFile` in `reactive()`, logging `[Vue warn]: Vue received a Component that was made a reactive object`. Use `shallowRef(EditorFile)`.
+2. **`include="UserEditor"` mismatches inferred component name**: Without `defineOptions({ name: 'UserEditor' })`, Vue infers the component's name from its filename (`user-editor-panel`), so `include="UserEditor"` misses and unmounts the form on every switch.
 
-**Fix** — use `onActivated`/`onDeactivated` for KeepAlive lifecycle:
+**Pro Fix**:
 
-::code-wrapper{language="vue" filename="KeepAliveFixed.vue"}
-```vue
-<script setup>
-import { ref, onActivated, onDeactivated } from 'vue'
+::code-wrapper{language="typescript"}
+```typescript
+// Inside user-editor-panel.vue:
+defineOptions({ name: 'UserEditor' })
 
-const scrollPos = ref(0)
-
-function handler() { scrollPos.value = window.scrollY }
-
-onActivated(() => {
-  // Restore scroll position when tab is re-activated
-  window.scrollTo(0, scrollPos.value)
-  window.addEventListener('scroll', handler)
-})
-
-onDeactivated(() => {
-  // Save scroll position when tab is deactivated (cached)
-  window.removeEventListener('scroll', handler)
-})
-</script>
+// Inside parent switcher:
+const active = shallowRef<typeof EditorFile | typeof PreviewFile>(EditorFile)
 ```
 ::
-
-**The lesson**: with `KeepAlive`, `onMounted`/`onUnmounted` fire only once. Use `onActivated`/`onDeactivated` for save/restore logic that should run on every tab switch.
 
 </details>

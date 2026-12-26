@@ -1,325 +1,232 @@
 ---
 title: "27 — Distillation and Synthetic Data"
-description: "Teacher-student distillation, sequence vs logit matching, synthetic pipelines, rejection sampling, MinHash dedup, and decontamination."
+description: "How frontier skills transfer to fast smaller models: logit vs sequence-level distillation, temperature dark knowledge, verifiable synthetic pipelines, rejection sampling, MinHash near-dedup, and benchmark decontamination."
 section: "Post-Training"
 tags: ["distillation", "synthetic-data", "rejection-sampling", "dedup", "decontamination"]
 ---
 
 # 27 — Distillation and Synthetic Data
 
-You have a strong 70B teacher and a 7B student that must serve at lower cost. You sample teacher answers, keep the ones that pass a checker, drop near-duplicates, and SFT the student. The student then copies a teacher arithmetic slip that appeared 400 times in the synthetic set. Distillation transfers skill and mistakes; the filter decides which.
+Where does distillation sit in the journey of building an LLM? Suppose your team just trained or licensed a massive 70B—or 600B Mixture-of-Experts—reasoning model that nails complex SQL generation, multi-step math, and tool orchestration. There is just one problem: serving that giant model to 50,000 concurrent users blows past your latency budget (`>80 ms` per token) and costs 12x more per million tokens than your product unit economics allow. What you actually want in production is a nimble **7B or 8B student model** that fits on a single GPU in FP8, replies in sub-200ms, and retains 92%+ of the 70B model's accuracy on your target tasks.
 
-**Practice goal** · Compute token-level KL distillation loss on a 3-token vocab and show that temperature `T > 1` softens the teacher.
+Training a 7B model from scratch on raw noisy web scrapes will never close that gap. Instead, modern post-training and mid-training pipelines rely on **Knowledge Distillation and Verified Synthetic Data**: using a strong **Teacher** model (plus deterministic verifiers) to teach a compact **Student** model how to reason, format, and solve problems far above what its parameter count would ordinarily discover on its own.
 
-::request-flow{steps="Seed prompts/Teacher outputs/Quality filter/Student training" actions="Generate,Verify,Learn" notes="Sample prompts from the intended workload. Keep test prompts outside the synthesis pipeline.|Collect teacher answers or probability targets. Repeated candidates from one teacher may share the same mistake.|Check answers against independent constraints, remove duplicates and preserve difficult valid examples.|Train the smaller student, then compare accuracy and serving cost on untouched examples."}
+A Staff Post-Training Lead knows the razor's edge of synthetic data: **distillation transfers both genius and systematic blind spots**. Without strict verification gates, near-deduplication, and benchmark decontamination, synthetic pipelines rapidly create "benchmark-mirage" models that score 90% on leaked test sets, repeat the teacher's favorite three transitional phrases in every paragraph, and collapse into brittle errors in production.
+
+::request-flow{steps="Diverse Seed Prompts/Teacher Rollouts or Logits/Verifier & Dedup Gate/Student SFT or KD" actions="Synthesize,Filter,Distill" notes="Curate real-world edge cases and stratified task taxonomies while strictly locking all evaluation sets away.|Sample multiple candidate reasoning traces or soft token probability distributions from the frontier teacher.|Keep only completions that pass deterministic checkers, strip MinHash near-duplicates, and scrub benchmark n-gram leaks.|Train the compact student via soft-logit KL matching or verified sequence SFT, optionally followed by GRPO."}
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-What happens here, and why?
+Suppose a 70B Teacher and an 8B Student share the exact same vocabulary. Looking at the context *"The capital of France is"*, the Teacher outputs raw logits across three candidate tokens:
+- `" Paris"` = `+6.0`
+- `" Lyon"` = `+3.0`
+- `" banana"` = `-3.0`
 
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
-teacher = torch.tensor([4.0, 1.0, 0.0])
-print(F.softmax(teacher, dim=-1).argmax().item())
-print(F.softmax(teacher / 2.0, dim=-1)[0].item() < F.softmax(teacher, dim=-1)[0].item())
-```
-::
+At standard temperature `T = 1.0`, `" Paris"` captures **`95.2%`** of the probability, `" Lyon"` gets **`4.7%`**, and `" banana"` gets **`0.01%`**. If we train the Student with standard cross-entropy on the hard one-hot label `[1, 0, 0]`, `" Lyon"` and `" banana"` are both treated identically as `0`.
+
+What happens to those three probabilities if we soften both the Teacher and Student logits by dividing by **Temperature `T = 3.0`** before computing KL divergence—and why does the distillation formula multiply the resulting KL loss by **`T²` (`9.0`)**?
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 0, then True. Softmax argmax is the largest logit. Dividing logits by `T = 2` flattens the distribution, so the top probability falls. Distillation often matches these softened distributions, not only the hard argmax.
+Dividing the logits `[+6.0, +3.0, -3.0]` by `T = 3.0` yields `[+2.0, +1.0, -1.0]`. Passing those through softmax produces:
+- `" Paris"`: **`66.5%`** (`e^2.0 / 11.11`)
+- `" Lyon"`: **`24.5%`** (`e^1.0 / 11.11`)
+- `" banana"`: **`3.3%`** (`e^-1.0 / 11.11`, assuming a tiny 3-token slice; in a 128k vocabulary `" banana"` remains orders of magnitude below `" Lyon"`!)
+
+Now the Student sees **dark knowledge**: the rich structural geometry encoded in the Teacher's runner-up probabilities (`" Lyon"` is a French city and 7.4x more plausible than `" banana"`, even though `" Paris"` is the right answer).
+
+Why multiply the KL loss by **`T²` (`9.0`)**? Because dividing logits by `T` inside softmax scales the backpropagated gradients with respect to the student's logits by approximately `1 / T²`. If you forget the `T²` multiplier when combining soft distillation loss with standard `T = 1` hard-label cross-entropy loss, increasing `T` to `3.0` shrinks the teacher gradients by **9x**, silently turning off distillation!
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
+---
 
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
+## 1. White-Box Logit Distillation vs Black-Box Sequence Distillation
 
-def kd_kl(student_logits, teacher_logits, T=2.0):
-    s = F.log_softmax(student_logits / T, dim=-1)
-    t = F.softmax(teacher_logits / T, dim=-1)
-    return F.kl_div(s, t, reduction="batchmean") * (T * T)
+Distillation comes in two distinct architectural families depending on whether you have direct internal tensor access—and matching tokenizers—for the Teacher model.
 
-torch.manual_seed(0)
-teacher = torch.tensor([[4.0, 1.0, 0.0]])
-student_close = torch.tensor([[3.5, 1.2, 0.1]])
-student_far = torch.tensor([[0.0, 0.0, 4.0]])
-print(kd_kl(student_close, teacher).item() < kd_kl(student_far, teacher).item())
-```
-::
+### White-Box (Logit & Hidden-State) Distillation
 
-The close student has lower KL. Multiplying by `T²` keeps gradient magnitudes comparable across temperatures, because softmax-with-temperature shrinks gradients by about `1/T²`.
+When you own the weights of both a 70B Teacher and an 8B Student **from the same model family** (meaning they share the exact same 128,256-token BPE tokenizer from [14 — Tokenization](/llm/14-tokenization)), you can feed the same token sequence through both models and train the Student's output probability distribution `P_S` to match the Teacher's full distribution `P_T` at every single token position.
 
-</details>
+Why is matching distributions per token so much richer than training on one sampled word?
+- In standard SFT ([24 — Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates)), each token position gives the Student **1 integer ID** (`~17 bits` of information out of a 128k vocabulary).
+- In logit distillation, each token position gives the Student a calibrated ranking over **thousands of plausible synonyms, formatting tokens, and continuations**—acting as a dense regularizer that prevents small 1B–8B students from becoming overconfident on rare phrasings.
 
-## Teacher–Student Distillation
+However, white-box logit distillation has two steep engineering costs:
+1. **Live Teacher Compute or Massive Disk Cache**: Either the 70B Teacher sits in GPU memory running forward passes alongside the 8B Student, or you pre-save top-`k` (`k = 64` or `128`) teacher logits per token to disk (storing all 128,256 BF16 logits for 10 billion tokens would require **2.56 Petabytes** of storage, whereas storing top-64 quantized log-probs takes ~1.3 TB!).
+2. **Forward vs Reverse KL Direction**: Classic **Forward KL** (`KL(Teacher || Student)`) is *mode-covering*: wherever the Teacher assigns non-zero probability, the Student is heavily penalized if it assigns zero. If a small 3B Student lacks the capacity to cover all modes of a 70B Teacher, Forward KL can smear the Student's mass between modes into bland average text. Modern on-policy logit distillation (such as MiniLLM / GKD) often uses **Reverse KL** (`KL(Student || Teacher)`) or mixed JSD on *Student-generated rollouts* so the Student locks cleanly onto high-quality modes the Teacher endorses without hallucinating in the gaps.
 
-A teacher `T` is a larger or better model. A student `S` is the model you will ship. Distillation trains `S` to match `T` on a data distribution, not to match the original pretraining corpus from scratch.
+### Black-Box (Sequence-Level) Distillation
 
-Two families:
+What if your Teacher is a 671B MoE with a completely different tokenizer, or an external frontier model accessible only via text completions? Logit matching is mathematically impossible when Teacher token ID `4091` is `" def"` and Student token ID `4091` is `"ation"`.
 
-- **Logit / hidden-state distillation**: `S` sees the same input and matches `T`'s next-token distribution (or intermediate states).
-- **Sequence-level distillation**: `T` generates full outputs; `S` is trained with SFT (or preference methods) on those outputs.
+Instead, we use **Sequence-Level Distillation**: prompt the Teacher to generate complete text trajectories (including explicit `<think>...</think>` reasoning traces if building a reasoning student), filter them ruthlessly, retokenize the clean text with the Student's tokenizer, and train the Student via SFT—often followed by GRPO from [26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo). Astonishingly, distilling 100,000 to 800,000 verified long chain-of-thought traces from a frontier reasoning teacher can lift an 8B student's math and coding accuracy by **25 to 40 percentage points**, far outperforming running direct RL from scratch on the tiny 8B base model alone!
 
-Logit distillation needs the teacher online or a stored logit cache. Sequence-level distillation needs only text, so it scales to API teachers and offline traces. The SFT mechanics are [24 — Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates). The student architecture is still the GPT from [16 — GPT from Scratch](/llm/16-gpt-from-scratch).
+---
 
-::code-wrapper{language="python"}
-```python
-# Sequence-level: teacher text becomes student labels
-trace = {
-    "prompt": "Add 17 and 25.",
-    "teacher": "17 + 25 = 42.",
-}
-print(trace["teacher"].endswith("42."))
-```
-::
+## 2. Rejection Sampling & The Verified Synthetic Data Pipeline
 
-## Sequence-Level vs Logit Distillation
+Naive synthetic data—asking a teacher *"Generate 100,000 customer support Q&A pairs"* in a loop and dumping every output straight into SFT—is one of the fastest ways to ruin a language model. Left unconstrained, an LLM generating synthetic prompts produces repetitive clichés (*"Write a Python function to check a palindrome"* 4,000 times) and confidently embeds subtle bugs into 15%–30% of complex answers.
 
-Logit distillation loss at temperature `T`:
+A production synthetic data pipeline operates like a refinery with five mandatory stages:
 
-`L = T² · KL( softmax(z_T / T) || softmax(z_S / T) )`
+### Stage 1: Real-World Seed Grounding & Persona/Complexity Stratification
+Never ask a teacher to invent prompts out of thin air (`"Give me a coding problem"`). Ground every synthetic prompt in a **distinct real-world seed**: an anonymized production user query structure, a specific documentation snippet, an AST pattern from real open-source code, or a fine-grained taxonomy tuple (`Domain: PostgreSQL Window Functions` × `Difficulty: Edge-case NULL handling` × `User Style: Terse debugging paste`).
 
-Hard labels from the original corpus can be mixed in with ordinary cross-entropy. Sequence-level distillation throws away the teacher's dark knowledge (the runner-up tokens) and keeps the decoded string. That string already includes the teacher's sampling choices from [28 — Decoding and Sampling](/llm/28-decoding-and-sampling).
+### Stage 2: Multi-Sample Generation & Rejection Sampling (`Best-of-N`)
+For hard reasoning, coding, or math prompts, even a 70B Teacher might only have a `35%` single-shot (`pass@1`) success rate. If you take `N = 1` sample per prompt, **65% of your hard training data is wrong!**
 
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
+Instead, use **Rejection Sampling**: draw `N = 8` or `N = 16` diverse completions at moderate temperature (`T = 0.7–0.8`, covered in [28 — Decoding and Sampling](/llm/28-decoding-and-sampling)) and pass every candidate through a **deterministic verifier** (unit tests, SQL execution on toy schemas, compiler checks, exact symbolic answers). Let's trace the economics of adaptive rejection sampling across 10,000 hard coding seeds:
 
-teacher_logits = torch.tensor([2.0, 1.9, -3.0])
-hard = teacher_logits.argmax()
-soft = F.softmax(teacher_logits, dim=-1)
-print(int(hard), [round(p, 3) for p in soft.tolist()])
-# Hard label says "class 0". Soft label says class 1 is almost as likely.
-```
-::
+| Sampling Tier | Prompts Entering Tier | Teacher Rollouts (`N`) | Total Rollouts Generated | Prompts Passing Unit Tests | Why Adaptive Budgeting Wins |
+|---|---|---|---|---|---|
+| **Tier 1 (Fast Check)** | `10,000` | `N = 2` | `20,000` | `5,200` (`52%` solved cheaply) | Easy/medium prompts finish immediately without wasting `N = 16`. |
+| **Tier 2 (Retry Hard)** | `4,800` remaining | `N = 14` extra | `67,200` | `2,900` (`29%` newly solved!) | Concentrates compute strictly on hard frontier problems. |
+| **Discarded (Unsolved)** | `1,900` remaining | `0` | `0` | **`0` (Dropped completely)** | Never pollute Student SFT with "least-bad" failing code! |
+| **Pipeline Total** | `10,000` seeds | Avg `8.7` / seed | **`87,200` rollouts** | **`8,100` verified gold traces** | `100%` of kept training traces pass executable tests at half the cost of flat `N = 16`. |
 
-**Tricky**: if the teacher and student tokenizers differ, logit distillation is undefined — the vocab axes do not align. Sequence-level distillation still works: decode teacher text, retokenize with the student tokenizer. Expect boundary mismatches on spaces and special tokens.
+Bonus: on prompts where `3` rollouts passed and `5` failed, you automatically get **on-distribution chosen/rejected pairs** for DPO (pairing a passing trace against a near-miss failing trace) at zero extra generation cost!
 
-Sequence-level is the default for chat models. Logit distillation still helps when both models share a tokenizer and you can afford teacher forwards on the same packed batches.
+### Stage 3: Rubrics & Execution-Free Filtering for Non-Verifiable Domains
+What if your target task is *not* math or SQL, such as clinical summarization, legal contract drafting, or creative dialogue where no deterministic unit-test compiler exists?
 
-## Synthetic Data Pipeline
+Naive teams ask a single LLM Judge: *"Rate this answer from 1 to 10, and keep 9s and 10s."* That fails rapidly because LLM judges exhibit **score compression** (giving `8` or `9` to 85% of fluent-sounding answers even when a critical constraint was dropped) and **verbosity bias**. Instead, pros decompose subjective evaluation into **atomic binary checklist verifiers**:
+1. Extract explicit prompt constraints during seed creation (e.g., *"Must cite section numbers"*, *"Must stay under 150 words"*, *"Must not invent dates absent from the source snippet"*).
+2. Run deterministic rule checks first (word count, required headers, forbidden AI-cliché phrases, citation substring presence in the source document).
+3. Ask an independent judge model (ideally from a *different* model family than the Teacher) a series of narrow **Yes/No factual entailment questions** per claim rather than one vague holistic score, keeping only candidates that score `100%` across every binary gate.
 
-A production synthetic pipeline is a loop with gates, not a single generate call:
+---
 
-1. **Seed prompts** — real user tasks, templates, or a curated taxonomy. Cover the slices you will eval.
-2. **Generate** — teacher completions, often `n > 1` per prompt.
-3. **Filter** — format, safety policy, length, language, checker.
-4. **Dedup** — exact and near-duplicate.
-5. **Decontaminate** — drop overlap with eval sets.
-6. **Mix** — blend with human or previously accepted data.
-7. **Train** — SFT, then optional preference / GRPO from [26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo).
-8. **Eval** — held-out tasks; feed failures back as new seeds.
+## 3. Near-Deduplication (MinHash) & Benchmark Decontamination
 
-::code-wrapper{language="python"}
-```python
-def keep(example, min_chars=8, max_chars=4000):
-    text = example["completion"]
-    if not (min_chars <= len(text) <= max_chars):
-        return False
-    if example.get("checker") == "fail":
-        return False
-    return True
+Even verified teacher traces carry two silent poisons: **template amplification** and **benchmark contamination**.
 
-batch = [
-    {"completion": "42", "checker": "pass"},
-    {"completion": "no", "checker": "pass"},
-    {"completion": "17+25=42", "checker": "fail"},
-]
-print([keep(x) for x in batch])
-```
-::
+### Why Exact Hashing Fails (and How MinHash Works)
 
-**Tricky**: generating from the student and training on those generations without a teacher or checker is self-training. It amplifies the student's current mode, including collapse onto short generic answers.
+Suppose your synthetic pipeline generates two explanations:
+- **Trace A**: `"To rotate your API key safely, open Settings -> Developer Tokens and click Regenerate."`
+- **Trace B**: `"To rotate your API key safely, open Settings -> Developer Tokens, then click Regenerate!"`
 
-## Rejection Sampling
+Their SHA-256 hashes are completely different, yet they are **93% identical text**. If 20,000 near-duplicate paraphrases enter SFT, your student memorizes rigid phrasings and loses generalization.
 
-Rejection sampling draws several teacher (or student) completions and keeps those that pass a reward or verifier. Best-of-`n` keeps the single highest-scoring sample. The kept set is then SFT data, or the start of a preference pair (kept vs discarded).
+Comparing all pairs across `1,000,000` synthetic rows directly would require `500 billion` string comparisons (`N × (N - 1) / 2`). **MinHash with Locality-Sensitive Hashing (LSH)** reduces that quadratic wall to near-linear time. Let's trace character/word **shingles** and **Jaccard similarity** on two short normalized strings using word 2-grams (bigrams):
+- **Prompt 1**: `"sort list in place"` -> Bigram set `A` = `{("sort","list"), ("list","in"), ("in","place")}` (`3` shingles)
+- **Prompt 2**: `"sort list in reverse"` -> Bigram set `B` = `{("sort","list"), ("list","in"), ("in","reverse")}` (`3` shingles)
+- **Intersection (`A ∩ B`)**: `2` shared shingles (`("sort","list")`, `("list","in")`)
+- **Union (`A ∪ B`)**: `4` total unique shingles
+- **Jaccard Similarity**: `2 / 4 = 0.50`
 
-::code-wrapper{language="python"}
-```python
-def best_of_n(samples, score_fn):
-    scored = [(score_fn(s), s) for s in samples]
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return scored[0]
+In production, we extract 5-word or 13-character shingles, apply `128` independent hash permutations, and record the minimum hash integer for each permutation (a tiny `128-integer` **MinHash signature** per document). Because the probability that two documents share the exact same minimum hash equals their true Jaccard similarity, grouping those `128` hashes into `16` LSH bands of `8` hashes lets us bucket near-duplicates (`Jaccard >= 0.80`) instantly, often paired with dense embedding cosine similarity (`>= 0.92`) to catch semantic clones that share zero exact words.
 
-def unit_score(text):
-    return float(text.strip().endswith("42"))
+### Strict Decontamination Against Evaluations
 
-samples = ["17+25=41", "17+25=42", "I think 40"]
-print(best_of_n(samples, unit_score)[1])
-```
-::
+Frontier teachers were pretrained on virtually the entire public internet—which unfortunately includes GSM8K, HumanEval, MMLU, and popular LeetCode problems. When you ask a teacher to synthesize "challenging math word problems" or expand seed topics, it regularly **regurgitates memorized benchmark items** from its weights, sometimes with character names changed (*"Janet's ducks lay 16 eggs per day..."* becomes *"Sarah's hens lay 16 eggs per day..."*).
 
-If every sample fails, drop the prompt or send it back for a rewrite. Do not keep the "least bad" failure unless you label it as a negative for preference training.
+Before training any student checkpoint, run **multi-layer decontamination** against *every* public benchmark and private regression suite you report (detailed in [32 — Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination)):
+1. **Normalized 13-gram & 8-gram overlap** on both prompts *and* synthetic completions (catching regurgitated gold solutions!).
+2. **Embedding semantic similarity search** (`cosine > 0.85`) between every eval question and every synthetic training prompt to catch paraphrased benchmark leaks.
 
-**Tricky**: best-of-`n` with a weak scorer selects the sample that hacks the scorer. The same reward-hacking failure as RM training appears here as a data bug. Verifiable rewards help when the checker is strict.
+Let's walk through a concrete three-case decontamination check against a held-out benchmark question (*"A store discounts a $120 jacket by 25%, then adds 8% sales tax. What is the final price?"*, gold answer `$97.20`):
 
-Temperature and `n` trade diversity for cost. `n = 1` is not rejection sampling; it is unfiltered teacher SFT.
+| Candidate Synthetic Row | Exact String / Hash Match | 13-gram Substring Overlap | Dense Embedding Cosine + Gold Answer Check | Decontamination Gate Verdict |
+|---|---|---|---|---|
+| **Row 1**: Exact copy scraped by teacher | Caught (`100%`) | Caught (`100%`) | Caught (`1.00`) | **DROP** (Direct benchmark memorization). |
+| **Row 2**: *"Suppose a boutique marks down a $120 coat by 25% before charging 8% sales tax. Compute the total."* | **Misses!** (`0%`) | **Misses!** (`longest run = 4 words`) | **Caught!** (`cosine = 0.94` + identical numbers `120, 25%, 8%, 97.20`) | **DROP** (Paraphrased benchmark leak that inflates evals!). |
+| **Row 3**: *"A SaaS invoice for $400 applies a 15% annual discount and 5% VAT. Find the net bill."* | Clear (`0%`) | Clear (`0%`) | Clear (`cosine = 0.71`, distinct numbers & domain) | **KEEP** (Legitimate general skill transfer). |
 
-## MinHash and Near-Dedup
+Without the third column (semantic similarity + numerical/answer-span matching), Row 2 slips straight into SFT and turns your benchmark report into fiction!
 
-Exact dedup (hash the normalized string) misses paraphrases. Near-dedup uses shingles (character or token n-grams) and Jaccard similarity. MinHash estimates Jaccard with a small signature; LSH bands find candidate pairs without comparing every document to every other.
+---
 
-::code-wrapper{language="python"}
-```python
-import hashlib
+## 4. How Distillation & Synthetic Methods Compare Today
 
-def shingles(text, k=5):
-    t = " ".join(text.lower().split())
-    return {t[i:i + k] for i in range(max(0, len(t) - k + 1))}
+| Method | What Transfers to Student | Teacher Access Needed | Compute & Storage Cost | Best Use Case Today | Primary Failure Mode |
+|---|---|---|---|---|---|
+| **Offline Sequence SFT** | Hard token IDs of teacher text / `<think>` traces. | Black-box text API or open weights (any tokenizer). | **Low**: Generate once, standard packed SFT loop. | Transferring reasoning traces, domain skills, or JSON tool use across model families. | Student copies teacher hallucinations or collapses on overly long traces beyond its capacity. |
+| **Rejection-Sampled SFT (RFT)** | Only verified passing teacher (or self) traces (`Best-of-N`). | Any teacher + deterministic verifier / judge. | **Medium**: `4x–16x` inference rollouts during synthesis. | Code, math, SQL, schema extraction, and multi-step agent trajectories. | Weak verifier gets hacked; discarding all hard prompts skews distribution toward easy tasks. |
+| **White-Box Forward Logit KD** | Full soft probability distribution `softmax(z_T / T)` per token. | Same tokenizer + white-box teacher logits. | **High**: Live 70B forward pass or TB-scale top-`k` logit cache. | Shrinking a 70B base/instruct model into a 1B–8B sibling model of the exact same family. | Mode-averaging blur when capacity gap is huge (`70B -> 0.5B`). |
+| **On-Policy Reverse KD (GKD)** | Teacher scores *Student's own sampled rollouts* per token. | Same tokenizer + online live teacher scoring. | **Highest**: Online student generation + teacher forward passes. | Fixing train/serve exposure bias in ultra-compact deployed chat students (`1B–4B`). | Slow training throughput if student rollout batching is not pipelined. |
+| **Unverified Self-Training** | Model trains directly on its own raw unverified outputs. | None (self-loop). | Low per round. | **Avoid in production** without an external ground-truth verifier! | **Model Collapse**: tail diversity vanishes, errors compound exponentially each generation. |
 
-def jaccard(a, b):
-    if not a and not b:
-        return 1.0
-    return len(a & b) / len(a | b)
+---
 
-def minhash(shingle_set, n_perm=32):
-    sig = []
-    for i in range(n_perm):
-        m = min(int(hashlib.md5(f"{i}:{s}".encode()).hexdigest(), 16) for s in shingle_set)
-        sig.append(m)
-    return sig
+## 5. The Capacity Gap & Preventing Model Collapse
 
-a = shingles("reset the api key in settings")
-b = shingles("reset the api key in the settings page")
-c = shingles("the capital of france is paris")
-print(round(jaccard(a, b), 3) > round(jaccard(a, c), 3))
-print(len(minhash(a)), len(minhash(b)))
-```
-::
+Two subtle traps routinely surprise teams scaling synthetic data from 10,000 rows to 5,000,000 rows:
 
-Thresholds around Jaccard 0.8 are common starting points; tune on a labeled pair set. Dedup **prompts** and **completions** separately. Two different prompts can share a boilerplate completion; two identical prompts with different valid answers should both stay.
+### 1. The Reasoning Capacity Gap
+Suppose a 671B Teacher solves a subtle dynamic programming problem using an meandering 9,000-token exploratory chain-of-thought that tries three dead-end approaches before pivoting cleanly at token 7,400. When you force a **1.5B or 3B Student** to imitate raw 9,000-token exploratory traces via SFT, the small student often suffers **attention dilution**: its smaller KV representation capacity cannot track subtle invariants across 7,000 tokens of dead ends, causing it to learn *aimless wandering loops* instead of crisp solutions!
 
-Pretraining-scale dedup is covered with the data pipeline in chapter 15 of this course; here the risk is synthetic blow-up: one teacher template repeated 50k times.
+**How pros handle the capacity gap**:
+- For tiny students (`1B–4B`), filter or rewrite verified teacher traces toward **concise, clean reasoning paths** (`500–2,500 tokens`), or use an intermediate **14B/32B Teaching Assistant** model between a 600B frontier model and a 1.5B edge model.
+- Pair SFT distillation (cold-start format & reasoning style) with a short **on-policy GRPO phase** so the student adapts its chain-of-thought length to *its own* representational strengths.
 
-## Decontamination
+### 2. Model Collapse & Stilted "AI-ese" Drift
+Pure synthetic outputs have lower lexical entropy than real human writing. If 100% of your SFT corpus comes from one teacher at `T = 0.6`, every completion starts converging on identical discourse markers (*"Let's dive in"*, *"Crucially"*, *"Here's a breakdown"*), uniform bullet counts, and narrow syntactic structures. Worse, feeding Generation 1's unverified synthetic outputs as training data for Generation 2 recursively shears off the tails of the probability distribution—a phenomenon called **Model Collapse**.
 
-Decontamination removes training rows that overlap eval items. If GSM8K-style questions leak into synthetic SFT, the student looks smart on the benchmark and ordinary on fresh problems. Eval design is [32 — Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination).
+Always anchor synthetic mixes with **15%–30% high-quality human-authored or organic pretraining/instruction replay data**, vary teacher temperatures and persona constraints during synthesis, and audit student vs. teacher error correlation on fresh real-world user logs.
 
-Checks, from cheap to strict:
+---
 
-- Exact match on normalized prompt text.
-- N-gram overlap (e.g. 13-gram) between train and eval.
-- Embedding or MinHash near-match on prompts.
-- Answer-span leak: the gold answer string appears in a training completion next to a paraphrased prompt.
+## 6. Sizing a Real Distillation Run: Cost vs Serving Payback
 
-::code-wrapper{language="python"}
-```python
-def ngrams(text, n=5):
-    toks = text.lower().split()
-    return {tuple(toks[i:i + n]) for i in range(max(0, len(toks) - n + 1))}
+Why do engineering teams happily spend `$5,000` to `$25,000` synthesizing teacher tokens before training a small model? Let's run the exact production breakeven math comparing **serving a 70B Teacher directly** versus **distilling into an 8B Student**:
 
-def contaminated(train_prompt, eval_prompt, n=5, thresh=0.6):
-    a, b = ngrams(train_prompt, n), ngrams(eval_prompt, n)
-    if not a or not b:
-        return train_prompt.strip().lower() == eval_prompt.strip().lower()
-    return len(a & b) / len(b) >= thresh
+| Metric | Direct 70B Teacher Serving | Distilled 8B Student Pipeline | Operational Difference |
+|---|---|---|---|
+| **One-Time Synthesis Cost** | `$0` | `200k` seeds × `5` rollouts × `1,000` tok = **`1.0B` teacher tokens** (`~$600–$1,500` on self-hosted/batch GPUs) | Paid once upfront. |
+| **One-Time Student SFT + GRPO** | `$0` | ~`160` H100 GPU-hours (`~$400`) on `150k` verified traces | Paid once upfront (`~$1,500` total build). |
+| **Weights + FP8 KV Footprint** | `~70 GB` in FP8 (Requires `TP = 2` or tight single 80GB GPU with tiny KV batch) | **`~8.5 GB` in FP8** (`>65 GB` free HBM for huge concurrent KV batches on 1 GPU!) | **8x smaller weight footprint**. |
+| **Sustained Throughput / H100** | `~450` output tok/s | **`~3,800` output tok/s** (`8.4x` more tokens/sec per GPU!) | **88% drop in ongoing GPU fleet cost!** |
+| **Traffic Breakeven Point** | Cheaper below `~400M` total served tokens | **Pays back entire build cost in `<3 days`** at `200M` tokens/day (`~2,300 tok/s` fleet traffic)! | Permanent latency (`2.5x` faster ITL) + cost win. |
 
-eval_q = "what is 17 plus 25 equal to"
-print(contaminated("compute what is 17 plus 25 equal to please", eval_q))
-print(contaminated("name the largest planet", eval_q))
-```
-::
+That table explains modern industry architecture in one glance: frontier `70B–670B` models act primarily as **reasoning routers, low-volume complex solvers, and offline synthetic data factories**, while distilled `3B–14B` specialist students serve 90%+ of high-volume production traffic!
 
-**Tricky**: decontaminate against **every** eval you will publish, including private regression sets. Teachers trained on the public web already memorized many benchmarks; their synthetic answers can restate the gold solution even when the prompt was paraphrased.
+---
 
-## Student Copying Teacher Mistakes
+## 💡 Tips & Tricks
 
-The student matches the training distribution. If 30% of teacher traces contain a systematic bug (off-by-one dates, a wrong API path, a confident false citation), the student learns the bug as style.
+- **Provenance Metadata on Every Row**: Never store raw `{prompt, completion}` JSONL rows without lineage. Record `teacher_model_id`, `sampler_temperature`, `seed_source`, `verifier_version`, and `pass_score` on every record so when you discover a flawed verifier regex two weeks later, you can surgically drop affected slices in seconds instead of regenerating millions of tokens.
+- **Template Retargeting Hygiene**: Never leave the Teacher's special chat markers (e.g., `<|im_start|>`) or system date headers embedded inside text destined for a Student trained with a different template (`<|start_header_id|>`). Parse clean structured `{role, content, reasoning}` fields first, then render fresh tokens through the Student's exact chat template.
+- **Top-K Logit Caching for White-Box KD**: When running offline logit distillation across shared tokenizers, you do not need all `128,256` logits per token. Caching the **top 64 to 128 token IDs and quantized FP16 log-probs** captures `>99.9%` of probability mass even at `T = 2.0`, cutting disk bandwidth by **1,000x**.
+- **Separate Prompt Dedup from Completion Dedup**: Run near-deduplication on **prompts** first (`Jaccard < 0.80`) to prevent 500 rewordings of the same question. Do *not* blindly drop rows just because two distinct classification prompts happened to share the valid short completion `"True"` or `"SELECT COUNT(*) FROM users;"`.
+- **Two-Stage Reasoning Distillation (SFT Cold-Start -> GRPO)**: The modern gold standard for compact reasoning models (`4B–14B`) is **not** SFT alone: distill `50k–300k` verified teacher reasoning traces via SFT first so the student masters reasoning structure, then run GRPO with verifiable rewards so the student learns to self-correct *its own* on-policy errors.
+- **Audit Shared Blind Spots**: Evaluate both Teacher and Student on a fresh human-curated failure set. Where the Teacher scores `0%`, pure distillation caps the Student near `0%` too—those exact slices tell you where you must invest in human annotations or tool-grounded verification!
+- **Dynamic Prompt Evolutionary Scaling (Evol-Instruct Style)**: When real-world seed prompts are too simple, run controlled difficulty mutations—adding one explicit edge-case constraint, switching input formats, or requiring multi-hop joins—and keep **only** mutated prompts that pass a solvability sanity check so impossible contradictory prompts never enter generation.
 
-::code-wrapper{language="python"}
-```python
-teacher_traces = [
-    "Use /v1/rotate-key",
-    "Use /v1/rotate-key",
-    "Use /v1/rotate_key",  # teacher typo, rare
-]
-from collections import Counter
-print(Counter(teacher_traces).most_common(1)[0])
-# Majority SFT will prefer the first path even if production renamed the route
-```
-::
+---
 
-Mitigations:
+## ⚠️ Edge Cases & Gotchas
 
-- Run a checker or a second teacher on a sample of traces.
-- Keep a human-audited gold slice and upweight it.
-- Prefer verifiable domains (code, math, SQL) for the bulk of synthetic tokens.
-- After SFT, measure the student **and** the teacher on the same fresh prompts. If both fail the same way, the data carried the error.
+- **Teacher Safety Over-Refusal Poisoning**: Suppose your internal enterprise Student needs to classify cybersecurity log payloads or medical triage notes, and your cautious API Teacher refuses `12%` of those prompts (*"I cannot assist with analyzing exploit payloads..."*). If you forget to filter out Teacher refusal patterns before SFT, you literally train your specialized enterprise Student to refuse its core job! Filter refusal phrases explicitly on benign task slices.
+- **Tokenizer Whitespace & Boundary Skew**: When distilling sequence text from Teacher A into Student B with a different BPE vocabulary, subtle artifacts like trailing spaces before code blocks or Unicode normalization (`NFC` vs `NFD`) can tokenize into unnatural fragmented token IDs in the Student. Always normalize Unicode consistently and inspect round-trip detokenized samples in the Student's vocabulary.
+- **KL Argument Order Bug**: KL divergence is asymmetric (`KL(P || Q) != KL(Q || P)`). In virtually every deep learning framework, the built-in KL function expects student **log-probabilities** first and teacher **probabilities** second to compute `KL(Teacher || Student)`. Swapping them or passing raw logits instead of log-probabilities produces silent garbage gradients or negative numbers without throwing a runtime shape error!
+- **MinHash Shingle Failure on Short Strings**: Computing 5-word shingles on a 3-word prompt (`"Fix SQL query"`) yields an **empty shingle set**, causing naive Jaccard scripts to either divide by zero or treat every 3-word prompt on earth as `100%` identical! Fall back to character 3-grams or exact normalized match below a minimum token length threshold (`<10 words`).
+- **LLM-as-a-Judge Self-Preference Bias**: If you lack a deterministic code/math verifier and use the *same* Teacher model family as an LLM Judge (`score 1–5`) for rejection sampling, teachers systematically award higher scores to their own verbose style and miss their own factual blind spots. Cross-check with a different model family or rubric-specific atomic factual checks.
+- **License & Terms-of-Service Contamination**: Technical quality is not legal clearance. Many proprietary frontier APIs prohibit using their outputs to train competing foundation models, while certain open-weight teachers carry non-commercial or viral naming clauses (e.g., Llama, Qwen, DeepSeek, or Gemma license terms). Track synthetic provenance strictly by license bucket before mixing corpora.
+- **Reward-Hacked Best-of-N Scorers**: When rejection sampling relies on a learned neural Reward Model instead of an exact compiler or symbolic verifier, raising `N` from `4` to `64` often **lowers** true dataset quality! At `N = 64`, you start picking rare extreme tail rollouts that discovered an adversarial blind spot in the Reward Model (such as confident fake citations or excessive bullet lists). Cap neural-RM Best-of-`N` around `N = 4–8`, reserving high `N = 16–64` strictly for deterministic code/math verifiers.
 
-Capacity gap: a small student cannot copy a long chain-of-thought even when the teacher is right. Shorten traces, distill the final answer plus a shorter rationale, or raise student size. LoRA students from [25 — LoRA, QLoRA, and PEFT](/llm/25-lora-qlora-and-peft) have the same capacity limit as the frozen base plus a low-rank update.
+---
 
-## Tips & Tricks
+## 🧠 Quick Quiz
 
-- Store teacher name, decoding config, and checker version next to every synthetic row.
-- Generate with the teacher chat template, then convert to the student template before SFT.
-- Mix at least some real data. Pure synthetic loops drift in tone and length.
-- For logit KD, mask padding and prompt tokens the same way as SFT.
-- Cap best-of-`n` cost: raise `n` only on prompts where the checker fails at `n = 1`.
-- Near-dedup after filtering, not before — filters change the text.
-- Re-run decontamination after every data refresh.
+Your team builds an **8B SQL Assistant** by taking 5,000 real customer schema questions, asking a 70B Teacher to generate `200,000` synthetic variations and SQL queries (`40` expansions per seed without execution checks or near-dedup), and running 3 epochs of full SFT.
 
-## Edge Cases & Gotchas
+Before launch, the benchmark dashboard looks phenomenal:
+- Public **Spider / BIRD SQL benchmark**: jumped from `61%` to **`86%`**!
+- Validation SFT loss: dropped smoothly to **`0.18`**.
 
-- **Empty teacher output** — EOS as the first token. Drop; do not train the student to emit immediate EOS on that prompt class.
-- **Teacher refusal vs student task** — a teacher that refuses a benign internal tool prompt poisons the student if you keep the refusal as gold.
-- **Temperature mismatch** — KD at `T = 1` is sharper than the teacher distribution you inspected at `T = 0.7`.
-- **KL direction** — `KL(teacher || student)` vs `KL(student || teacher)` penalize different mistakes. Know which your `kl_div` call implements (`F.kl_div` expects log-student and plain teacher).
-- **MinHash on short strings** — 5-character shingles on a 12-character answer collide often. Use token shingles or skip near-dedup below a length floor.
-- **Unicode normalization** — NFC vs NFD makes exact hashes miss duplicates and makes decontam miss leaks.
-- **License and provenance** — synthetic text still inherits teacher terms. Track the source even when the bytes are new.
-
-## Quick Quiz
-
-What does each line print?
-
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
-z = torch.tensor([3.0, 0.0])
-print(F.softmax(z / 1.0, dim=-1)[0].item() > F.softmax(z / 3.0, dim=-1)[0].item())
-print(len({tuple("abcd"[i:i+2]) for i in range(3)}))
-print(float("ok".strip() == "ok"))
-print(j := len({"a", "b"} & {"b", "c"}) / len({"a", "b"} | {"b", "c"}))
-```
-::
+Yet in a 200-query shadow test on live production databases, your new 8B model scores **`49%`**—*worse* than the 61% starting checkpoint—and fails 30% of queries by calling a non-existent `DATE_TRUNC_ISO()` function with rock-solid confidence (`99.8%` token probability). **Explain all three symptoms: why did validation loss hit `0.18`, why did public benchmarks jump to `86%`, and why did `DATE_TRUNC_ISO()` take over live traffic?**
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="python"}
-```python
-print(True)
-print(3)
-print(1.0)
-print(1 / 3)
-```
-::
-
-1. `T = 1` is sharper than `T = 3`, so the top probability is higher.
-2. Bigrams of `abcd` are `ab`, `bc`, `cd` — three shingles.
-3. Exact checker pass is 1.0.
-4. Jaccard of `{a,b}` and `{b,c}` is `1/3`.
+1. **Why Validation Loss Hit `0.18` (Template Amplification & Train/Val Leakage)**: Generating `40` un-deduplicated synthetic variations from only `5,000` seeds created massive near-duplicate clusters. Splitting `200,000` rows randomly into train/val placed near-identical paraphrases of the same 5,000 seeds into both splits, and running 3 full SFT epochs over narrow synthetic diversity memorized the teacher's exact phrasing (`loss 0.18` = severe overfitting).
+2. **Why Public Spider / BIRD Jumped to `86%` (Teacher Benchmark Contamination)**: The 70B Teacher had memorized public SQL benchmarks during its own web pretraining. Asking it to freely synthesize "realistic SQL schema problems" caused it to regurgitate Spider/BIRD schemas and query patterns into the 200k synthetic training set without a 13-gram + embedding decontamination gate!
+3. **Why `DATE_TRUNC_ISO()` Broke Live Production (Unverified Hallucination Amplification)**: Because there was **no SQL execution verifier** (rejection sampling against an actual database engine), a systematic teacher hallucination (`DATE_TRUNC_ISO()`) survived across thousands of expanded date-filtering rows. Three epochs of full SFT burned that hallucinated function into the 8B student with `99.8%` token confidence while overwriting general SQL knowledge (catastrophic forgetting).
+   - **Fix**: Split validation *by seed/database schema* before expansion, execute every candidate SQL query against an isolated database sandbox (keeping only valid executable queries), apply MinHash + embedding deduplication, scrub public benchmark overlaps, and blend 15% general replay data.
 
 </details>
-
-## Key Takeaways
-
-- Distillation trains a student to match a teacher. Logit KD keeps dark knowledge; sequence KD keeps decoded text.
-- Synthetic pipelines need generate, filter, dedup, decontaminate, mix, and eval — not generate alone.
-- Rejection sampling and best-of-`n` are only as good as the scorer.
-- MinHash estimates near-duplicate Jaccard. Exact hash is not enough.
-- Decontaminate against every eval you report. Teachers memorize public benchmarks.
-- Students copy teacher mistakes that survive the filter. Audit agreement on fresh prompts.
-- Next: how those tokens are chosen at serve time in [28 — Decoding and Sampling](/llm/28-decoding-and-sampling).

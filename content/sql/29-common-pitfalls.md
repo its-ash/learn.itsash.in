@@ -7,6 +7,8 @@ tags: ["common", "pitfalls"]
 
 # 29 — Common Pitfalls & Idiomatic Fixes
 
+Most production SQL bugs are not syntax errors—they are **silent wrong answers** and **invisible table locks** that pass unit tests on 10 rows and fail on 10 million. Three-valued `NULL` logic quietly empties `NOT IN` queries, misplaced `WHERE` filters turn `LEFT JOIN`s into `INNER JOIN`s, and naive `ALTER TABLE` commands freeze checkout traffic behind `ACCESS EXCLUSIVE` locks. Keep this field guide of 45 real-world traps and pro fixes in your muscle memory so you catch every one during code review.
+
 **Practice goal** · Distinguish an empty report from a genuine zero total.
 
 ## Quick prediction
@@ -15,870 +17,204 @@ What happens in PostgreSQL?
 
 ::code-wrapper{language="sql"}
 ```sql
-SELECT sum(v) FROM (SELECT 1 AS v WHERE false) t;
+SELECT sum(v), count(v), count(*) FROM (SELECT 1 AS v WHERE false) t;
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Returns null on empty input. Use COALESCE when zero is the correct reporting default.
+Returns `(NULL, 0, 0)`. `COUNT` over zero rows returns `0`, whereas `SUM`, `AVG`, `MIN`, and `MAX` over zero rows return `NULL`. Wrap reporting totals in `COALESCE(SUM(v), 0)` when downstream callers expect a numeric `0`.
 
 </details>
 
-40+ traps that catch SQL developers, organized by category. Each trap shows the **wrong code**, explains the mechanism, and gives the **idiomatic fix**.
+## 1. Three-Valued `NULL` Traps (1–8)
 
-## NULL Traps
+In SQL, `NULL` means *unknown*, not empty. Any `=` or `!=` comparison with `NULL` yields `UNKNOWN`, and `WHERE` keeps only rows where the predicate is strictly `TRUE` (`CHECK` constraints do the opposite—they reject only strictly `FALSE`, letting `UNKNOWN` pass!).
 
-### 1. `WHERE col = NULL` Returns Nothing
+| # | Trap | Broken Pattern | Idiomatic Pro Fix |
+|---|---|---|---|
+| **1** | `= NULL` matches 0 rows | `WHERE city = NULL` | `WHERE city IS NULL` |
+| **2** | `NOT IN` + one `NULL` returns 0 rows | `WHERE id NOT IN (SELECT cust_id FROM orders)` | `WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id)` |
+| **3** | `!=` silently drops `NULL` rows | `WHERE city != 'NYC'` | `WHERE city IS DISTINCT FROM 'NYC'` |
+| **4** | `COUNT(*)` counts unmatched `LEFT JOIN` as `1` | `LEFT JOIN orders o ... SELECT COUNT(*)` | `SELECT COUNT(o.id)` (counts matched non-null PKs) |
+| **5** | `AVG(col)` skips `NULL`s from denominator | `AVG(discount)` (biases high if `NULL` = 0) | `AVG(COALESCE(discount, 0))` *only* when `NULL` means `0` |
+| **6** | `SUM` of empty set returns `NULL` | `SELECT SUM(amount)` → `NULL` | `SELECT COALESCE(SUM(amount), 0)` |
+| **7** | `'a' \|\| NULL` wipes whole string to `NULL` | `first \|\| ' ' \|\| middle \|\| ' ' \|\| last` | `concat_ws(' ', first, middle, last)` |
+| **8** | `CHECK (price > 0)` allows `NULL` | `price NUMERIC CHECK (price > 0)` | `price NUMERIC NOT NULL CHECK (price > 0)` |
+
+### Trap #2 & #7 in Action — `NOT IN` Poisoning & `concat_ws`
+
+One single guest order with `customer_id IS NULL` causes `NOT IN` to evaluate `id != NULL` (`UNKNOWN`), returning **zero customers**:
 
 ::code-wrapper{language="sql"}
 ```sql
--- ❌ WRONG: NULL = NULL evaluates to UNKNOWN (not TRUE), so no rows match
-SELECT * FROM customers WHERE city = NULL;
--- The = operator with NULL always yields UNKNOWN, which is filtered out
+-- ❌ Returns 0 rows if ANY orders.customer_id is NULL!
+SELECT id FROM customers WHERE id NOT IN (SELECT customer_id FROM orders);
 
--- ✅ RIGHT: IS NULL is the only NULL-safe comparison
-SELECT * FROM customers WHERE city IS NULL;
-```
-::
-
-### 2. `NOT IN` with NULLs Returns Zero Rows
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: if the subquery returns ANY NULL, NOT IN returns zero rows
--- Mechanism: NOT IN (a, b, NULL) = NOT (x = a OR x = b OR x = NULL)
---   x = NULL → UNKNOWN, OR propagates UNKNOWN, NOT(UNKNOWN) → UNKNOWN → filtered
-SELECT * FROM customers c
-WHERE c.id NOT IN (SELECT customer_id FROM orders);
--- If orders.customer_id has one NULL (a guest checkout?), the entire result is empty
-
--- ✅ RIGHT: NOT EXISTS is NULL-safe — it uses a correlated predicate, not a value list
-SELECT * FROM customers c
+-- ✅ NULL-safe anti-join (stops at first match per customer)
+SELECT c.id FROM customers c
 WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
 ```
 ::
 
-### 3. `!=` Silently Drops NULLs
+And for strings with optional middle names, `concat_ws` skips `NULL` arguments *and* omits extra separator spaces automatically:
 
 ::code-wrapper{language="sql"}
 ```sql
--- ❌ WRONG: city != 'NYC' excludes NULL-city rows (NULL != 'NYC' → UNKNOWN → dropped)
-SELECT * FROM customers WHERE city != 'NYC';
--- You lose all customers with NULL city — they're not 'NYC', but they're also not != 'NYC'
+-- ❌ Returns NULL whenever middle_name is NULL
+SELECT first_name || ' ' || middle_name || ' ' || last_name FROM users;
 
--- ✅ RIGHT: IS DISTINCT FROM treats NULL as a comparable distinct value
-SELECT * FROM customers WHERE city IS DISTINCT FROM 'NYC';
--- NULL IS DISTINCT FROM 'NYC' → TRUE → included
+-- ✅ Returns 'Ada Lovelace' cleanly when middle_name is NULL
+SELECT concat_ws(' ', first_name, middle_name, last_name) FROM users;
 ```
 ::
 
-### 4. `COUNT(*)` vs `COUNT(col)` in a LEFT JOIN
+## 2. JOIN Traps (9–13)
+
+| # | Trap | What Breaks | Idiomatic Pro Fix |
+|---|---|---|---|
+| **9** | Filtering right table in `WHERE` | Demotes `LEFT JOIN` to `INNER JOIN` | Move right-table filter into `ON (... AND o.amount > 100)` |
+| **10** | Joining on nullable columns (`a.k = b.k`) | `NULL = NULL` never matches | Avoid nullable join keys, or `ON a.k IS NOT DISTINCT FROM b.k` |
+| **11** | Fan-out row multiplication | Joining two `1:N` child tables multiplies sums (`orders × refunds`) | Pre-aggregate each child table in a CTE/`LATERAL` before joining |
+| **12** | `NATURAL JOIN` | Silently joins on `id` + `updated_at` simultaneously! | Never use `NATURAL JOIN`; write explicit `ON a.id = b.a_id` |
+| **13** | Accidental `CROSS JOIN` | `FROM customers, orders` produces `N × M` rows | Always use explicit `JOIN ... ON` syntax |
+
+### Trap #9 & #11 in Action — Outer Join Demotion & Multi-Child Fan-Out
 
 ::code-wrapper{language="sql"}
 ```sql
--- ❌ WRONG: COUNT(*) counts the NULL-extended row for unmatched LEFT JOIN rows as 1
--- A customer with 0 orders: LEFT JOIN produces 1 row (customer + NULLs)
--- COUNT(*) counts that row → reports 1 order, should be 0
-SELECT c.name, COUNT(*) AS order_count
-FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
-GROUP BY c.name;
--- A customer with zero orders shows order_count = 1 (the NULL row)
+-- ❌ Trap #9: WHERE o.status = 'paid' discards customers with 0 paid orders!
+SELECT c.id, COUNT(o.id) FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+WHERE o.status = 'paid' GROUP BY c.id;
 
--- ✅ RIGHT: COUNT(o.id) skips NULLs — counts only matched rows
-SELECT c.name, COUNT(o.id) AS order_count
-FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
-GROUP BY c.name;
--- A customer with zero orders: o.id is NULL → COUNT skips it → 0
+-- ✅ Keep right-side filter inside ON so 0-order customers survive with count = 0
+SELECT c.id, COUNT(o.id) FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid'
+GROUP BY c.id;
 ```
 ::
 
-### 5. `AVG` Ignores NULLs, Doesn't Average Them as 0
+## 3. Query Performance & Index Traps (14–20, 39–40, 45)
+
+| # | Trap | Why the Engine Slows Down | Idiomatic Pro Fix |
+|---|---|---|---|
+| **14** | `SELECT *` on wide tables | Fetches TOAST/JSONB blobs; blocks `Index Only Scan` | Select explicit columns + covering `INCLUDE` index |
+| **15** | Leading wildcard `LIKE '%foo%'` | B-tree is prefix-sorted; forces full scan | `CREATE EXTENSION pg_trgm` + `GIN (col gin_trgm_ops)` |
+| **16** | Deep `OFFSET 100000` pagination | Reads & discards 100,000 rows (`O(N)`) | Keyset cursor: `WHERE (created_at, id) < ($1, $2) LIMIT 20` |
+| **17** | `NOT IN (subquery)` on large sets | Hashed list scan + NULL trap | `NOT EXISTS` (uses fast `Hash Anti Join`) |
+| **18** | Scalar subqueries in `SELECT` list | Re-probes inner index N times per column | Single `LEFT JOIN` + `GROUP BY` or `LEFT JOIN LATERAL` |
+| **19** | Unindexed foreign keys | Parent `DELETE` or `JOIN` scans entire child table! | PostgreSQL auto-indexes PKs, **never** FKs—index every FK! |
+| **20** | Function-wrapped indexed column | `WHERE lower(email) = $1` hides raw `email` B-tree | Expression index `CREATE INDEX ON users (lower(email))` |
+| **39** | Skipping leftmost composite prefix | Index `(a, b)` is slow/unused for `WHERE b = 5` | Lead composite indexes with equality filter columns |
+| **40** | High-match `status != 'cancelled'` | Fetching 98% of rows via index costs more than `Seq Scan` | Partial index `WHERE status = 'pending'` for hot minority |
+| **45** | `WITH x AS MATERIALIZED (...)` | Computes all 50M rows before outer `WHERE` | Omit `MATERIALIZED` so PG 12+ inlines and pushes predicates |
 
 ::code-wrapper{language="sql"}
 ```sql
--- ❌ WRONG: expecting AVG([10, NULL, 20]) = 10 (treating NULL as 0)
--- AVG skips NULLs → AVG(10, 20) = 15 (divides by 2, not 3)
-SELECT AVG(amount) FROM orders;
--- If 30% of rows have NULL amount, AVG is biased high (only non-NULL rows counted)
+-- ❌ Trap #16: O(N) deep offset scans and throws away 100,000 rows
+SELECT id, created_at FROM orders ORDER BY created_at DESC, id DESC LIMIT 20 OFFSET 100000;
 
--- ✅ RIGHT: if NULL means 0, COALESCE before averaging
-SELECT AVG(COALESCE(amount, 0)) FROM orders;
--- AVG(10, 0, 20) = 10 — NULLs treated as 0, denominator includes all rows
--- ⚠️ But ask: does NULL semantically mean 0, or "unknown"? If "unknown",
--- skipping it (default AVG behavior) is correct — don't COALESCE.
+-- ✅ O(log N) keyset pagination seeks straight to the cursor tuple
+SELECT id, created_at FROM orders
+WHERE (created_at, id) < ('2026-06-15 10:00:00+00', 849201)
+ORDER BY created_at DESC, id DESC LIMIT 20;
 ```
 ::
 
-### 6. `SUM` of No Rows is NULL, Not 0
+## 4. Data Type & Schema Traps (21–24, 29–32)
+
+| # | Trap | Hidden Bug | Idiomatic Pro Fix |
+|---|---|---|---|
+| **21** | `FLOAT` / `REAL` for money | `0.1 + 0.2 = 0.30000000000000004` | `NUMERIC(12,2)` (or integer minor units / cents) |
+| **22** | `CHAR(n)` fixed-width strings | Pads trailing spaces; `length()` & comparisons surprise | Use `TEXT` (with `CHECK (length(col) <= n)` if bounded) |
+| **23** | Implicit type coercion | Comparing `varchar_col = 42` casts column, breaking index | Match parameter types strictly to column types |
+| **24** | `TIMESTAMP` (without time zone) | Drops UTC offset; breaks across DST / server TZ changes | Always use `TIMESTAMPTZ` for instants in time |
+| **29** | Constraint-free "flexible" tables | Negative prices, orphaned FKs, `'pinding'` typos | Enforce `NOT NULL`, `REFERENCES`, and `CHECK` in DB |
+| **30** | Over-indexing every column | 8 indexes = 8× write amplification & cache eviction | Profile with `EXPLAIN (ANALYZE, BUFFERS)`; drop unused indexes |
+| **31** | Premature denormalization | Copying `user_email` onto `orders` creates stale data | Keep 3NF; denormalize only measured bottlenecks |
+| **32** | Legacy `SERIAL` primary keys | Unowned sequence quirks; allows accidental manual IDs | `BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` |
 
 ::code-wrapper{language="sql"}
 ```sql
--- ❌ WRONG: expecting SUM to return 0 for an empty group
-SELECT SUM(amount) AS total FROM orders WHERE customer_id = 99999;
--- Returns NULL, not 0 — SUM of an empty set is NULL
-
--- ✅ RIGHT: COALESCE to 0 for downstream code that expects a number
-SELECT COALESCE(SUM(amount), 0) AS total FROM orders WHERE customer_id = 99999;
--- Returns 0 — downstream code won't crash on NULL arithmetic
-```
-::
-
-### 7. String Concatenation with NULL Yields NULL
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: 'hello' || NULL = NULL — the entire string is destroyed
-SELECT first_name || ' ' || middle_name || ' ' || last_name AS full_name
-FROM customers;
--- If middle_name is NULL, full_name is NULL for every customer without a middle name
-
--- ✅ RIGHT: CONCAT ignores NULLs, or COALESCE each column
-SELECT CONCAT(first_name, ' ', middle_name, ' ', last_name) AS full_name
-FROM customers;
--- CONCAT('John', ' ', NULL, ' ', 'Doe') = 'John  Doe' (NULL skipped, spaces preserved)
--- For tighter control: COALESCE each part
-SELECT first_name || COALESCE(' ' || middle_name, '') || ' ' || last_name AS full_name
-FROM customers;
--- 'John' || '' || ' Doe' = 'John Doe' (no double space when middle_name is NULL)
-```
-::
-
-### 8. `CHECK` Constraint Allows NULLs
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: CHECK (price > 0) passes for price = NULL
--- CHECK evaluates to UNKNOWN for NULL → UNKNOWN passes (only FALSE fails)
-CREATE TABLE products (price NUMERIC CHECK (price > 0));
-INSERT INTO products VALUES (NULL);  -- succeeds! NULL > 0 → UNKNOWN → passes
-
--- ✅ RIGHT: add NOT NULL constraint separately, or combine in CHECK
-CREATE TABLE products (
-  price NUMERIC NOT NULL CHECK (price > 0)  -- NOT NULL + CHECK
+CREATE TABLE payments (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, -- #32 modern SQL standard
+  order_id BIGINT NOT NULL REFERENCES orders(id),     -- #29 referential integrity
+  amount NUMERIC(12,2) NOT NULL CHECK (amount > 0),   -- #21 exact decimal + #8 NOT NULL
+  paid_at TIMESTAMPTZ NOT NULL DEFAULT now()          -- #24 UTC-aware instant
 );
--- Or: CHECK (price IS NOT NULL AND price > 0) — but NOT NULL column constraint is cleaner
+CREATE INDEX payments_order_id_idx ON payments (order_id); -- #19 index every FK!
 ```
 ::
 
-## JOIN Traps
+## 5. Concurrency & Transaction Traps (25–28)
 
-### 9. `LEFT JOIN` + `WHERE` on the Right Table Demotes to INNER JOIN
+| # | Trap | Concurrency Bug | Idiomatic Pro Fix |
+|---|---|---|---|
+| **25** | Read-modify-write in app at `READ COMMITTED` | Two workers read `100`, subtract `10` & `20` → `80` (lost update!) | Atomic SQL `SET balance = balance - 10 WHERE balance >= 10` or `FOR UPDATE` |
+| **26** | Inconsistent multi-row lock order | Tx1 locks row 1→2 while Tx2 locks row 2→1 → Deadlock (`40P01`) | Sort IDs ascending before locking (`ORDER BY id FOR UPDATE`) |
+| **27** | Holding transaction open across HTTP calls | Pins MVCC vacuum horizon + starves connection pool | Run Stripe/HTTP call **outside** `BEGIN ... COMMIT` |
+| **28** | `SERIALIZABLE` / `REPEATABLE READ` without retry | Concurrent conflict raises SQLSTATE `40001` and crashes request | Wrap `40001` / `40P01` in an exponential-backoff retry loop |
 
 ::code-wrapper{language="sql"}
 ```sql
--- ❌ WRONG: WHERE o.amount > 100 drops customers with no orders
--- Unmatched LEFT JOIN rows have o.* = NULL; NULL > 100 → UNKNOWN → filtered
-SELECT c.name, o.amount
-FROM customers c
-LEFT JOIN orders o ON c.id = o.customer_id
-WHERE o.amount > 100;
--- This is effectively an INNER JOIN — customers with 0 orders or orders ≤ 100 are gone
-
--- ✅ RIGHT: put right-table filters in ON (not WHERE)
-SELECT c.name, o.amount
-FROM customers c
-LEFT JOIN orders o ON c.id = o.customer_id AND o.amount > 100;
--- ON is evaluated during the join; WHERE is evaluated after
--- Customers with no qualifying orders still appear (with NULL amount)
+-- ❌ Trap #25: App reads balance=100, computes 90 in JS, writes SET balance = 90 (overwrites concurrent debit!)
+-- ✅ Atomic guarded decrement in a single row-locked statement:
+UPDATE wallets
+SET balance = balance - 10.00
+WHERE id = 42 AND balance >= 10.00
+RETURNING balance;
 ```
 ::
 
-### 10. Joining on NULL Doesn't Match
+## 6. `GROUP BY`, Ordering, DDL & Security Traps (33–38, 41–44)
+
+SQL evaluates clauses in logical order: **`FROM` → `WHERE` → `GROUP BY` → `HAVING` → `SELECT` → `ORDER BY` → `LIMIT`**.
+
+| # | Trap | Failure Mode | Idiomatic Pro Fix |
+|---|---|---|---|
+| **33** | Unaggregated column in `SELECT` | `ERROR: must appear in GROUP BY or aggregate` | Group by primary key `c.id` (functionally determines `c.name`!) or aggregate |
+| **34** | Aggregate inside `WHERE` | `WHERE SUM(amount) > 100` fails (`WHERE` runs pre-group) | Put group predicates in `HAVING SUM(amount) > 100` |
+| **35** | Referencing `SELECT` alias in `WHERE` | `WHERE` runs before `SELECT` defines the alias | Repeat expression, use a CTE, or wrap in `CROSS JOIN LATERAL` |
+| **36** | `LIMIT 10` without `ORDER BY` | Returns arbitrary physical heap order (shifts after `VACUUM`) | Always pair `LIMIT` with deterministic `ORDER BY` |
+| **37** | Pagination on non-unique sort key | Tied `created_at` rows duplicate or vanish across pages | Append unique tie-breaker: `ORDER BY created_at DESC, id DESC` |
+| **38** | Implicit `NULL` sort position | `DESC` puts `NULL`s **first** in PostgreSQL! | Specify `ORDER BY score DESC NULLS LAST` explicitly |
+| **41** | Blocking live `ALTER TABLE` / DDL | Type rewrite or unbatched `NOT NULL` takes `ACCESS EXCLUSIVE` | `SET lock_timeout = '3s'`; expand-backfill-contract + `NOT VALID` → `VALIDATE` |
+| **42** | `TRUNCATE` leaves sequences high | Next `INSERT` continues at `1000001` in test/staging | `TRUNCATE orders RESTART IDENTITY` |
+| **43** | Connecting app as table owner with RLS | Table owner bypasses RLS policies silently! | Dedicated non-owner app role + `FORCE ROW LEVEL SECURITY` |
+| **44** | `SECURITY DEFINER` without `search_path` | Attacker shadows table via `pg_temp` privilege escalation | Add `SET search_path = pg_catalog, public` to function header |
+
+### Trap #41 in Action — Zero-Downtime Constraint Rollout
+
+Adding a `FOREIGN KEY` or `CHECK` constraint normally scans the entire table under a write-blocking lock. Split creation (`NOT VALID`) from validation (`SHARE UPDATE EXCLUSIVE`, allowing concurrent reads and writes!):
 
 ::code-wrapper{language="sql"}
 ```sql
--- ❌ WRONG: NULL = NULL → UNKNOWN → not a match
-SELECT * FROM a JOIN b ON a.col = b.col;
--- Rows where both a.col and b.col are NULL don't join — NULL doesn't equal NULL
-
--- ✅ RIGHT: IS NOT DISTINCT FROM (NULL-safe equality)
-SELECT * FROM a JOIN b ON a.col IS NOT DISTINCT FROM b.col;
--- NULL IS NOT DISTINCT FROM NULL → TRUE → matches
--- ⚠️ But: this can't use a regular B-tree index → full scan
--- Better: fix the schema — avoid NULL join keys, use a sentinel value or NOT NULL
-```
-::
-
-### 11. Row Multiplication from a "Many" Join
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: joining customers to orders returns one row per order, not per customer
-SELECT c.name FROM customers c JOIN orders o ON c.id = o.customer_id;
--- A customer with 100 orders appears 100 times in the result
-
--- ✅ RIGHT: use DISTINCT or aggregate if you want one row per customer
-SELECT DISTINCT c.name FROM customers c JOIN orders o ON c.id = o.customer_id;
--- Or aggregate:
-SELECT c.name, COUNT(o.id) AS order_count
-FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
-GROUP BY c.id, c.name;
-```
-::
-
-### 12. `NATURAL JOIN` Joins on All Same-Named Columns
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: NATURAL JOIN silently joins on ALL same-named columns
-SELECT * FROM customers NATURAL JOIN orders;
--- If both tables have `id`, it joins on `id` — but customer.id ≠ orders.id!
--- Adding a new same-named column changes the join behavior silently
-
--- ✅ RIGHT: never use NATURAL JOIN. Use explicit ON or USING
-SELECT * FROM customers c JOIN orders o ON c.id = o.customer_id;
--- Or USING (when the column is the same name and same meaning):
-SELECT * FROM customers JOIN orders USING (customer_id);
-```
-::
-
-### 13. Accidental CROSS JOIN
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: missing ON clause creates a Cartesian product
-SELECT * FROM customers, orders;  -- N × M rows (every customer × every order)
--- If customers has 10K rows and orders has 1M → 10 billion rows
-
--- ✅ RIGHT: always specify the join condition
-SELECT * FROM customers c JOIN orders o ON c.id = o.customer_id;
-```
-::
-
-## Performance Traps
-
-### 14. `SELECT *` in Production
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: fetches all columns, prevents Index Only Scan, wastes bandwidth
-SELECT * FROM orders WHERE customer_id = 42;
--- If orders has 50 columns including large JSONB, you transfer all of them
--- No covering index can satisfy SELECT * (unless it includes all columns)
-
--- ✅ RIGHT: select only needed columns — enables Index Only Scan
-SELECT id, amount FROM orders WHERE customer_id = 42;
--- With CREATE INDEX ON orders(customer_id) INCLUDE (amount), this is an
--- Index Only Scan — zero heap fetches
-```
-::
-
-### 15. Leading Wildcard `LIKE` Defeats the Index
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: LIKE '%john%' can't use a B-tree index (leading wildcard)
--- B-tree indexes sort prefix-first; a leading % means scan every leaf node
-SELECT * FROM customers WHERE name LIKE '%john%';
-
--- ✅ RIGHT: use pg_trgm GIN/GiST index for substring search
-CREATE EXTENSION pg_trgm;
-CREATE INDEX ON customers USING gin (name gin_trgm_ops);
-SELECT * FROM customers WHERE name LIKE '%john%';  -- now uses the GIN index
--- Or: for word-level search, use full-text search with tsvector + GIN
-```
-::
-
-### 16. `OFFSET` Pagination at Scale
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: OFFSET 100000 scans and discards 100000 rows
-SELECT * FROM orders ORDER BY id LIMIT 20 OFFSET 100000;
--- The database reads 100020 rows, discards 100000, returns 20
--- Page 5000 is as slow as the first page of a 100K-row scan
-
--- ✅ RIGHT: keyset pagination — use WHERE to skip directly to the offset
-SELECT * FROM orders
-WHERE (ordered_on, id) < ('2024-06-15', 12345)  -- last row from previous page
-ORDER BY ordered_on DESC, id DESC
-LIMIT 20;
--- Uses the index to find the start point — O(log N), not O(N)
-```
-::
-
-### 17. `NOT IN` vs `NOT EXISTS` Performance
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: NOT IN can be slow and is NULL-unsafe (see trap #2)
-SELECT * FROM customers c
-WHERE c.id NOT IN (SELECT customer_id FROM orders);
-
--- ✅ RIGHT: NOT EXISTS is NULL-safe and often faster (anti-join optimization)
-SELECT * FROM customers c
-WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
--- The planner can implement NOT EXISTS as an Anti Join — stop scanning
--- orders as soon as one match is found per customer
-```
-::
-
-### 18. Correlated Subquery Re-Execution
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: correlated subquery executes once per outer row
-SELECT c.name,
-  (SELECT SUM(amount) FROM orders o WHERE o.customer_id = c.id) AS total
-FROM customers c;
--- 10K customers → 10K subquery executions
-
--- ✅ RIGHT: use a JOIN + GROUP BY (single pass over orders)
-SELECT c.name, COALESCE(SUM(o.amount), 0) AS total
-FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
-GROUP BY c.id, c.name;
--- Or LATERAL if you need complex per-row logic
-```
-::
-
-### 19. Missing Index on Foreign Key
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: FK without an index on the child column
-ALTER TABLE orders ADD CONSTRAINT fk_customer FOREIGN KEY (customer_id) REFERENCES customers(id);
--- No index on orders.customer_id → ON DELETE CASCADE does a full scan of orders
--- JOINs on customer_id also do full scans
-
--- ✅ RIGHT: always index FK columns
-CREATE INDEX ON orders(customer_id);
--- Now CASCADE deletes and JOINs use an index lookup
-```
-::
-
-### 20. Function Wrapping Prevents Index Use
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: lower(email) prevents using an index on email
-SELECT * FROM users WHERE lower(email) = 'john@example.com';
--- The function transforms the column — the index on email is on the raw value
-
--- ✅ RIGHT: create an expression index matching the function
-CREATE INDEX ON users (lower(email));
-SELECT * FROM users WHERE lower(email) = 'john@example.com';  -- uses expression index
--- Or: use a case-insensitive collation (no function needed)
-CREATE INDEX ON users (email COLLATE "und-x-icu");
-SELECT * FROM users WHERE email = 'john@example.com';  -- case-insensitive match
-```
-::
-
-## Type Traps
-
-### 21. Floating-Point for Money
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: float is binary — 0.1 + 0.2 ≠ 0.3
-CREATE TABLE orders (amount float);
-INSERT INTO orders VALUES (0.1), (0.2);
-SELECT SUM(amount) FROM orders;  -- 0.30000000000000004
-
--- ✅ RIGHT: NUMERIC/DECIMAL for exact decimal arithmetic
-CREATE TABLE orders (amount NUMERIC(10,2));
-INSERT INTO orders VALUES (0.10), (0.20);
-SELECT SUM(amount) FROM orders;  -- 0.30 exactly
--- NUMERIC stores decimal digits exactly, at the cost of slower arithmetic
-```
-::
-
-### 22. `char(n)` Padding and Comparison Surprises
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: char(n) pads with spaces — comparisons are surprising
-CREATE TABLE t (code char(3));
-INSERT INTO t VALUES ('NY');  -- stored as 'NY ' (padded to 3)
-SELECT * FROM t WHERE code = 'NY';   -- may match (trailing spaces ignored in char)
-SELECT * FROM t WHERE code = 'NY ';  -- also matches
--- Length checks: char_length(code) = 3, not 2
-
--- ✅ RIGHT: use text or varchar(n) — no padding, predictable behavior
-CREATE TABLE t (code varchar(3));
-INSERT INTO t VALUES ('NY');  -- stored as 'NY' (no padding)
-SELECT * FROM t WHERE code = 'NY';  -- matches
-SELECT * FROM t WHERE code = 'NY '; -- does NOT match (different string)
-```
-::
-
-### 23. Implicit Type Coercion
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: comparing string to integer triggers implicit cast — defeats index
-SELECT * FROM orders WHERE id = '42';  -- id is integer, '42' is text
--- PG casts '42' to integer (not the other way) — but some engines cast the column
--- to string, which prevents index use on the integer column
-
--- ✅ RIGHT: match the column type exactly
-SELECT * FROM orders WHERE id = 42;  -- integer = integer, index used
-```
-::
-
-### 24. `TIMESTAMP` Without Time Zone
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: TIMESTAMP (without time zone) is ambiguous
--- It stores a wall-clock time with NO zone — interpretation depends on the session
-CREATE TABLE events (created_at TIMESTAMP);
-INSERT INTO events VALUES ('2024-06-15 14:30:00');
--- Is this UTC? Local time? Nobody knows — the zone is lost
-
--- ✅ RIGHT: use TIMESTAMPTZ for event times
-CREATE TABLE events (created_at TIMESTAMPTZ);
-INSERT INTO events VALUES ('2024-06-15 14:30:00+00');
--- Stored as UTC, displayed in the session's time zone
--- No ambiguity — the instant is fixed
-```
-::
-
-## Transaction Traps
-
-### 25. Lost Updates at READ COMMITTED
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: read-then-write — another transaction's update is overwritten
--- T1: SELECT balance FROM accounts WHERE id = 1;  -- 100
--- T2: SELECT balance FROM accounts WHERE id = 1;  -- 100
--- T1: UPDATE accounts SET balance = 100 - 10 WHERE id = 1;  -- 90
--- T2: UPDATE accounts SET balance = 100 - 20 WHERE id = 1;  -- 80 (T1's update lost!)
-
--- ✅ RIGHT: atomic update (reads and writes in one statement)
-UPDATE accounts SET balance = balance - 10 WHERE id = 1;
--- The row is locked for the duration; balance is read and written atomically
--- Or: SELECT ... FOR UPDATE to lock the row
-BEGIN;
-SELECT balance FROM accounts WHERE id = 1 FOR UPDATE;  -- locks the row
--- application checks balance
-UPDATE accounts SET balance = 90 WHERE id = 1;
-COMMIT;
-```
-::
-
-### 26. Deadlocks from Inconsistent Lock Ordering
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: T1 locks A then B; T2 locks B then A → deadlock
--- T1: BEGIN; UPDATE accounts SET balance = balance - 10 WHERE id = 1; -- locks id=1
--- T2: BEGIN; UPDATE accounts SET balance = balance - 10 WHERE id = 2; -- locks id=2
--- T1: UPDATE accounts SET balance = balance + 10 WHERE id = 2; -- waits for T2's lock
--- T2: UPDATE accounts SET balance = balance + 10 WHERE id = 1; -- waits for T1's lock
--- → DEADLOCK — one transaction is aborted with 40P01
-
--- ✅ RIGHT: always lock in a consistent order (e.g., ascending id)
--- Both transactions lock id=1 first, then id=2:
-BEGIN;
-UPDATE accounts SET balance = balance - 10 WHERE id = 1;  -- lock smaller id first
-UPDATE accounts SET balance = balance + 10 WHERE id = 2;
-COMMIT;
-```
-::
-
-### 27. Long Transactions Block VACUUM
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: transaction spans an HTTP call — holds locks and pins dead tuples
-BEGIN;
-SELECT * FROM orders WHERE id = 1 FOR UPDATE;
--- ... application makes an HTTP call to a payment gateway (5 seconds) ...
--- During those 5 seconds: VACUUM can't reclaim dead tuples that are newer
--- than this transaction's snapshot → bloat accumulates
-UPDATE orders SET status = 'paid' WHERE id = 1;
-COMMIT;
-
--- ✅ RIGHT: keep transactions short — never span external calls
--- Do the HTTP call OUTSIDE the transaction:
-result = call_payment_gateway(order_id)  -- no transaction open
-BEGIN;
-UPDATE orders SET status = 'paid' WHERE id = 1;
-COMMIT;
--- Or: set idle_in_transaction_session_timeout = '10s' to kill stuck sessions
-```
-::
-
-### 28. SERIALIZABLE Without Retry
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: using SERIALIZABLE but not retrying on serialization failure
-SET transaction_isolation = 'serializable';
-BEGIN;
-SELECT balance FROM accounts WHERE id = 1;
--- ... concurrent transaction modifies the same row ...
-UPDATE accounts SET balance = balance - 10 WHERE id = 1;
-COMMIT;
--- → ERROR: could not serialize access due to concurrent update (40001)
--- Application crashes instead of retrying
-
--- ✅ RIGHT: retry the entire transaction on 40001
--- In application code (Python example):
--- for attempt in range(3):
---     try:
---         conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
---         ... transaction body ...
---         conn.execute("COMMIT")
---         break
---     except SerializationFailure:
---         conn.execute("ROLLBACK")
---         continue
-```
-::
-
-## Schema Traps
-
-### 29. Missing Constraints
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: no constraints — bad data enters silently
-CREATE TABLE orders (
-  id SERIAL PRIMARY KEY,
-  customer_id INTEGER,
-  amount NUMERIC,
-  status TEXT,
-  created_at TIMESTAMP
-);
--- customer_id can reference a nonexistent customer
--- amount can be negative, NULL, or 0
--- status can be any string ('pinding', 'PAID!', null)
-
--- ✅ RIGHT: constrain everything
-CREATE TABLE orders (
-  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  customer_id BIGINT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-  amount NUMERIC(10,2) NOT NULL CHECK (amount > 0),
-  status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'shipped', 'cancelled')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-```
-::
-
-### 30. Over-Indexing
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: index every column "just in case"
-CREATE INDEX ON orders(customer_id);
-CREATE INDEX ON orders(amount);
-CREATE INDEX ON orders(status);
-CREATE INDEX ON orders(ordered_on);
-CREATE INDEX ON orders(customer_id, amount);
-CREATE INDEX ON orders(customer_id, status);
-CREATE INDEX ON orders(customer_id, ordered_on);
--- Each index slows INSERT/UPDATE/DELETE (maintain every index on every write)
--- Each index consumes disk + cache space (fewer pages for actual data in shared_buffers)
-
--- ✅ RIGHT: measure with EXPLAIN, index only what queries need
-EXPLAIN (ANALYZE) SELECT * FROM orders WHERE customer_id = 42 AND status = 'pending';
--- If a single composite index covers it:
-CREATE INDEX ON orders(customer_id, status) INCLUDE (amount);
--- One index serves this query AND related queries (customer_id + status prefix)
-```
-::
-
-### 31. Premature Denormalization
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: denormalizing before you have a measured performance problem
-CREATE TABLE orders (
-  id BIGINT PRIMARY KEY,
-  customer_id BIGINT,
-  customer_name TEXT,      -- denormalized — what if customer changes name?
-  customer_email TEXT,     -- denormalized — goes stale
-  amount NUMERIC
-);
--- Now you must UPDATE every order when a customer's name/email changes
--- And the data can be inconsistent (some orders have old name, some new)
-
--- ✅ RIGHT: normalize first, denormalize only when measured to be needed
-CREATE TABLE orders (
-  id BIGINT PRIMARY KEY,
-  customer_id BIGINT REFERENCES customers(id),
-  amount NUMERIC
-);
-CREATE TABLE customers (
-  id BIGINT PRIMARY KEY,
-  name TEXT,
-  email TEXT
-);
--- If JOINs are slow, add a covering index or materialized view — don't duplicate data
-```
-::
-
-### 32. `SERIAL` vs `IDENTITY`
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: SERIAL creates an implicit sequence that's hard to manage
-CREATE TABLE orders (id SERIAL PRIMARY KEY);
--- The sequence is named orders_id_seq — renaming the table doesn't rename it
--- pg_dump may not restore the sequence correctly across schema changes
--- Can't easily override the value in INSERT (must use OVERRIDING SYSTEM VALUE)
-
--- ✅ RIGHT: IDENTITY columns (SQL standard, PG 10+)
-CREATE TABLE orders (
-  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY
-);
--- Sequence is managed internally, tied to the column
--- GENERATED ALWAYS prevents accidental INSERT of explicit values
--- For controlled overrides: INSERT INTO orders (id, ...) OVERRIDING SYSTEM VALUE VALUES (100, ...)
--- IDENTITY is SQL standard, more portable, and cleaner for schema management
-```
-::
-
-## GROUP BY Traps
-
-### 33. Column in SELECT but Not in GROUP BY or Aggregated
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: amount is neither in GROUP BY nor aggregated
-SELECT customer_id, amount FROM orders GROUP BY customer_id;
--- ERROR: column "orders.amount" must appear in GROUP BY or be used in an aggregate
-
--- ✅ RIGHT: aggregate it or add to GROUP BY
-SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id;
--- Or: SELECT customer_id, amount FROM orders GROUP BY customer_id, amount;
-```
-::
-
-### 34. Aggregate in WHERE
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: WHERE is evaluated per-row, aggregates work on groups
-SELECT customer_id FROM orders WHERE SUM(amount) > 100 GROUP BY customer_id;
--- ERROR: aggregate functions are not allowed in WHERE
-
--- ✅ RIGHT: use HAVING (evaluated after GROUP BY, on aggregates)
-SELECT customer_id FROM orders GROUP BY customer_id HAVING SUM(amount) > 100;
-```
-::
-
-### 35. Alias in WHERE
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: alias is created in SELECT, which runs after WHERE
-SELECT amount * 1.08 AS taxed FROM orders WHERE taxed > 100;
--- ERROR: column "taxed" does not exist
--- SQL execution order: FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT
-
--- ✅ RIGHT: repeat the expression or use an outer query
-SELECT amount * 1.08 AS taxed FROM orders WHERE amount * 1.08 > 100;
--- Or: SELECT * FROM (SELECT amount * 1.08 AS taxed FROM orders) t WHERE taxed > 100;
-```
-::
-
-## Ordering and Pagination Traps
-
-### 36. `LIMIT` Without `ORDER BY` Is Non-Deterministic
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: no ORDER BY → arbitrary rows (depends on physical layout)
-SELECT * FROM orders LIMIT 10;
--- Returns whatever 10 rows the scan happens to hit first — may differ between runs
-
--- ✅ RIGHT: always pair LIMIT with ORDER BY on a unique key
-SELECT * FROM orders ORDER BY id LIMIT 10;
-```
-::
-
-### 37. Pagination Without a Unique Tie-Breaker
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: ORDER BY ordered_on isn't unique — tied rows drift between pages
-SELECT * FROM orders ORDER BY ordered_on DESC LIMIT 10 OFFSET 10;
--- On page 1 you get rows with ordered_on = '2024-06-15'
--- On page 2, if the physical order changed (VACUUM, new index), different
--- rows with the same ordered_on appear → duplicate or skipped rows
-
--- ✅ RIGHT: add a unique tie-breaker
-SELECT * FROM orders ORDER BY ordered_on DESC, id DESC LIMIT 10 OFFSET 10;
--- id is unique → the sort is total → no ambiguity → no drift
-```
-::
-
-### 38. NULL Sort Order Is Engine-Specific
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: assuming NULLs sort first (or last) across all engines
--- PostgreSQL: NULLs sort LAST by default in ASC, FIRST in DESC
--- MySQL: NULLs sort FIRST in ASC, LAST in DESC
--- SQLite: NULLs sort FIRST in ASC
-
--- ✅ RIGHT: specify explicitly
-SELECT * FROM orders ORDER BY amount DESC NULLS LAST;
--- Or portable: ORDER BY (amount IS NULL), amount DESC
-```
-::
-
-## Index Traps
-
-### 39. Composite Index Leftmost-Prefix Rule
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: expecting (customer_id, ordered_on) to serve WHERE ordered_on = ...
-CREATE INDEX ON orders(customer_id, ordered_on);
-SELECT * FROM orders WHERE ordered_on >= '2024-01-01';
--- Can't use the index — ordered_on is the second column, not the prefix
--- B-tree indexes are sorted by customer_id first, then ordered_on within each
--- customer_id. Without a customer_id filter, the index can't narrow the search.
-
--- ✅ RIGHT: add a separate index for the non-prefix column
-CREATE INDEX ON orders(ordered_on);
--- Or: if ordered_on-only queries dominate, reorder the composite:
-CREATE INDEX ON orders(ordered_on, customer_id);
-```
-::
-
-### 40. `!=` / `<>` Rarely Uses Indexes
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: != matches most rows → index is more expensive than seq scan
-SELECT * FROM orders WHERE status != 'cancelled';
--- If 99% of rows are not cancelled, the index would fetch 99% of the table
--- via random I/O — a seq scan is cheaper (sequential is cheaper than random)
-
--- ✅ RIGHT: use a positive form (indexable) or a partial index
-SELECT * FROM orders WHERE status IN ('pending', 'paid', 'shipped');
--- Or: partial index excluding the common case
-CREATE INDEX ON orders(id) WHERE status != 'cancelled';
-```
-::
-
-## DDL Traps
-
-### 41. `ALTER COLUMN ... TYPE` Rewrites the Table
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: changing column type rewrites the entire table
-ALTER TABLE orders ALTER COLUMN amount TYPE NUMERIC(12,2);
--- Takes ACCESS EXCLUSIVE lock — no reads or writes until complete
--- On a billion-row table, this is hours of downtime
-
--- ✅ RIGHT: add new column, backfill in batches, swap, drop old
-ALTER TABLE orders ADD COLUMN amount_new NUMERIC(12,2);
--- Backfill in batches (no long lock):
-UPDATE orders SET amount_new = amount WHERE id BETWEEN 1 AND 10000;
-UPDATE orders SET amount_new = amount WHERE id BETWEEN 10001 AND 20000;
--- ... etc
-ALTER TABLE orders RENAME COLUMN amount TO amount_old;
-ALTER TABLE orders RENAME COLUMN amount_new TO amount;
-ALTER TABLE orders DROP COLUMN amount_old;
--- Each step is brief; the batched updates don't hold a long lock
-```
-::
-
-### 42. `TRUNCATE` Doesn't Reset Sequences
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: TRUNCATE clears data but leaves the sequence at its old position
-TRUNCATE orders;
-INSERT INTO orders (customer_id, amount) VALUES (1, 100);
--- id = 1000001 (continuing from where the sequence was before TRUNCATE)
-
--- ✅ RIGHT: use RESTART IDENTITY to reset sequences
-TRUNCATE orders RESTART IDENTITY;
-INSERT INTO orders (customer_id, amount) VALUES (1, 100);
--- id = 1 (sequence restarted)
-```
-::
-
-## Security Traps
-
-### 43. Table Owner Bypasses RLS
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: app connects as the table owner — RLS doesn't apply
--- By default, the table owner bypasses Row Level Security
-CREATE TABLE orders (id INT, tenant_id INT, amount NUMERIC);
-ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON orders USING (tenant_id = current_setting('app.tenant')::int);
--- But if the app connects as the owner (postgres), RLS is bypassed!
-
--- ✅ RIGHT: FORCE RLS, or connect as a non-owner role
-ALTER TABLE orders FORCE ROW LEVEL SECURITY;
--- Now even the owner is subject to RLS policies
--- Better: use a dedicated app role (not the owner) for the application
-```
-::
-
-### 44. `SECURITY DEFINER` Without `search_path`
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: definer function with default search_path — vulnerable to hijacking
-CREATE FUNCTION get_balance(p_id INT) RETURNS NUMERIC
-LANGUAGE plpgsql SECURITY DEFINER AS $$
-BEGIN
-  RETURN (SELECT balance FROM accounts WHERE id = p_id);  -- unqualified table name
-END;
-$$;
--- If an attacker can create a table named `accounts` in a schema that's
--- earlier in search_path, the function reads from the attacker's table
-
--- ✅ RIGHT: set search_path explicitly in the function
-CREATE FUNCTION get_balance(p_id INT) RETURNS NUMERIC
-LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = public, pg_temp  -- pg_temp LAST — prevents temp table hijacking
-AS $$
-BEGIN
-  RETURN (SELECT balance FROM public.accounts WHERE id = p_id);  -- schema-qualified
-END;
-$$;
-```
-::
-
-## Query Plan Traps
-
-### 45. `MATERIALIZED` CTE Prevents Predicate Pushdown
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: MATERIALIZED forces the full CTE to be computed before filtering
-WITH x AS MATERIALIZED (
-  SELECT * FROM orders  -- computes ALL orders (50M rows)
-)
-SELECT * FROM x WHERE customer_id = 42;
--- The WHERE is applied AFTER the CTE materializes — scans all 50M rows
-
--- ✅ RIGHT: drop MATERIALIZED (let the planner inline and push predicates)
-WITH x AS (
-  SELECT * FROM orders
-)
-SELECT * FROM x WHERE customer_id = 42;
--- PG 12+ defaults to NOT MATERIALIZED for non-recursive CTEs
--- The planner inlines → pushes WHERE into the CTE → uses index on customer_id
+SET LOCAL lock_timeout = '3s';
+ALTER TABLE orders
+  ADD CONSTRAINT orders_amount_pos_chk CHECK (amount > 0) NOT VALID;
+
+ALTER TABLE orders VALIDATE CONSTRAINT orders_amount_pos_chk; -- non-blocking scan!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**Workflow** · Reduce an unexpected join to two rows on each side and count the matches by hand.
+- **Debug**: Whenever a multi-table `JOIN` returns surprising sums or counts, strip the query down to 2 test rows per table (including one `NULL` row and one `0`-child row) and verify row counts before aggregating.
+- **Idiom**: Use `CROSS JOIN LATERAL (SELECT amount * 1.08 AS taxed) calc` when you want to define a complex calculated alias once and reference `calc.taxed` cleanly across `SELECT`, `WHERE`, and `ORDER BY` without repeating formulas.
+- **Safety**: Enforce a CI migration linter rule requiring `SET lock_timeout = '3s'` and `CREATE INDEX CONCURRENTLY` on every production migration file.
+- **Performance**: Periodically query `pg_stat_user_indexes WHERE idx_scan = 0` to find and drop dead indexes that slow down every `INSERT` and `UPDATE` for zero read benefit.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Boundary** · Filtering the nullable side of an outer join in WHERE can discard unmatched rows. Move match conditions into ON.
+- **HOT Updates Broken by Over-Indexing**: PostgreSQL's **Heap-Only Tuple (HOT)** optimization skips updating *all* indexes on an `UPDATE`—**only if zero indexed columns changed**. Indexing a frequently updated column like `updated_at` or `last_seen_at` disables HOT updates across every index on that table!
+- **Grouping by Non-Unique Names**: `GROUP BY c.name` merges two different customers named `"Alex Smith"` into one row! Always `GROUP BY c.id` (once `c.id` is in `GROUP BY`, PostgreSQL allows `c.name` in `SELECT` automatically via functional dependency).
+- **`DATE` vs `TIMESTAMPTZ` Upper Bounds**: `WHERE created_at BETWEEN '2026-01-01' AND '2026-01-31'` expands `'2026-01-31'` to `'2026-01-31 00:00:00'`, dropping 23 hours and 59 minutes of January 31st! Always write half-open ranges: `created_at >= '2026-01-01' AND created_at < '2026-02-01'`.
 
-## 🧠 Spot the Bug (Comprehensive)
+## 🔍 Spot the Bug
 
-A developer writes a report query and gets wrong results — NULL customers excluded, averages off, and pagination skips rows. Find all the issues:
+A developer writes a leaderboard query to list the top 10 customers (including `0` for new customers with no orders > $50), but the query crashes on parse—and even after adding `GROUP BY`, drops 0-order customers, merges same-named users, and drifts on ties:
 
 ::code-wrapper{language="sql"}
 ```sql
@@ -894,27 +230,22 @@ LIMIT 10;
 <details>
 <summary>Answer</summary>
 
-Three issues:
+Five stacked traps are hiding in these 6 lines:
 
-1. **`LEFT JOIN` demoted to INNER JOIN** (trap #9): `WHERE o.amount > 50` filters on the right table in `WHERE`, dropping customers with no orders (the NULL-extended rows have `o.amount = NULL`, and `NULL > 50` is UNKNOWN, not TRUE). The `LEFT JOIN` is pointless — it behaves as an `INNER JOIN`. Fix: move the filter to `ON`: `LEFT JOIN orders o ON c.id = o.customer_id AND o.amount > 50`.
-
-2. **`AVG` ignores NULLs** (trap #5): for a customer with no orders > 50, `AVG(o.amount)` is NULL (no non-NULL values). If the intent was "customers with no qualifying orders show 0," wrap: `COALESCE(AVG(o.amount), 0)`. But if the intent is "only show customers with qualifying orders," the `INNER JOIN` (original behavior) is correct — just remove the `LEFT JOIN` to make the intent explicit.
-
-3. **Pagination without a tie-breaker** (trap #37): `ORDER BY avg_order DESC LIMIT 10` — `avg_order` isn't unique; tied customers can drift between pages. Fix: add a tie-breaker: `ORDER BY avg_order DESC, c.id`.
-
-The corrected query (assuming "all customers, with their average order > 50, or 0 if none"):
+1. **Missing `GROUP BY`** (#33): `c.name` paired with `AVG(...)` fails immediately without `GROUP BY`—and grouping by `c.name` alone merges distinct customers sharing a name! Group by `c.id` (`c.name` is functionally dependent on PK `c.id`).
+2. **`LEFT JOIN` demoted to `INNER JOIN`** (#9): `WHERE o.amount > 50` discards unmatched `NULL` rows. Move `AND o.amount > 50` into the `ON` clause.
+3. **`NULL` vs `0` reporting & `DESC` sort order** (#6 & #38): Customers with zero qualifying orders have `AVG(o.amount) = NULL`, which sorts **above** paying customers in `ORDER BY ... DESC` unless wrapped in `COALESCE(..., 0)` or `NULLS LAST`!
+4. **Non-deterministic pagination** (#37): Ties on `avg_order` drift across runs without a unique tie-breaker (`c.id ASC`).
 
 ::code-wrapper{language="sql"}
 ```sql
-SELECT c.name, COALESCE(AVG(o.amount), 0) AS avg_order
+SELECT c.id, c.name, COALESCE(ROUND(AVG(o.amount), 2), 0) AS avg_order
 FROM customers c
 LEFT JOIN orders o ON c.id = o.customer_id AND o.amount > 50
-GROUP BY c.id, c.name
-ORDER BY avg_order DESC, c.id
+GROUP BY c.id
+ORDER BY avg_order DESC, c.id ASC
 LIMIT 10;
 ```
 ::
-
-**The lessons**: right-table filters go in `ON` for a `LEFT JOIN`; `AVG` of NULLs is NULL (use `COALESCE` if you want 0); `ORDER BY` for pagination needs a unique tie-breaker.
 
 </details>

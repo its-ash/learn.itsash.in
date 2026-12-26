@@ -7,288 +7,214 @@ tags: ["jsx", "deep", "dive"]
 
 # 02 — JSX Deep Dive
 
-**Practice goal** · Hide an empty badge without rendering a zero.
+JSX looks like HTML pasted into JavaScript, which tricks newcomers into treating it like a string template engine. In reality, JSX is **syntactic sugar for JavaScript function calls** that return plain element objects at runtime. Once you picture every `<Card title={x} />` as an ordinary JavaScript expression returning `{ type: Card, props: { title: x } }`, every JSX rule—why `if` statements fail inside `{}` braces, why `0` renders onto the page, and why inline `{{}}` objects break memoization—clicks immediately.
+
+**Practice goal** · Hide an empty badge without leaking a literal `0` onto the screen, and group list siblings with keyed Fragments.
 
 ## Quick prediction
 
-What happens in this component or test?
+What does React render into the DOM when `count` is `0`?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-<div>{0 && <Badge />}</div>
+const count = 0
+return <div>{count && <Badge count={count} />}</div>
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Renders 0. Logical AND returns its left operand. Compare the count with zero.
+It renders `<div>0</div>`! JavaScript's `&&` operator short-circuits and returns its left operand (`0`) when falsy—it does **not** coerce to `false`. Because React renders numbers (including `0`) as text nodes while ignoring booleans, `0` leaks right onto the screen. Fix it with an explicit boolean expression: `{count > 0 && <Badge count={count} />}`.
 
 </details>
 
-## JSX → React.createElement
+## JSX Compiles to Plain JavaScript Objects
 
-::code-wrapper{language="javascript" filename="jsx_to_createelement.js"}
+Your bundler (Vite via Oxc/SWC/Babel) compiles JSX before any code reaches the browser:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// JSX is syntactic sugar for React.createElement. The compiler (Babel/SWC)
-// transforms it at build time — JSX never reaches the browser.
+// JSX source:
+const header = <h1 className="hero" id="top">Hello, {name}!</h1>
 
-// WHAT YOU WRITE:
-const greeting = <h1 className="title" id="main">Hello, {name}!</h1>
-
-// WHAT THE COMPILER PRODUCES:
-const greeting = React.createElement(
-  'h1',                          // type: string (DOM) | function (component) | symbol (fragment)
-  { className: 'title', id: 'main' },  // props object
-  'Hello, ',                     // children...
+// Compiled JS call (classic runtime view):
+const compiled = React.createElement(
+  'h1',
+  { className: 'hero', id: 'top' },
+  'Hello, ',
   name,
   '!'
 )
-
-// WHICH BECOMES THIS OBJECT:
-// {
-//   type: 'h1',
-//   props: { className: 'title', id: 'main', children: ['Hello, ', name, '!'] },
-//   key: null,
-//   ref: null,
-//   $$typeof: Symbol.for('react.element')
-// }
-
-// Knowing this explains WHY:
-// - You can store JSX in variables: const el = <div/>  (it's just an object)
-// - You can pass JSX as props: <Card header={<h1>Title</h1>} />
-// - You can return JSX from functions: getIcon(name) → <svg/>
-// - You can't use if/for/switch INSIDE JSX — they're statements, not expressions
 ```
 ::
 
-## Expression Embedding Rules
+Because JSX evaluates to a regular JavaScript value, you can store it in variables, pass it as a prop (`<Layout sidebar={<Nav />} />`), or return it from helper functions—no special template directives needed.
 
-::code-wrapper{language="javascript" filename="expression_embedding.js"}
+## Expressions vs. Statements Inside `{}`
+
+Curly braces `{ ... }` in JSX occupy a **function argument slot** inside `createElement(...)`. Anything valid as a function argument (an **expression** that produces a value) works; **statements** (`if`, `for`, `switch`, `const`) are syntax errors.
+
+| What You Want | ❌ Invalid Statement in `{}` | ✅ Valid JSX Expression |
+|---|---|---|
+| Two-way branch | `{if (ok) <Yes /> else <No />}` | `{ok ? <Yes /> : <No />}` |
+| Show or hide | `{if (open) <Modal />}` | `{open && <Modal />}` |
+| Render a list | `{for (const x of list) <Row />}` | `{list.map(x => <Row key={x.id} item={x} />)}` |
+| Multi-branch state | Nested 4-level ternaries | Early `if (...) return ...` *above* the JSX `return` |
+
+Prefer early guard clauses outside JSX whenever branching grows past two states:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// {} in JSX evaluates a SINGLE EXPRESSION — anything that returns a value.
-// You CANNOT put STATEMENTS (if, for, switch, const) inside {}.
-
-// VALID — expressions:
-<div>{2 + 2}</div>                    // arithmetic
-<div>{condition ? 'yes' : 'no'}</div>  // ternary
-<div>{user?.name || 'Anonymous'}</div> // optional chaining + fallback
-<div>{items.map(i => <li key={i.id}>{i.name}</li>)}</div>  // .map() returns array
-<div>{<Child />}</div>                 // JSX is an expression (it's just an object)
-
-// INVALID — statements (these throw syntax errors):
-// <div>{ if (x) { return 'yes' } }</div>          // if is a statement
-// <div>{ for (let i of items) { ... } }</div>     // for is a statement
-// <div>{ const val = compute(); val }</div>       // const is a statement
-
-// WORKAROUND for conditionals inside JSX: ternary or &&
-<div>{show && <Modal/>}</div>
-// WORKAROUND for loops: .map() (it returns an array of elements)
-<div>{items.map(item => <Row key={item.id} {...item} />)}</div>
-// WORKAROUND for complex logic: IIFE or extract to a variable/function
-const content = (() => {
-  if (loading) return <Spinner/>
-  if (error) return <ErrorMessage error={error}/>
-  return <DataView data={data}/>
-})()
-return <div>{content}</div>
-```
-::
-
-## Conditional Rendering: Patterns and Gotchas
-
-::code-wrapper{language="javascript" filename="conditional_gotchas.js"}
-```javascript
-// ANTI-PATTERN: && with numeric values renders 0
-function Cart({ count }) {
-  return <div>{count && <Badge count={count} />}</div>
-  // When count === 0: renders "0" on screen! 0 is falsy but React renders it.
-  // && returns the LEFT operand if it's falsy — so 0 && <Badge/> → 0
-  // React renders numbers (including 0) as text. Only null, undefined, false,
-  // and true are ignored by React's renderer.
-}
-
-// FIX: use a boolean check or ternary
-function Cart({ count }) {
-  return <div>{count > 0 && <Badge count={count} />}</div>  // count > 0 → true/false
-  // OR: {count > 0 ? <Badge count={count} /> : null}
-}
-
-// GOTCHA: empty string "" is rendered by React (it's a valid child)
-// null, undefined, false, true → NOT rendered (ignored)
-// 0, "" → rendered as text
-```
-::
-
-::code-wrapper{language="javascript" filename="conditional_patterns.js"}
-```javascript
-// PRODUCTION PATTERN: extract complex conditionals for readability
-
-function UserMenu({ user, isLoading, isError }) {
-  // Each branch is a clean expression — no nested ternaries that are hard to read
+function UserMenu({ user, isLoading, error }) {
   if (isLoading) return <Spinner />
-  if (isError) return <ErrorMessage />
+  if (error) return <ErrorBanner message={error.message} />
   if (!user) return <LoginButton />
-
   return <ProfileDropdown user={user} />
-
-  // Early returns OUTSIDE JSX are cleaner than nested ternaries INSIDE JSX.
-  // Use ternaries for simple 2-way choices within JSX, early returns for
-  // multi-branch or guard-clause logic.
 }
 ```
 ::
 
-## Fragments: Grouping Without Extra DOM
+## What React Renders vs. Ignores
 
-::code-wrapper{language="javascript" filename="fragments.js"}
+Understanding which JavaScript primitives produce DOM text nodes saves hours of layout debugging:
+
+| Expression Value | Rendered Output in DOM | Watch Out For |
+|---|---|---|
+| `null`, `undefined`, `true`, `false` | *Nothing* (zero DOM nodes) | Safe return values for "render nothing". |
+| `0`, `-0` | Text node `"0"` | `{items.length && <List />}` prints `"0"` when empty! |
+| `NaN` | Text node `"NaN"` | `{total && <Price />}` prints `"NaN"` when math fails! |
+| `""` (empty string) | Empty text node / nothing visible | Still truthy-check hazardous if whitespace `" "` slips in. |
+
+**❌ Naive Short-Circuit with a Number**:
+
+::code-wrapper{language="javascript"}
 ```javascript
-import { Fragment } from 'react'
+function CartIcon({ itemCount }) {
+  return <button>Cart {itemCount && <Badge>{itemCount}</Badge>}</button>
+}
+```
+::
 
-// PROBLEM: a component must return a single root element, but you don't want
-// to add an extra <div> that breaks CSS (flexbox/grid) or semantics.
+**✅ Pro Boolean Comparison**:
 
-// SHORT SYNTAX (no key support):
-function Columns() {
+::code-wrapper{language="javascript"}
+```javascript
+function CartIcon({ itemCount }) {
+  return <button>Cart {itemCount > 0 && <Badge>{itemCount}</Badge>}</button>
+}
+```
+::
+
+**Why**: `0 > 0` evaluates to `false`, and React's reconciler completely skips boolean children instead of creating a text node.
+
+## Fragments: `<></>` vs. `<Fragment key={...}>`
+
+Every JSX expression needs a single root node, yet wrapping `<td>` or flex/grid children in a spare `<div>` breaks HTML semantics and CSS layout. Fragments group siblings with zero extra DOM nodes:
+
+::code-wrapper{language="javascript"}
+```javascript
+function TableCells({ label, value }) {
   return (
     <>
-      <td>Hello</td>
-      <td>World</td>
+      <td>{label}</td>
+      <td>{value}</td>
     </>
   )
 }
-// Compiles to React.createElement(React.Fragment, null, ...)
-
-// EXPLICIT SYNTAX (supports key — needed in lists):
-function DefinitionList({ terms }) {
-  return terms.map(([term, def]) => (
-    <Fragment key={term}>
-      <dt>{term}</dt>
-      <dd>{def}</dd>
-    </Fragment>
-  ))
-}
-// The short <> syntax CANNOT take a key prop — use <Fragment key={...}> in lists.
-// React won't warn about missing keys if you use <> — but it won't be able to
-// reconcile items correctly either. Always use explicit Fragment with key in lists.
 ```
 ::
 
-## Spread Attributes: Powerful, Dangerous
+When mapping an array to Fragments, the shorthand `<>` **cannot accept attributes**—you must import `Fragment` explicitly to attach `key`:
 
-::code-wrapper{language="javascript" filename="spread_pitfalls.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-// CONVENIENT: forward all props to a child
-function Button({ variant, ...rest }) {
-  return <button className={`btn btn-${variant}`} {...rest} />
-  // rest = all props except variant — className, onClick, disabled, type, etc.
-}
+import { Fragment } from 'react'
 
-// ANTI-PATTERN: spreading unknown props breaks explicit contracts
-function UserCard({ name, email, ...unknownProps }) {
-  // unknownProps could contain ANYTHING — including props UserCard shouldn't receive
-  return <div {...unknownProps}>  // ← div now has arbitrary attributes
-    <h3>{name}</h3>
-    <p>{email}</p>
-  </div>
+function Glossary({ terms }) {
+  return (
+    <dl>
+      {terms.map(({ id, term, definition }) => (
+        <Fragment key={id}>
+          <dt>{term}</dt>
+          <dd>{definition}</dd>
+        </Fragment>
+      ))}
+    </dl>
+  )
 }
-// If someone passes <UserCard onClick={...} />, the div gets an onClick —
-// probably not intended. Explicit is safer:
-function UserCard({ name, email, onClick }) {
-  return <div onClick={onClick}>...</div>  // only what you intend
-}
-
-// GOTCHA: spread overrides earlier props — order matters
-<input type="text" {...props} />  // props.type overrides "text" if present
-<input {...props} type="text" />  // type="text" always wins (last wins)
 ```
 ::
 
-## Inline Object Literals and Re-render Traps
+## Attribute Differences, Prop Spreading & Reference Traps
 
-::code-wrapper{language="javascript" filename="inline_object_renders.js"}
+Because JSX compiles to JavaScript properties mirroring DOM IDL attributes (not raw HTML attribute strings), several names differ: `className` instead of `class`, `htmlFor` instead of `for`, `tabIndex` instead of `tabindex`, and `style` expects a camelCased object (`style={{ backgroundColor: 'teal' }}`).
+
+When spreading props (`{...props}`), **the last key wins**—just like `Object.assign`:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// ANTI-PATTERN: inline object/array literals create NEW references every render
-function Parent({ data }) {
-  return <Child
-    config={{ theme: 'dark', size: 'lg' }}  // ← new object every render
-    items={[1, 2, 3]}                        // ← new array every render
-    style={{ color: 'red' }}                 // ← new object every render
-  />
-}
-// If Child is React.memo'd, the memo BREAKS — new object/array reference every
-// render means shallow comparison fails, Child re-renders every time.
-// These literals also break useEffect/useCallback dependency arrays (Ch 6, 9).
+// Caller can override type="button":
+const flexible = <button type="button" {...props} />
 
-// FIX: hoist stable references outside the component or use useMemo
-const STATIC_CONFIG = { theme: 'dark', size: 'lg' }  // module-level constant
-const STATIC_ITEMS = [1, 2, 3]
-
-function Parent({ data }) {
-  return <Child config={STATIC_CONFIG} items={STATIC_ITEMS} />
-}
-// Now the references are stable — React.memo on Child works correctly.
+// Caller CANNOT override disabled={true}:
+const locked = <button {...props} disabled />
 ```
 ::
+
+Watch out for inline object and array literals passed to memoized children:
+
+**❌ Naive Inline Literal (New Reference Every Render)**:
+
+::code-wrapper{language="javascript"}
+```javascript
+function Dashboard() {
+  return <MemoChart options={{ legend: false, theme: 'dark' }} />
+}
+```
+::
+
+**✅ Pro Hoisted Constant (Stable Reference)**:
+
+::code-wrapper{language="javascript"}
+```javascript
+const CHART_OPTIONS = { legend: false, theme: 'dark' }
+
+function Dashboard() {
+  return <MemoChart options={CHART_OPTIONS} />
+}
+```
+::
+
+**Why**: In JavaScript, `{ legend: false } === { legend: false }` is `false`. Creating a fresh object literal on every parent render defeats `React.memo` and re-triggers child `useEffect` dependency arrays.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript" filename="tips.js"}
-```javascript
-// [Idiom] JSX is just an object — you can store it, pass it, return it from
-// functions. Use this to build render helpers without creating components:
-// const icon = isLoading ? <Spinner/> : <CheckIcon/>
-
-// [Idiom] Use early returns for guard clauses instead of deep nesting.
-// if (!data) return null is cleaner than {data && <div>...</div>} for multi-line.
-
-// [Performance] Hoist stable object/array literals to module scope to avoid
-// breaking React.memo on children. Every inline {{...}} creates a new reference.
-
-// [Debug] If a number "0" appears unexpectedly in your UI, check for
-// {count && <Component/>} — use {count > 0 && <Component/>} instead.
-
-// [Idiom] <Fragment key={...}> is required when mapping to multiple sibling
-// elements per item. The short <> syntax can't take a key.
-```
-::
+- **Safety**: JSX automatically HTML-escapes string expressions inside `{userInput}` before inserting text into the DOM, blocking basic reflected XSS out of the box.
+- **Idiom**: Use boolean shorthand `<Input required />` for `required={true}`, and omit or pass `required={false}` when dynamic—never pass the string `"false"`, which is truthy in JS!
+- **Clarity**: Extract multi-branch UI into a small helper function or lookup object (`const STATUS_VIEW = { idle: <Idle />, busy: <Spinner /> }`) instead of chaining nested `? :` ternaries.
+- **Performance**: Hoist static JSX elements (`const EMPTY_ICON = <EmptySvg />`) or static config objects to module scope so they allocate once for the lifetime of the bundle.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript" filename="edge_cases.js"}
+- **Gotcha**: HTML comments `<!-- like this -->` inside JSX fail to parse or render as literal text; always use JS block comments wrapped in braces: `{/* like this */}`.
+- **Gotcha**: JSX collapses leading/trailing newline whitespace and strips blank lines between tags. If two inline elements touch without a space (`<span>Hello</span>\n<strong>World</strong>`), insert an explicit `{' '}` expression between them.
+- **Gotcha**: Capitalization controls compilation! `<button />` (lowercase) compiles to `createElement('button')` (a native HTML tag), whereas `<Button />` (PascalCase) compiles to `createElement(Button)` (your JS function reference).
+- **Gotcha**: Spreading arbitrary user-controlled JSON onto DOM tags (`<a {...untrustedData}>`) is an XSS vector—an attacker can supply `href: "javascript:alert(1)"` or `dangerouslySetInnerHTML: { __html: "..." }`. Destructure explicit allowed props instead.
+
+## 🔍 Spot the Bug
+
+Why does this product list trigger React's `"Each child in a list should have a unique 'key' prop"` warning—and scramble DOM updates when reordered—even though `key={p.id}` is right on `<h3>`?
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Gotcha] && with 0 renders "0" on screen. 0 is falsy but React renders numbers.
-// Fix: {count > 0 && <Badge/>} or {count ? <Badge/> : null}
-
-// [Gotcha] Empty string "" is rendered by React. null, undefined, false, true
-// are NOT rendered. If you conditionally render an empty string for "hide",
-// it still takes up space in some layouts. Use null instead.
-
-// [Gotcha] Spread {...props} overrides earlier explicit props if it comes AFTER
-// them. Put spread FIRST if you want explicit props to win, LAST if spread wins.
-
-// [Gotcha] You can't use if/for/while/switch inside {} — they're statements.
-// Use ternary, &&, .map(), or extract to a variable/function.
-
-// [Gotcha] JSX comments ({/* */}) are NOT regular HTML comments (<!-- -->).
-// HTML comments inside JSX are treated as text and rendered to the DOM.
-// Always use {/* comment */} for JSX comments.
-```
-::
-
-## 🧠 Spot the Bug
-
-A developer renders a list of products but sees a React warning: "Each child in a list should have a unique key prop." The code looks correct:
-
-::code-wrapper{language="javascript" filename="spot_the_bug.js"}
-```javascript
-function ProductList({ products }) {
+function PriceList({ products }) {
   return (
     <div>
-      {products.map(product => (
+      {products.map(p => (
         <>
-          <h3>{product.name}</h3>
-          <p>{product.price}</p>
+          <h3 key={p.id}>{p.name}</h3>
+          <p>${p.price}</p>
         </>
       ))}
     </div>
@@ -300,19 +226,19 @@ function ProductList({ products }) {
 <details>
 <summary>Answer</summary>
 
-The fragment uses the short `<>` syntax, which **cannot accept a `key` prop**. When mapping to fragments, you must use the explicit `<Fragment key={...}>` form:
+Keys must live on the **outermost element returned directly by the `.map()` callback**, not buried inside its children! Here `.map()` returns a shorthand Fragment `<>...</>`, which has no `key`. Replace `<>` with `<Fragment key={p.id}>` (imported from `'react'`) and remove `key` from `<h3>`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
 import { Fragment } from 'react'
 
-function ProductList({ products }) {
+function PriceList({ products }) {
   return (
     <div>
-      {products.map(product => (
-        <Fragment key={product.id}>
-          <h3>{product.name}</h3>
-          <p>{product.price}</p>
+      {products.map(p => (
+        <Fragment key={p.id}>
+          <h3>{p.name}</h3>
+          <p>${p.price}</p>
         </Fragment>
       ))}
     </div>
@@ -321,28 +247,4 @@ function ProductList({ products }) {
 ```
 ::
 
-Without a key on the fragment, React can't track which `<h3>+<p>` pair corresponds to which product during reconciliation — adding/removing/reordering products will cause incorrect DOM updates.
-
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
-```javascript
-// 1. JSX compiles to React.createElement() → plain element objects. It's an
-//    expression, so you can store it, pass it, return it from functions.
-
-// 2. {} evaluates ONE expression — no statements (if/for/switch). Use ternary,
-//    &&, .map(), or extract to a variable/function for complex logic.
-
-// 3. {count && <X/>} renders "0" when count is 0 — use {count > 0 && <X/>}.
-//    React renders 0 and "" as text; ignores null, undefined, false, true.
-
-// 4. Fragments group siblings without extra DOM. Use <Fragment key={...}> in
-//    lists — the short <> syntax can't take a key prop.
-
-// 5. Inline object/array literals ({{...}} and {[...]}) create new references
-//    every render → breaks React.memo, useEffect deps, useCallback deps.
-//    Hoist stable values to module scope or use useMemo.
-```
-::

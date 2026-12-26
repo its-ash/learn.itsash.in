@@ -7,7 +7,9 @@ tags: ["select", "multiplexing"]
 
 # 18 — Select & Multiplexing
 
-**Practice goal** · Disable one select branch with a nil channel.
+`select` is Go's concurrent switchboard: it watches multiple channel operations at once and fires whichever branch becomes ready first. In real services, every worker pool, timeout boundary, and graceful shutdown relies on `select` to juggle incoming work against cancellation signals without burning CPU. Under the hood, the runtime shuffles case order pseudo-randomly, polls every non-nil channel, and parks the goroutine across all wait queues simultaneously if none can proceed.
+
+**Practice goal** · Disable one select branch dynamically using a `nil` channel.
 
 ## Quick prediction
 
@@ -22,414 +24,271 @@ select { case <-time.After(time.Second): fmt.Print(1); default: fmt.Print(2) }
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 2 when the timer is pending. Default makes selection nonblocking.
+Prints `2` immediately. Because the 1-second timer is not ready on the first poll, the `default` branch makes the `select` non-blocking and executes right away.
 
 </details>
 
-`select` is Go's concurrent control flow — it waits on multiple channel operations, proceeding with whichever is ready first.
+## Select Mechanics & State Table
 
-## Select Mechanics
+When a goroutine enters `select`, the Go runtime (`runtime.selectgo`) evaluates all channel expressions and right-hand send payloads top-to-bottom once, then decides which case runs:
+
+| Condition | Runtime Behavior |
+|---|---|
+| Multiple cases ready | Picks **one uniformly at random** to prevent order-based starvation |
+| Zero cases ready, no `default` | Parks the goroutine until any case becomes ready |
+| Zero cases ready, `default` present | Runs `default` immediately without blocking |
+| Case channel is `nil` | Ignored completely (never ready) |
+| `select {}` (empty) | Parks forever (deadlocks if all goroutines are parked) |
+
+### Nil-Channel State Machine
+
+Setting a local channel variable to `nil` turns off its `select` branch cleanly without extra boolean flags:
 
 ::code-wrapper{language="go"}
 ```go
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ select chooses ONE ready case:                                       │
-// │   - If multiple cases are ready, picks ONE at RANDOM (no priority)   │
-// │   - If no case is ready and no default → BLOCKS until one is ready   │
-// │   - If no case is ready and default present → runs default           │
-// │   - A nil channel case → never ready (disabled)                     │
-// │   - `select {}` (no cases, no default) → blocks forever             │
-// └──────────────────────────────────────────────────────────────────────┘
-
-func selectBasics() {
-	ch1 := make(chan int, 1)
-	ch2 := make(chan int, 1)
-	ch1 <- 1
-
+for a != nil || b != nil {
 	select {
-	case v := <-ch1:
-		fmt.Println("from ch1:", v)
-	case v := <-ch2:
-		fmt.Println("from ch2:", v)
-	case <-time.After(5 * time.Second):
-		fmt.Println("timeout")
-	default:
-		fmt.Println("nothing ready (non-blocking)")
+	case v, ok := <-a:
+		if !ok { a = nil; continue } // disable branch once closed
+		fmt.Println("a:", v)
+	case v, ok := <-b:
+		if !ok { b = nil; continue }
+		fmt.Println("b:", v)
 	}
 }
 ```
 ::
 
-## Timeout — `time.After` and the Leak
+Why this works: reading from a closed channel returns `(zero, false)` immediately forever, which would cause a busy-spin; assigning `a = nil` disables that case so `select` waits solely on `b`.
+
+## Timeouts & The `time.After` Leak
+
+**❌ Naive Beginner Loop**
 
 ::code-wrapper{language="go"}
 ```go
-// ❌ time.After leaks — the timer goroutine lingers until it fires,
-// even if the select took another case. In a hot loop, this accumulates.
-func timeoutBad(input <-chan int) {
-	for {
-		select {
-		case v := <-input:
-			process(v)
-		case <-time.After(2 * time.Second):
-			fmt.Println("timeout")
-		}
+for {
+	select {
+	case v := <-input:
+		process(v)
+	case <-time.After(2 * time.Second): // allocates a new timer every message!
+		return ErrIdleTimeout
 	}
 }
-// Each iteration creates a new time.After timer. If input fires frequently,
-// each unused timer lingers for 2 seconds → thousands of leaked timers.
-
-// ✅ time.NewTimer + Stop — clean up the timer explicitly
-func timeoutGood(input <-chan int) {
-	timer := time.NewTimer(2 * time.Second)
-	defer timer.Stop()
-
-	for {
-		timer.Reset(2 * time.Second)  // reset for each iteration
-		select {
-		case v := <-input:
-			process(v)
-		case <-timer.C:
-			fmt.Println("timeout")
-		}
-	}
-}
-// timer.Stop() in the defer cleans up. timer.Reset() reuses the same timer.
 ```
 ::
 
-## The For-Select Loop — The Standard Pattern
+**✅ Pro Fix**
 
 ::code-wrapper{language="go"}
 ```go
-// Most concurrent Go code is a for loop containing a select.
-// ALWAYS include a done/ctx.Done() case for the exit path.
-
-func worker(ctx context.Context, input <-chan int, output chan<- int) error {
-	for {
-		select {
-		case v, ok := <-input:
-			if !ok {
-				return nil  // input closed — clean exit
-			}
-			select {
-			case output <- process(v):
-			case <-ctx.Done():
-				return ctx.Err()  // cancelled while sending
-			}
-		case <-ctx.Done():
-			return ctx.Err()  // cancelled
-		}
+timer := time.NewTimer(2 * time.Second)
+defer timer.Stop()
+for {
+	timer.Reset(2 * time.Second)
+	select {
+	case v := <-input:
+		process(v)
+	case <-timer.C:
+		return ErrIdleTimeout
 	}
 }
+```
+::
 
-// ⚠️ `break` in a for-select only breaks the select, not the for loop!
-// Use `return` or a labeled break to exit the loop:
-func forSelectBreak() {
+**Why**: Prior to Go 1.23, uncollected `time.After` timers stayed pinned in the runtime timer heap until they expired; even in Go 1.23+ where unreferenced timers can be garbage-collected, allocating a fresh timer + channel on every hot-loop message creates unnecessary GC pressure compared to `timer.Reset`.
+
+## The `for-select` Loop & The `break` Trap
+
+Every long-running goroutine needs an exit path via `<-ctx.Done()`, including on blocked sends. Watch out for unscoped `break`:
+
+**❌ Naive `break` (Stays in the Loop!)**
+
+::code-wrapper{language="go"}
+```go
+for {
+	select {
+	case <-ctx.Done():
+		break // only exits select, NOT the for loop!
+	case v := <-ch:
+		process(v)
+	}
+}
+```
+::
+
+**✅ Pro Fix (`return` or Labeled `break`)**
+
+::code-wrapper{language="go"}
+```go
 loop:
-	for {
+for {
+	select {
+	case <-ctx.Done():
+		break loop // exits the outer for loop cleanly
+	case v, ok := <-ch:
+		if !ok { return }
 		select {
-		case <-done:
-			break loop  // ✅ labeled break exits the for loop
-		case v := <-ch:
-			process(v)
+		case out <- transform(v):
+		case <-ctx.Done():
+			return
 		}
 	}
 }
 ```
 ::
 
-## Fan-In — Merging Multiple Channels
+**Why**: In Go, an unlabeled `break` terminates the innermost `for`, `switch`, or `select` — so inside `select`, it jumps right back to the next `for` iteration.
+
+## Fan-In & Fan-Out Multiplexing
+
+**Fan-In** merges $N$ input streams into one output channel, closing the output only after every forwarder exits (using Go 1.25+ `wg.Go`):
 
 ::code-wrapper{language="go"}
 ```go
-// Fan-in: merge multiple input channels into one output.
-// Each input channel gets a goroutine that forwards to the output.
-
-func fanIn[T any](ctx context.Context, channels ...<-chan T) <-chan T {
+func fanIn[T any](ctx context.Context, chans ...<-chan T) <-chan T {
 	out := make(chan T)
 	var wg sync.WaitGroup
-
-	for _, ch := range channels {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for _, ch := range chans {
+		wg.Go(func() {
 			for v := range ch {
 				select {
 				case out <- v:
 				case <-ctx.Done():
-					return  // cancelled — stop forwarding
+					return
 				}
 			}
-		}()
+		})
 	}
-
-	// Close out after all forwarders finish
-	go func() {
-		wg.Wait()
-		close(out)
-	}()
-
+	go func() { wg.Wait(); close(out) }()
 	return out
-}
-
-// Usage:
-func main() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	ch1 := generate(ctx, 1, 2, 3)
-	ch2 := generate(ctx, 4, 5, 6)
-	ch3 := generate(ctx, 7, 8, 9)
-
-	merged := fanIn(ctx, ch1, ch2, ch3)
-	for v := range merged {
-		fmt.Println(v)  // 1-9 in some order (concurrent)
-	}
 }
 ```
 ::
 
-## Fan-Out — Distributing Work
+**Fan-Out** distributes one job stream across a bounded pool of `workers` goroutines so backpressure propagates naturally when `jobs` fills up:
 
 ::code-wrapper{language="go"}
 ```go
-// Fan-out: distribute work from one channel to multiple workers.
-// Workers run concurrently, each processing jobs from the shared channel.
-
-func fanOut(ctx context.Context, jobs <-chan Job, numWorkers int) <-chan Result {
-	results := make(chan Result)
+func fanOut(ctx context.Context, jobs <-chan Job, workers int) <-chan Result {
+	res := make(chan Result)
 	var wg sync.WaitGroup
-
-	for i := 0; i < numWorkers; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for job := range jobs {
+	for range workers {
+		wg.Go(func() {
+			for j := range jobs {
 				select {
-				case results <- process(ctx, job):
+				case res <- run(ctx, j):
 				case <-ctx.Done():
 					return
 				}
 			}
-		}(i)
+		})
 	}
-
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	return results
+	go func() { wg.Wait(); close(res) }()
+	return res
 }
 ```
 ::
 
-## Priority Select — The Nested Pattern
+## Priority Select & Non-Blocking Drops
+
+Because `select` picks ready cases uniformly at random, enforce priority by checking the high-priority channel in a non-blocking `select` first:
 
 ::code-wrapper{language="go"}
 ```go
-// select picks randomly among ready cases — no priority.
-// For priority, use a nested select: try the priority case first
-// (non-blocking), then fall back to a regular select.
-
-func prioritySelect(high, low <-chan int) {
-	for {
-		// First, non-blocking check on high-priority channel:
-		select {
-		case v := <-high:
-			fmt.Println("HIGH:", v)
-			continue
-		default:
-		}
-
-		// Then, regular select on both:
-		select {
-		case v := <-high:
-			fmt.Println("HIGH:", v)
-		case v := <-low:
-			fmt.Println("LOW:", v)
-		}
-	}
-}
-// This drains high before processing low. But ⚠️ if high is always
-// ready, low starves — use a separate goroutine or time-based fairness.
-```
-::
-
-## The Done Channel Pattern (Pre-Context)
-
-::code-wrapper{language="go"}
-```go
-// Before context.Context, the done channel was the standard cancellation pattern.
-// context generalizes this — but the pattern is still useful to understand.
-
-func workerDone(input <-chan int, done <-chan struct{}) {
-	for {
-		select {
-		case v, ok := <-input:
-			if !ok {
-				return
-			}
-			process(v)
-		case <-done:
-			return  // cancellation signal — close(done) to broadcast
-		}
-	}
-}
-
-// ✅ Prefer context.Context (which wraps this pattern):
-func workerCtx(ctx context.Context, input <-chan int) error {
-	for {
-		select {
-		case v, ok := <-input:
-			if !ok {
-				return nil
-			}
-			if err := process(ctx, v); err != nil {
-				return err
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-```
-::
-
-## Non-Blocking Operations with `default`
-
-::code-wrapper{language="go"}
-```go
-// default makes select non-blocking — runs default if no case is ready.
-
-func nonBlocking(input <-chan int) {
+for {
 	select {
-	case v := <-input:
-		fmt.Println("got:", v)
+	case msg := <-high:
+		handle(msg)
+		continue
 	default:
-		fmt.Println("no value ready")
 	}
-}
-
-// ─── Drop pattern: send if room, drop if full ───
-func dropPattern(events chan<- Event, e Event) {
 	select {
-	case events <- e:  // sent
-	default:
-		log.Printf("dropping event (queue full): %+v", e)  // drop
+	case msg := <-high:
+		handle(msg)
+	case msg := <-low:
+		handle(msg)
 	}
 }
-// Use for metrics/events where dropping under load is acceptable.
-// Without default, a full channel blocks the producer → backpressure.
-
-// ⚠️ Don't use default in a for-select loop — it causes a busy-spin (100% CPU).
-// Only use default for one-shot non-blocking checks.
 ```
 ::
 
-## Production Pattern — Graceful Shutdown
+For telemetry or metrics where shedding load beats stalling request handlers, pair a buffered channel with `default`:
 
 ::code-wrapper{language="go"}
 ```go
-func runServer(ctx context.Context, jobs <-chan Job) error {
-	// Process jobs until context is cancelled
-	for {
-		select {
-		case job, ok := <-jobs:
-			if !ok {
-				return nil  // jobs channel closed — clean exit
-			}
-			if err := process(ctx, job); err != nil {
-				return fmt.Errorf("process job %d: %w", job.ID, err)
-			}
-		case <-ctx.Done():
-			// Drain in-flight jobs (optional), then exit
-			return ctx.Err()
-		}
-	}
-}
-
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(),
-		syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	jobs := make(chan Job, 100)
-	// ... start job producers ...
-
-	if err := runServer(ctx, jobs); err != nil &&
-		!errors.Is(err, context.Canceled) {
-		log.Fatal(err)
-	}
+select {
+case metricsCh <- event:
+default:
+	droppedEvents.Add(1) // queue full — shed immediately
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `for { select { ... } }` as the standard concurrent loop — always include a `<-ctx.Done()` case so the goroutine can exit. A select loop without an exit path is a leak.
-- **Idiom**: use `time.NewTimer` + `Stop` in tight loops, not `time.After` — `time.After` leaks the timer goroutine until it fires. In hot loops, this accumulates thousands of leaked timers.
-- **Idiom**: use `default` for non-blocking sends/receives — "try to send, drop if full" for metrics/events where dropping under load is acceptable. Without `default`, a full channel blocks the producer.
-- **Idiom**: use `select` with `<-ctx.Done()` in every blocking wait — lets the goroutine exit even if the channel never produces. Without the done case, a blocked `<-ch` can't be cancelled.
-- **Idiom**: for priority among cases, use a nested select — first a non-blocking select on the priority channel (`case v := <-priority: ...; default:`), then a regular select. Go's `select` is random, not prioritized.
-- **Debug**: `break` in a `for-select` only breaks the `select`, not the `for` — use `return` or `break loop` (labeled) to exit the loop.
+- **Idiom**: Always guard both receives and sends with `case <-ctx.Done():` inside pipelines — an unguarded `out <- val` leaks the goroutine forever if downstream stops reading.
+- **Performance**: Reuse a single `time.NewTimer` with `timer.Reset(d)` inside hot `for-select` loops instead of allocating `time.After(d)` on every iteration.
+- **Idiom**: Set closed input channels to `nil` when merging fixed channels (`ch1 = nil`) to disable exhausted branches without spawning extra goroutines.
+- **Safety**: Use `signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)` in `main` so OS shutdown signals automatically close `<-ctx.Done()` across every `select` loop.
+- **Debug**: Never place an empty `default:` inside an unthrottled `for { select { ... } }` loop — it turns a parking wait into a 100% CPU busy-spin.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`select {}` blocks forever**: no cases, no default — permanent block. Used to keep a goroutine alive, but a bug if unintended.
-- **`select` with only `default` runs the default and continues**: a no-op.
-- **Random selection among ready cases**: no priority. Don't rely on case order.
-- **`time.After` leaks**: the timer's goroutine lingers until the duration elapses, even if the `select` took another case. In hot loops, use `time.NewTimer` + `Stop`.
-- **`default` makes the select non-blocking**: if you want to block (wait for a case), omit `default`.
-- **A nil channel case is never ready**: `select { case x := <-nilch: ... }` never fires. Useful for disabling cases, a footgun if unintended.
-- **Sending to a closed channel panics inside `select`**: same rule as outside — `select` doesn't protect against sends on closed channels.
-- **`for-select` with `break` only breaks the `select`**: the `for` continues. Use `return` or labeled `break` to exit the loop.
-- **Starvation**: if one case is always ready, another may never be picked (random helps, but isn't fair). Use separate goroutines or explicit scheduling.
-
-## 🧠 Quick Quiz
+- **Gotcha (`break` scope)**: `break` inside `select` only breaks out of `select`, never the enclosing `for` loop. Use `return` or `break label`.
+- **Gotcha (Expression evaluation order)**: In `select { case out <- slowCompute(): ... }`, `slowCompute()` runs *before* `select` checks whether `out` can accept a send! Compute values only when ready, or guard with a two-step state variable.
 
 ::code-wrapper{language="go"}
 ```go
-func main() {
-	ch := make(chan int, 1)
-	ch <- 1
+select {
+case out <- expensiveCall(): // expensiveCall() ALWAYS runs even if default fires!
+default:
+}
+```
+::
 
-	select {
-	case v := <-ch:
-		fmt.Println("received", v)
-	case ch <- 2:
-		fmt.Println("sent 2")
+- **Gotcha (Closed-channel spin)**: A closed channel is *always* ready and yields `(zero, false)`. Forgetting the `, ok` check in a `for-select` spins at millions of iterations per second processing zero values.
+- **Gotcha (Send on closed channel)**: `select` does **not** catch panics from sending to a closed channel — even if `default` or another case is also ready, picking the closed send panics immediately.
+- **Gotcha (Priority starvation)**: In the nested priority `select` pattern, a continuously flooded `high` channel starves `low` completely. Cap consecutive high-priority drains if fairness is required.
+
+## 🔍 Spot the Bug
+
+Why does this worker suddenly peg one CPU core at 100% as soon as the producer closes `jobs`?
+
+::code-wrapper{language="go"}
+```go
+func worker(ctx context.Context, jobs <-chan int) {
+	for {
+		select {
+		case j := <-jobs:
+			fmt.Println("job:", j)
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 ```
 ::
 
-Which case runs?
-::
 <details>
 <summary>Answer</summary>
 
-The **receive case** runs:
+When `jobs` is closed, `<-jobs` never blocks again — it immediately returns the zero value `0` on every iteration, spamming `"job: 0"` in an infinite tight loop!
 
-::code-wrapper{language="text"}
-```text
-received 1
+Always check `, ok` when receiving inside a `for-select` loop (or set `jobs = nil` if waiting on other channels):
+
+::code-wrapper{language="go"}
+```go
+case j, ok := <-jobs:
+	if !ok {
+		return // channel closed — exit cleanly
+	}
+	fmt.Println("job:", j)
 ```
 ::
-
-Both cases could be ready:
-- `case v := <-ch`: ready — there's a buffered value (1)
-- `case ch <- 2`: NOT ready — the buffer is full (capacity 1, already has 1)
-
-So only the receive case is ready. It runs, printing "received 1".
-
-After the receive, the buffer is empty — but the `select` already chose. The `ch <- 2` send case was not ready (buffer was full), so it was never considered.
-
-If the buffer had capacity 2 (`make(chan int, 2)`), both cases would be ready, and `select` would pick one at random.
 
 </details>
 
 ## 📚 What's Next
 
-→ [19 — sync Package](/go/19-sync-package) — Mutex, RWMutex, WaitGroup, Once, Cond, Pool, and Map — the lower-level synchronization primitives.
+→ [19 — sync Package](/go/19-sync-package) — `Mutex`, `RWMutex`, `WaitGroup`, `Once`, `Cond`, `Pool`, and `Map` — low-level memory synchronization primitives.

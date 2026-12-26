@@ -7,7 +7,9 @@ tags: ["comprehensions", "generators"]
 
 # 09 — Comprehensions & Generators
 
-**Practice goal** · Compute two aggregates in one pass over a generator.
+Comprehensions and generators embody Python's core split between **eager containers** and **lazy streams**. While a list, set, or dict comprehension allocates every result upfront in RAM, a generator holds a suspended CPython execution frame on the heap — advancing one bytecode slice per `next()` call so you can stream a 100 GB log file using a few kilobytes of memory. The pro shift is knowing when lazy streaming saves gigabytes and when single-pass exhaustion will silently zero out your second calculation.
+
+**Practice goal** · Compute multiple aggregates cleanly without falling into the exhausted-generator trap.
 
 ## Quick prediction
 
@@ -15,414 +17,237 @@ What happens here, and why?
 
 ::code-wrapper{language="python"}
 ```python
-g = (x for x in range(3)); print(sum(g), sum(g))
+g = (x for x in range(4)); print(sum(g), sum(g))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 3 then 0. The first pass exhausts the generator.
+Prints `6 0`. A generator expression is a **one-shot iterator**. The first `sum(g)` pulls every item until `StopIteration` is raised; the second `sum(g)` sees an already-exhausted generator, iterates zero items without error, and returns `0`.
 
 </details>
 
 ## The Four Comprehension Forms
 
+Brackets choose the eager container (`[]` list, `{}` set, `{k: v}` dict), while parentheses `()` create a **lazy generator object** — there is no "tuple comprehension" unless you pass a generator expression to `tuple(...)`.
+
 ::code-wrapper{language="python"}
 ```python
 nums = [1, 2, 2, 3]
-
-print([n * 2 for n in nums])          # list → [2, 4, 4, 6]
-print({n * 2 for n in nums})          # set  → {2, 4, 6}
-print({n: n * 2 for n in nums})       # dict → {1: 2, 2: 4, 3: 6}
-print((n * 2 for n in nums))          # generator → <generator object ...> (lazy!)
-
-print(tuple(n * 2 for n in nums))     # (2, 4, 4, 6) — there is no "tuple comprehension"
+print([n * 2 for n in nums])       # list → [2, 4, 4, 6]
+print({n * 2 for n in nums})       # set  → {2, 4, 6}
+print({n: n * 2 for n in nums})    # dict → {1: 2, 2: 4, 3: 6}
+print(tuple(n * 2 for n in nums))  # tuple via lazy genexpr → (2, 4, 4, 6)
 ```
 ::
 
-### Filter `if` vs value `if ... else` — position matters
+### Filter `if` vs Value `if ... else`
 
-::code-wrapper{language="python"}
-```python
-nums = range(5)
-
-print([n for n in nums if n % 2])              # [1, 3]           — filter at the END
-print([n if n % 2 else 0 for n in nums])       # [0, 1, 0, 3, 0]  — choose value at the START
-
-# [n for n in nums if n % 2 else 0]            # SyntaxError — else not allowed in a filter
-```
-::
-
-### Comprehension variables don't leak
+Trailing `if cond` filters elements out (changing length); leading `a if cond else b` transforms every kept element (preserving length). Comprehension loop variables stay scoped inside the comprehension and never leak outward:
 
 ::code-wrapper{language="python"}
 ```python
 x = "outer"
-squares = [x * x for x in range(3)]
-print(x)          # 'outer' — the comprehension has its own scope (Python 3)
-
-for x in range(3):
-    pass
-print(x)          # 2 — a normal for loop DOES leak its variable
+kept = [x for x in range(5) if x % 2]            # [1, 3] — filter at END
+mapped = [x if x % 2 else -1 for x in range(5)]  # [-1, 1, -1, 3, -1] — value at START
+print(kept, mapped, x)                           # x is still 'outer'!
 ```
 ::
 
-### Generators are lazy — they see later changes
+### Multi-Clause Comprehensions (Read Left-to-Right)
+
+Multiple `for` clauses nest in the exact top-to-bottom order you would write regular `for` loops. Stop at two clauses — anything deeper belongs in a clean helper function or generator!
 
 ::code-wrapper{language="python"}
 ```python
-n = 1
-gen = (x * n for x in range(3))
-n = 100
-print(list(gen))   # [0, 100, 200]  ← uses n at the time each item is PRODUCED
-
-nums = [1, 2, 3]
-gen = (x * 10 for x in nums)   # BUT the first iterable is grabbed immediately
-nums = [7, 8]
-print(list(gen))   # [10, 20, 30]  ← still the OLD list
+matrix = [[1, 2, 3], [4, 5, 6]]
+flat = [val for row in matrix for val in row]
+transposed = [[row[c] for row in matrix] for c in range(3)]
+print(flat, transposed)            # [1, 2, 3, 4, 5, 6] [[1, 4], [2, 5], [3, 6]]
 ```
 ::
 
-**Why**: in a generator expression, only the **first** `for ... in <iterable>` is evaluated right away. Everything else runs later, when you iterate.
+## Generator Functions & `yield`
 
-### `in` on a generator consumes it
+Any function with `yield` in its body compiles into a **generator factory**. Calling it runs zero lines of body code — instead, it returns a paused generator whose stack frame resumes at each `next()` and freezes at each `yield`:
+
+::code-wrapper{language="python"}
+```python
+def countdown(n: int):
+    while n > 0:
+        yield n                    # freezes local frame and hands n to caller
+        n -= 1
+
+gen = countdown(2)                 # body hasn't started yet!
+print(next(gen), next(gen))        # 2 1 (a third next(gen) raises StopIteration)
+```
+::
+
+Because only one item lives in memory at a time, generator pipelines stream arbitrarily huge files safely:
+
+::code-wrapper{language="python"}
+```python
+from pathlib import Path
+
+def iter_errors(path: Path):
+    with path.open(encoding="utf-8") as f:
+        for line in f:             # file object itself streams 1 line at a time
+            if "ERROR" in line:
+                yield line.strip()
+```
+::
+
+## `yield from` — Sub-Generator Delegation
+
+`yield from sub_iter` delegates iteration directly to `sub_iter` (including forwarding `.send()`, `.throw()`, and `.close()` signals), making recursive tree traversal crisp and concise:
+
+::code-wrapper{language="python"}
+```python
+def flatten(items):
+    for item in items:
+        if isinstance(item, list):
+            yield from flatten(item)
+        else:
+            yield item
+
+print(list(flatten([1, [2, [3, 4]], 5])))  # [1, 2, 3, 4, 5]
+```
+::
+
+## The Single-Use Exhaustion Trap
+
+Iterating an exhausted generator never raises an exception — it silently produces zero items. Even a membership check like `3 in gen` consumes items up to and including `3`!
 
 ::code-wrapper{language="python"}
 ```python
 gen = (x for x in [1, 2, 3, 4])
-print(3 in gen)     # True — but it read 1, 2, 3 to find it
-print(list(gen))    # [4]  — only what's left
+print(2 in gen)                    # True — consumed 1 and 2!
+print(list(gen))                   # [3, 4] — 1 and 2 are gone forever
 ```
 ::
 
-## Nested Comprehensions and Multiple Clauses
+When a function needs two passes over filtered records, either materialize a `list` once or compute both metrics in a single loop:
 
 ::code-wrapper{language="python"}
 ```python
-# Multiple `for` clauses — equivalent to nested loops, left-to-right
-pairs = [(x, y) for x in range(3) for y in range(2)]
-print(pairs)   # [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
+# ❌ Naive: second pass reads an empty generator → count is always 0
+def stats_bad(data: list[int]) -> tuple[int, int]:
+    pos = (x for x in data if x > 0)
+    return sum(pos), sum(1 for _ in pos)
 
-# Equivalent nested-loop form, for comparison:
-pairs_manual = []
-for x in range(3):
-    for y in range(2):
-        pairs_manual.append((x, y))
-assert pairs == pairs_manual
-
-# Multiple `if` clauses — combined with implicit AND
-filtered = [x for x in range(50) if x % 2 == 0 if x % 3 == 0]
-print(filtered)   # [0, 6, 12, 18, 24, 30, 36, 42, 48] — divisible by BOTH 2 and 3
-
-# A truly nested comprehension (comprehension INSIDE a comprehension)
-matrix = [[1, 2, 3], [4, 5, 6]]
-transposed = [[row[i] for row in matrix] for i in range(3)]
-print(transposed)   # [[1, 4], [2, 5], [3, 6]]
+# ✅ Pro: materialize to list when data fits in RAM and needs 2+ passes
+def stats_good(data: list[int]) -> tuple[int, int]:
+    pos = [x for x in data if x > 0]
+    return sum(pos), len(pos)
 ```
 ::
 
-**Best practice**: comprehensions with more than 2 `for` clauses or nested conditionals rapidly become unreadable — at that point, a plain `for` loop (or breaking into a named helper function) is more maintainable than cramming logic into one expression. Comprehensions are for clarity, not for code-golf.
+## `itertools` — Zero-Copy Stream Combinators
 
-## Generator Functions and `yield`
-
-A function containing `yield` becomes a **generator function** — calling it doesn't run the body; it returns a generator object. Execution happens lazily, one `yield` at a time, pausing and resuming state between calls.
-
-::code-wrapper{language="python"}
-```python
-def count_up_to(n):
-    print("starting")
-    i = 1
-    while i <= n:
-        yield i          # pauses here, returns i, resumes on next()
-        i += 1
-    print("finished")
-
-gen = count_up_to(3)
-print(gen)                 # <generator object count_up_to at 0x...> — NOTHING printed yet!
-
-print(next(gen))             # prints "starting", then returns 1
-print(next(gen))               # returns 2 (resumes right after the yield)
-print(next(gen))                 # returns 3
-print(next(gen))                   # prints "finished", then raises StopIteration
-```
-::
-
-This lazy, resumable execution is fundamentally different from a normal function, which runs top-to-bottom in one shot and has no persistent state between calls.
-
-### Real-world use: processing data too large to fit in memory
-
-::code-wrapper{language="python"}
-```python
-def read_large_log(path):
-    """Yield one parsed line at a time — never loads the whole file into memory."""
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if "ERROR" in line:
-                yield line.strip()
-
-# Even a 50GB log file works fine — only one line is in memory at a time
-for error_line in read_large_log("app.log"):
-    print(error_line)
-```
-::
-
-Compare to the eager alternative, which would load the entire file into a list before processing anything:
-
-::code-wrapper{language="python"}
-```python
-def read_large_log_eager(path):
-    with open(path, encoding="utf-8") as f:
-        lines = f.readlines()          # ENTIRE file in memory at once
-    return [line.strip() for line in lines if "ERROR" in line]
-```
-::
-
-## `yield from` — Delegating to a Sub-Generator
-
-::code-wrapper{language="python"}
-```python
-def inner():
-    yield 1
-    yield 2
-    yield 3
-
-def outer():
-    yield "start"
-    yield from inner()     # delegates — yields 1, 2, 3 as if outer produced them directly
-    yield "end"
-
-print(list(outer()))   # ['start', 1, 2, 3, 'end']
-```
-::
-
-`yield from` is more than sugar for a manual loop — it also correctly forwards `.send()`, `.throw()`, and the sub-generator's return value, which a naive `for x in inner(): yield x` does not.
-
-::code-wrapper{language="python"}
-```python
-def flatten(nested):
-    for item in nested:
-        if isinstance(item, list):
-            yield from flatten(item)    # recursive delegation
-        else:
-            yield item
-
-data = [1, [2, 3, [4, 5]], 6, [7, [8, [9]]]]
-print(list(flatten(data)))   # [1, 2, 3, 4, 5, 6, 7, 8, 9]
-```
-::
-
-## Generators Are Single-Use — The Trap
-
-::code-wrapper{language="python"}
-```python
-def get_evens(n):
-    for i in range(n):
-        if i % 2 == 0:
-            yield i
-
-evens = get_evens(10)
-print(sum(evens))     # 20  (0+2+4+6+8)
-print(sum(evens))       # 0  — ALREADY EXHAUSTED! Not an error, just silently empty.
-print(list(evens))        # []
-```
-::
-
-**This is a genuinely dangerous trap**: iterating an exhausted generator raises no error and no warning — it simply produces zero items, silently. Code that assumes a generator can be iterated multiple times (like a list) will not crash; it will quietly compute wrong results (sums of zero, empty result sets) that can slip through code review and testing if the test only checks the first consumption.
-
-::code-wrapper{language="python"}
-```python
-# WRONG — reuses a generator expression across two consumptions
-def process(data):
-    filtered = (x for x in data if x > 0)
-    total = sum(filtered)
-    count = sum(1 for _ in filtered)   # filtered is ALREADY exhausted — count is always 0!
-    return total, count
-
-print(process([1, -2, 3, -4, 5]))   # (9, 0)  — count is wrong!
-
-# RIGHT — materialize once if you need multiple passes, or recompute
-def process_fixed(data):
-    filtered = [x for x in data if x > 0]   # a LIST — reusable
-    total = sum(filtered)
-    count = len(filtered)
-    return total, count
-
-print(process_fixed([1, -2, 3, -4, 5]))   # (9, 3) — correct
-```
-::
-
-## `itertools` — The Standard Library's Generator Toolkit
+Generators do not support `len()` or `gen[:5]` slicing. Reach for `itertools` to slice, chain, and group lazy streams in $O(1)$ memory:
 
 ::code-wrapper{language="python"}
 ```python
 import itertools
 
-# chain — iterate multiple iterables as one, without concatenating them
-for x in itertools.chain([1, 2], [3, 4], [5]):
-    print(x, end=" ")   # 1 2 3 4 5
-print()
-
-# islice — slice a generator/iterator (regular slicing doesn't work on generators!)
-gen = (x ** 2 for x in range(100))
-first_five = list(itertools.islice(gen, 5))
-print(first_five)   # [0, 1, 4, 9, 16]
-
-# groupby — group CONSECUTIVE equal elements (requires pre-sorted input!)
-data = [("fruit", "apple"), ("fruit", "banana"), ("veg", "carrot")]
-for key, group in itertools.groupby(data, key=lambda x: x[0]):
-    print(key, list(group))
-# fruit [('fruit', 'apple'), ('fruit', 'banana')]
-# veg [('veg', 'carrot')]
-
-# product — cartesian product, replaces nested for loops
-for combo in itertools.product([1, 2], ["a", "b"]):
-    print(combo, end=" ")   # (1, 'a') (1, 'b') (2, 'a') (2, 'b')
-print()
-
-# permutations / combinations
-print(list(itertools.permutations([1, 2, 3], 2)))
-# [(1, 2), (1, 3), (2, 1), (2, 3), (3, 1), (3, 2)]
-print(list(itertools.combinations([1, 2, 3], 2)))
-# [(1, 2), (1, 3), (2, 3)]
-
-# count, cycle, repeat — INFINITE iterators, always pair with islice/break/zip
-counter = itertools.count(start=10, step=5)
-print(list(itertools.islice(counter, 4)))   # [10, 15, 20, 25]
+stream = itertools.chain([10, 20], (x * 10 for x in range(3, 6)))
+top_four = list(itertools.islice(stream, 4))
+pairs = list(itertools.batched(top_four, 2))   # Python 3.12+ chunking!
+print(top_four, pairs)             # [10, 20, 30, 40] [(10, 20), (30, 40)]
 ```
 ::
 
-### The `groupby` gotcha: it only groups adjacent elements
+### The `itertools.groupby` Adjacency Trap
+
+Unlike SQL `GROUP BY`, `itertools.groupby` only groups **consecutive** runs of identical keys. Always sort by the exact same key function first!
 
 ::code-wrapper{language="python"}
 ```python
 import itertools
 
-# WRONG assumption: groupby groups ALL matching elements, like SQL GROUP BY
-data = ["apple", "banana", "avocado", "blueberry"]   # NOT sorted by first letter!
-for key, group in itertools.groupby(data, key=lambda w: w[0]):
-    print(key, list(group))
-# a ['apple']
-# b ['banana']
-# a ['avocado']       <- a NEW "a" group, because it's not adjacent to the first!
-# b ['blueberry']
-
-# RIGHT — sort first if you want true "all items with this key" grouping
-for key, group in itertools.groupby(sorted(data, key=lambda w: w[0]), key=lambda w: w[0]):
-    print(key, list(group))
-# a ['apple', 'avocado']
-# b ['banana', 'blueberry']
+words = ["ant", "bee", "ape"]
+# ❌ Unsorted: produces 'a', 'b', and a duplicate 'a' group!
+# ✅ Sorted by key first: merges all matching keys cleanly
+by_first = sorted(words, key=lambda w: w[0])
+groups = {k: list(g) for k, g in itertools.groupby(by_first, key=lambda w: w[0])}
+print(groups)                      # {'a': ['ant', 'ape'], 'b': ['bee']}
 ```
 ::
 
-## Generator Expressions vs List Comprehensions — When to Use Which
+## Two-Way Generators with `.send()`
+
+A `yield` expression can also *receive* a value sent via `gen.send(val)`, provided you first advance ("prime") the generator to its initial `yield` using `next(gen)`:
 
 ::code-wrapper{language="python"}
 ```python
-# When the result is consumed ONCE and immediately (sum, max, any, all, join) —
-# use a generator expression, saves memory, no intermediate list ever built
-total = sum(x ** 2 for x in range(1_000_000))     # note: no extra parens needed
-                                                      # when it's the sole function argument
-
-# When you need to iterate multiple times, index into it, or call len() —
-# use a list comprehension, you need the materialized container
-squares = [x ** 2 for x in range(10)]
-print(squares[3])       # works — lists support indexing
-print(len(squares))       # works — lists support len()
-
-# gen = (x ** 2 for x in range(10))
-# gen[3]        # TypeError: 'generator' object is not subscriptable
-# len(gen)        # TypeError: object of type 'generator' has no len()
-```
-::
-
-## `send()` — Two-Way Communication with Generators (Advanced)
-
-Generators can receive values, not just produce them, via `.send()`. This underpins the pre-`async`/`await` coroutine style still occasionally seen in older codebases.
-
-::code-wrapper{language="python"}
-```python
-def running_average():
+def running_total():
     total = 0
-    count = 0
-    average = None
     while True:
-        value = yield average    # yields the CURRENT average, receives the NEXT value
-        total += value
-        count += 1
-        average = total / count
+        val = yield total          # yields current total, receives next val
+        total += val
 
-avg_gen = running_average()
-next(avg_gen)               # "prime" the generator — advances to the first yield
-print(avg_gen.send(10))       # 10.0
-print(avg_gen.send(20))         # 15.0
-print(avg_gen.send(30))           # 20.0
+acc = running_total()
+next(acc)                          # prime to first yield (returns 0)
+print(acc.send(10), acc.send(25))  # 10 35
 ```
 ::
-
-Generators must be **primed** with an initial `next()` before the first `.send()` — sending a value to a freshly-created, un-primed generator raises `TypeError: can't send non-None value to a just-started generator`, because there's no `yield` expression yet waiting to receive it.
 
 ## 💡 Tips & Tricks
 
-- **`any()`/`all()` short-circuit — pair them with generator expressions for early exit** — `any(x > 100 for x in huge_iterable)` stops at the first `True`, never materializing the rest of the sequence; using a list comprehension there would waste time and memory building results you'll immediately discard.
-- **`sum()`, `max()`, `min()`, `sorted()` all accept a generator expression directly, no extra parens needed as the sole argument** — `max(len(w) for w in words)` is valid; you only need explicit parens `max((len(w) for w in words), default=0)` when passing additional arguments like `default`.
-- **Generator functions are the idiomatic way to make a class iterable** — defining `__iter__` as a generator function (`def __iter__(self): yield from self._items`) is simpler than manually implementing `__next__` and tracking state — covered fully in chapter 14 and 19.
-- **`itertools.islice` is how you "slice" an infinite or large generator** — regular slice syntax (`gen[:5]`) doesn't work on generators; `itertools.islice(gen, 5)` does, and works even on infinite generators like `itertools.count()`.
-- **Generator expressions inside function calls don't need double parentheses** — `sum(x for x in range(10))` not `sum((x for x in range(10)))` — the outer call parens double as the generator's parens when it's the only argument.
+- **Performance**: Pair `any()` and `all()` with generator expressions (`any(u.is_admin for u in users)`) — they short-circuit on the very first match without building an unused boolean list.
+- **Clarity**: Drop redundant inner parentheses when a generator expression is a function's sole argument: write `sum(x * x for x in nums)`, not `sum((x * x for x in nums))`.
+- **Idiom**: Use `itertools.batched(iterable, n)` (Python 3.12+) to chunk database inserts or API payloads cleanly without fragile slice-index loops.
+- **Memory**: Implement `__iter__` on custom container classes as a tiny generator (`def __iter__(self): yield from self._rows`) instead of writing a separate stateful iterator class.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Generators are single-use — exhausting one silently yields nothing on further iteration, with no error** — this is the most dangerous gotcha in this chapter because it fails silently rather than raising; always materialize to a list first if you need more than one pass over the data.
-- **`itertools.groupby` only groups *consecutive* matching elements, not all elements sharing a key** — it is not a `GROUP BY`; forgetting to sort the input first produces multiple small groups with duplicate keys scattered throughout the output instead of one group per key.
-- **Infinite iterators (`itertools.count`, `itertools.cycle`, `itertools.repeat()` with no `times`) will hang a program forever if not paired with `islice`, `break`, `zip` against a finite iterable, or a manual counter** — a bare `for x in itertools.count(): print(x)` never terminates.
-- **A generator's local variables are only garbage-collected once the generator is exhausted, `.close()`d, or falls out of scope** — a generator paused mid-iteration (never exhausted, never explicitly closed, still referenced) keeps its entire local stack frame — including any open file handles or large local variables — alive indefinitely; wrap generator-based file readers in `with` blocks inside the generator body so cleanup happens even on early `.close()`/garbage collection via `GeneratorExit`.
-- **Priming is required before the first `.send()`, but not before the first `next()`** — calling `.send(value)` (with a non-`None` value) on a freshly created, never-advanced generator raises `TypeError`; you must call `next(gen)` (or `gen.send(None)`, equivalent) once first to advance it to its first `yield` expression.
-
-## 🧠 Spot the Bug
-
-A data pipeline function looks correct but produces wrong statistics in production. What's wrong?
+- **Early vs Late Evaluation in Genexprs**: In `(x * scale for x in items)`, CPython evaluates the outermost `items` iterable **immediately** at creation time, while `x * scale` (and inner `for`/`if` clauses) bind `scale` **lazily** when iterated!
 
 ::code-wrapper{language="python"}
 ```python
-def get_valid_readings(sensor_data):
-    return (reading for reading in sensor_data if reading is not None and reading >= 0)
+scale, items = 2, [1, 2]
+g = (x * scale for x in items)
+scale, items = 100, [9, 9]         # scale change is seen; items rebind is NOT!
+print(list(g))                     # [100, 200]
+```
+::
 
-def analyze(sensor_data):
-    valid = get_valid_readings(sensor_data)
-    total = sum(valid)
-    count = sum(1 for _ in valid)
-    average = total / count if count else 0
-    return {"total": total, "count": count, "average": average}
+- **Dangling Open Resources**: A generator paused mid-stream holds its local frame (and any `with open(...)` handle) open until exhausted, garbage-collected, or explicitly closed with `gen.close()` (or `contextlib.closing(gen)`).
+- **Infinite Iterator Hang**: `itertools.count()`, `cycle()`, and `repeat(x)` never stop on their own — always bound them with `islice`, `zip` against a finite iterable, or an explicit `break`.
+- **Unprimed `.send()` Crash**: Calling `gen.send(42)` before an initial `next(gen)` raises `TypeError: can't send non-None value to a just-started generator`.
 
-print(analyze([10, None, 20, -5, 30]))
+## 🔍 Spot the Bug
+
+A telemetry report filters valid latency spikes and checks whether any spike breached the SLA before returning the mean. Why does `breached` report `True`, yet `avg` crashes or returns `0.0`?
+
+::code-wrapper{language="python"}
+```python
+def summarize_spikes(latencies: list[int]) -> dict[str, float | bool]:
+    spikes = (ms for ms in latencies if ms >= 100)
+    breached = any(ms >= 500 for ms in spikes)
+    items = list(spikes)
+    avg = sum(items) / len(items) if items else 0.0
+    return {"breached": breached, "avg": avg}
+
+print(summarize_spikes([120, 600, 200]))
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Prints `{'total': 60, 'count': 0, 'average': 0}` — `count` is wrong, and the ZeroDivisionError is only avoided by luck (the `if count else 0` guard). `get_valid_readings` returns a generator expression, which is consumed entirely by the first `sum(valid)` call. By the time `sum(1 for _ in valid)` runs, `valid` is already exhausted, so it iterates zero remaining items and returns `0`.
+Prints `{'breached': True, 'avg': 200.0}` — silently dropping `120` and `600` from the average (and returning `0.0` if `600` were last)! `any(ms >= 500 for ms in spikes)` consumes `120` and `600` from the `spikes` generator before short-circuiting on `600`, leaving only `[200]` for `list(spikes)`.
 
-The fix is to materialize the filtered readings once into a list, then compute both statistics from that reusable list:
+Materialize `spikes` as a list `[...]` upfront when you need both an `any()` check and a full average:
+
 ::code-wrapper{language="python"}
 ```python
-def analyze(sensor_data):
-    valid = list(get_valid_readings(sensor_data))
-    total = sum(valid)
-    count = len(valid)
-    average = total / count if count else 0
-    return {"total": total, "count": count, "average": average}
+def summarize_spikes(latencies: list[int]) -> dict[str, float | bool]:
+    spikes = [ms for ms in latencies if ms >= 100]
+    avg = sum(spikes) / len(spikes) if spikes else 0.0
+    return {"breached": any(ms >= 500 for ms in spikes), "avg": avg}
 ```
 ::
 
-**The lesson**: a generator is not a reusable "view" of data — it's a one-shot iterator. Any function or pipeline stage that needs to make more than one pass over the same generator's output must materialize it into a list (or use `itertools.tee` if the two consumers must run in lockstep and the data may be too large to fully materialize).
-
 </details>
-
-## Key Takeaways
-
-- List/set/dict comprehensions are eager and build a full container immediately; generator expressions (parens instead of brackets) are lazy and produce one value at a time on demand.
-- `yield` turns a function into a generator factory — calling it returns a paused generator object; nothing in the body runs until you iterate or call `next()`.
-- Generators are single-use: once exhausted, further iteration silently yields nothing (no error) — materialize to a list with `list(gen)` if you need multiple passes.
-- `yield from` delegates to a sub-generator/iterable, correctly forwarding values, exceptions, and return values — prefer it over a manual `for x in sub: yield x` loop, especially for recursive generators.
-- `itertools` provides efficient, lazy building blocks (`chain`, `islice`, `groupby`, `product`, `count`) — remember `groupby` only merges *consecutive* equal keys, so sort first if you want true grouping.

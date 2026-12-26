@@ -7,6 +7,8 @@ tags: ["design", "patterns"]
 
 # 23 — Design Patterns
 
+As a Vue codebase grows from 10 components to 300, raw `ref()` and props alone start tangling: sibling trees drill 8 props deep, UI primitives duplicate dropdown keyboard math, and global singletons mutate unpredictably from 40 files at once. Vue 3's Composition API unlocks clean architectural patterns—**read-only action stores**, **typed Provider/Consumer dependency injection**, **composable pipelines**, and **renderless slot components**—that decouple *how state behaves* from *how markup looks* while keeping every mutation traceable.
+
 **Practice goal** · Share a live count while blocking child mutation.
 
 ## Quick prediction
@@ -22,453 +24,195 @@ provide('limit', limit.value)
 <details>
 <summary>Check your reasoning</summary>
 
-Passes a snapshot. Provide a readonly ref to share reactive changes without giving children write access.
+`limit.value` unwraps the ref right now and passes a dead primitive snapshot (`number`), so descendants never see future updates. Pass `provide('limit', readonly(limit))` to share live reactivity while blocking children from mutating `.value`.
 
 </details>
 
-## Store Pattern — Module-Scoped Singleton
+## Pattern Selection Matrix
 
-::code-wrapper{language="typescript" filename="patterns/store.ts"}
+| Problem to Solve | Best Vue 3 Pattern | Avoid When... |
+|---|---|---|
+| Share headless reactive logic (fetch, timers, shortcuts) | **Composable Pipeline (`useX`)** | You need to inject wrapper DOM/template structure |
+| Reuse complex behavior while letting callers own 100% of HTML | **Renderless Scoped-Slot Component** | Pure JS logic with zero template slots (`useX` is lighter) |
+| Share subtree context (tabs, forms, modals, theme) without prop drilling | **Typed `InjectionKey` Provider / Consumer** | App-wide state needed inside router guards or SSR payload (use Pinia) |
+| Broadcast one-off ephemeral events (toast, shortcut trigger) | **Scoped Event Bus (`onScopeDispose`)** | Storing persistent domain state (turns into untraceable spaghetti) |
+
+## Read-Only Action Store (SPA Singleton)
+
+For small client-only SPAs without Pinia, keep reactive state private at module scope, expose `readonly()` views, and force all mutations through named action functions:
+
+::code-wrapper{language="typescript" filename="useTodoStore.ts"}
 ```typescript
-import { ref, readonly, computed, type Ref, type ComputedRef } from 'vue'
+import { computed, readonly, ref } from 'vue'
 
-// ── Store pattern: module-scoped reactive state + controlled mutations ──
-// Lightweight alternative to Pinia for simple global state.
-// State is private (module scope); only the returned API is public.
+const _todos = ref<{ id: string; text: string; done: boolean }[]>([])
 
-interface Todo {
-  id: string
-  text: string
-  done: boolean
-  createdAt: number
-}
-
-// ── Private state (module scope — not exported) ──────────
-const _todos: Ref<Todo[]> = ref([])
-const _filter: Ref<'all' | 'active' | 'done'> = ref('all')
-
-// ── Private mutation function (not exported) ────────────
-function _addTodo(text: string): void {
-  _todos.value.push({
-    id: crypto.randomUUID(),
-    text,
-    done: false,
-    createdAt: Date.now(),
-  })
-}
-
-// ── Public API (exported composable) ────────────────────
 export function useTodoStore() {
-  return {
-    // ── Read-only state: consumers can't mutate directly ──
-    todos: readonly(_todos),
-    filter: readonly(_filter),
-
-    // ── Computed getters: derived from state ──
-    filtered: computed(() => {
-      switch (_filter.value) {
-        case 'active': return _todos.value.filter(t => !t.done)
-        case 'done': return _todos.value.filter(t => t.done)
-        default: return _todos.value
-      }
-    }) as ComputedRef<Todo[]>,
-
-    remaining: computed(() => _todos.value.filter(t => !t.done).length),
-    total: computed(() => _todos.value.length),
-
-    // ── Actions: the ONLY way to mutate state ────────────
-    add(text: string) { _addTodo(text) },
-    toggle(id: string) {
-      const todo = _todos.value.find(t => t.id === id)
-      if (todo) todo.done = !todo.done
-    },
-    remove(id: string) {
-      _todos.value = _todos.value.filter(t => t.id !== id)
-    },
-    setFilter(f: 'all' | 'active' | 'done') { _filter.value = f },
-    clearDone() {
-      _todos.value = _todos.value.filter(t => !t.done)
-    },
+  const remaining = computed(() => _todos.value.filter(t => !t.done).length)
+  const add = (text: string) => _todos.value.push({ id: crypto.randomUUID(), text, done: false })
+  const toggle = (id: string) => {
+    const item = _todos.value.find(t => t.id === id)
+    if (item) item.done = !item.done
   }
+  return { todos: readonly(_todos), remaining, add, toggle }
 }
-
-// ── Why readonly: ──────────────────────────────────────
-// Consumers can read but can't write: todos.value.push(...) throws in dev.
-// Forces all mutations through the action API → traceable, debuggable.
-// All state changes go through known functions (add, toggle, remove, etc.).
 ```
 ::
 
-## Renderless Component — Logic via Scoped Slots
+If any consumer tries `todos.value.push(...)`, Vue warns and blocks the write—every state transition flows cleanly through `add` or `toggle`. *(Warning: never use module-scoped singletons in SSR; use Pinia or `useState` so state doesn't leak across HTTP requests!)*
 
-::code-wrapper{language="vue" filename="RenderlessToggle.vue"}
-```vue
-<script setup>
-import { ref, computed } from 'vue'
+## Renderless Components — Behavior via Scoped Slots
 
-// ── Renderless component: provides state, renders nothing itself ──
-// Parent has 100% control over the template via the scoped slot.
+A renderless component manages state, ARIA attributes, or focus logic and renders **only** `<slot />`, delegating 100% of visual markup to the parent via scoped slot props:
+
+::code-wrapper{language="html" filename="DisclosurePrimitive.vue"}
+```html
+<script setup lang="ts">
+import { ref } from 'vue'
 const isOpen = ref(false)
-
-function open() { isOpen.value = true }
-function close() { isOpen.value = false }
-function toggle() { isOpen.value = !isOpen.value }
+const toggle = () => { isOpen.value = !isOpen.value }
+const close = () => { isOpen.value = false }
 </script>
-
 <template>
-  <!-- ── Slot receives: state + actions ──────────────────── -->
-  <slot
-    :is-open="isOpen"
-    :open="open"
-    :close="close"
-    :toggle="toggle"
-  />
+  <slot :is-open="isOpen" :toggle="toggle" :close="close" />
 </template>
 ```
 ::
 
-::code-wrapper{language="vue" filename="RenderlessUsage.vue"}
-```vue
-<template>
-  <!-- ── Parent: full control over rendering ── -->
-  <RenderlessToggle v-slot="{ isOpen, toggle, close }">
-    <div>
-      <button @click="toggle">{{ isOpen ? 'Close' : 'Open' }}</button>
+Two totally different designs can now share the exact same state machine without CSS overrides:
 
-      <div v-if="isOpen" class="panel">
-        <p>Panel content</p>
-        <button @click="close">Close X</button>
-      </div>
-    </div>
-  </RenderlessToggle>
-
-  <!-- ── Same logic, different template: ── -->
-  <RenderlessToggle v-slot="{ isOpen, toggle }">
-    <details :open="isOpen" @toggle="toggle">
-      <summary>Click to {{ isOpen ? 'collapse' : 'expand' }}</summary>
-      <p>Content</p>
-    </details>
-  </RenderlessToggle>
-</template>
+::code-wrapper{language="html" filename="FaqSection.vue"}
+```html
+<DisclosurePrimitive v-slot="{ isOpen, toggle }">
+  <button :aria-expanded="isOpen" @click="toggle">
+    {{ isOpen ? 'Hide Answer' : 'Show Answer' }}
+  </button>
+  <p v-if="isOpen">Renderless slots decouple state machines from markup!</p>
+</DisclosurePrimitive>
 ```
 ::
 
-## Composable Composition — Higher-Order Composables
+## Composable Composition — `MaybeRefOrGetter` Pipelines
 
-::code-wrapper{language="typescript" filename="composable-composition.ts"}
+Pro composables accept `MaybeRefOrGetter<T>` (`T | Ref<T> | () => T`) and normalize inputs with Vue 3.3+'s `toValue()`. That allows small single-purpose composables to snap together like LEGO bricks and react automatically when upstream IDs change:
+
+::code-wrapper{language="typescript" filename="useUserDashboard.ts"}
 ```typescript
-import { ref, computed, type Ref, type MaybeRefOrGetter } from 'vue'
+import { computed, toValue, type MaybeRefOrGetter } from 'vue'
 
-// ── Base composable: useFetch ───────────────────────────
-function useFetch<T>(url: MaybeRefOrGetter<string>) {
-  const data: Ref<T | null> = ref(null) as Ref<T | null>
-  const loading = ref(false)
-  const error = ref<Error | null>(null)
-  // ... fetch logic ...
-  return { data, loading, error }
-}
-
-// ── Higher-order composable: wraps useFetch with caching ──
-function useCachedFetch<T>(url: MaybeRefOrGetter<string>, ttl = 60_000) {
-  const { data, loading, error } = useFetch<T>(url)
-  const lastFetch = ref(0)
-  const isStale = computed(() => Date.now() - lastFetch.value > ttl)
-
-  async function refresh() {
-    if (!isStale.value && data.value) return data.value
-    // ... refetch ...
-    lastFetch.value = Date.now()
-  }
-
-  return { data, loading, error, isStale, refresh }
-}
-
-// ── Composing multiple composables: useUserWithPosts ──
-function useUserWithPosts(userId: MaybeRefOrGetter<number>) {
-  // ── Compose two fetches into one composable ──
-  const user = useCachedFetch(() => `/api/users/${toValue(userId)}`)
-  const posts = useCachedFetch(() => `/api/users/${toValue(userId)}/posts`)
+export function useUserDashboard(userId: MaybeRefOrGetter<string>) {
+  // Passing a getter () => ... keeps the URL reactive whenever userId changes!
+  const user = useFetch<User>(() => `/api/users/${toValue(userId)}`)
+  const posts = useFetch<Post[]>(() => `/api/users/${toValue(userId)}/posts`)
 
   const isLoading = computed(() => user.loading.value || posts.loading.value)
-  const hasError = computed(() => !!user.error.value || !!posts.error.value)
-
-  return {
-    user: user.data,
-    posts: posts.data,
-    isLoading,
-    hasError,
-    refreshUser: user.refresh,
-    refreshPosts: posts.refresh,
-  }
+  return { user: user.data, posts: posts.data, isLoading }
 }
 ```
 ::
 
-## Provider/Consumer — Typed Dependency Injection
+## Typed Provider / Consumer (`InjectionKey`)
 
-::code-wrapper{language="typescript" filename="provider-consumer.ts"}
+Raw string keys (`inject('toast')`) lose TypeScript types, risk naming collisions, and silently return `undefined` when a parent forgets to `provide()`. Wrap `InjectionKey<T>` inside paired `provide*` and `use*` helpers that fail fast with a clear message:
+
+::code-wrapper{language="typescript" filename="toastContext.ts"}
 ```typescript
-import { provide, inject, ref, readonly, type Ref, type InjectionKey } from 'vue'
+import { inject, provide, readonly, ref, type InjectionKey, type Ref } from 'vue'
 
-// ── InjectionKey: typed symbol for type-safe DI ──────────
-const NotificationContextKey: InjectionKey<{
-  notifications: Readonly<Ref<Notification[]>>
-  notify: (message: string, type?: 'info' | 'error') => void
-  dismiss: (id: string) => void
-}> = Symbol('notifications')
+interface ToastCtx { items: Readonly<Ref<string[]>>; push: (msg: string) => void }
+const ToastKey: InjectionKey<ToastCtx> = Symbol('ToastContext')
 
-// ── Provider: set up at app or component root ──────────
-export function provideNotifications() {
-  const notifications = ref<Notification[]>([])
-
-  function notify(message: string, type: 'info' | 'error' = 'info') {
-    const id = crypto.randomUUID()
-    notifications.value.push({ id, message, type, timestamp: Date.now() })
-    setTimeout(() => dismiss(id), 5000)  // auto-dismiss after 5s
-  }
-
-  function dismiss(id: string) {
-    notifications.value = notifications.value.filter(n => n.id !== id)
-  }
-
-  const context = {
-    notifications: readonly(notifications),  // read-only for consumers
-    notify,
-    dismiss,
-  }
-
-  provide(NotificationContextKey, context)
-  return context  // provider also gets the mutable API
-}
-
-// ── Consumer: use in any descendant ─────────────────────
-export function useNotifications() {
-  const ctx = inject(NotificationContextKey)
-  if (!ctx) {
-    throw new Error('useNotifications() must be used within a component that calls provideNotifications()')
-  }
+export function provideToasts() {
+  const items = ref<string[]>([])
+  const ctx: ToastCtx = { items: readonly(items), push: m => items.value.push(m) }
+  provide(ToastKey, ctx)
   return ctx
 }
 
-// ── Usage in root component: ────────────────────────────
-// provideNotifications()
-// ── Usage in any descendant: ────────────────────────────
-// const { notify, dismiss, notifications } = useNotifications()
-// notify('Saved!', 'info')  → adds a notification, auto-dismisses in 5s
+export function useToasts(): ToastCtx {
+  const ctx = inject(ToastKey)
+  if (!ctx) throw new Error('useToasts() requires an ancestor calling provideToasts()')
+  return ctx
+}
 ```
 ::
 
-## Observer Pattern — Reactive Event Bus
+## Scoped Observer Pattern & Feature Modules
 
-::code-wrapper{language="typescript" filename="event-bus.ts"}
+When using a lightweight pub/sub emitter for ephemeral events (`toast:error`, `editor:focus`), tie listener teardown directly to `onScopeDispose` so unmounted components never leak zombie callbacks:
+
+::code-wrapper{language="typescript" filename="useBus.ts"}
 ```typescript
-import { ref, type Ref } from 'vue'
-
-// ── Event bus: for cross-component communication without Pinia ──
-// Use sparingly — prefer Pinia for state, provide/inject for DI.
-// Event bus is for ephemeral events (notifications, toasts), not state.
-
-type EventHandler<T = any> = (payload: T) => void
-
-class EventBus {
-  private handlers = new Map<string, Set<EventHandler>>()
-
-  on<T>(event: string, handler: EventHandler<T>): () => void {
-    if (!this.handlers.has(event)) {
-      this.handlers.set(event, new Set())
-    }
-    this.handlers.get(event)!.add(handler as EventHandler)
-
-    // ── Return unsubscribe function (composable cleanup pattern) ──
-    return () => this.handlers.get(event)?.delete(handler as EventHandler)
-  }
-
-  emit<T>(event: string, payload: T): void {
-    this.handlers.get(event)?.forEach(handler => handler(payload))
-  }
-
-  off(event: string): void {
-    this.handlers.delete(event)
-  }
-}
-
-export const bus = new EventBus()
-
-// ── Usage in composable with cleanup: ───────────────────
 import { onScopeDispose } from 'vue'
 
-export function useEventBus(event: string, handler: EventHandler) {
-  const unsubscribe = bus.on(event, handler)
-  onScopeDispose(() => unsubscribe())  // auto-cleanup on component unmount
+const listeners = new Map<string, Set<(payload: unknown) => void>>()
+
+export function useEventListener<T>(event: string, fn: (payload: T) => void) {
+  if (!listeners.has(event)) listeners.set(event, new Set())
+  const cb = fn as (payload: unknown) => void
+  listeners.get(event)!.add(cb)
+  onScopeDispose(() => listeners.get(event)?.delete(cb)) // auto-cleans in components & effectScopes!
 }
-
-// ── Emitting: ──────────────────────────────────────────
-// bus.emit('user:login', { id: 42, name: 'Ada' })
-// ── Listening: ──────────────────────────────────────────
-// useEventBus('user:login', (payload) => { console.log(payload) })
 ```
 ::
 
-## Feature-Based Module Organization
+At the folder level, group large apps by **business feature** (`src/features/checkout/{components,composables,types,index.ts}`) rather than dumping 200 unrelated files into one flat `src/components/` directory. Export **only** the feature's public contract from `index.ts`:
 
-::code-wrapper{language="bash" filename="feature-modules.sh"}
-```bash
-# ── Feature-based: group by business domain, not by file type ──
-# Each feature is self-contained: components, composables, stores, types.
-
-src/
-├── features/
-│   ├── auth/
-│   │   ├── components/
-│   │   │   ├── LoginForm.vue
-│   │   │   └── AuthGuard.vue
-│   │   ├── composables/
-│   │   │   └── useAuth.ts
-│   │   ├── stores/
-│   │   │   └── authStore.ts
-│   │   ├── types/
-│   │   │   └── auth.ts
-│   │   └── index.ts          # public API: export only what other features need
-│   ├── products/
-│   │   ├── components/
-│   │   │   ├── ProductList.vue
-│   │   │   └── ProductDetail.vue
-│   │   ├── composables/
-│   │   │   └── useProducts.ts
-│   │   ├── stores/
-│   │   │   └── productStore.ts
-│   │   ├── types/
-│   │   │   └── product.ts
-│   │   └── index.ts
-│   └── checkout/
-│       └── ...
-├── shared/                   # cross-feature utilities, types, components
-│   ├── components/
-│   │   └── BaseButton.vue
-│   ├── composables/
-│   │   └── useFetch.ts
-│   └── utils/
-└── app/                      # app-level config, routing, providers
-    ├── App.vue
-    └── router.ts
-```
-::
-
-::code-wrapper{language="typescript" filename="features/auth/index.ts"}
+::code-wrapper{language="typescript" filename="src/features/auth/index.ts"}
 ```typescript
-// ── Feature barrel: export only the public API ──────────
-// Other features import from the index, not internal files.
-export { useAuth } from './composables/useAuth'
-export { useAuthStore } from './stores/authStore'
-export type { User, Credentials } from './types/auth'
 export { default as LoginForm } from './components/LoginForm.vue'
-
-// ── Internal files are NOT exported — they're implementation details ──
-// This creates a clear boundary: features communicate through their public API.
-// Other features: import { useAuth } from '@/features/auth' (not from auth/composables/useAuth)
+export { useAuth } from './composables/useAuth'
+export type { AuthUser } from './types'
+// Internal helpers like tokenParser.ts stay private inside features/auth/!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-// ── 1. Store pattern vs Pinia: use Pinia for anything non-trivial ──
-// Store pattern is for 1-2 pieces of simple state. Pinia for: DevTools,
-// persistence, SSR, multiple stores, getters with parameters.
-
-// ── 2. Renderless components vs composables: prefer composables ──
-// Composables are lighter (no component instance). Renderless components
-// shine when you need slot-based template injection (parent controls markup).
-
-// ── 3. EventBus: use for ephemeral events, NOT for state ──
-// State belongs in Pinia. EventBus is for: toasts, notifications, analytics.
-// If you're storing data in the event bus, you've reinvented a bad Pinia.
-
-// ── 4. Feature modules: index.ts as the public API boundary ──
-// Only export what other features should use. Internal files are private.
-// This prevents tight coupling between features' internal implementations.
-
-// ── 5. readonly on injected/provided state: prevents external mutation ──
-// Forces consumers to use the action API → all mutations are traceable.
-```
-::
+- **Idiom (`onScopeDispose` > `onUnmounted`)**: Inside reusable composables, prefer `onScopeDispose()` over `onUnmounted()`—it runs both when a hosting component unmounts **and** when a standalone `effectScope()` stops in Vitest or Pinia stores.
+- **Architecture (Compound Components)**: Combine `provide`/`inject` with slots (`<Tabs>` providing active tab state to `<Tab>` and `<TabPanel>` children) so callers get clean declarative markup without passing `:active-tab` and `@change` to every child manually.
+- **Performance (Composable vs Renderless)**: Every renderless component still allocates a Vue component instance in the tree. Inside a `v-for` of 1,000 rows, extract pure logic into a composable (`useRowState()`) instead of wrapping 1,000 `<RenderlessRow>` components.
+- **Safety**: Return plain object literals of refs (`return { count, open }`) from composables rather than `return reactive({ count, open })` so callers can destructure `const { count } = useModal()` without breaking reactivity.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
-```typescript
-// ── 1. Module-scoped store leaks state on SSR ──
-// Server: module scope persists across requests → data leak.
-// Fix: use Pinia (request-scoped) or reset module state in server entry.
+- **Gotcha (SSR Singleton Bleed)**: The module-scoped `const _todos = ref([])` store pattern is **SPA-only**. In Nuxt or SSR, module scope is shared across all concurrent visitors—use Pinia or `provide()` at the app root instead.
+- **Gotcha (`shallowReadonly` vs `readonly`)**: `readonly(obj)` wraps nested objects deeply in read-only proxies (which costs CPU on giant trees), whereas `shallowReadonly(obj)` only locks top-level properties and leaves `obj.nested.x` mutable! Match the wrapper to your data shape.
+- **Gotcha (Async `provide()` After `await`)**: `provide()` and `inject()` must be called **synchronously** during `setup()`. Calling `provide()` *after* an `await fetch(...)` loses the active component instance context and silently fails to register for children!
+- **Gotcha (Circular Feature Barrels)**: If `features/orders/index.ts` imports from `features/users` and `features/users/index.ts` imports from `features/orders`, Rollup/Vite can evaluate an uninitialized `undefined` export at module load. Move shared contracts into `src/shared/types/`.
 
-// ── 2. EventBus without cleanup = memory leak ───────────
-// Listeners persist after component unmount if not unsubscribed.
-// Always return an unsubscribe function and call it in onScopeDispose.
+## 🔍 Spot the Bug
 
-// ── 3. Renderless component: slot can only have ONE default slot ──
-// Named slots are possible but complex. For multiple "slots", use multiple
-// composables or pass multiple render functions.
+`ChildSettings.vue` calls `useTheme()` and throws `"useTheme() requires provideTheme()"`—even though `ParentLayout.vue` calls `provideTheme()` in `<script setup>`! Why did `provide()` fail?
 
-// ── 4. Composable returning refs: must return refs, not values ──
-// return { count: ref(0) } → reactive. return { count: 0 } → static snapshot.
+::code-wrapper{language="html" filename="ParentLayout.vue"}
+```html
+<script setup lang="ts">
+import { provide, ref } from 'vue'
+import { ThemeKey } from './themeContext'
 
-// ── 5. Feature barrel: circular imports if two features import each other ──
-// If auth imports from products and products imports from auth → circular.
-// Fix: extract shared types to a common module, or use lazy imports.
-
-// ── 6. readonly() is shallow — nested objects are still mutable ──
-// readonly(state).nested.prop = x → allowed (readonly only protects top level).
-// Use readonly(reactive(...)) for deep, or accept shallow readonly.
-```
-::
-
-## 🧠 Spot the Bug
-
-An event bus listener keeps firing after the component unmounts, causing errors.
-
-::code-wrapper{language="typescript" filename="EventBusBug.ts"}
-```typescript
-import { onMounted } from 'vue'
-import { bus } from './eventBus'
-
-export default {
-  setup() {
-    onMounted(() => {
-      // ❌ Listener added but never removed — persists after unmount
-      bus.on('user:login', (user) => {
-        // After unmount, this still fires → errors if it references unmounted state
-        console.log('User logged in:', user.name)
-      })
-    })
-  },
-}
+const prefs = await fetch('/api/preferences').then(r => r.json())
+const theme = ref(prefs.theme)
+provide(ThemeKey, theme)
+</script>
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-The event listener is registered in `onMounted` but never unsubscribed. When the component unmounts, the listener remains in the bus's handler set, still firing on future events. If the handler references component state (refs, DOM elements), it errors or leaks memory.
+`provide()` is called **after** top-level `await fetch(...)`! Vue tracks the currently executing component instance on a synchronous global variable during `setup()`. Once execution hits `await` and suspends, Vue clears that active instance pointer—so calling `provide()` after the `await` has no active component to attach the context to (unless transformed by `<script setup>` compiler magic for lifecycle hooks, which **does not** retroactively cover `provide()` inside helper functions or after async suspension).
 
-**Fix** — use `onScopeDispose` for automatic cleanup:
+Create the `ref` and call `provide(ThemeKey, theme)` **before** the first `await`, then populate `theme.value` once the Promise resolves:
 
-::code-wrapper{language="typescript" filename="EventBusFixed.ts"}
+::code-wrapper{language="typescript"}
 ```typescript
-import { onScopeDispose } from 'vue'
-import { bus } from './eventBus'
+const theme = ref('light')
+provide(ThemeKey, theme) // ✅ registered synchronously while active instance exists!
 
-export function useUserEvents() {
-  const unsubscribe = bus.on('user:login', (user) => {
-    console.log('User logged in:', user.name)
-  })
-
-  // ── onScopeDispose: runs when the hosting scope stops (component unmount) ──
-  onScopeDispose(() => unsubscribe())  // removes the listener automatically
-}
+const prefs = await fetch('/api/preferences').then(r => r.json())
+theme.value = prefs.theme
 ```
 ::
-
-**The lesson**: every event bus subscription, observer, or external listener registered in a component or composable must be unsubscribed on cleanup. `onScopeDispose` automates this — the returned unsubscribe function is called when the component unmounts.
 
 </details>

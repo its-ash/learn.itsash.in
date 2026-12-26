@@ -1,392 +1,238 @@
 ---
 title: "01 — Introduction and the LLM Stack"
-description: "Next-token prediction, train vs infer, the pretrain-to-serve pipeline, and the bottlenecks that actually decide whether a model works."
+description: "What a Large Language Model actually computes, how pretraining, SFT, alignment, and serving fit together, and the concrete memory and compute budgets that govern every LLM build."
 section: "Foundations"
-tags: ["introduction", "llm-stack", "next-token", "pretraining", "inference"]
+tags: ["introduction", "llm-stack", "next-token", "pretraining", "alignment", "inference", "vram-math"]
 ---
 
 # 01 — Introduction and the LLM Stack
 
-A teammate ships a chat demo. The model answers a support ticket in fluent English, then invents a refund policy that does not exist. The prompt is not the bug. The model never stored a policy table. It scored every token in a vocabulary, sampled one id, and repeated. If you cannot point to that loop, you cannot debug the demo, train a replacement, or serve it without lying to yourself about what the system computes.
+Imagine your team deploys a polished customer-support assistant. A user asks about returning an opened laptop after forty-five days. In crisp, empathetic prose, the model invents a "60-Day Hassle-Free Electronics Guarantee" that has never existed at your company.
 
-**Practice goal** · Trace one prompt through tokenize → forward → sample, and name which stage of the stack would have to change to stop the invented policy.
+A beginner blames the prompt or assumes a corrupt row exists inside the model's "knowledge database." A Staff LLM Engineer knows something much simpler and much deeper: **there is no database inside an LLM**. At its core, a language model is a mathematical function that takes a sequence of integer token IDs and outputs one raw score for every possible *next* token in a fixed vocabulary. Everything we call intelligence, reasoning, coding, hallucination, or chat behavior emerges from repeating that single next-token scoring step—shaped across distinct stages of data curation, pretraining, supervised fine-tuning, preference alignment, and decoding.
 
-::request-flow{steps="Text/Token IDs/Decoder/Next token" actions="Encode,Embed,Sample" notes="Start with the words rain is. Decide where the prompt ends before predicting more text.|A tokenizer maps pieces to integers. A larger ID does not mean a more important word.|Each position reads its allowed context. The final position produces one score for each vocabulary entry.|Choose one ID from those scores, append it to the prompt and repeat until a stopping condition fires."}
+If you want to build your own LLM—or debug, fine-tune, quantize, and serve an existing one without guessing—you must first hold the entire stack in your head and know exactly what each stage computes, what artifact it produces, and what breaks when you skip or misconfigure a stage.
+
+::request-flow{steps="Raw Text/Token IDs/Logit Scores/Sampled Token" actions="Tokenize,Forward Pass,Decode & Append" notes="Input text 'The refund policy' enters the serving boundary. The neural network itself never sees letters or words.|A deterministic tokenizer splits text into subword pieces and maps them to integer IDs such as [464, 15220, 4088].|Embeddings, causal attention layers, and feed-forward networks produce one score (logit) for every token in a 128,000-entry vocabulary.|A sampler converts logits to probabilities, picks one winning ID (say 318 for ' is'), appends it to the sequence, and repeats."}
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-What does this loop print, and what does the model actually return?
+Suppose an LLM has a tiny 4-token vocabulary: ID 0 is `"the"`, ID 1 is `"cat"`, ID 2 is `"sat"`, and ID 3 is `"."`. You feed the context `"the cat"` (IDs `[0, 1]`) into the model, and at the final position it outputs four raw logit scores: `[0.2, -1.0, 2.4, 0.1]`.
 
-::code-wrapper{language="python"}
-```python
-vocab = ["the", "cat", "sat", "."]
-logits = [0.2, -1.0, 2.4, 0.1]  # scores after "the cat"
-nxt = max(range(4), key=lambda i: logits[i])
-print(vocab[nxt], nxt)
-```
-::
+If you run this same model ten times with standard temperature sampling (`temperature = 1.0`), will it always emit `"sat"`? And does the model ever generate a whole sentence in a single forward pass?
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints `sat 2`. The model does not return a sentence. It returns a distribution over ids. Greedy decoding picks the argmax. "The cat sat" is a sequence of those picks, not a stored string.
+**No to both.**
+
+First, an autoregressive LLM **never outputs a full sentence in one pass**. One forward pass produces scores for **one single next token**. Generating a 50-token paragraph requires running the generation step 50 sequential times, feeding each newly chosen token back into the input sequence.
+
+Second, raw logits `[0.2, -1.0, 2.4, 0.1]` convert via softmax into probabilities of roughly **8.9%** (`"the"`), **2.7%** (`"cat"`), **80.4%** (`"sat"`), and **8.1%** (`"."`). Only **greedy decoding** (always picking the highest score) guarantees `"sat"` 100% of the time. Under temperature sampling, about 8 times out of 100 the model will legitimately pick `"."`, producing `"the cat."`, and nearly 9 times out of 100 it will pick `"the"`, producing `"the cat the"`. Fluency is a probability distribution over next tokens, not certainty.
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
+## 1. What an LLM Actually Computes
 
-::code-wrapper{language="python"}
-```python
-import math
-logits = [0.2, -1.0, 2.4, 0.1]
-m = max(logits)
-exps = [math.exp(x - m) for x in logits]
-z = sum(exps)
-probs = [e / z for e in exps]
-print([round(p, 3) for p in probs])
-print(sum(probs))
-```
-::
+Strip away chat interfaces, system prompts, and agent frameworks, and a causal (decoder-only) language model reduces to one clean input-output contract:
 
-Output is about `[0.089, 0.027, 0.804, 0.081]` and `1.0`. Softmax turns scores into a distribution. Sampling can still emit `.` even though greedy picks `sat`. Fluency is not certainty.
+- **Input**: A sequence of *T* integer token IDs, where each ID sits between `0` and `V - 1` (*V* is the vocabulary size, typically 32,000 to 256,000 in modern models).
+- **Parameters**: A fixed set of learned floating-point numbers (weights), often 1 billion to 400+ billion of them, arranged into embedding tables, attention projections, normalization scales, and feed-forward matrices.
+- **Output**: A 2D table of raw unnormalized scores called **logits** with dimensions **T rows by V columns**.
 
-</details>
+Why does the model output *T* rows of scores instead of just one row for the end of the prompt? Because every prefix inside your sequence is simultaneously predicting its own next token under a **causal rule** (position *t* is only allowed to look at tokens `0` through `t`, never future tokens).
 
-## What an LLM Computes
+Let us trace a concrete 4-token sequence `"Refund policy is strict"` mapped to IDs `[10, 25, 8, 92]` with a vocabulary size *V* = 50,000:
 
-A decoder-only language model is a function
+| Position *t* | Input Token Seen at *t* | Context Visible to Position *t* | What Row *t* of the Output Logits (50,000 scores) Predicts | Used During Pretraining? | Used During Live Generation? |
+|---|---|---|---|---|---|
+| **0** | `10` (`"Refund"`) | `[10]` | Score for every vocab token following `"Refund"` (target: `25`) | **Yes** — compared against gold ID `25` | **No** (computed during prefill to populate KV cache, logit discarded) |
+| **1** | `25` (`" policy"`) | `[10, 25]` | Score for every vocab token following `"Refund policy"` (target: `8`) | **Yes** — compared against gold ID `8` | **No** (logit discarded) |
+| **2** | `8` (`" is"`) | `[10, 25, 8]` | Score for every vocab token following `"Refund policy is"` (target: `92`) | **Yes** — compared against gold ID `92` | **No** (logit discarded) |
+| **3** | `92` (`" strict"`) | `[10, 25, 8, 92]` | Score for every vocab token following `"Refund policy is strict"` | **Yes** (if a 5th token exists in training block) | **Yes — this final row picks the brand-new token!** |
 
-::code-wrapper{language="text"}
-```text
-f_θ(token_ids) → logits ∈ R^{T × V}
-```
-::
+Notice the profound efficiency trick hiding in that table. During **training**, feeding a single chunk of 4,096 tokens does not give the optimizer 1 training example—it gives **4,095 simultaneous next-token supervision signals** in one parallel matrix pass! During **inference**, however, only the final row (`t = T - 1`) predicts the unknown future token you actually care about appending next.
 
-`T` is the context length. `V` is the vocabulary size. `θ` is every learned weight. Position `t` of the logits is a score vector over the next token given tokens `0..t` (causal). Nothing in that signature mentions chat, tools, or knowledge bases.
+## 2. Why Next-Token Prediction Builds a World Model
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
+Beginners often dismiss next-token prediction as "glorified autocomplete." How could guessing the next word teach a network grammar, Python syntax, medical reasoning, or chess?
 
-# Fake "model": a table from last token id → next-token logits. V=4, T=3.
-table = np.array([
-    [0.0, 2.0, 0.1, -1.0],  # after id 0
-    [1.5, 0.0, 0.2,  0.3],  # after id 1
-    [0.1, 0.1, 0.1,  2.5],  # after id 2
-    [2.0, 0.0, 0.0,  0.0],  # after id 3
-], dtype=np.float32)
+Consider what it actually takes to minimize prediction error (cross-entropy loss) across trillions of diverse human documents:
 
-ids = np.array([0, 1, 2])          # a 3-token context
-logits = table[ids]                # shape (3, 4) — one row per position
-print(logits.shape)
-print(logits[-1].argmax())         # next id after the last token
-```
-::
+1. **Syntax & Local Structure**: To assign high probability to `"are"` instead of `"is"` in *"The keys to the old wooden cabinet on the top floor ___"*, the network must track plural subject-verb agreement across ten intervening words.
+2. **Code & Formal State Tracking**: To predict the exact variable name after `return` at the bottom of a 60-line function, the network's internal representations must track variable types, control-flow branches, and loop invariants.
+3. **Facts, Reasoning & Latent Intent**: If a mystery paragraph describes three suspects and ends with *"Therefore, the culprit could only have been ___"*, whichever set of internal weights successfully deduces the culprit achieves lower prediction loss than a network that only memorizes surface word pairs.
 
-A real transformer replaces `table[ids]` with embeddings, attention, and MLPs. The contract stays the same: ids in, logits out. Later chapters build that function. See [Math for Language Models](/llm/02-math-for-language-models) for the tensor shapes and [GPT from Scratch](/llm/16-gpt-from-scratch) for a full implementation.
+During training, whenever the model assigns only `0.01` probability to the true next token observed in the text, cross-entropy penalizes it heavily (`-ln(0.01) = 4.605` nats of loss). Gradient descent nudges billions of weights slightly so that, next time a similar context appears, the observed continuation receives higher probability. There is no separate "grammar module" or "fact table"—**compressing human text well enough to predict the next token forces general-purpose representations to form inside the weights**.
 
-**Tricky**: the last row is the only row used at generation time. Training uses every row, because every prefix is a next-token example.
+## 3. Training vs. Inference: Two Completely Different Regimes
 
-::code-wrapper{language="python"}
-```python
-# Training targets for ids = [0, 1, 2, 3]
-# input:  0 1 2
-# target: 1 2 3
-# Three supervised next-token problems live inside one sequence.
-```
-::
+Although training and inference execute the exact same forward math through the transformer layers, everything around that forward pass changes dramatically. Confusing the two is the #1 source of bugs and miscalculations in early LLM work.
 
-## Next-Token Prediction Is the Objective
-
-Pretraining maximizes the likelihood of the next token under the training corpus. Equivalently, it minimizes cross-entropy between the model's distribution and the observed next id. Chapter [05](/llm/05-language-modeling-and-ngrams) writes that loss from counts. Here the point is operational: every later skill — code, refusal, translation — is this objective plus data and decoding.
-
-::code-wrapper{language="python"}
-```python
-import numpy as np
-
-def softmax(x):
-    x = x - x.max()
-    e = np.exp(x)
-    return e / e.sum()
-
-def nll(logits, target_id):
-    p = softmax(logits)
-    return float(-np.log(p[target_id] + 1e-12))
-
-print(nll(np.array([0.2, -1.0, 2.4, 0.1]), 2))  # low: gold id is already likely
-print(nll(np.array([0.2, -1.0, 2.4, 0.1]), 1))  # high: gold id is unlikely
-```
-::
-
-If the gold token is rare under the model, loss is large. Gradient descent then moves `θ` so that gold becomes more likely on that context. There is no separate "learn facts" module.
-
-## Train vs Infer
-
-Training and inference share the forward pass. They do not share the rest of the loop.
-
-| | Train | Infer |
+| Dimension | Training Regime | Inference (Serving) Regime |
 |---|---|---|
-| Weights | Updated | Frozen |
-| Dropout / batch-norm | Train mode | Eval mode |
-| Targets | Known next ids | Unknown; you sample |
-| Batching | Many sequences, teacher-forced | Often one growing sequence |
-| Memory | Activations stored for backward | KV cache reused across steps |
-| Failure | Loss NaN, leak, overfit | Hallucination, latency, template mismatch |
+| **Weight State** | Mutable — updated every optimizer step | Frozen — strictly read-only |
+| **Input Prefix Source** | **Teacher Forcing**: model always sees the ground-truth human tokens, even if its previous prediction was wrong | **Autoregressive Self-Conditioning**: model must condition on its *own* previously sampled tokens |
+| **Parallelism Across Time** | All *T* tokens in a training sequence are processed **simultaneously in parallel** | Prompt prefill is parallel, but output generation is **strictly sequential** (1 token at a time) |
+| **Dominant Hardware Bottleneck** | **Compute-bound** (Matrix-Multiply FLOPs on Tensor Cores) + activation VRAM | Prefill is compute-bound; Decode is **Memory-Bandwidth-bound** (hauling gigabytes of weights from HBM to SRAM just to emit 1 token) |
+| **Intermediate State Saved** | Every layer's intermediate **activations** must be retained (or recomputed) for the backward pass | Activations are discarded immediately, except past **Keys and Values (KV Cache)** kept to avoid re-reading the prompt |
+| **Primary Failure Modes** | Loss spikes, FP16/BF16 NaNs, data leakage, overfitting, MoE router collapse | Hallucination, exposure bias snowballs, KV cache OOM, chat template mismatch, high Time-Per-Output-Token (TPOT) |
 
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn as nn
+Look closely at the **Teacher Forcing vs. Self-Conditioning** row. During training, if a document reads *"Paris is the capital of France"*, and at *"capital of"* the untrained model thinks `"Spain"` is most likely, training records the loss against `"France"`—and at the very next token position still feeds the true word `"France"`! At inference time, no teacher rescues the model. Once the sampler accidentally emits an unusual or false token, that token becomes permanent context for every subsequent step, causing errors to snowball. (We examine this *exposure bias* deeply in [Chapter 08](/llm/08-lstms-grus-and-seq2seq) and [Chapter 28](/llm/28-decoding-and-sampling).)
 
-layer = nn.Dropout(p=0.5)
-x = torch.ones(4)
+### Worked Step-by-Step Trace: Teacher Forcing vs. Autoregressive Decode
 
-layer.train()
-print(layer(x))          # some entries zeroed and scaled — not deterministic
+To feel this gap mechanically, watch how the exact same 4-token sentence `"The refund window closed"` (IDs `[10, 42, 88, 95]`, followed by `<eos>` ID `2`) flows through the exact same frozen weights during a training check versus live generation:
 
-layer.eval()
-print(layer(x))          # tensor([1., 1., 1., 1.]) — dropout is identity
-```
-::
+| Clock Step | Mode | Token IDs Fed Into Model | Model's Top-2 Predictions at Final Slot | What Happens Next | GPU Utilization Profile |
+|---|---|---|---|---|---|
+| **Single Pass** | **Training** | `[10, 42, 88, 95]` (all 4 fed **at once**) | Slot 0→`42` (ok), Slot 1→`19` (`"policy"`, wrong!), Slot 2→`95` (ok), Slot 3→`2` (ok) | Cross-entropy penalizes Slot 1 (`-ln p[88]`), yet Slot 2 **still received true token `88`** (`"window"`), not `"policy"`! | **High (~60% MFU)**: big dense matrix-matrix multiplies across all `B × T` tokens |
+| **Decode Step 1** | **Inference** | `[10, 42]` (`"The refund"`) | `19` (`"policy"`, 55%), `88` (`"window"`, 30%) | Sampler picks `19` (`"policy"`). There is no ground truth to override it! | **Prefill = Compute-bound** |
+| **Decode Step 2** | **Inference** | `[10, 42, 19]` (`"The refund policy"` — `10, 42` read from KV cache) | `31` (`"allows"`, 62%), `95` (`"closed"`, 4%) | Conditioned on `"policy"`, the distribution shifts completely! Sampler picks `"allows"`. | **Decode = Bandwidth-bound** (reads all 14 GB weights just for 1 token!) |
+| **Decode Step 3** | **Inference** | `[10, 42, 19, 31]` (`"The refund policy allows"`) | `704` (`"60-day"`, 48%), `512` (`"returns"`, 39%) | A single 55%-vs-30% coin flip at Step 1 steered the trajectory into an invented 60-day guarantee! | **Decode = Bandwidth-bound** |
 
-**Tricky**: calling `model.eval()` does not freeze weights. It only switches modules that behave differently at train and test time. You still need `torch.no_grad()` (or `inference_mode`) if you do not want a graph.
+This trace exposes why "training loss went down" never guarantees safe product behavior on its own: small uncertainties at pivotal branching tokens steer the entire downstream continuation into new regions of probability space.
 
-::code-wrapper{language="python"}
-```python
-w = torch.nn.Parameter(torch.tensor([1.0]))
-y = (w * 3).sum()
-print(w.requires_grad, y.grad_fn is not None)  # True True
+## 4. The Six-Stage Industrial LLM Pipeline (And How Today's Techniques Differ)
 
-with torch.no_grad():
-    y2 = (w * 3).sum()
-print(y2.grad_fn is None)                      # True — no graph, weights still trainable later
-```
-::
+If someone asks, *"How do I build an LLM today?"*, the honest answer is that nobody trains one monolithic objective and ships it. A modern LLM passes through distinct stages, and how frontier teams execute each stage has evolved sharply over the past few years:
 
-Teacher forcing is the training trick: the model always sees gold prefixes, never its own samples. At inference it must condition on its own previous tokens. That train/serve gap is why a model with low training loss can still ramble. Chapter [08](/llm/08-lstms-grus-and-seq2seq) names this exposure bias; it does not disappear with transformers.
+| Build Stage | Legacy Approach (2018–2022) | Modern Frontier Approach (Today) | What You Get & What Breaks If You Skip This Stage |
+|---|---|---|---|
+| **1. Tokenizer & Data** ([Ch 14](/llm/14-tokenization)–[15](/llm/15-pretraining-data-pipelines)) | Small 32k–50k BPE vocab (GPT-2/Llama 1); basic URL/heuristic text scraping | **100k–256k byte-level BPE** with digit splitting; model-based quality filtering, fuzzy MinHash dedup, synthetic math/code injection | **Artifact**: Clean token stream. **If broken**: Non-English text and code bloat by 3× in token length; leaked test sets fake high benchmark scores. |
+| **2. Model Architecture** ([Ch 09](/llm/09-attention-from-first-principles)–[13](/llm/13-transformer-blocks-norms-residuals-ffns), [21](/llm/21-mixture-of-experts)) | Dense decoder with Learned/Sinusoidal positions, Post-LayerNorm, GELU, and full Multi-Head Attention (MHA) | **Pre-RMSNorm + SwiGLU + RoPE/YaRN** + **Grouped-Query Attention (GQA)** or **MLA**, often sparse **fine-grained Mixture-of-Experts (MoE)** | **Artifact**: Untrained network blueprint. **If legacy**: MHA explodes KV cache RAM at 128k context; learned positions hard-crash past training length. |
+| **3. Pretraining** ([Ch 16](/llm/16-gpt-from-scratch)–[20](/llm/20-scaling-laws-and-compute-budgets)) | Kaplan scaling (giant parameter count trained on 300B tokens in FP16 with loss scalers) | **Inference-optimal overtraining** (e.g., 7B–8B model trained on 10T–15T tokens) in **BF16 or FP8** with Warmup-Stable-Decay (WSD) schedules | **Artifact**: **Base Model**. **If shipped raw**: Ask *"How do I bake bread?"* and it may reply *"2. How do I boil pasta? 3. How do I..."* like a web quiz! |
+| **4. Supervised Fine-Tuning (SFT)** ([Ch 24](/llm/24-supervised-fine-tuning-and-chat-templates)–[25](/llm/25-lora-qlora-and-peft)) | Short crowd-written single-turn QA pairs without strict role delimiters | **Multi-turn chat templates** with special tokens, **assistant-only loss masking**, tool-call traces, and LoRA/QLoRA for domain adaptation | **Artifact**: **Instruct/Chat Model**. **If prompt loss isn't masked**: Model learns to imitate human typos and hallucinate user turns. |
+| **5. Alignment & Reasoning RL** ([Ch 26](/llm/26-alignment-rlhf-dpo-grpo)–[27](/llm/27-distillation-and-synthetic-data)) | Complex 4-model PPO RLHF on human helpfulness rankings only | **DPO** for lightweight offline preference tuning + **GRPO with verifiable rewards** (unit tests, math checkers) for multi-step reasoning | **Artifact**: **Aligned / Reasoning Model**. **If skipped**: Model follows formatting instructions yet remains sycophantic, unsafe, or brittle on multi-step logic. |
+| **6. Compression & Serving** ([Ch 28](/llm/28-decoding-and-sampling)–[31](/llm/31-serving-slos-and-production-inference)) | Naive static FP16 batching; waiting for longest request in batch to finish | **FP8 / INT4 (AWQ)** quantization + **Continuous Batching + PagedAttention + Prefix Caching + Speculative Decoding** | **Artifact**: **Production API**. **If naive**: GPU compute utilization sits below 15% while VRAM crashes from fragmented KV caches. |
 
-## The Pipeline: Pretrain, SFT, Align, Serve
+Notice how cleanly this table diagnoses our opening story about the invented 60-day laptop refund policy! Nothing in **Pretraining**, **SFT**, or **Alignment** gave the model live access to your company's current policy document—and alignment without **Retrieval Grounding ([Chapter 34](/llm/34-retrieval-tools-and-agents))** and **Abstention Calibration ([Chapter 33](/llm/33-hallucination-safety-and-robustness))** rewards fluent, helpful-sounding answers even when parametric memory lacks the fact.
 
-A production LLM is not one training run. It is a stack. Each stage changes a different object.
+### What Does Building an LLM "From First Principles" Really Mean?
 
-1. **Data and tokenizer.** Raw text becomes integer ids. A bad tokenizer silently changes every later metric. This course treats tokenization as its own later chapter; do not skip it when you train.
-2. **Pretrain.** Next-token loss on a large corpus. Output: a base model that continues text.
-3. **Supervised fine-tuning (SFT).** Next-token loss on instruction/response pairs, usually with the prompt tokens masked out of the loss. Output: a model that follows a chat template.
-4. **Alignment.** Preference or reward optimization (RLHF, DPO, and relatives). Output: a model whose samples match a preference distribution, not just a demonstration set.
-5. **Serve.** Quantize or keep full precision, cache keys and values, batch requests, apply stop tokens and templates. Output: tokens on a wire under a latency budget.
+When newcomers ask *"How do I build my own LLM?"*, they often confuse three completely different engineering goals. Knowing which tier you are executing prevents burning six months on the wrong problem:
 
-::code-wrapper{language="python"}
-```python
-# SFT loss mask: train only on the assistant span.
-# ids:    [BOS, user..., EOS, assistant..., EOS]
-# labels: [-100, -100..., -100, assistant..., EOS]
-# Cross-entropy ignores -100. If you forget the mask, the model is trained to imitate the user.
-prompt = [1, 10, 11, 2]
-answer = [20, 21, 2]
-ids = prompt + answer
-labels = [-100] * len(prompt) + answer
-print(list(zip(ids, labels)))
-```
-::
+| Engineering Goal | What You Build From Scratch | What You Reuse | Compute & Data Scale | Why Engineers Do This |
+|---|---|---|---|---|
+| **1. Architectural Mastery Build** | Tokenizer, causal attention, RoPE, SwiGLU, loss-masked trainer, KV-cached sampler, mini DPO loop | Clean public text/code slice (1B–10B tokens) | 1–8 GPUs for hours/days (`10M–300M` params) | **Understand every gear mechanically** so no bug at 70B scale is ever a black box |
+| **2. Specialized Domain Foundation / Continued Pretraining** | Domain data pipeline, decontamination suite, custom tokenizer extension or continued pretraining + SFT/GRPO recipe | Proven architecture blueprint (Llama/Qwen/DeepSeek style) or open base weights | 32–512 GPUs (`1B–14B` params, `100B–2T` domain tokens) | Beat generalist frontier models on proprietary codebases, legal/medical corpora, or low-latency on-device budgets |
+| **3. Product Post-Training & Serving System** | Domain SFT datasets, verifiable RL rewards, LoRA/QLoRA adapters, RAG grounding, INT4/FP8 serving SLOs, slice evals | Strong open-weight base or instruct checkpoint | 1–16 GPUs | Ship reliable, low-latency, domain-accurate production systems in weeks rather than months |
 
-Skipping stages has a predictable failure mode. A base model asked to "answer as a helpful assistant" often continues the prompt as a web document. An SFT model without alignment can follow instructions and still be confidently wrong. A well-aligned model served with the wrong chat template looks unaligned. [Prompt Engineering](/prompt-engineering) is useful after the template and the serving path are correct. It cannot repair a base model that was never fine-tuned.
+Every single concept in this 36-chapter curriculum serves **all three tiers simultaneously**: the exact same EOS mask bug, RoPE frequency limit, BF16 master-weight precision rule, and KV cache bandwidth bottleneck governs a 25M mastery model and a 400B production cluster.
 
-## What "From Scratch" Means
+## 5. Concrete Back-of-the-Envelope Numbers: Why Training Takes 6× More VRAM Than Serving
 
-"From scratch" in this course means you implement the pieces that define the computation, not that you reproduce a frontier lab.
+A newcomer often asks: *"A 7-billion-parameter model quantized to 4-bit runs smoothly on my 8 GB laptop. Why do I need a cluster of 80 GB GPUs just to pretrain or full-fine-tune that exact same 7B model?"*
 
-You should be able to:
+Pros answer this in thirty seconds with exact byte arithmetic. Memorize this mental ledger—you will use it in every architecture meeting:
 
-- Turn text into ids and back, and explain every special token.
-- Write a causal next-token model whose logits you can inspect.
-- Write a training loop: batch, forward, loss, backward, clip, step, eval.
-- Sample, compute perplexity, and show a failure that perplexity misses.
-- Explain which stage of the stack you are in.
+Let us take a **7 Billion (`7 × 10^9`) parameter dense model** using the modern mixed-precision standard (**BF16** forward/backward at **2 bytes per number**, paired with **FP32** master weights and AdamW optimizer states at **4 bytes per number**):
 
-You are not required to collect a trillion tokens or rent a cluster. You are required to know which of those industrial steps you skipped, and what that skip costs.
+| Memory Consumer | Precision & Bytes per Param | Exact Math for a 7B Model | Total VRAM Required | Needed During Full Training? | Needed During BF16 Inference? |
+|---|---|---|---|---|---|
+| **1. Model Weights** | BF16 (2 bytes) | `7B × 2 bytes` | **14 GB** | Yes | **Yes (14 GB)** |
+| **2. Gradients** | BF16 (2 bytes) | `7B × 2 bytes` | **14 GB** | Yes (1 grad per weight) | No (`0 GB`) |
+| **3. FP32 Master Weights** | FP32 (4 bytes) | `7B × 4 bytes` | **28 GB** | Yes (prevents tiny updates rounding to zero) | No (`0 GB`) |
+| **4. AdamW First Moment (*m*)** | FP32 (4 bytes) | `7B × 4 bytes` | **28 GB** | Yes (running average of gradients) | No (`0 GB`) |
+| **5. AdamW Second Moment (*v*)** | FP32 (4 bytes) | `7B × 4 bytes` | **28 GB** | Yes (running average of squared gradients) | No (`0 GB`) |
+| **Static Subtotal (Before Any Data!)** | **16 bytes/param (train) vs 2 bytes (infer)** | `7B × 16` vs `7B × 2` | **112 GB (Train)** vs **14 GB (Infer)** | **112 GB** *(84 GB if master weights fuse into states)* | **14 GB** *(~3.5–4 GB in INT4!)* |
 
-::code-wrapper{language="python"}
-```python
-# A from-scratch next-token step, stripped to the contract.
-# Replace `model` with the GPT in chapter 16 when you get there.
-def train_step(model, opt, x, y):
-    model.train()
-    logits = model(x)                  # (B, T, V)
-    B, T, V = logits.shape
-    loss = torch.nn.functional.cross_entropy(
-        logits.reshape(B * T, V), y.reshape(B * T)
-    )
-    opt.zero_grad(set_to_none=True)
-    loss.backward()
-    opt.step()
-    return float(loss)
-```
-::
+Pause on that result: **before you feed a single token of training data**, just holding a 7B model's weights, gradients, and AdamW optimizer states consumes **84 GB to 112 GB of VRAM**—already overflowing a single 80 GB H100 GPU!
 
-Calling a hosted API, wrapping it in LangChain, or fine-tuning with a one-line trainer is useful engineering. It is not from-scratch understanding. When the loss is NaN, the wrapper will not tell you whether the bug is the mask, the dtype, or the learning rate. Chapter [04](/llm/04-training-loops-loss-and-stability) is the loop you will reuse until the end of the course.
+And once you feed a batch of long sequences (say batch size 4 at 8,192 tokens), two very different dynamic memory costs kick in:
+- **In Training**: Every intermediate activation tensor across all 32 layers must stay alive until the backward pass finishes, easily adding another **30 GB to 100+ GB** unless you turn on **Activation Checkpointing** ([Chapter 19](/llm/19-mixed-precision-accumulation-checkpointing)).
+- **In Serving**: You need zero gradients and zero optimizer states, so weights take just **14 GB** in BF16 (or **~4 GB** in 4-bit AWQ). Instead, your dynamic budget goes to the **KV Cache** ([Chapter 11](/llm/11-multi-head-attention-masks-and-kv-cache)), which grows linearly with sequence length and concurrent active users.
 
-## Compute, Data, and Eval Are the Real Bottlenecks
+This single arithmetic table explains why **ZeRO/FSDP sharding**, **BF16 mixed precision**, **LoRA/QLoRA** (which freezes the base weights so you only pay the 16-byte AdamW tax on 1% adapter weights!), and **4-bit serving quantization** exist. None of them are academic gimmicks; all of them are direct responses to the 16-bytes-per-parameter wall.
 
-Architecture diagrams are cheap. The three constraints that decide whether a run succeeds are:
+## 6. Tokens, Context Windows, and the Illusion of Memory
 
-**Compute.** Forward + backward cost grows with parameters, tokens, and sequence length. Attention is quadratic in `T` unless you change the algorithm. A model that fits in RAM for a forward pass may not fit once activations and optimizer state are stored. AdamW keeps extra moment tensors; that is often 2× the parameter memory on top of gradients.
+One final foundational truth separates pros from beginners: **an LLM is completely stateless between forward passes**.
 
-**Data.** Next-token models imitate their corpus. Duplicates inflate apparent skill. Eval contamination — test items that leaked into train — produces scores that do not survive a fresh set. Domain mix matters more than a clever prompt on a base model.
+When you have a 20-turn conversation with a chatbot, the neural network did not "remember" turn 1 inside its weights. Instead, the application server kept a transcript array in ordinary RAM and re-sent turns 1 through 19 prepended to turn 20 on the next request (reusing cached KV tensors on the GPU when prefix caching is active).
 
-**Eval.** Training loss going down is necessary and insufficient. You need a held-out split, a generation check, and slice metrics (code vs prose, short vs long, rare entities). A single average can hide a broken tokenizer or a template bug.
+Suppose your model has an 8,192-token context limit, and a conversation reaches 9,000 tokens:
+- If the serving layer naively **left-truncates** (drops the oldest 808 tokens), your **system prompt and safety instructions at token 0 vanish silently**. On turn 21, the assistant suddenly forgets its persona and formatting rules—not because "alignment wore off," but because those tokens were literally sliced off the front of the input array.
+- Even inside the window, special role delimiters matter mathematically. To a fine-tuned model, `<|im_start|>user\nRefund?<|im_end|>\n<|im_start|>assistant\n` and `User: Refund?\nAssistant:` map to completely different integer ID sequences. Serve an aligned model with the wrong chat template, and you push it out of its fine-tuned distribution, making a frontier checkpoint behave like an erratic base model.
 
-::code-wrapper{language="python"}
-```python
-# Parameter memory, order of magnitude, fp32.
-# params + grads + AdamW m + AdamW v ≈ 4 × params × 4 bytes
-def adamw_bytes(n_params):
-    return n_params * 4 * 4
+## 7. The Three Real Bottlenecks of Building an LLM: Compute, Data, and Honest Evals
 
-print(adamw_bytes(1_000_000) / 1e6, "MB")     # ~16 MB — toy, CPU-ok
-print(adamw_bytes(1_000_000_000) / 1e9, "GB") # ~16 GB — before activations
-```
-::
+Newcomers obsess over minor layer tweaks—wondering whether changing hidden width from `4,096` to `4,224` will unlock reasoning. Veteran LLM leads know that once you adopt a clean modern baseline (Pre-RMSNorm, SwiGLU, RoPE, GQA), **95% of your project's success or failure is decided by three non-architectural bottlenecks**:
 
-Do not treat published leaderboard numbers as a target for your first run. If you cite a paper, name it and keep the claim inside what the paper measured. Kaplan et al., *Scaling Laws for Neural Language Models*, and Hoffmann et al., *Training Compute-Optimal Large Language Models*, study how loss moves with compute, data, and parameters. They do not tell you that your 2-layer CPU model should match a hosted API.
+### Bottleneck 1: Compute FLOPs (`C ≈ 6 × N × D`)
 
-## Tokens, Context, and the Illusion of Memory
+Pretraining a dense transformer of **N** parameters on **D** tokens requires roughly **`6 × N × D` floating-point operations** (`2ND` for the forward pass + `4ND` for the backward pass computing both activation and weight gradients).
 
-The model has no session store unless the serving stack concatenates history into the context. If the window is full, old tokens drop. If you omit the system prompt on turn 7, the model does not "remember" the policy from turn 1.
+Let us plug real numbers into `6ND` so you can immediately price any LLM build:
 
-::code-wrapper{language="python"}
-```python
-def pack(history, new_user, max_tokens):
-    ids = history + new_user
-    if len(ids) > max_tokens:
-        ids = ids[-max_tokens:]   # left-truncate: silent amnesia
-    return ids
+| Model Scale | Parameter Count (*N*) | Training Token Budget (*D*) | Total Compute (`6 × N × D` FLOPs) | Approximate H100 GPU-Hours (at ~400 TFLOPS sustained BF16) | Who Builds at This Tier |
+|---|---|---|---|---|---|
+| **Tiny Educational GPT** | `25 Million` | `1 Billion` tokens | `1.5 × 10^17` FLOPs | **~0.1 H100-hours** (~6 minutes on 1 H100, or a few hours on laptop GPU) | Solo learner verifying end-to-end stack |
+| **Compact Domain Small LM** | `1.5 Billion` | `300 Billion` tokens | `2.7 × 10^21` FLOPs | **~1,875 H100-hours** (~3 days on a single 32-GPU node) | Startups & research labs building specialized vertical models |
+| **Overtrained 8B Open-Weights** | `8 Billion` | `15 Trillion` tokens | `7.2 × 10^23` FLOPs | **~500,000 H100-hours** (~24 days on 1,024 H100 GPUs) | Frontier open-weight teams optimizing cheap serving |
+| **Frontier Flagship Dense/MoE** | `70B–400B` active/total | `15–30+ Trillion` tokens | `6 × 10^24` to `3 × 10^25` FLOPs | **4M to 20M+ H100-hours** (multi-thousand-GPU clusters for months) | Major foundation model labs |
 
-history = list(range(10))
-print(pack(history, [99], max_tokens=6))  # [5, 6, 7, 8, 9, 99]
-```
-::
+Because `6ND` grows relentlessly, you never debug your data pipeline, tokenizer, or loss masking at 8B scale—you prove every single invariant on a **25M–125M proxy model** first ([Chapter 20](/llm/20-scaling-laws-and-compute-budgets)), where mistakes cost two dollars instead of two million!
 
-Left truncation is a product decision disguised as a tokenizer detail. Log the packed length. If answers degrade after long chats, inspect the window before you blame alignment.
+### Bottleneck 2: Data Quality & Domain Mix
 
-## Common Beginner Traps
+A next-token predictor can only compress structure that actually exists in its training distribution:
+- Feed 5 trillion tokens of noisy, duplicated SEO spam and broken HTML, and a 70B model will underperform a 3B model trained on deduplicated textbooks, verified code repositories, and synthetic step-by-step math explanations.
+- Worse, **duplicate clusters distort capacity**: if an identical MIT license header or cookie banner appears 40 million times in your crawl, the optimizer spends disproportionate weight capacity driving loss to `0.0001` on that boilerplate at the expense of rare reasoning patterns.
+- **Domain mix dictates emergent strengths**: boosting code and mathematical proofs from 5% to 30% of pretraining tokens noticeably sharpens multi-step logical tracking even on non-code prose tasks.
 
-**Trap: "the model knows X."** The model assigns probability to continuations. A high-probability falsehood is still a falsehood. Grounding, retrieval, and tools are extra systems. See the later retrieval chapter in this course; the stack in this chapter does not include a database.
+### Bottleneck 3: Honest, Uncontaminated Evaluation
 
-**Trap: training on the eval set.** If you tune hyperparameters on the same items you report, the number is not a generalization estimate. Split first. Hash documents so near-duplicates cannot sit on both sides.
+The easiest person to fool in LLM development is yourself:
+- If an open benchmark like GSM8K or MMLU was discussed on thousands of GitHub pages and Reddit threads scraped into your pretraining crawl, your model can score **82%** by memorized completion—and then score **31%** when you rewrite the exact same grade-school math problems with fresh names and numbers!
+- Furthermore, a single aggregate loss number hides **slice failures**: overall validation perplexity might improve by `0.04` while JSON tool-call reliability completely broke or long-context recall past token `16,000` dropped to zero ([Chapter 32](/llm/32-evaluation-benchmarks-and-contamination)).
 
-**Trap: comparing train loss to a demo.** Train loss is teacher-forced. A demo is free-running. They answer different questions.
+### Where You Go From Here
 
-**Trap: changing five things at once.** New tokenizer, new learning rate, new data mix, new template. When quality moves, you cannot attribute it. Change one factor. Keep a frozen eval script.
+You now hold the master map of the LLM stack. Before moving into Chapter 02, keep these five core mental invariants locked in:
 
-**Trap: ignoring the chat template.** Special tokens and role markers are part of the input distribution. A missing BOS or a swapped role token is a different model input, not a cosmetic string.
+1. **IDs In, Logits Out**: No matter how sophisticated an agent or reasoning system appears on the surface, the neural core always maps a sequence of *T* integer token IDs to a `T × V` table of next-token scores.
+2. **Parallel Supervision vs. Sequential Generation**: Training evaluates all *T* prefix positions simultaneously under teacher forcing (compute-bound), whereas decoding samples one new token at a time conditioned on its own prior choices (memory-bandwidth-bound).
+3. **Six Distinct Stages, Six Distinct Failure Modes**: Data/Tokenization, Architecture, Pretraining, SFT, Alignment/RL, and Serving each modify a different object. Prompting cannot fix a broken chat template, and SFT cannot replace live retrieval for rapidly changing facts.
+4. **The 16-Byte vs. 2-Byte Memory Cliff**: Full mixed-precision AdamW training requires roughly **16 bytes per parameter** (`112 GB` static for a 7B model before activations), whereas BF16 serving requires **2 bytes per parameter** (`14 GB`) and INT4 serving requires **~0.6 bytes** (`~4.2 GB`) plus KV cache.
+5. **Stateless Execution**: Everything the model "remembers" in a conversation lives inside the current token window (and its precomputed KV cache), making context budgeting and truncation rules first-class product architecture decisions.
 
-::code-wrapper{language="python"}
-```python
-# Two "same" prompts, different ids if the template differs.
-a = "<|user|>Refund?<|assistant|>"
-b = "User: Refund?\nAssistant:"
-print(a == b)  # False — a fine-tuned chat model may treat these as unrelated
-```
-::
+In the next three chapters of **Part I**, we open the engine hood:
+- **[Chapter 02 — Math for Language Models](/llm/02-math-for-language-models)** turns tensors, broadcasting, max-shifted softmax, log-sum-exp, and cross-entropy gradients into rock-solid numerical intuition.
+- **[Chapter 03 — Neural Networks and Backpropagation](/llm/03-neural-networks-and-backpropagation)** traces how linear projections, SwiGLU gates, and residual highways carry gradients across 80+ layers without vanishing.
+- **[Chapter 04 — Training Loops, Loss, and Stability](/llm/04-training-loops-loss-and-stability)** assembles shifted batches, AdamW moments, gradient accumulation, clipping, and NaN forensics into a bulletproof training loop.
 
-**Trap: assuming GPU is the first step.** Chapters 01–15 run on CPU. A GPU does not fix a leaked split or a loss that is computed on the wrong axis.
+## 💡 Tips & Tricks
 
-## A Minimal Mental Model You Can Run
+- **VRAM Math Shortcut**: For standard mixed-precision pretraining with AdamW, multiply parameter count by **16 bytes** (`12 bytes` for optimizer + master weights, `2` for BF16 weights, `2` for BF16 gradients) to get static memory before activations. For BF16 inference, multiply by **2 bytes** plus KV cache; for INT4 inference, multiply by **~0.6 bytes** (0.5 bytes + scale overhead) plus KV cache.
+- **Separate the Four Levers**: When model output looks wrong, immediately isolate which lever owns the failure: **Weights** (base vs. SFT vs. aligned capability), **Tokenizer/Template** (wrong special tokens or truncation), **Context Grounding** (missing retrieved facts), or **Sampler** (temperature too high or broken stop token). Never retune weights to fix a template bug.
+- **Inspect Token IDs, Not Strings**: Whenever a chat or fine-tuning pipeline misbehaves, log the exact integer token ID list of one example alongside its decoded pieces. Invisible whitespace merges, duplicate `<bos>` tokens, and missing `<eos>` IDs jump right off the screen in integer form.
+- **Always Know Your Stage**: Label every experiment artifact explicitly as `base`, `sft`, `dpo/grpo`, or `quantized-serve`. Evaluating a raw `base` checkpoint on a chat benchmark—or running few-shot continuation prompts wrapped inside a chat template—produces meaningless numbers.
+- **Compute vs. Bandwidth Awareness**: Remember that **prefill** (reading a 4,000-token prompt) is parallel and **compute-bound**, whereas **decode** (emitting 200 answer tokens one by one) is sequential and **memory-bandwidth-bound**. Optimizations that speed up prefill often do nothing for decode token-per-second speed, and vice versa.
+- **Freeze Honest Evals Before Day One**: Hash and quarantine your validation and test documents before fitting your tokenizer or running your first baseline. Data contamination is the easiest way to fool yourself into thinking a small model reasoned when it merely recited.
 
-Put the pieces in one script. This is not a transformer. It is the contract every later model must satisfy: score, sample, append, stop.
+## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
+- **Base Model Continuation Trap**: Prompting a raw pretrained base model with *"Explain quantum computing to a ten-year-old."* often yields *"Explain relativity to a high-schooler. Explain calculus to a college freshman."* Mechanically, the base model saw a sentence that looked like line 1 of a homework worksheet on the internet and predicted lines 2 and 3. It needs SFT (or few-shot completion structure) to know an answer is expected.
+- **SFT Prompt-Loss Leakage**: During supervised fine-tuning on `[User Prompt] + [Assistant Answer]`, if you compute cross-entropy loss across *all* positions instead of masking out the User Prompt tokens, gradient descent trains the model to predict noisy user questions and typos. On short answers paired with huge prompts, 90% of gradient signal gets wasted imitating the user.
+- **EOS Amnesia (Infinite Generation)**: An LLM only stops generating early when it assigns high probability to a designated End-of-Sequence (`<eos>` or `<|im_end|>`) token ID and the serving engine halts upon seeing that ID. If your SFT dataset strips `<eos>` off training targets—or your serving config watches for token `2` when chat tuning used token `128009`—the model rambles past the answer and starts hallucinating fake `"User:"` turns until hitting the hard `max_tokens` ceiling.
+- **Silent Left-Truncation Amnesia**: Naive chat wrappers slice `tokens[-max_context:]` when conversations grow long. The very first thing chopped off is index `0..300`—your system prompt, tool definitions, and guardrails. Always pin system instructions or reject/summarize overflow explicitly.
+- **Train-Loss vs. Free-Running Generation Skew**: Watching validation perplexity drop smoothly guarantees better single-step teacher-forced predictions, *not* coherent 500-token generations. Minor probability mass assigned to repetitive loops or formatting glitches only reveals itself when you run multi-step autoregressive sampling during evaluation checkpoints.
+- **Tokenizer Fertility Shock Across Languages**: A prompt of 100 words in English might take 130 tokens, whereas the exact same meaning in an underrepresented script—or dense JSON/hex strings—can shatter into 600 byte-level tokens. That silently cuts effective context window by 4.5× and multiplies latency and cost by 4.5×.
 
-vocab = ["<bos>", "refund", "policy", "is", "unknown", ".", "<eos>"]
-# Hand-built bigram logits: row = current id, col = next id.
-V = len(vocab)
-rng = np.random.default_rng(0)
-logits_table = rng.normal(size=(V, V))
-logits_table[1, 2] = 4.0   # refund → policy
-logits_table[2, 3] = 4.0   # policy → is
-logits_table[3, 4] = 4.0   # is → unknown
-logits_table[4, 5] = 4.0   # unknown → .
-logits_table[5, 6] = 4.0   # . → <eos>
+## 🧠 Quick Quiz
 
-def step(cur, temperature=1.0):
-    z = logits_table[cur] / temperature
-    z = z - z.max()
-    p = np.exp(z); p /= p.sum()
-    return int(rng.choice(V, p=p))
+You fine-tune an 8-billion-parameter base model on 50,000 high-quality customer-support dialogues. Training loss drops smoothly, and held-out validation perplexity improves every epoch. Yet when you test the model live in your chat UI, two bizarre behaviors occur on almost every query:
+1. After giving a helpful three-sentence answer, the model immediately writes `"Customer: Thanks, what about shipping?"` and proceeds to answer its own imaginary customer until hitting the 1,024-token limit.
+2. Occasionally on the very first turn, it responds in a raw web-article tone instead of your assistant persona.
 
-ids = [0, 1]  # <bos> refund
-for _ in range(8):
-    nxt = step(ids[-1])
-    ids.append(nxt)
-    if nxt == 6:
-        break
-print(" ".join(vocab[i] for i in ids))
-```
-::
-
-Replace `logits_table` with a neural net and you have a language model. Replace the corpus and you change what "likely" means. Replace the sampler and you change the demo without changing `θ`. Keep those three levers separate when you debug.
-
-## Where This Course Goes Next
-
-[Math for Language Models](/llm/02-math-for-language-models) makes softmax, shapes, and cross-entropy precise enough to implement without silent overflow. [Neural Networks and Backpropagation](/llm/03-neural-networks-and-backpropagation) shows how `θ` moves. [Training Loops, Loss, and Stability](/llm/04-training-loops-loss-and-stability) is the loop. [Language Modeling and N-grams](/llm/05-language-modeling-and-ngrams) is the same objective with counts. [Embeddings and Representation Geometry](/llm/06-embeddings-and-representation-geometry) is how ids become vectors. Sequence models start at [Recurrent Networks and BPTT](/llm/07-recurrent-networks-and-bptt). Attention starts at [Attention from First Principles](/llm/09-attention-from-first-principles). The full decoder is [GPT from Scratch](/llm/16-gpt-from-scratch). If Python itself is rusty, use the [Python](/python) course first.
-
-## Tips & Tricks
-
-- Print `logits.shape` and `ids.shape` on every new model. Most "the model is dumb" bugs are a transposed batch or a missing vocabulary axis.
-- Keep a 20-line greedy sampler next to the trainer. If train loss falls and samples stay garbage, you are looking at a decode or template bug, not a need for more epochs.
-- Log the exact token ids of one eval prompt, not only the detokenized string. Template bugs hide in ids.
-- Freeze a tiny held-out file before you touch hyperparameters. Hash it. If the hash changes, the comparison is void.
-- When a hosted model and your model disagree, compare objectives first: base continuation vs chat SFT vs aligned chat. They are different products.
-- Write the stage name in the experiment log: `pretrain`, `sft`, `align`, or `serve`. Mixed logs produce mixed conclusions.
-
-## Edge Cases & Gotchas
-
-- **Last-token logits.** Generation uses `logits[:, -1, :]`. Training loss uses all positions. Using only the last position at train time throws away most of the signal.
-- **`eval()` vs `no_grad()`.** One changes module behavior. The other stops graph building. Inference needs both, for different reasons.
-- **EOS.** If you never train EOS, the sampler has no learned stop. If you strip EOS at decode and also use a max-length stop, you can hide the bug until a long prompt.
-- **Padding.** Pad ids must be excluded from the loss. A pad token that is also a real vocabulary item will be learned as content.
-- **Left truncation.** Dropping the system prompt is not a model failure. It is a packing failure.
-- **Base vs chat.** A base model completing `"Q: ... A:"` is doing pretraining, not following your product spec.
-- **Determinism.** Greedy decode is deterministic for a frozen model in eval mode. Sampling is not. Do not file a "flaky model" bug on temperature > 0.
-
-## Quick Quiz
-
-What is wrong with this inference snippet?
-
-::code-wrapper{language="python"}
-```python
-model.train()
-logits = model(ids)            # ids: (T,)
-nxt = logits.argmax()
-print(nxt)
-```
-::
+Based on the LLM stack, which two specific boundary bugs explain both symptoms?
 
 <details>
 <summary>Answer</summary>
 
-Three bugs. `train()` leaves dropout active, so logits are noisy. `ids` has no batch axis, so a typical model expects `(1, T)` and may misread shapes. `logits.argmax()` over a `(1, T, V)` or `(T, V)` tensor does not select the next token from the last position. The intended path is eval mode, a batch axis, last-position logits, then argmax over `V`.
-
-::code-wrapper{language="python"}
-```python
-model.eval()
-with torch.no_grad():
-    logits = model(ids.unsqueeze(0))   # (1, T, V)
-    nxt = int(logits[0, -1].argmax())
-```
-::
+1. **Broken EOS / Turn-End Stop Token Contract**: The model continuing past its answer to roleplay `"Customer:"` is classic **EOS mismatch or omission**. Either the end-of-turn special token (such as `<|im_end|>`) was stripped or masked out of the loss during SFT—so the model never learned to emit a stop signal after completing an assistant turn—or the serving engine was not configured to register that specific turn-end token ID as a generation stop sequence, forcing the sampler to keep predicting what naturally follows an assistant turn in a multi-turn transcript (another user turn!).
+2. **Train/Serve Chat Template Mismatch**: Slipping back into raw base-model web-article continuations indicates the live chat UI is formatting prompts differently from SFT training (for example, sending plain `"User: ...\nAssistant:"` strings or omitting a required leading `<|bos|>` / system block that was always present in SFT). Because the token ID sequence no longer matches the SFT trigger distribution, the weights fall back to their pretrained document-continuation prior.
 
 </details>
-
-## Key Takeaways
-
-- An LLM maps token ids to next-token logits. Chat behavior is that map plus data, templates, and decoding.
-- Training updates weights under teacher forcing. Inference freezes weights and conditions on the model's own samples.
-- Pretrain, SFT, alignment, and serving change different objects. Skipping a stage produces a predictable failure, not a mysterious one.
-- "From scratch" means you can implement the contract and the loop, and name the industrial steps you did not run.
-- Compute, data quality, and honest eval decide success more often than a new layer diagram.
-- Debug ids, shapes, masks, and stage labels before you change the prompt.

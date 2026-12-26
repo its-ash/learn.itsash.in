@@ -7,221 +7,184 @@ tags: ["documentation"]
 
 # 32 — Documentation
 
-**Practice goal** · Turn a public example into an executable documentation check.
+In most languages, documentation comments slowly rot out of sync with the code they describe; in Rust, `rustdoc` turns Markdown doc comments into searchable HTML **and** compiles every code example as an automated integration test. In production libraries and team workspaces, clear `# Errors`, `# Panics`, and `# Safety` contracts tell callers exactly how to use an API without reading its implementation. Under the hood, a pro knows that `cargo test --doc` compiles each fenced doc snippet as an independent external crate linking against your library's public surface.
+
+**Practice goal** · Write crisp API docs with verified intra-doc links, hidden test boilerplate, and enforced `# Errors` / `# Panics` / `# Safety` contracts.
 
 ## Quick prediction
 
-What happens here, and why?
+Why does `cargo test --doc` fail to compile this doc test even though `parse_port` is right below it in `src/lib.rs`?
 
-::code-wrapper{language="bash"}
-```bash
-cargo test --doc
+::code-wrapper{language="rust"}
+```rust
+/// ```
+/// assert_eq!(parse_port("8080"), Some(8080));
+/// ```
+pub fn parse_port(s: &str) -> Option<u16> { s.parse().ok() }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Runs documentation examples separately. Ignored blocks provide no execution coverage.
+Each doc test compiles as a **separate external crate**—just like a downstream user who added your crate to their `Cargo.toml`. Bare `parse_port` is not in scope outside your module! Prefix or import the crate name (`assert_eq!(my_crate::parse_port("8080"), Some(8080));`) so external callers can copy-paste your snippet verbatim and run it.
 
 </details>
 
-Rust docs are written in Markdown inside special comments, built with `cargo doc`, and their code examples are **compiled and run as tests**.
+## Outer (`///`) vs Inner (`//!`) Doc Comments
 
-## Three Kinds of Comment
+`rustdoc` parses Markdown from three distinct comment styles:
 
-::code-wrapper{language="rust" filename="src/lib.rs"}
+| Syntax | Target | Typical Use |
+|---|---|---|
+| `//!` | **Enclosing** crate or module | Top of `src/lib.rs` or `mod.rs`—crate overview, architecture summary, quick-start snippet. |
+| `///` | **Next** item (`fn`, `struct`, `enum`, variant) | First line = 1-sentence summary shown in search & module tables; blank line; details + examples. |
+| `//` | Compiler ignores completely | Internal implementation notes that never appear in generated HTML docs. |
+
+::code-wrapper{language="rust"}
 ```rust
-//! Crate-level docs (inner doc comment) — describes the file/module it is in.
-//! Shown on the front page of your crate's documentation.
+//! Fast bounded frame codec for internal RPC streams.
 
-/// Item docs (outer doc comment) — describes the NEXT item.
-pub fn greet() {}
-
-// A normal comment — never appears in documentation.
+/// Decodes a 2-byte big-endian length header.
+pub const fn decode_len(hdr: [u8; 2]) -> u16 {
+    u16::from_be_bytes(hdr)
+}
 ```
 ::
+
+Build your crate's docs (along with offline docs for every dependency in `Cargo.lock`!) and run doc tests:
 
 ::code-wrapper{language="bash"}
 ```bash
-cargo doc --open          # build HTML docs (with your dependencies) and open them
-cargo test --doc          # run only the examples in your docs
+cargo doc --no-deps --open    # generate HTML docs for your crate and open in browser
+cargo test --doc              # compile & execute every doc example
 ```
 ::
 
-## Standard Sections
+## Standard Contract Sections & Hidden Setup (`# `)
 
-::code-wrapper{language="rust" filename="src/lib.rs"}
+Idiomatic Rust docs follow four standard Markdown headings whenever applicable:
+
+- **`# Examples`**: Show the 90% real-world call first. Prefix setup or error-wrapping lines with `# ` (hash + space) so `rustdoc` hides them in HTML while **still compiling and running** them in `cargo test --doc`!
+- **`# Errors`**: Mandatory when returning `Result<T, E>`—state the exact conditions that produce `Err`.
+- **`# Panics`**: Mandatory if any input or state can panic (`assert!`, out-of-bounds index, `.unwrap()`).
+- **`# Safety`**: Mandatory on every `unsafe fn` or `unsafe trait`—list the invariants the caller must uphold.
+
+::code-wrapper{language="rust"}
 ```rust
-/// Parses a TCP port number.
+/// Parses a non-privileged TCP port (`1024..=65535`).
+///
+/// # Errors
+///
+/// Returns an error if `raw` is not a valid `u16` or is below `1024`.
 ///
 /// # Examples
 ///
 /// ```
-/// let p = mylib::parse_port("8080")?;
-/// assert_eq!(p, 8080);
-/// # Ok::<(), std::num::ParseIntError>(())
+/// let port = my_crate::parse_user_port("8080")?;
+/// assert_eq!(port, 8080);
+/// # Ok::<(), &'static str>(())
 /// ```
-///
-/// # Errors
-///
-/// Returns `ParseIntError` if `s` is not a number from 0 to 65535.
-pub fn parse_port(s: &str) -> Result<u16, std::num::ParseIntError> {
-    s.trim().parse()
+pub fn parse_user_port(raw: &str) -> Result<u16, &'static str> {
+    let p: u16 = raw.trim().parse().map_err(|_| "invalid u16")?;
+    (p >= 1024).then_some(p).ok_or("privileged port < 1024")
 }
 ```
 ::
 
-| Section | When to write it |
-|---|---|
-| `# Examples` | always, for public items |
-| `# Errors` | function returns `Result` — say **when** it fails |
-| `# Panics` | function can panic — say **when** |
-| `# Safety` | `unsafe fn` — what the caller must guarantee (chapter 25) |
+Without that hidden `# Ok::<(), &'static str>(())` line at the bottom, `rustdoc` wraps the snippet in `fn main() { ... }` returning `()`, and the `?` operator fails to compile!
 
-## Doc Tests
+## Controlling Doc-Test Execution
 
-**Tricky**: each example is compiled as a **separate crate**, like an outside user. So:
+Tag fenced code blocks inside `///` when an example intentionally panics, demonstrates a compile-time type error, or requires external network/OS state:
 
-1. You must use the full path (`mylib::parse_port`), not just `parse_port`.
-2. Private functions are not reachable.
+| Fence Tag | Compiled? | Executed? | When to Use |
+|---|---|---|---|
+| ```` ``` ```` (default) | Yes | Yes | Almost everywhere—verified happy paths & edge cases (Edition 2024 merges tests into one binary for speed!). |
+| ```` ```no_run ```` | Yes | No | Network servers, file deletion, infinite event loops that must type-check without running in CI. |
+| ```` ```should_panic ```` | Yes | Yes (must panic) | Demonstrating documented `# Panics` preconditions. |
+| ```` ```compile_fail ```` | Must **fail** | No | Proving a typestate or lifetime API rejects invalid calls at compile time! |
+| ```` ```ignore ```` | **No** | **No** | **Avoid**—silently rots into broken syntax within months. |
 
-::code-wrapper{language="rust"}
-```rust
-/// ```
-/// assert_eq!(parse_port("1").unwrap(), 1);   // FAILS: error[E0425]: cannot find function `parse_port`
-/// ```
-pub fn wrong_path() {}
+## Intra-Doc Links & Compiler Enforcement
 
-/// ```
-/// assert_eq!(mylib::helper(), 1);            // FAILS: error[E0603]: function `helper` is private
-/// ```
-pub fn shows_private() {}
-
-fn helper() -> i32 { 1 }
-```
-::
-
-**Tricky**: `?` in an example needs a return type. Add a hidden last line (lines starting with `# ` run but are not shown in the docs):
+Wrap Rust paths in bracketed backticks—`` [`parse_user_port`] ``, `` [`Option::None`] ``, `` [`Vec::with_capacity`] ``—and `rustdoc` resolves them using module scope into clickable cross-crate hyperlinks! Turn missing docs and broken links into warnings across your library:
 
 ::code-wrapper{language="rust"}
 ```rust
-/// ```
-/// let n: i32 = "5".parse()?;
-/// # Ok::<(), std::num::ParseIntError>(())
-/// ```
-pub fn uses_question_mark() {}
-```
-::
+#![warn(missing_docs)]
+#![warn(rustdoc::broken_intra_doc_links)]
 
-### Example annotations
-
-::code-wrapper{language="rust"}
-```rust
-/// ```should_panic
-/// mylib::parse_port("http").unwrap();     // passes only if it panics
-/// ```
-///
-/// ```no_run
-/// mylib::start_server();                  // compiled, not executed (needs network)
-/// ```
-///
-/// ```compile_fail
-/// let x: u8 = "not a number";             // passes only if it does NOT compile
-/// ```
-///
-/// ```text
-/// Plain text — not Rust, not tested.
-/// ```
-pub fn annotated() {}
-```
-::
-
-Avoid `ignore` — an ignored example silently rots.
-
-## Links
-
-::code-wrapper{language="rust"}
-```rust
-/// Like [`parse_port`], but returns [`None`] instead of an error.
-/// See also [`std::net::TcpListener`].
-pub fn try_port(s: &str) -> Option<u16> {
-    parse_port(s).ok()
+/// Fallible cousin of [`parse_user_port`] that maps errors to [`None`].
+pub fn try_user_port(raw: &str) -> Option<u16> {
+    parse_user_port(raw).ok()
 }
 ```
 ::
 
-Names in `` [`...`] `` become clickable links, and `cargo doc` warns if they point to nothing.
+## Embedding `README.md` Without Duplication
 
-## Enforce Docs
+Instead of maintaining identical quick-start prose in `README.md` and `src/lib.rs`, include the README straight into crate-level docs so `cargo test --doc` type-checks your README snippets too!
 
-::code-wrapper{language="rust" filename="src/lib.rs"}
+::code-wrapper{language="rust"}
 ```rust
-#![warn(missing_docs)]          // warn on any public item without a doc comment
+#![doc = include_str!("../README.md")]
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — first line = one short summary sentence; it appears in search results and module lists.
-- **Idiom** — show the **common** use first, then edge cases.
-- **Idiom** — hide setup lines with `# ` so the example stays short but still compiles.
-- **CI** — `cargo test` runs doc tests; `RUSTDOCFLAGS="-D warnings" cargo doc` fails on broken links.
-- **Idiom** — document what a function promises (inputs, outputs, errors), not how it works inside.
+- **CI**: Run `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items` in CI to catch broken `[`links`]` and malformed HTML tags before merging.
+- **Clarity**: Keep the very first line of `///` under ~80 characters in imperative/third-person declarative style (*"Returns the byte length..."*)—`rustdoc` renders only that first paragraph in module summary tables.
+- **Performance**: Rust Edition 2024 automatically coalesces standalone doc tests into a single test binary instead of invoking the linker once per snippet, cutting `cargo test --doc` times dramatically.
+- **Idiom**: Use `#[doc(hidden)]` on `pub` items that exist purely so a `macro_rules!` expansion in downstream crates can reach them without cluttering user-facing HTML docs.
+- **Idiom**: Re-export key types at crate root (`pub use crate::conn::Client;`) and use `#[doc(inline)]` when needed so users see a clean flat navigation tree instead of hunting through internal folders.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Paths** — doc examples are outside crates; call `mycrate::item`, not `item`.
-- **Privacy** — examples can't use private items.
-- **`?`** — needs a hidden `# Ok::<(), E>(())` line.
-- **Binary crates** — doc tests only run for library crates (`src/lib.rs`).
-- **`//` vs `///`** — a normal `//` comment is not documentation; `//!` documents the enclosing module.
-- **ignore** — ignored examples are never checked and go stale.
+- **Binary-Only Crates Skip Doc Tests**: `cargo test --doc` **only runs on library targets** (`src/lib.rs`)! Any `///` examples inside a binary-only crate (`src/main.rs` with no `src/lib.rs`) are **never compiled or tested**. Put core logic and docs in `src/lib.rs` and keep `src/main.rs` as a thin CLI entrypoint.
+- **Hidden Comment Trap**: `# ` hides a line in a doc test *only* when followed by a space (or end-of-line). `#![allow(...)]` or `#[derive(Debug)]` inside an example has **no** space after `#`, so it remains visible as a normal Rust attribute; write `# #[derive(Debug)]` (hash, space, attribute) to hide an attribute!
+- **`compile_fail` False Positives**: A ```` ```compile_fail ```` block passes if compilation fails for **any** reason—including a typo in an import (`use my_crat::Foo;`) rather than the lifetime error you meant to prove! Double-check that removing the single offending line turns the snippet green.
+- **Private Items**: Doc tests cannot call `pub(crate)` or private helpers because they compile as an external crate.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-::code-wrapper{language="rust" filename="src/lib.rs"}
+A maintainer writes a `compile_fail` doc test to prove their `Send`-guard prevents `NonSendToken` from crossing threads. `cargo test --doc` passes green! Why is this test actually proving nothing at all?
+
+::code-wrapper{language="rust"}
 ```rust
-/// Returns the average of the numbers.
+/// Proves `NonSendToken` cannot be moved into `std::thread::spawn`:
 ///
+/// ```compile_fail
+/// let tok = NonSendToken::new();
+/// std::thread::spawn(move || drop(tok));
 /// ```
-/// assert_eq!(stats::average(&[2.0, 4.0]), 3.0);
-/// ```
-pub fn average(v: &[f64]) -> f64 {
-    v.iter().sum::<f64>() / v.len() as f64
-}
+pub struct NonSendToken { pub id: u64 }
+
+impl NonSendToken { pub fn new() -> Self { Self { id: 1 } } }
 ```
 ::
-
-The doc test passes. What does the documentation fail to tell users?
 
 <details>
 <summary>Answer</summary>
 
-`average(&[])` returns `NaN` (`0.0 / 0.0`), silently. The docs don't mention it, and the only example is the happy path.
+Two bugs collide here:
 
-Either change the API (`-> Option<f64>`), or document and test the edge case:
+1. `NonSendToken { id: u64 }` **actually IS `Send`** (because `u64: Send` and `Send` is an auto-trait)!
+2. The `compile_fail` doc test only "passed" (failed to compile) because `NonSendToken` wasn't imported with its crate path (`error[E0433]: failed to resolve: use of undeclared type NonSendToken`)!
+
+Always import the full crate path inside `compile_fail` tests (and verify the setup lines compile in a normal test first), and opt out of `Send`/`Sync` explicitly with `PhantomData<*const ()>`:
 
 ::code-wrapper{language="rust"}
 ```rust
-/// Returns the average of the numbers.
-///
-/// Returns `NaN` for an empty slice.
-///
+use std::marker::PhantomData;
+
+/// ```compile_fail
+/// let tok = my_crate::NonSendToken::new();
+/// std::thread::spawn(move || drop(tok)); // fails SOLELY due to `*const () cannot be sent`
 /// ```
-/// assert_eq!(stats::average(&[2.0, 4.0]), 3.0);
-/// assert!(stats::average(&[]).is_nan());
-/// ```
-pub fn average(v: &[f64]) -> f64 {
-    v.iter().sum::<f64>() / v.len() as f64
-}
+pub struct NonSendToken { id: u64, _not_send: PhantomData<*const ()> }
 ```
 ::
 
 </details>
-
-## Summary
-
-`///` documents the next item, `//!` the enclosing module. Write `# Examples`, `# Errors`, `# Panics` and `# Safety` sections. Doc examples are real tests compiled from the outside — use full paths, public items only, and hidden lines for setup.
-
-Next: The Ecosystem.

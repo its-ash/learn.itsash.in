@@ -7,456 +7,246 @@ tags: ["fetching", "data", "async"]
 
 # 12 — Fetching Data & Async
 
+Fetching data in a reactive UI looks like a simple `await fetch()`, until fast user input fires overlapping requests that resolve out of order. In real apps, network responses arrive at unpredictable latencies, components mount concurrently asking for the same resource, and failed mutations must roll back cleanly. A Staff Vue engineer treats async state as a coordinated lifecycle: reactive triggers auto-cancel stale work via `AbortController` (`onWatcherCleanup`), share in-flight promises to avoid duplicate round-trips, and serve cached data while revalidating in the background.
+
 **Practice goal** · Handle an HTTP error before parsing the success body.
 
 ## Quick prediction
 
-What happens in this Vue example?
+What happens when `/api/items` returns a `404 Not Found` HTML error page?
 
 ::code-wrapper{language="typescript"}
 ```typescript
-const data = await fetch('/api/items')
+const res = await fetch('/api/items')
+const items = await res.json()
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Returns a Response even for a missing resource. Check ok before parsing.
+`fetch()` only rejects on network failures (DNS, offline, CORS), **never** on HTTP 4xx/5xx status codes. Because `res.ok` wasn't checked first, `res.json()` tries to parse an HTML `404` page and throws an unhelpful `SyntaxError: Unexpected token '<'`. Always guard with `if (!res.ok) throw new Error(...)` before parsing.
 
 </details>
 
-## useFetch — Production Race Condition Handler
+## Preventing Race Conditions with `AbortController`
+
+When a user types `"v"`, `"vu"`, `"vue"`, three requests leave the browser. If the `"v"` response stalls and arrives *after* `"vue"`, a naive watcher overwrites fresh results with stale ones.
+
+**❌ Naive Watcher (Last-Resolved Wins)**
+
+::code-wrapper{language="typescript"}
+```typescript
+watch(url, async (nextUrl) => {
+  const res = await fetch(nextUrl)
+  data.value = await res.json() // stale slow request overwrites newer fast one!
+})
+```
+::
+
+**✅ Pro Composable (`onWatcherCleanup` + `AbortController`)**
+
+In Vue 3.5+, `onWatcherCleanup` cancels the previous `AbortController` automatically whenever the reactive `url` getter changes or the component unmounts:
 
 ::code-wrapper{language="typescript" filename="useFetch.ts"}
 ```typescript
-import { ref, watchEffect, toValue, type MaybeRefOrGetter, type Ref } from 'vue'
-
-interface FetchOptions {
-  immediate?: boolean
-  refetch?: boolean  // re-fetch when source changes
-  transform?: (data: any) => any
-}
-
-// ── Race condition prevention via AbortController ──
-// Every time the URL changes, the previous fetch is aborted.
-// Only the latest request's response is committed to state.
-export function useFetch<T>(
-  url: MaybeRefOrGetter<string>,
-  options: FetchOptions = {}
-) {
-  const data: Ref<T | null> = ref(null)
-  const error: Ref<Error | null> = ref(null)
-  const loading = ref(false)
-  const statusCode = ref<number | null>(null)
-
-  let abortController: AbortController | null = null
-
-  async function execute() {
-    const targetUrl = toValue(url)
-    if (!targetUrl) return
-
-    // ── Abort any in-flight request before starting a new one ──
-    abortController?.abort()
-    abortController = new AbortController()
-
-    loading.value = true
-    error.value = null
-
+export function useFetch<T>(url: MaybeRefOrGetter<string>) {
+  const data = ref<T | null>(null), error = ref<Error | null>(null), loading = ref(false)
+  watchEffect(async () => {
+    const ctrl = new AbortController()
+    onWatcherCleanup(() => ctrl.abort()) // cancels prior in-flight fetch
+    loading.value = true; error.value = null
     try {
-      const res = await fetch(targetUrl, { signal: abortController.signal })
-      statusCode.value = res.status
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
-      let json = await res.json()
-      if (options.transform) json = options.transform(json)
-      data.value = json as T
+      const res = await fetch(toValue(url), { signal: ctrl.signal })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      data.value = await res.json()
     } catch (e) {
-      // ── AbortError is expected — don't set it as an error ──
-      if (e instanceof DOMException && e.name === 'AbortError') return
-      error.value = e as Error
+      if ((e as Error).name !== 'AbortError') error.value = e as Error
     } finally {
-      loading.value = false
+      if (!ctrl.signal.aborted) loading.value = false
     }
-  }
-
-  if (options.refetch !== false) {
-    // ── watchEffect auto-tracks toValue(url) — re-fetches on URL change ──
-    watchEffect(execute)
-  } else if (options.immediate) {
-    execute()  // one-time fetch, no re-fetch on change
-  }
-
-  return { data, error, loading, statusCode, refresh: execute }
+  })
+  return { data, error, loading }
 }
 ```
 ::
+
+Notice two subtle pro details: `AbortError` is ignored because cancellation is intentional, and `loading.value = false` is skipped if `ctrl.signal.aborted` is true so an aborted request does not prematurely hide the spinner of the new request.
 
 ## Request Deduplication — Coalescing Concurrent Fetches
 
-::code-wrapper{language="typescript" filename="useDedupFetch.ts"}
+If `NavbarAvatar`, `SidebarProfile`, and `SettingsCard` mount in the same render tick and all call `fetch('/api/me')`, the browser fires three identical HTTP requests. Deduplicating caches the **in-flight `Promise`** (not just the final data) and clears it once settled:
+
+::code-wrapper{language="typescript" filename="dedupFetch.ts"}
 ```typescript
-import { ref, type Ref } from 'vue'
+const inflight = new Map<string, Promise<unknown>>()
 
-// ── Deduplication: if a request to the same URL is in flight,
-//    reuse its promise instead of firing a second request. ──
-// Critical for components that mount simultaneously and fetch the same data.
+export function dedupFetch<T>(url: string): Promise<T> {
+  if (inflight.has(url)) return inflight.get(url) as Promise<T>
 
-const cache = new Map<string, Promise<any>>()
+  const req = fetch(url)
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+    .finally(() => inflight.delete(url)) // evict once settled so future refreshes re-fetch
 
-export function useDedupFetch<T>(url: string): {
-  data: Ref<T | null>
-  loading: Ref<boolean>
-  error: Ref<Error | null>
-} {
-  const data = ref<T | null>(null) as Ref<T | null>
-  const loading = ref(true)
-  const error = ref<Error | null>(null)
-
-  async function load() {
-    // ── Check cache: is a request for this URL already in flight? ──
-    if (cache.has(url)) {
-      try {
-        data.value = await cache.get(url)!
-        return
-      } catch (e) {
-        error.value = e as Error
-        return
-      } finally {
-        loading.value = false
-      }
-    }
-
-    // ── Start a new request and cache the PROMISE (not the result) ──
-    const promise = fetch(url).then(res => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      return res.json()
-    })
-
-    cache.set(url, promise)  // other concurrent callers will await this same promise
-
-    try {
-      data.value = await promise
-    } catch (e) {
-      error.value = e as Error
-    } finally {
-      loading.value = false
-      cache.delete(url)  // clear cache entry after resolution
-    }
-  }
-
-  load()
-  return { data, loading, error }
+  inflight.set(url, req)
+  return req
 }
 ```
 ::
 
-## SWR (Stale-While-Revalidate) Pattern
+## SWR (Stale-While-Revalidate) Caching
+
+Spinners on every route revisit make apps feel sluggish. SWR paints cached data synchronously on frame 1, then silently fetches fresh data in the background when the cache entry is older than `ttl`:
+
+| Cache State | Immediate UI (`data`) | `loading` | Network Action |
+|---|---|---|---|
+| **Miss** (first visit) | `null` | `true` | Fetch & populate cache |
+| **Fresh Hit** (`age < ttl`) | Cached value | `false` | None |
+| **Stale Hit** (`age >= ttl`) | Cached value | `false` | Background revalidate & swap |
 
 ::code-wrapper{language="typescript" filename="useSWR.ts"}
 ```typescript
-import { ref, watchEffect, toValue, type MaybeRefOrGetter, type Ref } from 'vue'
+const swrCache = new Map<string, { data: unknown; at: number }>()
 
-// ── SWR: show cached (stale) data immediately, revalidate in background ──
-// Provides instant UI render from cache while fetching fresh data.
-
-const cache = new Map<string, { data: any; timestamp: number }>()
-
-export function useSWR<T>(
-  key: MaybeRefOrGetter<string>,
-  fetcher: (url: string) => Promise<T>,
-  ttl = 60_000  // cache validity: 60 seconds
-): { data: Ref<T | null>; loading: Ref<boolean>; error: Ref<Error | null> } {
-  const data: Ref<T | null> = ref(null) as Ref<T | null>
-  const loading = ref(true)
-  const error = ref<Error | null>(null)
-
+export function useSWR<T>(key: MaybeRefOrGetter<string>, ttl = 30_000) {
+  const data = ref<T | null>(null), loading = ref(true)
   watchEffect(async () => {
-    const url = toValue(key)
-    if (!url) return
-
-    const cached = cache.get(url)
-
-    // ── Phase 1: serve stale data immediately (instant render) ──
-    if (cached) {
-      data.value = cached.data
-      loading.value = false
-
-      // If cache is fresh, no revalidation needed
-      if (Date.now() - cached.timestamp < ttl) return
+    const url = toValue(key), hit = swrCache.get(url)
+    if (hit) {
+      data.value = hit.data as T; loading.value = false
+      if (Date.now() - hit.at < ttl) return // still fresh
     }
-
-    // ── Phase 2: revalidate in background (fresh fetch) ──
-    try {
-      const fresh = await fetcher(url)
-      data.value = fresh
-      cache.set(url, { data: fresh, timestamp: Date.now() })
-    } catch (e) {
-      // If we have stale data, keep it — don't overwrite with error
-      if (!cached) error.value = e as Error
-    } finally {
-      loading.value = false
-    }
+    const res = await fetch(url)
+    if (res.ok) swrCache.set(url, { data: (data.value = await res.json()), at: Date.now() })
+    loading.value = false
   })
-
-  return { data, loading, error }
+  return { data, loading }
 }
 ```
 ::
 
-## Pagination — Cursor-Based with Accumulated Results
+## Cursor Pagination — Appending Without Duplicate Rows
 
-::code-wrapper{language="typescript" filename="usePaginatedFetch.ts"}
+Offset pagination (`?page=2`) skips or duplicates items whenever rows are inserted on the server. Cursor pagination tracks an opaque `nextCursor` token and appends pages cleanly:
+
+::code-wrapper{language="typescript" filename="useCursorPage.ts"}
 ```typescript
-import { ref, computed, type Ref } from 'vue'
-
-interface PageResult<T> {
-  items: T[]
-  nextCursor: string | null
-  hasMore: boolean
-}
-
-// ── Cursor pagination: appends new pages to existing results ──
-// Better than offset pagination: stable under inserts/deletes.
-export function usePaginatedFetch<T>(
-  baseUrl: string,
-  pageSize = 20
-) {
-  const items: Ref<T[]> = ref([]) as Ref<T[]>
+export function useCursorPage<T>(baseUrl: string) {
+  const items = ref<T[]>([]) as Ref<T[]>
   const cursor = ref<string | null>(null)
-  const loading = ref(false)
   const hasMore = ref(true)
-  const error = ref<Error | null>(null)
-
-  // ── Computed: total count is derived from items array length ──
-  const total = computed(() => items.value.length)
+  const loading = ref(false)
 
   async function loadNext() {
     if (loading.value || !hasMore.value) return
-
     loading.value = true
-    error.value = null
-
-    try {
-      const params = new URLSearchParams({ limit: String(pageSize) })
-      if (cursor.value) params.set('cursor', cursor.value)
-
-      const res = await fetch(`${baseUrl}?${params}`)
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-
-      const page: PageResult<T> = await res.json()
-
-      // ── Append, don't replace — preserves previously loaded items ──
-      items.value.push(...page.items)
-      cursor.value = page.nextCursor
-      hasMore.value = page.hasMore
-    } catch (e) {
-      error.value = e as Error
-    } finally {
-      loading.value = false
-    }
+    const qs = cursor.value ? `?cursor=${encodeURIComponent(cursor.value)}` : ''
+    const page = await fetch(`${baseUrl}${qs}`).then((r) => r.json())
+    items.value.push(...page.items)
+    cursor.value = page.nextCursor
+    hasMore.value = Boolean(page.nextCursor)
+    loading.value = false
   }
-
-  function reset() {
-    items.value = []
-    cursor.value = null
-    hasMore.value = true
-    error.value = null
-  }
-
-  return { items, loading, hasMore, total, error, loadNext, reset }
+  return { items, hasMore, loading, loadNext }
 }
 ```
 ::
 
-## Optimistic Updates — Rollback on Failure
+## Optimistic Updates with Rollback
 
-::code-wrapper{language="typescript" filename="optimistic-update.ts"}
+Mutating a todo or like button should feel instantaneous. Snapshot the previous array slice, apply the patch immediately, and restore the snapshot if the server rejects the write:
+
+::code-wrapper{language="typescript" filename="useOptimistic.ts"}
 ```typescript
-import { ref, type Ref } from 'vue'
+export async function toggleTodoOptimistic(todos: Ref<Todo[]>, id: string) {
+  const prev = todos.value.map((t) => ({ ...t })) // snapshot before mutation
+  todos.value = todos.value.map((t) => (t.id === id ? { ...t, done: !t.done } : t))
 
-// ── Optimistic update: update UI before server confirms ──
-// Rollback on failure — user sees instant response, no waiting.
-export function useOptimisticUpdate<T extends { id: string }>(
-  items: Ref<T[]>,
-  updateFn: (item: T) => Promise<T>
-) {
-  const error: Ref<string | null> = ref(null)
-
-  async function update(item: T, patch: Partial<T>) {
-    error.value = null
-
-    // ── Save original for potential rollback ──
-    const original = items.value.find(i => i.id === item.id)
-    if (!original) return
-
-    // ── Phase 1: apply patch optimistically (instant UI) ──
-    const optimistic = { ...original, ...patch }
-    items.value = items.value.map(i => i.id === item.id ? optimistic : i)
-
-    try {
-      // ── Phase 2: send to server, wait for confirmation ──
-      const confirmed = await updateFn(optimistic)
-      // Replace with server-confirmed version (may differ from optimistic)
-      items.value = items.value.map(i => i.id === confirmed.id ? confirmed : i)
-    } catch (e) {
-      // ── Phase 3: rollback on failure ──
-      items.value = items.value.map(i => i.id === original.id ? original : i)
-      error.value = (e as Error).message
-    }
+  try {
+    const res = await fetch(`/api/todos/${id}/toggle`, { method: 'POST' })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  } catch (err) {
+    todos.value = prev // rollback UI to server truth
+    throw err
   }
-
-  return { update, error }
 }
-
-// ── Usage: ──────────────────────────────────────────────
-// const { update, error } = useOptimisticUpdate(todos, api.updateTodo)
-// await update(todo, { completed: true })  // UI flips instantly, rolls back on error
 ```
 ::
 
-## Suspense — Async Component Orchestration
+## Async `<script setup>` & `<Suspense>`
 
-::code-wrapper{language="vue" filename="SuspensePattern.vue"}
-```vue
-<script setup>
-import { defineAsyncComponent, Suspense, ref, onErrorCaptured } from 'vue'
+Top-level `await` inside `<script setup>` compiles `setup()` into an `async` function. Vue cannot mount an async child synchronously, so an ancestor `<Suspense>` boundary must coordinate the loading fallback and an `onErrorCaptured` hook must catch rejections:
 
-// ── Suspense: declarative async component loading ──
-// Parent shows fallback while child's async setup() resolves.
-const AsyncDashboard = defineAsyncComponent(() => import('./Dashboard.vue'))
-
-const error = ref(null)
-
-// ── onErrorCaptured: catches errors from async setup in children ──
-onErrorCaptured((err) => {
-  error.value = err
-  return false  // stop propagation
-})
+::code-wrapper{language="html" filename="UserStats.vue"}
+```html
+<script setup lang="ts">
+const res = await fetch('/api/stats')
+if (!res.ok) throw new Error('Stats unavailable')
+const stats = await res.json()
 </script>
 
 <template>
-  <!-- ── Suspense boundary: fallback slot while async children load ── -->
-  <Suspense>
-    <template #default>
-      <AsyncDashboard />
-    </template>
-    <template #fallback>
-      <div class="loading-skeleton">Loading dashboard…</div>
-    </template>
-  </Suspense>
-
-  <!-- ── Error state (Suspense doesn't handle errors, parent does) ── -->
-  <div v-if="error" class="error">
-    Failed to load: {{ error.message }}
-    <button @click="error = null">Retry</button>
-  </div>
+  <p>Active users: {{ stats.active }}</p>
 </template>
 ```
 ::
 
-::code-wrapper{language="vue" filename="DashboardChild.vue"}
-```vue
-<script setup>
-import { ref } from 'vue'
+::code-wrapper{language="html" filename="DashboardPage.vue"}
+```html
+<script setup lang="ts">
+import { ref, onErrorCaptured } from 'vue'
+import UserStats from './UserStats.vue'
 
-// ── Top-level await makes this component async ──
-// Must be inside a <Suspense> boundary or it throws.
-const data = ref(null)
-
-// Suspense waits for this promise to resolve before rendering the component.
-const res = await fetch('/api/dashboard-data')
-data.value = await res.json()
+const err = ref<Error | null>(null)
+onErrorCaptured((e) => { err.value = e as Error; return false })
 </script>
 
 <template>
-  <div>{{ data }}</div>
+  <p v-if="err" role="alert">{{ err.message }}</p>
+  <Suspense v-else>
+    <UserStats />
+    <template #fallback><p>Loading stats…</p></template>
+  </Suspense>
 </template>
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
+- **Cleanup**: Prefer `onWatcherCleanup()` (Vue 3.5+) inside `watch` or `watchEffect` — just register it **synchronously before the first `await`**, because Vue loses track of the active watcher context across `await` boundaries.
+- **Safety**: Use `AbortSignal.timeout(8000)` or `AbortSignal.any([ctrl.signal, AbortSignal.timeout(8000)])` so hung sockets fail predictably instead of leaving `loading` stuck at `true` forever.
+- **Performance**: Run independent requests concurrently with `Promise.all([fetchUser(), fetchPosts()])` inside async `setup()` rather than sequential `await` waterfalls that add round-trip latencies together.
+
+::code-wrapper{language="typescript"}
 ```typescript
-// ── 1. Polling: setInterval inside watch + cleanup ──
-watchEffect((onCleanup) => {
-  const id = setInterval(() => fetchData(), 5000)
-  onCleanup(() => clearInterval(id))
-})
-
-// ── 2. Request cancellation on unmount: AbortController + onScopeDispose ──
-const controller = new AbortController()
-fetch(url, { signal: controller.signal })
-onScopeDispose(() => controller.abort())  // cancels pending fetch on unmount
-
-// ── 3. Exponential backoff retry ──
-async function fetchWithRetry(url: string, maxRetries = 3) {
-  for (let i = 0; i < maxRetries; i++) {
-    try { return await fetch(url) }
-    catch (e) {
-      if (i === maxRetries - 1) throw e
-      await new Promise(r => setTimeout(r, 2 ** i * 1000))  // 1s, 2s, 4s
-    }
-  }
-}
-
-// ── 4. Prefetch on hover ──
-function prefetch() {
-  const link = document.createElement('link')
-  link.rel = 'prefetch'
-  link.href = '/api/next-page-data'
-  document.head.appendChild(link)
-}
-// <RouterLink @mouseover="prefetch" to="/next">Next</RouterLink>
+// ❌ Waterfall (300ms + 300ms = 600ms) vs ✅ Parallel (max 300ms)
+const [user, posts] = await Promise.all([dedupFetch('/api/user'), dedupFetch('/api/posts')])
 ```
 ::
+
+- **Idiom**: Accept `MaybeRefOrGetter<string>` in every data composable and unwrap with `toValue(url)` inside `watchEffect` so callers can pass `'/api/items'`, `urlRef`, or `() => `/api/items/${id.value}`` interchangeably.
+- **Operations**: Use exponential backoff with jitter (`2 ** attempt * 500 + Math.random() * 200`) ONLY for transient `502`/`503`/`504` or network errors — never retry `400`/`401`/`422` validation failures.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
+- **Gotcha**: Registering watchers or lifecycle hooks *after* a top-level `await` in `<script setup>` binds them after the synchronous component instance context has exited, causing leaks or missed cleanups. Declare all `watch`, `computed`, and `onMounted` calls **above** the first `await`.
+- **Silent Bug**: Resetting `loading.value = false` unconditionally in `finally` causes UI flicker when Request A aborts while Request B is still pending. Guard `finally` with `if (!ctrl.signal.aborted) loading.value = false`.
+- **Stale Cursor**: Keeping an old pagination `cursor` when a search filter changes sends the previous query's cursor to a brand-new endpoint query. Watch filter refs and reset `items = []`, `cursor = null`, and `hasMore = true`.
+- **SSR Leak**: Module-level `Map` caches (`const cache = new Map()`) in SSR apps (like Nuxt) live in Node/Nitro server memory across *all users*, leaking User A's private payload to User B. Scope caches per request/app instance (`provide` or Nuxt `useState` / `useAsyncData`).
+- **Suspense Silence**: `<Suspense>` has no `#error` slot. Without `onErrorCaptured` in an ancestor component, a rejected `await` inside `<script setup>` leaves the fallback stuck or crashes unhandled.
+
+## 🔍 Spot the Bug
+
+Why does changing `category` sometimes flash the empty state or leak the interval timer?
+
+::code-wrapper{language="typescript" filename="PollerBug.ts"}
 ```typescript
-// ── 1. Stale closure in async callbacks ──
-// watchEffect(() => { fetchData().then(data => items.value = data) })
-// If items is refactored, the closure captures the old reference.
-// Fix: use refs, not local variables, for values that survive async.
+watchEffect(async () => {
+  const res = await fetch(`/api/feed?cat=${category.value}`)
+  feed.value = await res.json()
 
-// ── 2. Race condition without AbortController ──
-// Fast typing → fetch("a") starts → fetch("ab") starts
-// fetch("ab") resolves first, fetch("a") resolves last → stale data overwrites.
-// Always abort previous request on new trigger.
-
-// ── 3. Suspense doesn't retry on error ──
-// If async setup throws, Suspense shows nothing (error must be caught by parent).
-// Use onErrorCaptured + v-if error state to show retry button.
-
-// ── 4. Pagination reset on URL change ──
-// If the base URL changes (filter applied), cursor must reset to null.
-// Otherwise, the cursor from the old query is sent to the new endpoint.
-
-// ── 5. Optimistic update without rollback = permanent inconsistency ──
-// If the server fails and you don't rollback, UI shows state the server rejected.
-// Always save original state before optimistic mutation.
-
-// ── 6. JSON parse error isn't a network error ──
-// fetch() resolves even on 404/500 — check res.ok before parsing.
-// res.json() throws on non-JSON body (HTML error page) — wrap in try/catch.
-```
-::
-
-## 🧠 Spot the Bug
-
-A search component shows results from a previous query after the user types a new one.
-
-::code-wrapper{language="typescript" filename="AsyncBug.ts"}
-```typescript
-import { ref, watch } from 'vue'
-
-const query = ref('')
-const results = ref([])
-
-watch(query, async (q) => {
-  const res = await fetch(`/api/search?q=${q}`)
-  results.value = await res.json()  // ← stale response can overwrite fresh data
+  onWatcherCleanup(() => console.log('cleaning up'))
+  const id = setInterval(() => refreshFeed(category.value), 5000)
 })
 ```
 ::
@@ -464,32 +254,24 @@ watch(query, async (q) => {
 <details>
 <summary>Answer</summary>
 
-No abort/cancellation — if `fetch("a")` resolves after `fetch("ab")`, the stale "a" results overwrite the correct "ab" results.
+Two bugs:
+1. **`onWatcherCleanup` is called after `await`**: Vue only tracks the active watcher synchronously before the first `await`. Calling `onWatcherCleanup` after `await fetch(...)` throws a warning and never registers cleanup.
+2. **Uncleaned `setInterval` & un-aborted `fetch`**: `clearInterval(id)` is never called, spawning a new 5-second timer on every `category` change, and slow fetches aren't aborted.
 
-**Fix** — abort the previous request on each new query:
+**Pro Fix** — create the `AbortController`, timer, and `onWatcherCleanup` synchronously at the top of `watchEffect`:
 
-::code-wrapper{language="typescript" filename="AsyncFixed.ts"}
+::code-wrapper{language="typescript"}
 ```typescript
-import { ref, watch } from 'vue'
+watchEffect(async () => {
+  const cat = category.value
+  const ctrl = new AbortController()
+  const id = setInterval(() => refreshFeed(cat), 5000)
+  onWatcherCleanup(() => { ctrl.abort(); clearInterval(id) })
 
-const query = ref('')
-const results = ref([])
-
-watch(query, async (q, _old, onCleanup) => {
-  const controller = new AbortController()
-  onCleanup(() => controller.abort())  // cancel previous fetch
-
-  try {
-    const res = await fetch(`/api/search?q=${q}`, { signal: controller.signal })
-    results.value = await res.json()
-  } catch (e) {
-    if (e.name === 'AbortError') return  // expected — stale request canceled
-    throw e
-  }
+  const res = await fetch(`/api/feed?cat=${cat}`, { signal: ctrl.signal })
+  if (res.ok) feed.value = await res.json()
 })
 ```
 ::
-
-**The lesson**: async watchers must register cleanup to cancel stale work. Without it, out-of-order network responses cause data races — the last-resolved (not the last-requested) response wins.
 
 </details>

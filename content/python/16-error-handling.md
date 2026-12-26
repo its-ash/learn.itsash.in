@@ -7,6 +7,8 @@ tags: ["error", "handling"]
 
 # 16 — Error Handling
 
+Python embraces **EAFP** (*Easier to Ask Forgiveness than Permission*): attempt the operation directly and handle precise failure modes when CPython unwinds the frame stack. Treating exceptions as structured domain signals — with surgical `try` scopes, strict subclass ordering, and `raise ... from` causal chains — separates resilient services from fragile codebases that swallow real bugs.
+
 **Practice goal** · Handle a missing file separately from permission errors.
 
 ## Quick prediction
@@ -22,395 +24,205 @@ print(issubclass(FileNotFoundError, OSError))
 <details>
 <summary>Check your reasoning</summary>
 
-Prints True. Catch the narrower exception first or a broader handler consumes it.
+Prints `True`. `FileNotFoundError` and `PermissionError` both inherit from `OSError`. Always list narrower subclasses before broader parent classes in `except` chains, or the parent handler swallows them first.
 
 </details>
 
-## `try` / `except` / `else` / `finally`
+## Surgical `try` / `except` / `else` / `finally`
+
+Keep `try` wrapped around **only** the single operation that can fail for the expected reason. Put the happy-path follow-up in `else` (so unexpected bugs in follow-up code aren't misclassified by your `except`), and put guaranteed cleanup in `finally`.
 
 ::code-wrapper{language="python"}
 ```python
-def parse(text):
+def parse_port(raw: str) -> int | None:
     try:
-        n = int(text)            # only the line that can fail
+        port = int(raw)          # ONLY the line that can raise ValueError
     except ValueError:
-        print("not a number")
         return None
     else:
-        print("parsed OK")       # runs only if NO exception happened
-        return n
+        return port              # runs ONLY when try succeeded (not guarded by except)
     finally:
-        print("always runs")     # runs no matter what — even after return
-
-parse("42")    # parsed OK / always runs
-parse("x")     # not a number / always runs
+        pass                     # runs ALWAYS — on return, break, or uncaught exception
 ```
 ::
 
-**Why `else`?** Code in `else` is **not** protected by the `except`. If it raises, you see the real error instead of hiding it under "not a number".
+### Never `return` inside `finally` — and watch `except as e` scope
 
-### `finally` beats `return`
+A `return` inside `finally` hijacks control flow, overriding any `try` return value and **silently discarding in-flight exceptions** (Python 3.14+ emits `SyntaxWarning` for this):
 
 ::code-wrapper{language="python"}
 ```python
-def f():
-    try:
-        return "try"
-    finally:
-        return "finally"     # overrides the return above!
-
-print(f())                   # 'finally'
-
-def g():
+def swallowed() -> str:
     try:
         1 / 0
     finally:
-        return "swallowed"   # the ZeroDivisionError silently disappears!
+        return "all good!"  # BUG: ZeroDivisionError vanishes completely!
 
-print(g())                   # 'swallowed'
+print(swallowed())          # 'all good!'
 ```
 ::
 
-Python 3.14 warns about this: `SyntaxWarning: 'return' in a 'finally' block`. Never `return`, `break` or `continue` inside `finally`.
-
-**Tricky**: the return value is computed **before** `finally` runs:
+Also note that CPython automatically deletes the `as e` variable at the end of the `except` block to break reference cycles between the exception's `__traceback__` and local stack frames:
 
 ::code-wrapper{language="python"}
 ```python
-def h():
-    x = 1
-    try:
-        return x       # value 1 is saved now
-    finally:
-        x = 2          # changes x, but not the saved return value
-
-print(h())             # 1
-```
-::
-
-### The exception variable is deleted after `except`
-
-::code-wrapper{language="python"}
-```python
+saved = None
 try:
     1 / 0
 except ZeroDivisionError as e:
-    pass
-
-print(e)    # NameError: name 'e' is not defined
+    saved = e               # copy to outer variable if needed later
+# print(e)                  # NameError: name 'e' is not defined
 ```
 ::
 
-**Why**: Python runs `del e` at the end of the `except` block (to break a reference cycle with the traceback). Copy it to another name if you need it later.
+## Exception Hierarchy & Clause Ordering
 
-## Exception Hierarchy and Catching Specifically
+CPython matches `except` clauses top-to-bottom via `isinstance()`. Note the critical split at the root of the tree:
+
+| Base Class | Key Subclasses | Should application code catch it? |
+|---|---|---|
+| `BaseException` | `SystemExit`, `KeyboardInterrupt`, `GeneratorExit` | **No** — let Ctrl+C, `sys.exit()`, and generator cleanup terminate cleanly |
+| `Exception` | All standard runtime errors below | Only at top-level boundaries (with logging) |
+| `LookupError` | `KeyError`, `IndexError` | Yes, when key/index absence is expected |
+| `OSError` | `FileNotFoundError`, `PermissionError`, `TimeoutError`, `ConnectionError` | Yes — catch specific subclasses first! |
+| `ValueError` / `TypeError` | `UnicodeDecodeError` (subclass of `ValueError`) | Catch `ValueError` on untrusted input parsing |
+
+**❌ Naive**: Bare `except:` (which catches `BaseException`, blocking Ctrl+C and hiding `NameError` typos!) or putting a parent exception above its child:
 
 ::code-wrapper{language="python"}
 ```python
 try:
-    result = 10 / 0
-except ZeroDivisionError as e:
-    print(f"Math error: {e}")
-except ArithmeticError as e:          # ZeroDivisionError IS-A ArithmeticError — order matters!
-    print(f"Other arithmetic error: {e}")
-except Exception as e:                  # broad catch-all — catches almost everything else
-    print(f"Unexpected: {e}")
+    open("/root/secret.txt")
+except OSError:
+    print("generic OS error")    # WINS FIRST for every OSError subclass!
+except PermissionError:
+    print("dead code")           # UNREACHABLE — PermissionError IS an OSError
 ```
 ::
 
-Python checks `except` clauses **top-to-bottom**, using the first one whose type matches (via `isinstance`, so subclasses match parent-type clauses) — placing a broader exception type before a narrower one makes the narrower clause unreachable dead code, a mistake Python doesn't warn about by default.
+**✅ Pro**: Order `except` clauses from narrowest subclass to broadest parent, and group equivalent transient errors in a tuple:
 
 ::code-wrapper{language="python"}
 ```python
-# WRONG — the ArithmeticError clause makes ZeroDivisionError's clause unreachable
 try:
-    1 / 0
-except ArithmeticError:
-    print("caught as ArithmeticError")    # this always wins; ZeroDivisionError never gets a chance
-except ZeroDivisionError:
-    print("caught as ZeroDivisionError")    # DEAD CODE — never runs
+    open("/missing/file.txt")
+except FileNotFoundError:
+    print("create default config")
+except PermissionError:
+    print("check file ownership")
+except (ConnectionError, TimeoutError) as e:
+    print(f"transient I/O failure: {e}")
 ```
 ::
 
-### The exception hierarchy that matters day-to-day
+## Domain Exceptions, Structured Data & `raise ... from`
 
-::code-wrapper{language="python"}
-```python
-# BaseException
-#  +-- SystemExit, KeyboardInterrupt, GeneratorExit   (deliberately NOT caught by `except Exception`)
-#  +-- Exception
-#       +-- ArithmeticError -> ZeroDivisionError, OverflowError
-#       +-- LookupError -> IndexError, KeyError
-#       +-- ValueError
-#       +-- TypeError
-#       +-- OSError -> FileNotFoundError, PermissionError, ConnectionError, TimeoutError
-#       +-- RuntimeError -> RecursionError, NotImplementedError
-```
-::
+Define one base `AppError(Exception)` per service or library and attach structured fields (not just formatted strings) so HTTP/CLI boundaries can serialize machine-readable error responses without regex-parsing error messages.
 
-`except Exception` deliberately does **not** catch `SystemExit` or `KeyboardInterrupt` (both inherit directly from `BaseException`, not `Exception`) — this is intentional, so that `sys.exit()` and Ctrl+C reliably terminate a program even inside broad exception-handling code, unless a handler explicitly asks to catch `BaseException`.
-
-## Never Use a Bare `except:`
-
-::code-wrapper{language="python"}
-```python
-# DANGEROUS — catches EVERYTHING, including KeyboardInterrupt, SystemExit, and typos manifesting as NameError
-def risky():
-    try:
-        return complicated_calculation()   # NameError: name not defined — a genuine BUG
-    except:
-        return None                          # silently hides the bug, returns None instead
-
-# BETTER — catch only what you can actually handle meaningfully
-def risky_fixed():
-    try:
-        return complicated_calculation()
-    except (ValueError, ZeroDivisionError) as e:
-        log.warning(f"Calculation failed: {e}")
-        return None
-```
-::
-
-A bare `except:` (or the nearly-as-broad `except Exception:` used indiscriminately) turns programming errors — typos, missing imports, wrong argument counts — into silent `None` returns instead of loud tracebacks, which is one of the most common sources of "it fails silently in production but works in my tests" bugs.
-
-## Custom Exceptions
+When translating low-level errors into domain exceptions, always chain with `raise ... from e` so `__cause__` preserves the original root-cause traceback (or `from None` to deliberately hide noisy internal details).
 
 ::code-wrapper{language="python"}
 ```python
 class AppError(Exception):
-    """Base exception for all application-specific errors."""
+    """Base error for this service."""
 
-class InsufficientFundsError(AppError):
-    def __init__(self, balance, requested):
-        self.balance = balance
-        self.requested = requested
-        super().__init__(f"Cannot withdraw {requested}: balance is only {balance}")
+class ConfigLoadError(AppError):
+    def __init__(self, path: str) -> None:
+        self.path = path
+        super().__init__(f"Failed to load config: {path}")
 
-class AccountFrozenError(AppError):
-    pass
-
-def withdraw(balance, amount):
-    if amount > balance:
-        raise InsufficientFundsError(balance, amount)
-    return balance - amount
-
-try:
-    withdraw(100, 250)
-except InsufficientFundsError as e:
-    print(e)                    # Cannot withdraw 250: balance is only 100
-    print(e.balance, e.requested)  # 100 250 — custom attributes for programmatic handling
-except AppError:
-    print("Some other app error")
-```
-::
-
-**Best practice**: define one base exception per application/library (`AppError`) and derive specific exceptions from it — callers can catch broadly (`except AppError`) when they just want "anything my own code raised" or narrowly (`except InsufficientFundsError`) when they need to branch on the specific failure, and third-party exceptions never get accidentally conflated with your own.
-
-## `raise ... from` — Exception Chaining
-
-::code-wrapper{language="python"}
-```python
-def load_user_config(path):
+def load_config(path: str) -> str:
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return f.read()
     except FileNotFoundError as e:
-        raise AppError(f"Could not load config from {path}") from e   # preserves the ORIGINAL cause
-
-try:
-    load_user_config("/nonexistent/config.json")
-except AppError as e:
-    print(e)                # Could not load config from /nonexistent/config.json
-    print(e.__cause__)        # [Errno 2] No such file or directory: '/nonexistent/config.json'
+        raise ConfigLoadError(path) from e  # sets __cause__ explicitly
 ```
 ::
 
-Without `from e`, the traceback still shows both exceptions (Python automatically records the original as `__context__` during exception handling), but labeled as "During handling of the above exception, another exception occurred" — implying an accidental, unrelated failure. `raise ... from e` instead marks it explicitly as "The above exception was the direct cause," which is the more accurate and more debuggable story when you're deliberately translating one exception type into another.
+## `ExceptionGroup` & `except*` (Python 3.11+) and `assert` Pitfalls
 
-### Suppressing the chain entirely
+Concurrent tasks (such as `asyncio.TaskGroup`) can fail with multiple unrelated exceptions simultaneously. `except*` splits and handles matching sub-exceptions out of an `ExceptionGroup` while letting unhandled ones continue propagating:
 
 ::code-wrapper{language="python"}
 ```python
 try:
-    int("not a number")
-except ValueError:
-    raise RuntimeError("Config value must be numeric") from None   # hides the ValueError entirely
-
-# Traceback shows ONLY the RuntimeError — appropriate when the original exception
-# is pure noise for the caller (e.g., an internal implementation detail)
-```
-::
-
-## Custom Exceptions with Structured Data
-
-::code-wrapper{language="python"}
-```python
-class ValidationError(Exception):
-    def __init__(self, errors):
-        self.errors = errors    # a list of field-level error dicts
-        message = f"{len(errors)} validation error(s): " + ", ".join(e["field"] for e in errors)
-        super().__init__(message)
-
-def validate_user(data):
-    errors = []
-    if not data.get("email"):
-        errors.append({"field": "email", "message": "required"})
-    if data.get("age", 0) < 0:
-        errors.append({"field": "age", "message": "must be non-negative"})
-    if errors:
-        raise ValidationError(errors)
-    return data
-
-try:
-    validate_user({"age": -5})
-except ValidationError as e:
-    print(e)                     # 2 validation error(s): email, age
-    for err in e.errors:
-        print(f"  {err['field']}: {err['message']}")
-```
-::
-
-Attaching structured data (not just a message string) to custom exceptions lets calling code programmatically react to *what* went wrong — an API layer can turn `e.errors` directly into a JSON error response, something impossible if the exception only carries a human-readable string.
-
-## Context Managers for Cleanup: `try`/`finally` vs `with`
-
-::code-wrapper{language="python"}
-```python
-# Manual try/finally — correct, but verbose and easy to get wrong with multiple resources
-lock = threading.Lock()
-lock.acquire()
-try:
-    do_work()
-finally:
-    lock.release()
-
-# Idiomatic — the context manager protocol (chapter 14/19) guarantees the same cleanup, less code
-with threading.Lock():
-    do_work()
-```
-::
-
-Any cleanup that must happen "no matter what" — closing files, releasing locks, rolling back transactions, disconnecting sockets — is a candidate for `with` if the object supports it, and a candidate for `try`/`finally` if it doesn't. `finally` and `__exit__` share the exact same guarantee: they run even if the protected code returns early, breaks out of a loop, or raises.
-
-## Multiple `except` Types and Exception Groups
-
-::code-wrapper{language="python"}
-```python
-try:
-    value = int(input_str) / divisor
-except (ValueError, ZeroDivisionError) as e:    # one clause, multiple types — tuple syntax
-    print(f"Invalid input: {e}")
-```
-::
-
-::code-wrapper{language="python"}
-```python
-# Python 3.11+ — ExceptionGroup and except* for handling multiple concurrent failures
-try:
-    raise ExceptionGroup("multiple failures", [
-        ValueError("bad value"),
-        TypeError("bad type"),
-    ])
+    raise ExceptionGroup("batch", [ValueError("bad id"), TimeoutError("db slow")])
 except* ValueError as eg:
-    print(f"Handled ValueErrors: {eg.exceptions}")
-except* TypeError as eg:
-    print(f"Handled TypeErrors: {eg.exceptions}")
+    print("bad inputs:", eg.exceptions)
+except* TimeoutError as eg:
+    print("retryable:", eg.exceptions)
 ```
 ::
 
-`ExceptionGroup`/`except*` (3.11+) exist because some operations — notably `asyncio.TaskGroup` (chapter 22) — can genuinely fail with *multiple independent exceptions at once*, which the traditional single-exception model has no way to represent; `except*` can match and handle each sub-exception type from the group independently.
-
-## `assert` Is Not Error Handling
+Finally, **never use `assert` for input validation or auth checks**. Running Python with `-O` (`PYTHONOPTIMIZE=1`) strips every `assert` statement from bytecode at compile time!
 
 ::code-wrapper{language="python"}
 ```python
-def set_discount(percent):
-    assert 0 <= percent <= 100, "percent must be between 0 and 100"
-    return percent / 100
-
-# python -O my_script.py   # runs with optimizations ON — assert statements are STRIPPED ENTIRELY
+def apply_discount(pct: float) -> float:
+    # assert 0 <= pct <= 100   # BUG: completely deleted under `python -O`!
+    if not (0 <= pct <= 100):
+        raise ValueError(f"pct out of range: {pct}")
+    return pct / 100
 ```
 ::
-
-`assert` statements are removed completely when Python runs with the `-O` (optimize) flag — meaning `assert`-based validation silently vanishes in that mode. **Never use `assert` for input validation, security checks, or anything that must always run** — use it only for internal invariants/debugging aids that are fine to disable in production, and raise real exceptions (`ValueError`, a custom exception) for anything that represents genuinely invalid input.
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: catch the narrowest exception type that lets you handle the failure meaningfully — `except Exception` (or worse, bare `except:`) as a habit turns real bugs into silent failures indistinguishable from expected error conditions.
-- **Debug**: `traceback.print_exc()` or `logging.exception(...)` inside an `except` block preserves the full traceback for debugging, unlike `print(e)`, which shows only the exception's string message and loses the call stack.
-- **Idiom**: use `raise ... from e` when deliberately translating a low-level exception into a higher-level, more meaningful one — it keeps the original cause visible in the traceback instead of looking like an unrelated second failure.
-- **Idiom**: put the "happy path" continuation in `else`, not at the end of `try` — this keeps the `try` block scoped tightly to just the line(s) that can actually raise, so you don't accidentally catch an exception from code that was never meant to be protected.
-- **Debug**: `sys.exc_info()` and `e.__traceback__` give you programmatic access to the current exception's traceback object — useful for custom logging/reporting frameworks that need to format or forward exception details.
+- **Debug**: In Python 3.11+, call `e.add_note(f"item_id={item_id}")` inside an `except` block before re-raising — attaches rich context to the traceback without wrapping or losing the original exception type!
+- **Debug**: Use `logger.exception("Failed job")` inside `except` blocks instead of `logger.error(e)` — `str(e)` discards the entire stack trace, and `str(KeyError("id"))` literally prints just `'id'`.
+- **Idiom**: Prefer `with resource:` (or `contextlib.suppress(FileNotFoundError)`) over manual `try`/`finally` lock releases and `try`/`except: pass` blocks.
+- **Safety**: At HTTP/RPC worker boundaries where you must catch `except Exception:`, never leak raw internal tracebacks or SQL errors to external clients — log internally and return a sanitized error payload.
+- **Performance**: `try` blocks with **no** raised exception have near-zero overhead in Python 3.11+ ("zero-cost exceptions" via side tables), making EAFP faster than pre-checking `if key in d:` on hit-heavy paths.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **A bare `except:` (or careless `except Exception:`) silently swallows `NameError`, `TypeError`, and other bugs alongside the errors you meant to handle** — this is the single most common way real programming mistakes get hidden until they cause confusing behavior far from the actual bug.
-- **`except` clause order matters — a broader exception type listed before a narrower (subclass) one makes the narrower clause permanently unreachable**, with no warning from the interpreter; always order `except` clauses from most specific to most general.
-- **`assert` statements are completely stripped when Python runs with `-O`/`-OO`** — code that relies on `assert` for validation that must always happen (input sanitization, security checks) has a silent, environment-dependent bug: it works in development, and stops validating anything the moment `-O` is used.
-- **`except Exception` does not catch `KeyboardInterrupt` or `SystemExit`, because both inherit from `BaseException` directly, not `Exception`** — this is usually desirable (Ctrl+C should still work inside a broad `try`), but code that genuinely needs to catch everything, including these, must explicitly write `except BaseException`, and should almost always re-raise after cleanup rather than suppress them.
-- **A `return`, `break`, or `continue` inside a `try` block does NOT skip the `finally` clause — `finally` still runs before control actually leaves the block**, and a `return` *inside* `finally` will silently override (discard) a `return` or an in-flight exception from the `try`/`except` — a rare but genuinely confusing gotcha worth avoiding by never `return`-ing from `finally`.
+- **Safety**: Bare `except:` catches `KeyboardInterrupt`, `SystemExit`, and `MemoryError`, preventing operators from stopping runaway processes and disguising `NameError` typos as expected failures.
+- **Gotcha**: `return`, `break`, or `continue` inside `finally` silently discards any active exception being unwound — never jump out of `finally`.
+- **Gotcha**: Mutating a local primitive variable inside `finally` (`x = 2`) does **not** alter an already-evaluated `return x` expression from `try`, because the return object reference was pushed onto the value stack before `finally` ran.
+- **Safety**: `python -O` removes all `assert` statements from compiled `.pyc` bytecode — any security check or side effect placed inside `assert` vanishes in optimized runs.
+- **Gotcha**: `except*` handlers always bind an `ExceptionGroup` wrapper (`eg.exceptions`), never a single bare exception instance, even when only one sub-exception matched.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A retry helper should retry a flaky call up to 3 times. Instead it hides a real bug. Find it.
+A retry helper is meant to retry flaky network calls 3 times. Why does a simple variable typo take 3 attempts and hide its own line number?
 
 ::code-wrapper{language="python"}
 ```python
-def fetch_with_retry(fetch_fn, attempts=3):
-    for attempt in range(attempts):
+def retry(fn, attempts: int = 3):
+    for _ in range(attempts):
         try:
-            return fetch_fn()
-        except:
-            print(f"Attempt {attempt + 1} failed, retrying...")
-    raise RuntimeError("All attempts failed")
+            return fn()
+        except Exception:
+            pass
+    raise RuntimeError("All attempts exhausted")
 
-def fetch_data():
-    respones = {"status": "ok"}
-    return response["status"]      # typo: respones vs response
-
-fetch_with_retry(fetch_data)
+def fetch_status() -> str:
+    paylod = {"status": "ok"}
+    return payload["status"]  # typo: paylod vs payload
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="bash"}
-```bash
-Attempt 1 failed, retrying...
-Attempt 2 failed, retrying...
-Attempt 3 failed, retrying...
-RuntimeError: All attempts failed
-```
-::
+`payload` raises `NameError` — a deterministic bug no retry can ever fix. Because `retry` catches `Exception` without chaining or filtering, it retries the broken function 3 times, discards the `NameError` and its traceback, and raises an opaque `RuntimeError("All attempts exhausted")`.
 
-The typo raises `NameError` — a programming bug that no retry can fix. The bare `except:` catches it like a network error, retries it 3 times, then hides it under a generic `RuntimeError`. The real `NameError` and its line number are lost.
-
-Fix: catch only errors that a retry can fix.
+Fix: catch **only** transient transport exceptions and chain the final failure with `raise ... from last_err`:
 
 ::code-wrapper{language="python"}
 ```python
-def fetch_with_retry(fetch_fn, attempts=3):
-    for attempt in range(attempts):
+def retry(fn, attempts: int = 3):
+    last_err: Exception | None = None
+    for _ in range(attempts):
         try:
-            return fetch_fn()
+            return fn()
         except (ConnectionError, TimeoutError) as e:
-            print(f"Attempt {attempt + 1} failed: {e}")
-    raise RuntimeError("All attempts failed")
+            last_err = e
+    raise RuntimeError("All attempts exhausted") from last_err
 ```
 ::
 
-Now the `NameError` crashes immediately with its real traceback.
-
-**The lesson**: a broad `except` in a retry loop hides bugs **and** wastes time retrying them.
+Now `NameError` crashes immediately on attempt 1 with the exact line number.
 
 </details>
-
-## Key Takeaways
-
-- `try`/`except`/`else`/`finally` each have distinct roles: `else` runs only on success (keeping it separate from error handling), `finally` always runs, even through `return`/`break`/an uncaught exception.
-- Never use a bare `except:` — it catches typos and programming errors (`NameError`, `TypeError`) alongside real, expected failure modes, hiding bugs as silent `None` returns or generic messages.
-- Order `except` clauses from most specific to most general — a broad type listed first makes narrower clauses below it permanently unreachable, with no warning.
-- Define a base custom exception per application/library and derive specific exceptions from it, optionally carrying structured data (not just a message) so callers can react programmatically.
-- Use `raise ... from e` when deliberately translating one exception into another — it preserves the original cause in the traceback instead of implying an unrelated, accidental second failure.
-- `assert` is stripped entirely under `python -O` — never use it for validation that must always run; raise real exceptions for anything representing invalid input or state.

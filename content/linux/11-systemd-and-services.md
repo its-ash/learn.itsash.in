@@ -7,11 +7,13 @@ tags: ["systemd", "services"]
 
 # 11 — systemd & Services
 
-**Practice goal** · Identify a service that is enabled but inactive.
+As PID 1, `systemd` isn't a shell-script runner — it is a declarative dependency graph and cgroup supervisor that isolates every daemon in its own kernel control group (`cgroup v2`), captures its `stdout`/`stderr`, enforces CPU/RAM ceilings, and restarts crashed processes automatically. Pros never run production apps in `tmux` or `nohup &`, and they customize vendor services cleanly via drop-in overrides without touching package-owned files.
+
+**Practice goal** · Distinguish boot-time enablement (`is-enabled`) from live runtime state (`is-active`).
 
 ## Quick prediction
 
-What happens here, and why?
+A deployment health check runs only this command and exits `0` ("healthy"), even though `sshd` crashed ten minutes ago. Why?
 
 ::code-wrapper{language="bash"}
 ```bash
@@ -22,319 +24,180 @@ systemctl is-enabled ssh.service
 <details>
 <summary>Check your reasoning</summary>
 
-Checks startup configuration on systems with this unit. Use is-active for current state.
+`is-enabled` only checks whether a boot symlink exists in `/etc/systemd/system/*.wants/` — it does **not** check if the process is alive right now! Always check `systemctl is-active --quiet ssh.service` for live runtime health.
 
 </details>
 
-**systemd** is the init system and service manager on virtually every modern Linux distribution. It starts at boot (PID 1), launches all other services, monitors them, manages logging, networking, timers, and more. This chapter covers unit management, drop-in overrides, timers, resource limits, and the gotchas that cause service failures.
+## Managing Service Lifecycle (`systemctl`)
 
-## `systemctl` — The Main Interface
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: full service lifecycle
-sudo systemctl enable --now nginx   # enable (boot) + start (now) in one command
-sudo systemctl status nginx          # status + recent logs
-sudo systemctl reload nginx          # reload config (no downtime, if supported)
-sudo systemctl mask nginx            # prevent start entirely (even manual)
-sudo systemctl is-active nginx      # is it running? (exit 0/3)
-systemctl list-units --state=failed # find broken services (essential after boot)
-systemctl cat nginx                 # show the unit file + drop-in overrides
-```
-::
-
-### `daemon-reload` — The #1 systemd Gotcha
+Operate services without unnecessary downtime and inspect effective merged configuration before restarting:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: edit a unit file safely
-sudo systemctl edit nginx    # creates a drop-in override
-# (edit the file, save, quit)
-sudo systemctl daemon-reload  # CRITICAL: re-read unit files from disk
-sudo systemctl restart nginx  # now the changes take effect
-
-# Anti-Pattern: edit + restart WITHOUT daemon-reload
-# sudo systemctl edit nginx
-# sudo systemctl restart nginx   → systemd uses the CACHED (old) definition
-# Forgetting daemon-reload is the #1 systemd bug
+sudo systemctl enable --now nginx        # enable at boot AND start immediately
+sudo systemctl reload-or-restart nginx   # zero-downtime reload if supported, else restart
+systemctl list-units --state=failed      # instant triage: every crashed unit on the host
+systemctl cat nginx                      # print base unit + all active drop-in overrides!
 ```
 ::
 
-## Unit File Structure
+| Action | What PID 1 Actually Does |
+|---|---|
+| `disable` | Removes boot symlinks, **does not stop** currently running process (add `--now` to stop too) |
+| `stop` | Sends `SIGTERM` to unit cgroup, waits `TimeoutStopSec=`, then `SIGKILL`s stragglers |
+| `mask` | Symlinks unit in `/etc/systemd/system/` to `/dev/null` — blocks manual, dependency, and socket starts! |
+
+## Writing a Production Unit File
+
+Place custom units in `/etc/systemd/system/` (admin-owned, overrides `/usr/lib/systemd/system/`). Run your app in the **foreground** (`Type=simple` or `Type=exec`), under an unprivileged user, with cgroup resource caps and basic filesystem sandboxing:
 
 ::code-wrapper{language="ini"}
 ```ini
-# /etc/systemd/system/myapp.service
 [Unit]
-Description=My Web Application
-After=network.target
+Description=Order API Service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=exec
 User=appuser
-Group=appuser
 WorkingDirectory=/opt/myapp
-Environment=NODE_ENV=production
-EnvironmentFile=/etc/myapp/env
+EnvironmentFile=/etc/myapp/myapp.env
 ExecStart=/usr/bin/node /opt/myapp/server.js
 Restart=on-failure
-RestartSec=5
-TimeoutStopSec=30
+RestartSec=3s
+MemoryMax=512M
+ProtectSystem=strict
 
 [Install]
 WantedBy=multi-user.target
 ```
 ::
 
-### `Type=` Is Critical
-
-| Type | Behavior |
-|---|---|
-| `simple` (default) | `ExecStart` is the main process, runs in foreground. Use for most apps. |
-| `forking` | Daemon forks and parent exits. systemd tracks the child. Needs `PIDFile=`. |
-| `oneshot` | Runs once and exits. Often paired with `RemainAfterExit=yes`. |
-| `notify` | Service calls `sd_notify()` when ready. systemd waits for this. |
-
-### `After=` vs `Requires=`
-
-- `After=` — ordering only (start B after A, but don't start A).
-- `Requires=` — dependency (start A too).
-- Use both: `After=network.target Requires=network.target` if you need the network up *and* ordered after it.
-
-## Drop-In Overrides (The Right Way to Customize)
-
-Never edit `/usr/lib/systemd/system/nginx.service` directly — package updates overwrite it. Use **drop-ins**:
+Load the new file into PID 1's memory cache and start it:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo systemctl edit nginx    # opens /etc/systemd/system/nginx.service.d/override.conf
+sudo systemd-analyze verify /etc/systemd/system/myapp.service
+sudo systemctl daemon-reload && sudo systemctl enable --now myapp.service
 ```
 ::
 
-Add only the lines you want to change:
+### Ordering (`After=`) vs Dependency (`Wants=` / `Requires=`)
+
+`systemd` decouples **whether** two units start together from **which starts first**:
+- **`After=postgresql.service`**: Pure ordering — *if* both start in the same transaction, wait for Postgres first. By itself, starting `myapp` will **not** start Postgres!
+- **`Wants=postgresql.service`**: Soft dependency (recommended) — starting `myapp` pulls in Postgres, and `myapp` survives if Postgres restarts independently.
+- **`Requires=postgresql.service`**: Hard coupling — if Postgres is restarted or stops, `systemd` **stops `myapp` too**! Pair `Wants=` + `After=` unless hard teardown is truly desired.
+
+| `Type=` | When `systemd` Considers the Service "Started" |
+|---|---|
+| `simple` (default) | Immediately upon `fork()` — even before `execve()` checks if the binary path exists! |
+| `exec` (recommended) | After `execve()` succeeds on `ExecStart=` (catches missing binaries/bad permissions immediately) |
+| `notify` | When daemon explicitly signals readiness via `sd_notify("READY=1")` |
+| `oneshot` | After `ExecStart=` exits `0` (used for setup tasks and `.timer`-triggered jobs) |
+
+## Drop-In Overrides & The `daemon-reload` Trap
+
+Never edit `/usr/lib/systemd/system/nginx.service` — `apt` or `dnf` will overwrite your changes on the next security update! Run `sudo systemctl edit <unit>`, which creates `/etc/systemd/system/<unit>.service.d/override.conf` and reloads `systemd` automatically on save.
+
+### ❌ Naive vs ✅ Pro: Overriding `ExecStart=` in a Drop-In
+
+Additive directives (`ExecStart=`, `Environment=`) **append** to the base unit's list rather than replacing it. Because non-`oneshot` services allow only **one** `ExecStart=`, adding a second line without clearing first breaks the unit:
 
 ::code-wrapper{language="ini"}
 ```ini
-# /etc/systemd/system/nginx.service.d/override.conf
+# ❌ NAIVE: appends a second ExecStart → "Service has more than one ExecStart= setting"!
 [Service]
-Restart=always
-RestartSec=3
+ExecStart=/usr/sbin/nginx -g 'daemon off;' -c /etc/nginx/custom.conf
 ```
 ::
 
-### Caveat: Drop-In Merges, Doesn't Replace
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: adding ExecStart in a drop-in creates TWO ExecStart lines → error
-# [Service]
-# ExecStart=/usr/sbin/nginx -g 'daemon off;' --with-debug
-# → systemd errors: "ExecStart has multiple lines"
-
-# PRODUCTION: clear first, then set
-# [Service]
-# ExecStart=                        ← empty clears the list
-# ExecStart=/usr/sbin/nginx -g 'daemon off;' --with-debug
-```
-::
-
-## Creating a Custom Service
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: production-grade Node.js service with resource limits
-sudo tee /etc/systemd/system/myapp.service <<'EOF'
-[Unit]
-Description=My Node.js App
-After=network.target
-
+::code-wrapper{language="ini"}
+```ini
+# ✅ PRO: an empty ExecStart= resets the list FIRST, then sets the replacement command
 [Service]
-Type=simple
-User=appuser
-Group=appuser
-WorkingDirectory=/opt/myapp
-Environment=NODE_ENV=production
-EnvironmentFile=/etc/myapp/.env
-ExecStart=/usr/bin/node server.js
-Restart=on-failure
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-
-# Resource limits (cgroups v2):
-MemoryMax=512M            # hard memory limit (OOM-kill if exceeded)
-CPUQuota=50%              # max 50% CPU
-TasksMax=100              # max 100 processes
-LimitNOFILE=65536         # max open files
-
-# Protect from OOM killer:
-OOMScoreAdjust=-500
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now myapp
-journalctl -u myapp -f      # follow logs
+ExecStart=
+ExecStart=/usr/sbin/nginx -g 'daemon off;' -c /etc/nginx/custom.conf
 ```
 ::
 
-## `journalctl` — The Log Viewer
+If you create or edit `.service` or `override.conf` files directly with `vim`/`tee`/Ansible instead of `systemctl edit`, PID 1 keeps running its **cached in-memory definition** until you run `sudo systemctl daemon-reload`!
 
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: targeted log queries
-journalctl -u nginx -f                         # follow nginx logs (like tail -f)
-journalctl -b -p err                            # current boot, errors only
-journalctl -b -1 -p err                         # PREVIOUS boot, errors (after reboot)
-journalctl --since "1 hour ago" --until now
-journalctl -u nginx -u ssh --since today
-journalctl -k                                   # kernel logs only (like dmesg)
-journalctl --list-boots                         # list all boots with timestamps
-journalctl --vacuum-size=500M                   # keep logs under 500 MB
-journalctl -o cat -u myapp                      # just the message (no metadata)
-```
-::
+## `systemd` Timers — Production `cron` Replacement
 
-### Edge Case: journald Logs Are Lost on Reboot by Default
+Timers pair a schedule unit (`backup.timer`) with a `Type=oneshot` execution unit (`backup.service`), giving every scheduled job automatic `journalctl` capture, cgroup memory limits, overlap prevention (won't double-spawn if the previous run is still active!), and manual testing via `sudo systemctl start backup.service`:
 
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: expect pre-crash logs to survive reboot
-# By default, logs are in /run/log/journal/ (RAM, volatile)
-# PRODUCTION: make logs persistent
-sudo mkdir -p /var/log/journal
-sudo systemd-tmpfiles --create --prefix /var/log/journal
-sudo systemctl restart systemd-journald
-# Or set Storage=persistent in /etc/systemd/journald.conf
-```
-::
-
-## Timers — Replacing cron
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: systemd timer with catch-up + randomized delay
-# /etc/systemd/system/backup.service
-[Unit]
-Description=Run backup
-[Service]
-Type=oneshot
-ExecStart=/opt/backup/backup.sh
-
+::code-wrapper{language="ini"}
+```ini
 # /etc/systemd/system/backup.timer
 [Unit]
-Description=Daily backup at 2 AM
+Description=Nightly Database Backup Timer
+
 [Timer]
-OnCalendar=*-*-* 02:00:00
-Persistent=true               # catch up if missed (e.g., laptop was off)
-RandomizedDelaySec=300        # random 0-300s delay (avoid thundering herd)
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=5m
+
 [Install]
 WantedBy=timers.target
-
-sudo systemctl enable --now backup.timer
-systemctl list-timers
 ```
 ::
 
-### Edge Case: `OnCalendar=daily` Is Midnight
+Test `OnCalendar` expressions before deploying and enable **the `.timer` unit** (not `.service`!):
 
 ::code-wrapper{language="bash"}
 ```bash
-# "daily" means 00:00:00, not "24 hours after the last run"
-# If the system is off at midnight, the run is missed (unless Persistent=true)
-# Use OnUnitActiveSec=24h for "24h after last run" instead
-```
-::
-
-## Resource Limits
-
-::code-wrapper{language="bash"}
-```bash
-# In a unit file:
-[Service]
-CPUQuota=50%              # max 50% of one CPU
-MemoryMax=512M            # hard memory limit (OOM-kill if exceeded)
-MemoryHigh=400M           # soft limit (throttle, don't kill)
-TasksMax=100              # max PIDs
-IOWeight=100              # I/O weight (1-10000, default 100)
-
-# Ad-hoc:
-sudo systemd-run --unit=test --CPUQuota=25% --MemoryMax=256M stress --cpu 4
+systemd-analyze calendar "*-*-* 02:30:00"
+sudo systemctl daemon-reload && sudo systemctl enable --now backup.timer
+systemctl list-timers --all
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `systemctl enable --now <service>` — enables (boot) and starts (now) in one command.
-- **Idiom**: use `systemctl status <service>` as your first debug step — shows if the service is active, the main PID, recent log lines, and the cgroup.
-- **Idiom**: use `systemctl edit <service>` for overrides (never edit `/usr/lib/systemd/system/`) — creates a drop-in. Safe across package updates. Always `daemon-reload` + `restart` after.
-- **Idiom**: use `journalctl -u <service> -f` for live log tailing — replaces `tail -f /var/log/foo.log`.
-- **Idiom**: use `journalctl -b -p err` to find boot errors — shows only the current boot and error priority.
-- **Idiom**: run `systemctl daemon-reload` after editing any unit file — systemd caches unit files; `daemon-reload` re-reads them. Forgetting this is the #1 systemd gotcha.
-- **Debug**: use `systemd-analyze blame` to find slow-booting services — lists services by startup time.
-- **Debug**: use `journalctl -b -1` to see the **previous** boot's logs — essential when a reboot fixed (or caused) an issue.
+- **Idiom**: Prefer `After=network-online.target` + `Wants=network-online.target` over `After=network.target` if your daemon crashes when binding a specific interface IP at boot (`network.target` only means the network stack initialized, not that an IP lease is up!).
+- **Safety**: Add `MemoryHigh=400M` (throttles reclaim smoothly) alongside `MemoryMax=512M` (hard cgroup OOM boundary) so one leaky service gets contained before invoking the host-wide OOM killer.
+- **Safety**: Harden daemons with zero code changes using built-in sandboxing directives (`ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `NoNewPrivileges=true`) and score posture via `systemd-analyze security myapp.service`.
+- **Debug**: Run `systemd-analyze blame` and `systemd-analyze critical-chain` to pinpoint the exact unit stalling server boot time.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Forgetting `daemon-reload` after editing a unit**: systemd caches unit files in memory. After editing, you MUST run `systemctl daemon-reload` before `restart`. Otherwise systemd runs the old version. This is the #1 systemd bug.
-- **`restart` vs `reload`**: `restart` stops and starts (downtime). `reload` sends the reload signal (often SIGHUP) without stopping (no downtime, if supported). Not all services support reload — check `systemctl cat` for `ExecReload=`.
-- **`Type=forking` needs `PIDFile=`**: without it, systemd may think the service died (the parent exited) and kill the children. Use `Type=simple` for apps that run in the foreground (preferred).
-- **Drop-in overrides merge, they don't replace**: `ExecStart=` in a drop-in **adds** to the original (you get two ExecStart lines, which errors). To replace, clear first: `ExecStart=` (empty) then `ExecStart=/new/command`.
-- **User services stop at logout**: `systemctl --user` services stop when the user's session ends, unless `loginctl enable-linger <user>` is set.
-- **journald logs are lost on reboot by default**: if `/var/log/journal/` doesn't exist, logs are in `/run/log/journal/` (RAM, volatile). Create `/var/log/journal/` or set `Storage=persistent`.
-- **Masking prevents all starts**: `systemctl mask nginx` makes it impossible to start nginx (even manually) — it links the unit to `/dev/null`. Undo with `unmask`.
+- **No shell features in `ExecStart=`!**: `systemd` does **not** execute `ExecStart=` through `/bin/sh` — pipes (`|`), redirects (`>`), `&&`, and `$VAR` shell expansion inside `~` or globs (`*.conf`) are passed as literal string arguments to the binary! Wrap deliberate shell pipelines explicitly in `/bin/bash -c '...'` or use `StandardOutput=append:/path`.
+- **Start-limit crash loops (`start-limit-hit`)**: Even with `Restart=always`, if a service crashes more than `StartLimitBurst=5` times within `StartLimitIntervalSec=10s`, `systemd` gives up permanently! Set `RestartSec=3s` so transient DB reconnect retries don't burn all 5 attempts in 50 milliseconds, and clear a tripped limit with `sudo systemctl reset-failed myapp`.
+- **Orphan child processes killed on stop**: By default (`KillMode=control-group`), stopping a service kills **every child process** inside its cgroup — so never spawn background updaters or detached workers from inside a service expecting them to outlive a restart!
+- **Relative binary paths rejected**: `ExecStart=node server.js` fails validation — `ExecStart=` requires an **absolute executable path** (`/usr/bin/node`).
+- **`systemctl --user` dies on SSH logout**: User-level units terminate when the user's last login session closes unless you enable lingering: `sudo loginctl enable-linger alice`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-An admin edits the nginx service to add an environment variable. They create `/etc/systemd/system/nginx.service.d/override.conf`:
+A developer writes a service unit that starts cleanly when run in bash, yet fails immediately under `systemd` with unexpected arguments passed to `python3`:
 
 ::code-wrapper{language="ini"}
 ```ini
 [Service]
-Environment=NGINX_WORKERS=8
-ExecStart=/usr/sbin/nginx -g 'daemon off;' --with-debug
+Type=exec
+WorkingDirectory=/opt/worker
+ExecStart=/usr/bin/python3 worker.py --threads 4 >> /var/log/worker.log 2>&1
 ```
 ::
 
-They run `sudo systemctl restart nginx`, but `systemctl status nginx` shows the original `ExecStart` (without `--with-debug`) and the service fails. What happened?
+Why did `python3` receive literal `">>"`, `"/var/log/worker.log"`, and `"2>&1"` in `sys.argv` instead of writing a log file?
 
 <details>
 <summary>Answer</summary>
 
-Two issues:
+`systemd` executes `ExecStart=` directly via `execve()` **without invoking a shell**, so shell redirection operators (`>>`, `2>&1`, `|`, `&&`) are treated as plain command-line arguments to `/usr/bin/python3`!
 
-1. **Missing `daemon-reload`.** After creating a drop-in, you must run `sudo systemctl daemon-reload` before restarting. Without it, systemd uses the cached (old) unit definition. The drop-in wasn't read.
-
-2. **`ExecStart` in a drop-in adds, not replaces.** The original unit has `ExecStart=/usr/sbin/nginx -g 'daemon off;'`. The drop-in adds `ExecStart=... --with-debug`. Now there are **two** `ExecStart` lines — systemd errors ("ExecStart has multiple lines") and fails.
-
-**Fix:**
-
-::code-wrapper{language="bash"}
-```bash
-# First, clear ExecStart, then set the new one:
-sudo systemctl edit nginx
-```
-::
+Remove the shell redirects — `systemd` already captures `stdout` and `stderr` into `journald` (`journalctl -u worker -f`), or use `StandardOutput=` / `StandardError=` if a flat file is strictly required:
 
 ::code-wrapper{language="ini"}
 ```ini
 [Service]
-Environment=NGINX_WORKERS=8
-ExecStart=                                              # clear the original
-ExecStart=/usr/sbin/nginx -g 'daemon off;' --with-debug  # set the new one
+Type=exec
+WorkingDirectory=/opt/worker
+ExecStart=/usr/bin/python3 worker.py --threads 4
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart nginx
-systemctl cat nginx    # verify the merged result
-```
-::
-
-The empty `ExecStart=` line clears the list; the next `ExecStart=` sets the new command. Same applies to `Environment=` and other list-type keys.
 </details>

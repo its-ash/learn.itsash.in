@@ -7,6 +7,8 @@ tags: ["iterators"]
 
 # 15 — Iterators
 
+Rust **iterators** are lazy, zero-cost state machines built around a single method: `fn next(&mut self) -> Option<Self::Item>`. Unlike JavaScript or Python chains that allocate intermediate arrays at every `.map()` or `.filter()`, Rust composes adapters into one nested struct on the stack (`Take<Filter<Map<...>>>`). When a consumer finally pulls items, LLVM inlines the entire chain into a single tight machine loop — often auto-vectorizing with SIMD and eliding bounds checks that hand-written `v[i]` loops pay for.
+
 **Practice goal** · Stop an iterator at its third successful match.
 
 ## Quick prediction
@@ -22,264 +24,136 @@ println!("{}", (0..5).take(2).last().unwrap_or(99));
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 1. A half-open range begins at zero and take limits consumption.
+Prints `1`. The half-open range `0..5` starts at `0`, `.take(2)` yields only `0` and `1` before returning `None`, and `.last()` returns `Some(1)`. The remaining values (`2, 3, 4`) are never generated.
 
 </details>
 
-An **iterator** produces items one at a time through `next()`, which returns `Some(item)` until it returns `None`. Adapters like `map` and `filter` build a pipeline; nothing runs until something **consumes** it.
+## Three Ways to Iterate: Borrow, Mutate, or Consume
 
-## `iter`, `iter_mut`, `into_iter`
+Every standard collection offers three entry points matching Rust's three ownership modes (`for x in &v`, `&mut v`, and `v` desugar directly to these):
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let mut v = vec![1, 2, 3];
-
-    for x in v.iter() { print!("{x} "); }          // x: &i32     — borrow
-    println!();
-    for x in v.iter_mut() { *x *= 10; }            // x: &mut i32 — modify in place
-    println!("{v:?}");                             // [10, 20, 30]
-    for x in v.into_iter() { print!("{x} "); }     // x: i32      — consumes v
-    println!();
-    // println!("{v:?}");                          // error[E0382]: borrow of moved value: `v`
-}
+let mut v = vec![1, 2, 3];
+let sum_ref: i32 = v.iter().sum();                 // yields `&i32` (read-only borrow)
+for x in v.iter_mut() { *x *= 10; }                // yields `&mut i32` (in-place mutation)
+let moved: Vec<i32> = v.into_iter().collect();     // yields `i32` (consumes `v`!)
+println!("{sum_ref} {moved:?}");                   // 6 [10, 20, 30]
 ```
 ::
 
-`for x in &v` is the same as `v.iter()`; `for x in &mut v` is `v.iter_mut()`; `for x in v` is `v.into_iter()`.
+## Laziness & Short-Circuiting
 
-## Lazy Until Consumed
-
-**Tricky**: this prints nothing:
+**❌ Naive** — Calling an adapter like `.map()` without a consumer executes **zero** times (`#[must_use]` warns you):
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let v = vec![1, 2];
-    v.iter().map(|x| println!("{x}"));
-    // warning: unused `Map` that must be used
-    // note: iterators are lazy and do nothing unless consumed
-}
+let v = [1, 2, 3];
+let _unused = v.iter().map(|x| println!("{x}")); // Prints NOTHING! Lazy state machine never polled.
 ```
 ::
 
-Consumers: `for`, `collect`, `sum`, `count`, `fold`, `for_each`, `max`, `find`, `any`, `all`…
-
-**Tricky**: laziness means work stops early:
+**✅ Pro** — Drive pipelines with a consumer (`collect`, `sum`, `fold`, `find`, `any`, `all`, `for_each`, or a `for` loop). Because items are pulled on demand, `.take(2)` or `.find(...)` stops upstream computation immediately:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let v = vec![1, 2, 3, 4, 5, 6];
-    let mut calls = 0;
-    let doubled: Vec<i32> = v.iter().map(|x| { calls += 1; x * 2 }).take(2).collect();
-    println!("{doubled:?} calls={calls}");   // [2, 4] calls=2 — not 6
-}
+let mut work = 0;
+let hit = (1..=1_000_000).map(|n| { work += 1; n * n }).find(|&sq| sq > 20);
+println!("{hit:?} after {work} steps"); // Some(25) after 5 steps — not 1,000,000!
 ```
 ::
 
-## Common Adapters
+## Adapter Ordering & the `&&T` Filter Quirk
+
+Why do you sometimes see `|&&x|` inside `.filter()`? Because `v.iter()` already yields `&T`, and `filter(&self.Item)` borrows the item *without consuming it* so surviving items can continue downstream — handing your closure `&&T`! Use `.copied()` earlier in the chain on `Copy` types to work with plain values:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let v = vec![1, 2, 3, 4, 5, 6];
-
-    let evens: Vec<i32> = v.iter().filter(|&&x| x % 2 == 0).cloned().collect();
-    println!("{evens:?}");                                       // [2, 4, 6]
-
-    let squares: Vec<i32> = v.iter().map(|x| x * x).collect();
-    println!("{squares:?}");                                     // [1, 4, 9, 16, 25, 36]
-
-    println!("{}", (1..=4).fold(0, |acc, x| acc + x * x));       // 30
-    println!("{:?}", v.iter().position(|&x| x == 4));            // Some(3)
-    println!("{:?}", v.iter().find(|&&x| x > 4));                // Some(5)
-    println!("{}", v.iter().any(|&x| x > 5));                    // true
-    println!("{:?}", (0..).step_by(5).take(3).collect::<Vec<_>>()); // [0, 5, 10] — infinite range, safe with take
-    println!("{:?}", "a-b-c".split('-').rev().collect::<Vec<_>>());  // ["c", "b", "a"]
-}
+let v = [1, 5, 2, 6];
+let filtered: Vec<i32> = v.iter().copied().filter(|&x| x < 4).collect();     // [1, 2] (checks all)
+let prefix: Vec<i32>   = v.iter().copied().take_while(|&x| x < 4).collect(); // [1] (stops at 5!)
+println!("{filtered:?} {prefix:?}");
 ```
 ::
 
-**Why `|&&x|`?** `v.iter()` yields `&i32`, and `filter` passes a reference **to that item**, so the closure gets `&&i32`. The pattern `&&x` unwraps both. (`|x| **x % 2 == 0` is the same thing.)
-
-### `take_while` vs `filter`
+Pay close attention to adapter order — swapping `enumerate()` and `skip(1)` changes the indices, and `zip()` silently stops as soon as the **shorter** iterator ends:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let v = [1, 5, 2, 6];
-    println!("{:?}", v.iter().filter(|&&x| x < 4).collect::<Vec<_>>());      // [1, 2] — checks all
-    println!("{:?}", v.iter().take_while(|&&x| x < 4).collect::<Vec<_>>());  // [1]    — stops at the first fail
-}
+let a: Vec<_> = ["x", "y", "z"].iter().enumerate().skip(1).map(|(i, _)| i).collect(); // [1, 2]
+let b: Vec<_> = ["x", "y", "z"].iter().skip(1).enumerate().map(|(i, _)| i).collect(); // [0, 1]
+let zipped: Vec<_> = [10, 20, 30].into_iter().zip(["a", "b"]).collect();              // [(10, "a"), (20, "b")]
+println!("{a:?} {b:?} {zipped:?}");
 ```
 ::
 
-### Order of adapters matters
+## Fail-Fast `Result` Collection vs Silent Dropping
+
+`FromIterator` is implemented for `Result<Vec<T>, E>`! Collecting an iterator of `Result<T, E>` into `Result<Vec<T>, E>` short-circuits on the **first** `Err` without allocating the rest:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let v = ["a", "b", "c", "d"];
-    let a: Vec<_> = v.iter().enumerate().skip(1).map(|(i, _)| i).collect();
-    let b: Vec<_> = v.iter().skip(1).enumerate().map(|(i, _)| i).collect();
-    println!("{a:?}");   // [1, 2, 3] — indexes counted BEFORE skipping
-    println!("{b:?}");   // [0, 1, 2] — indexes counted AFTER skipping
-}
+let inputs = ["10", "20", "oops", "40"];
+
+// ✅ Fail-fast: returns Err on "oops"
+let strict: Result<Vec<i32>, _> = inputs.iter().map(|s| s.parse::<i32>()).collect();
+
+// ⚠️ Lossy: filter_map(.ok()) silently discards parse failures -> [10, 20, 40]
+let lossy: Vec<i32> = inputs.iter().filter_map(|s| s.parse().ok()).collect();
+println!("strict_ok={} lossy={lossy:?}", strict.is_ok());
 ```
 ::
 
-### `zip` stops at the shorter one
+## Implementing a Custom `Iterator`
+
+Implement just `type Item` and `fn next(&mut self)` on any struct, and you unlock 70+ standard adapter methods (`map`, `filter`, `zip`, `sum`, `peekable`) automatically:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let pairs: Vec<_> = [1, 2, 3].iter().zip(["a", "b"]).collect();
-    println!("{pairs:?}");   // [(1, "a"), (2, "b")] — the 3 is silently dropped
-}
-```
-::
+struct Fib { curr: u64, next: u64 }
 
-## `collect` and `sum` Need a Target Type
-
-**Tricky**: these fail without a type:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let v = vec![1, 2];
-    // let s = v.iter().sum();                      // error[E0283]: type annotations needed
-    // let c = v.iter().map(|x| x * 2).collect();   // error[E0283]: type annotations needed
-
-    let s: i32 = v.iter().sum();
-    let c: Vec<i32> = v.iter().map(|x| x * 2).collect();
-    let c2 = v.iter().map(|x| x * 2).collect::<Vec<_>>();   // "turbofish" syntax
-    println!("{s} {c:?} {c2:?}");
-}
-```
-::
-
-**Tricky**: the sum type can overflow even when the items fit:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let bytes = vec![1u8, 200, 100];
-    // let s: u8 = bytes.iter().sum();     // 301 doesn't fit u8 → panic in debug
-    let s: u32 = bytes.iter().map(|&b| b as u32).sum();
-    println!("{s}");                        // 301
-}
-```
-::
-
-### Collecting `Result`s
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let words = ["1", "2", "x", "4"];
-
-    // Stops at the first error:
-    let all: Result<Vec<i32>, _> = words.iter().map(|w| w.parse::<i32>()).collect();
-    println!("{all:?}");    // Err(ParseIntError { kind: InvalidDigit })
-
-    // Silently skips errors — sometimes what you want, often a hidden bug:
-    let ok: Vec<i32> = words.iter().filter_map(|w| w.parse().ok()).collect();
-    println!("{ok:?}");     // [1, 2, 4]
-}
-```
-::
-
-## Picking Max and Min
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let names = ["bob", "al", "christine"];
-    println!("{:?}", names.iter().max_by_key(|s| s.len()));   // Some("christine")
-    println!("{:?}", names.iter().min_by_key(|s| s.len()));   // Some("al")
-
-    let empty: Vec<i32> = vec![];
-    println!("{:?}", empty.iter().max());                     // None — no panic
-
-    let floats = [2.5, 1.0, 3.7];
-    // floats.iter().max();                                   // error: f64 is not Ord
-    let m = floats.iter().copied().fold(f64::MIN, f64::max);
-    println!("{m}");                                          // 3.7
-}
-```
-::
-
-## Peeking
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let mut it = [1, 2, 3].iter().peekable();
-    while let Some(x) = it.next() {
-        if let Some(next) = it.peek() {
-            print!("{x}->{next} ");    // 1->2 2->3
-        }
-    }
-    println!();
-}
-```
-::
-
-## Writing Your Own Iterator
-
-::code-wrapper{language="rust"}
-```rust
-struct Countdown(u32);
-
-impl Iterator for Countdown {
-    type Item = u32;
-    fn next(&mut self) -> Option<u32> {
-        if self.0 == 0 {
-            None
-        } else {
-            self.0 -= 1;
-            Some(self.0 + 1)
-        }
+impl Iterator for Fib {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        let out = self.curr;
+        (self.curr, self.next) = (self.next, self.curr + self.next);
+        Some(out)
     }
 }
 
-fn main() {
-    let v: Vec<u32> = Countdown(3).collect();
-    println!("{v:?}");                         // [3, 2, 1]
-    println!("{}", Countdown(4).sum::<u32>()); // 10 — all adapters come for free
-}
+let first_six: Vec<u64> = (Fib { curr: 0, next: 1 }).take(6).collect();
+println!("{first_six:?}"); // [0, 1, 1, 2, 3, 5]
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — `.copied()` (for `Copy` items) or `.cloned()` turns `&T` items into `T`.
-- **Idiom** — `filter_map` = `filter` + `map` in one step, perfect with `.ok()` or `.parse().ok()`.
-- **Idiom** — `collect::<Result<Vec<_>, _>>()` to fail on the first error.
-- **Debug** — `.inspect(|x| println!("{x:?}"))` peeks into the middle of a pipeline.
-- **Performance** — iterator chains compile to loops as fast as hand-written ones, often without bounds checks.
+- **Idiom**: Insert `.copied()` (for cheap `Copy` primitives) right after `.iter()` so downstream `map`/`filter`/`sum` closures receive clean `T` values instead of `&T` / `&&T`.
+- **Idiom**: Collect `Iterator<Item = Result<T, E>>` directly into `Result<Vec<T>, E>` (or `Result<HashSet<T>, E>`) instead of writing a manual `for` loop with `push(x?)`.
+- **Debug**: Drop `.inspect(|x| eprintln!("stage: {x:?}"))` anywhere mid-chain to trace values flowing lazily through a pipeline without breaking the chain.
+- **Performance**: When implementing a custom `Iterator` with a known length bound, also override `fn size_hint(&self) -> (usize, Option<usize>)` so `.collect::<Vec<_>>()` pre-allocates in one shot!
+- **Clarity**: Annotate the variable binding (`let ids: Vec<_> = ...collect();`) or use turbofish (`.collect::<Vec<_>>()`) — `collect()` and `sum()` are polymorphic over the return type.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Lazy** — `map` without a consumer does nothing (the compiler warns).
-- **Types** — `sum()` and `collect()` usually need a type annotation.
-- **References** — `iter().filter(...)` gives `&&T` to the closure.
-- **zip** — silently drops the extra items of the longer side.
-- **Order** — `enumerate().skip(n)` and `skip(n).enumerate()` number items differently.
-- **Errors** — `flatten()` / `filter_map(.ok())` on `Result`s throw errors away silently.
-- **Infinite** — `(0..).collect::<Vec<_>>()` never ends; always `take` first.
+- **Silent error swallowing**: Calling `.flatten()` on an iterator of `Result<T, E>` (because `Result` implements `IntoIterator` yielding 1 item for `Ok` and 0 for `Err`!) silently throws away every `Err`.
+- **Narrow integer `.sum()` overflow**: `vec![200u8, 100u8].into_iter().sum::<u8>()` overflows `u8` (`300 > 255`) and panics in debug / wraps to `44` in release! Upcast first: `.map(u32::from).sum::<u32>()`.
+- **`zip` silent truncation**: `a.zip(b)` drops trailing items whenever `a.len() != b.len()` with zero warning. Check lengths first if mismatched sizes indicate a bug.
+- **`f64` has no `.max()`**: `[1.5f64, 3.2].into_iter().max()` fails to compile because `f64` isn't `Ord` (`NaN`); use `.reduce(f64::max)`.
+- **Unbounded ranges hang `collect()`**: `(0..).filter(...).collect::<Vec<_>>()` loops until out-of-memory panic unless bounded by `.take(n)` or `.take_while(...)`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+This billing aggregator silently undercharges customers whenever an invoice line has a formatting typo. Why, and how do you make it fail loudly?
 
 ::code-wrapper{language="rust"}
 ```rust
-fn total_prices(lines: &[&str]) -> f64 {
-    lines.iter().map(|l| l.parse::<f64>()).flatten().sum()
+fn sum_invoices(lines: &[&str]) -> f64 {
+    lines.iter().map(|s| s.parse::<f64>()).flatten().sum()
 }
 
 fn main() {
-    println!("{}", total_prices(&["9.99", "4,50", "1.01"]));
+    println!("{}", sum_invoices(&["10.00", "25,50", "5.00"]));
 }
 ```
 ::
@@ -287,44 +161,16 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-Prints `11` — `"4,50"` (comma instead of dot) fails to parse, and `.flatten()` on `Result`s silently drops the error. The total is wrong and nobody is told.
+`"25,50"` uses a comma instead of a decimal point, producing `Err(ParseFloatError)`. Because `Result<T, E>` implements `IntoIterator` (yielding `Ok(v)` once and `Err(_)` zero times), `.flatten()` **silently drops every failed parse** and prints `15` instead of `40.50` or returning an error!
 
-Make the error visible:
+Take advantage of `Sum` being implemented directly for `Result<T, E>` so the pipeline short-circuits on the first malformed line:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn total_prices(lines: &[&str]) -> Result<f64, std::num::ParseFloatError> {
-    lines.iter().map(|l| l.parse::<f64>()).sum()   // Sum works on Result too: stops at the first Err
+fn sum_invoices(lines: &[&str]) -> Result<f64, std::num::ParseFloatError> {
+    lines.iter().map(|s| s.parse::<f64>()).sum()
 }
 ```
 ::
 
 </details>
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let r: Vec<i32> = (1..=10)
-        .filter(|n| n % 3 == 0)
-        .map(|n| n * n)
-        .take_while(|&n| n < 50)
-        .collect();
-    println!("{r:?}");
-}
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-`[9, 36]` — multiples of 3 are 3, 6, 9; squared: 9, 36, 81. `take_while` stops at 81.
-
-</details>
-
-## Summary
-
-Iterators are lazy pipelines: adapters (`map`, `filter`, `zip`, `enumerate`) describe work, consumers (`collect`, `sum`, `for`) run it. Annotate the result type, watch `&&x` in `filter`, and don't silently drop `Err`s.
-
-Next: Traits & Generics.

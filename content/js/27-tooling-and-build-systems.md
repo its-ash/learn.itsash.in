@@ -7,7 +7,9 @@ tags: ["tooling", "build", "systems"]
 
 # 27 — Tooling & Build Systems: npm, ESLint, Vite & Bundler Internals
 
-**Practice goal** · Resolve the worker from a page served under a subdirectory.
+Modern JavaScript apps run very different code in development versus production: browsers want fast unbundled ES modules during local edits, while production demands minified, content-hashed, tree-shaken chunks with accurate source maps. Understanding *how* package managers resolve lockfiles, how bundlers prove an export is dead code, and how Vite splits dev and prod pipelines saves you from bloated MB-sized bundles and "works on my machine" CI failures.
+
+**Practice goal** · Resolve static and worker assets relative to the module, independent of the page URL.
 
 ## Quick prediction
 
@@ -15,14 +17,14 @@ What happens here, and why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-console.log(new URL('./worker.js', import.meta.url).href)
+console.log(new URL("./worker.js", import.meta.url).href);
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Resolves relative to the module even when the page is nested. A document-relative path can load the wrong asset.
+Resolves `./worker.js` relative to **the current JS module's URL** (`import.meta.url`), not `window.location.href`. A bare string like `new Worker("./worker.js")` resolves against the HTML document path—which breaks whenever the page is served under a nested route like `/dashboard/settings/` or assets live on a CDN!
 
 </details>
 
@@ -31,378 +33,175 @@ Resolves relative to the module even when the page is nested. A document-relativ
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
+const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
 ```
 ::
 
-Run this in a browser module with a sibling worker file. Terminate idle workers when their owner closes.
+Bundlers like Vite statically recognize `new Worker(new URL(..., import.meta.url))` at build time, compile `worker.js` into its own hashed chunk, and rewrite the URL automatically.
 
 </details>
 
-## npm/pnpm: Dependency Management
+## Package Managers, SemVer & Lockfiles
 
-::code-wrapper{language="bash"}
-```bash
-# ── npm vs pnpm vs yarn ──
-# npm: default, flat node_modules (duplicates shared deps)
-# pnpm: symlinked node_modules (saves disk, strict — no undeclared access)
-# yarn: alternate (Plug'n'Play in v2+ — no node_modules)
+| Tool / Command | Node Modules Layout | When to Use |
+|---|---|---|
+| `npm install` | Flat `node_modules` (hoists transitive deps) | Adding/updating packages locally (mutates `package-lock.json`) |
+| `npm ci` | Clean wipe + exact lockfile install | CI/CD and production builds (fails fast if `package.json` drifts from lockfile) |
+| `pnpm install` | Content-addressable global store + hardlinks/symlinks | Monorepos & strict isolation (blocks accidental imports of phantom transitive deps) |
 
-# ── Install (saves to dependencies) ──
-npm install express           # install + add to package.json dependencies
-npm install -D vitest         # install as devDependency (-D)
-npm install -g typescript     # install globally (-g)
-```
-::
+SemVer range prefixes in `package.json` control what `npm update` is allowed to pull:
+- **`^1.4.2` (Caret)**: `>=1.4.2 <2.0.0` — allows minor and patch updates (watch out: `^0.4.2` only allows `<0.5.0` because `0.x` treats minors as breaking!).
+- **`~1.4.2` (Tilde)**: `>=1.4.2 <1.5.0` — allows patch fixes only.
+- **`1.4.2` (Exact)**: Pins exact version; combine with a committed lockfile for deterministic builds.
 
-::code-wrapper{language="bash"}
-```bash
-# ── Install from git ──
-npm install github:user/repo           # from GitHub
-npm install github:user/repo#branch    # specific branch
-npm install git+https://github.com/user/repo.git
+## ESLint 9+ Flat Config
 
-# ── Install exact version (no ^ or ~) ──
-npm install express@4.18.2    # exact version
-npm install express@^4.18.0   # caret: >=4.18.0 <5.0.0 (minor + patch)
-npm install express@~4.18.0   # tilde: >=4.18.0 <4.19.0 (patch only)
-```
-::
+ESLint 9 replaced cascading `.eslintrc` JSON files and hidden plugin resolution with a single explicit JavaScript array in `eslint.config.js`. Each object matches `files` globs and layers rules predictably from top to bottom:
 
-::code-wrapper{language="bash"}
-```bash
-# ── package.json scripts ──
-# "scripts": {
-#   "dev": "vite",
-#   "build": "vite build",
-#   "test": "vitest",
-#   "lint": "eslint .",
-#   "format": "prettier --write ."
-# }
-npm run dev        # runs the "dev" script
-npm test           # shortcut for npm run test
-npx vite           # run a local binary without installing globally
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── lock files (npm-shrinkwrap.json, package-lock.json, pnpm-lock.yaml) ──
-# Always commit the lock file — ensures reproducible installs across machines.
-# npm ci: clean install (uses lock file, removes node_modules, faster than npm install)
-```
-::
-
-## ESLint: Configuration and Rules
-
-::code-wrapper{language="javascript"}
+::code-wrapper{language="javascript" filename="eslint.config.js"}
 ```javascript
-// ── eslint.config.js (flat config — ESLint 9+) ──
 import js from "@eslint/js";
 import globals from "globals";
 
 export default [
-    js.configs.recommended,  // base recommended rules
-    {
-        files: ["**/*.js"],
-        languageOptions: {
-            globals: { ...globals.browser, ...globals.node },  // browser + Node globals
-            ecmaVersion: 2024,
-            sourceType: "module",  // ESM
-        },
-        rules: {
-            "no-unused-vars": ["warn", { argsIgnorePattern: "^_" }],  // warn, ignore _-prefixed
-            "no-console": ["warn", { allow: ["warn", "error"] }],  // warn on console.log
-            "eqeqeq": ["error", "always", { null: "ignore" }],  // === only (except == null)
-            "no-undef": "error",  // error on undeclared variables
-            "prefer-const": "error",  // error if let can be const
-            "no-var": "error",  // error on var (use let/const)
-            "arrow-spacing": "error",  // enforce spaces in arrow functions
-            "no-duplicate-imports": "error",  // combine imports
-            "no-return-await": "off",  // allow return await (for finally blocks)
-        },
+  { ignores: ["dist/**", "coverage/**"] }, // global ignore when object has only `ignores`
+  js.configs.recommended,
+  {
+    files: ["src/**/*.js"],
+    languageOptions: { ecmaVersion: "latest", globals: globals.browser },
+    rules: {
+      eqeqeq: ["error", "always", { null: "ignore" }],
+      "no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
     },
-    {
-        files: ["**/*.test.js"],  // relaxed rules for test files
-        rules: {
-            "no-console": "off",  // allow console.log in tests
-        },
-    },
-    {
-        ignores: ["dist/**", "node_modules/**", "coverage/**"],  // exclude
-    },
+  },
 ];
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Key ESLint rules for production ──
-// eqeqeq: enforce === (prevent == coercion bugs)
-// no-unused-vars: catch unused variables (dead code)
-// prefer-const: catch let that should be const
-// no-var: prevent var (use let/const for block scoping)
-// no-throw-literal: must throw Error objects (not strings)
-// no-return-await: return await vs return Promise (minor perf, but better stack traces)
-```
-::
+## Vite Internals: Unbundled Dev vs Bundled Prod
 
-## Vite: Dev Server and Build Internals
+Traditional bundlers rebuild the entire module graph before serving your first localhost page. Vite splits the problem into two specialized stages:
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Vite architecture: esbuild for dev, Rollup for production ──
-//
-// DEV MODE (vite dev):
-//   - Native ESM: serves modules directly to the browser (no bundling)
-//   - esbuild: transpiles TypeScript/JSX on the fly (very fast — Go-based)
-//   - HMR (Hot Module Replacement): updates changed modules without full reload
-//   - Dependencies are pre-bundled with esbuild (node_modules → single optimized chunk)
-//
-// PRODUCTION MODE (vite build):
-//   - Rollup: bundles the app into optimized chunks (tree-shaking, code splitting)
-//   - Minification: esbuild or terser (esbuild is faster, terser is smaller)
-//   - CSS: extracted and minified
-//   - Assets: images, fonts inlined or emitted as files
-```
-::
+1. **Dev (`vite dev`)**: Pre-bundles heavy CommonJS/multi-file dependencies from `node_modules` once (convert CJS → single ESM file so `lodash-es` doesn't trigger 600 HTTP requests), then serves your `src/` files directly as **native browser ESM** on demand. Editing one file invalidates only that module via instant HMR.
+2. **Prod (`vite build`)**: Runs a full static module graph build (Rollup / Rolldown) to tree-shake dead exports, split async chunks, inline small assets, and attach content hashes (`app.8f3a1c.js`) for immutable CDN caching.
 
-::code-wrapper{language="javascript"}
+::code-wrapper{language="javascript" filename="vite.config.js"}
 ```javascript
-// ── vite.config.js ──
 import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
 
 export default defineConfig({
-    plugins: [react()],  // React support (JSX, Fast Refresh)
-    resolve: {
-        alias: {
-            "@": "/src",  // import from "@/components/..." → /src/components/...
-        },
-    },
-    build: {
-        target: "es2022",  // output target (browsers that support ES2022)
-        outDir: "dist",
-        minify: "esbuild",  // "esbuild" (fast) or "terser" (smaller) or false
-        sourcemap: true,     // emit source maps
-        rollupOptions: {
-            output: {
-                manualChunks: {  // manual code splitting
-                    "react-vendor": ["react", "react-dom"],
-                    "utils": ["lodash", "dayjs"],
-                },
-            },
-        },
-    },
-    server: {
-        port: 3000,
-        proxy: {  // dev proxy (avoid CORS during development)
-            "/api": { target: "http://localhost:8080", changeOrigin: true },
-        },
-    },
+  resolve: { alias: { "@": "/src" } },
+  server: {
+    proxy: { "/api": { target: "http://localhost:8080", changeOrigin: true } },
+  },
+  build: {
+    target: "es2022",
+    sourcemap: "hidden", // generate .map for Sentry without exposing //# URL to users
+  },
 });
 ```
 ::
 
-## Tree-Shaking and Code Splitting
+## Tree-Shaking & Code Splitting Mechanics
+
+Tree-shaking is static dead-code elimination over the ESM AST graph. Bundlers must be conservative: if evaluating an unused expression *could* mutate global state, the bundler keeps it!
+
+**❌ Naive — CommonJS, namespace objects, or top-level calls defeat tree-shaking**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Tree-shaking: bundler removes unused exports (dead code elimination) ──
-// Only works with ESM (static import/export — analyzable at build time).
-// CommonJS (require) can't be tree-shaken (require is dynamic — can't analyze statically).
-
-// ── ESM (tree-shakeable) ──
-// math.js:
-export const add = (a, b) => a + b;
-export const subtract = (a, b) => a - b;  // unused by app → tree-shaken (removed)
-// app.js:
-import { add } from "./math.js";  // only `add` is bundled (subtract is removed)
+// icons.js
+export const registry = createRegistry(); // bundler assumes createRegistry() has side effects!
+export const UsedIcon = "<svg>...</svg>";
+export const GiantUnusedChart = buildChart(); // kept in bundle even if never imported!
 ```
 ::
+
+**✅ Pro Fix — Pure annotations (`/*#__PURE__*/`), `"sideEffects": false`, and dynamic `import()`**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Side effects in modules can prevent tree-shaking ──
-// If a module has side effects (top-level code that modifies global state),
-// the bundler can't safely remove it even if its exports are unused.
-// package.json: "sideEffects": false  → tell the bundler this package has no side effects
-// "sideEffects": ["./polyfill.js"]  → except this file (has side effects)
+// icons.js (with "sideEffects": false in package.json)
+export const UsedIcon = "<svg>...</svg>";
+export const GiantUnusedChart = /*#__PURE__*/ buildChart(); // dropped when unreferenced!
 
-// ── Code splitting: load code on demand (reduce initial bundle) ──
-// Static import: loaded immediately (part of the initial bundle)
-import { critical } from "./critical.js";
-
-// Dynamic import: loaded on demand (separate chunk — lazy loaded)
-const lazyModule = await import("./heavy-feature.js");
-// Vite/Rollup creates a separate chunk for heavy-feature.js (loaded when import() runs)
+// app.js — split heavy routes/modals into lazy chunks loaded on demand:
+button.addEventListener("click", async () => {
+  const { openEditor } = await import("./heavy-editor.js");
+  openEditor();
+});
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Manual chunks (vendor splitting) ──
-// vite.config.js: rollupOptions.output.manualChunks
-// Splits large vendor libs (react, lodash) into separate chunks (cached independently)
+**Why**: ESM `import`/`export` bindings are static at parse time, whereas CommonJS `require(expr)` is runtime-dynamic. Marking `"sideEffects": false` in `package.json` and `/*#__PURE__*/` on pure factory calls proves to Rollup/esbuild that unused exports can be stripped safely.
 
-// ── Prefetch and preload hints ──
-// <link rel="modulepreload" href="/chunk.js">  → load early (high priority, for critical chunks)
-// <link rel="prefetch" href="/lazy.js">        → load when idle (low priority, for future navigation)
-```
-::
+## Source Maps Without Leaking Source Code
 
-## Source Maps
+Source maps translate minified production coordinates (`app.min.js:1:4821`) back to original files and variable names (`src/checkout.ts:42:11`) using VLQ-encoded mappings:
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Source maps: map minified code back to the original source ──
-// Essential for debugging production code (stack traces, breakpoints).
-
-// ── Source map types ──
-// inline: embedded in the JS file (//# sourceMappingURL=data:...)
-// external: separate .js.map file (//# sourceMappingURL=app.js.map)
-// hidden: generated but no sourceMappingURL comment (for error reporting tools)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Vite source map config ──
-// vite.config.js:
-// build: { sourcemap: true }       → external .map files
-// build: { sourcemap: "inline" }   → inline in the JS
-// build: { sourcemap: "hidden" }   → no comment (for Sentry/etc.)
-
-// ── Source map structure (simplified) ──
-// {
-//   "version": 3,
-//   "sources": ["src/app.js", "src/utils.js"],  // original source files
-//   "names": ["add", "subtract", "result"],     // original variable names
-//   "mappings": "AAAA,CAAC...",                  // VLQ-encoded position mappings
-//   "file": "app.min.js",                        // generated file
-//   "sourcesContent": ["const add = ..."]        // original source content (optional)
-// }
-// Mappings encode: generated position → original position (file, line, column, name)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Stack trace with source maps ──
-// Without source maps: "Error at a.min.js:1:234" (minified — useless)
-// With source maps: "Error at add (src/math.js:3:12)" (original — debuggable)
-```
-::
+| `build.sourcemap` | Output | Production Trade-off |
+|---|---|---|
+| `false` | None | Smallest build, but production stack traces are unreadable |
+| `true` | `.js.map` + `//# sourceMappingURL=` comment | Anyone opening DevTools can read your full original source code |
+| `"hidden"` | `.js.map` **without** the comment | Upload `.map` privately to Sentry/Datadog and delete from public CDN |
+| `"inline"` | Base64 data URI inside `.js` | Doubles bundle download size — **dev/test only, never production!** |
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="bash"}
-```bash
-# ── npm audit: check for known vulnerabilities ──
-npm audit              # list vulnerabilities
-npm audit fix          # auto-fix (updates vulnerable deps)
-npm audit fix --force  # breaking fixes (major version bumps)
+- **CI Speed & Determinism**: Always run `npm ci` (or `pnpm install --frozen-lockfile`) in CI pipelines so builds never silently pull a newly published broken minor package.
+- **Bundle Inspection**: Visualize what actually bloated your bundle before guessing—tools like `rollup-plugin-visualizer` reveal when a single helper pulled in all 70 KB of `moment` or `lodash`.
+- **Subpath Exports**: Use modern `package.json` `"exports"` maps to expose clean entry points (`pkg/lite`) while hiding internal files from external consumers:
 
-# ── nvm/fnm: manage Node versions ──
-nvm install 20         # install Node 20
-nvm use 20             # switch to Node 20
-nvm alias default 20   # set default
-# .nvmrc file: "20" → nvm use automatically reads it
-
-# ── npx: run a package's binary without installing globally ──
-npx create-vite my-app  # run create-vite without global install
-npx prettier --write .  # run the local prettier (from node_modules/.bin)
-
-# ── npm scripts with cross-env (cross-platform env vars) ──
-# "scripts": { "dev": "cross-env NODE_ENV=development vite" }
-# Without cross-env: NODE_ENV=dev vite (Unix only — doesn't work on Windows)
+::code-wrapper{language="json" filename="package.json"}
+```json
+{
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./dist/index.js",
+    "./lite": "./dist/lite.js"
+  }
+}
 ```
 ::
+
+- **Preloading**: Vite automatically injects `<link rel="modulepreload">` for direct chunk dependencies so the browser fetches split chunks in parallel instead of discovering them in a serial network waterfall.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── CommonJS can't be tree-shaken (require is dynamic) ──
-// require("./module") → bundler can't know which exports are used at build time.
-// Use ESM (import/export) for tree-shaking.
-
-// ── `import * as namespace` prevents tree-shaking ──
-// import * as utils from "./utils.js";  → bundler must include ALL exports (can't shake)
-// import { used } from "./utils.js";   → only `used` is bundled (shakeable)
-```
-::
+- **Barrel File Bloat**: Re-exporting 200 modules from a single `src/components/index.js` barrel file without `"sideEffects": false` forces dev servers and bundlers to parse all 200 modules when you import just one button! Import directly from leaf paths or mark packages side-effect free.
+- **Flat Config Gotcha**: In `eslint.config.js`, writing `{ files: ["**/*.js"], ignores: ["dist/**"] }` only ignores `dist` for *that single config block*. To ignore directories globally across all plugins, `{ ignores: ["dist/**"] }` must be its own standalone object with no other keys.
+- **Vite Env Leak**: Vite statically inlines every `import.meta.env.VITE_*` variable into the public client bundle! Never prefix database URLs or API secrets with `VITE_`.
+- **Dynamic Import Glob Trap**: `import(variableUrl)` cannot be statically analyzed by a bundler! Constrain dynamic imports to a known directory template so Vite can generate finite chunks:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Side effects prevent tree-shaking ──
-// If a module modifies global state (polyfills, prototypes), it can't be removed.
-// Declare side effects in package.json: "sideEffects": ["./polyfill.js"]
-
-// ── `npm install` updates the lock file; `npm ci` uses it strictly ──
-// npm install: may change versions (resolves to latest within range)
-// npm ci: strictly uses the lock file (reproducible — use in CI)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Dev dependencies are not installed in production ──
-// npm install --production → only dependencies (no devDependencies)
-// Don't import devDependencies in production code (eslint, vitest, etc.)
-
-// ── `^` and `~` in package.json ──
-// ^1.2.3: >=1.2.3 <2.0.0 (caret — allows minor and patch updates)
-// ~1.2.3: >=1.2.3 <1.3.0 (tilde — allows patch updates only)
-// 1.2.3: exact version (no updates)
-// Use ^ for libraries (flexible), pin exact versions for critical deps.
+// ❌ Cannot be bundled: await import(arbitraryPath)
+// ✅ Bundler sees exact directory & extension glob:
+const loadLocale = (lang) => import(`./locales/${lang}.json`);
 ```
 ::
 
 ## 🧠 Quick Quiz
 
-Why might tree-shaking fail to remove an unused export?
+You only import `formatDate` from `utils.js`, yet `heavyAnalyticsInit` still ends up inside your production bundle. Why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
 // utils.js
-export const used = () => "hello";
-export const unused = () => {
-    console.log("side effect on import");
-    return "unused";
-};
+window.__APP_VERSION__ = "2.1.0";
+export const formatDate = (d) => d.toISOString().slice(0, 10);
+export const heavyAnalytics = initTracker();
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-If `unused` has **side effects** (like `console.log` at the top level, or modifying global state), the bundler can't safely remove it — the side effect might be needed for correctness.
+Two top-level side effects block tree-shaking:
+1. `window.__APP_VERSION__ = "2.1.0"` mutates global state on module evaluation, so the bundler must keep `utils.js` in the execution graph.
+2. `initTracker()` runs eagerly at module top-level, and without a `/*#__PURE__*/` annotation, the bundler cannot prove `initTracker()` doesn't also mutate global state or DOM—so `initTracker()` and everything it imports remain in the bundle even though `heavyAnalytics` is unused!
 
-In this case, `unused` is a function — the `console.log` is inside the function body, so it only runs when `unused` is called. If `unused` is never called, it CAN be tree-shaken (the side effect never executes).
-
-**But** if the module has top-level side effects:
-
-::code-wrapper{language="javascript"}
-```javascript
-// utils.js
-console.log("module loaded");  // top-level side effect → runs on import
-export const used = () => "hello";
-export const unused = () => "unused";
-```
-::
-
-The bundler can't remove `console.log` (it runs on import) — so the entire module must be included, even if only `used` is imported.
-
-**Fix**: declare `"sideEffects": false` in `package.json` (if truly no side effects), or list specific files with side effects:
-
-::code-wrapper{language="json"}
-```json
-{ "sideEffects": false }  // bundler can freely tree-shake all exports
-{ "sideEffects": ["./polyfill.js"] }  // except this file
-```
-::
-
-**The lesson**: tree-shaking requires (1) ESM (static imports), (2) no side effects (or declared side effects), and (3) no namespace imports (`import * as`). Side effects at the module top level prevent the bundler from removing unused exports.
+**Fix**: Move initialization inside a lazy function (`export const getAnalytics = () => initTracker()`) or split pure utilities (`date.js`) away from side-effectful bootstrap code (`init.js`), and set `"sideEffects": ["./src/init.js"]` in `package.json`.
 
 </details>

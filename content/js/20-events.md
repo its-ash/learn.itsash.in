@@ -7,7 +7,9 @@ tags: ["events"]
 
 # 20 — Event System: Bubbling, Capturing, Delegation & Custom Events
 
-**Practice goal** · Dispatch a bubbling event and compare target with currentTarget.
+Every user click, keypress, or touch travels down the DOM tree from `window` to the deepest clicked node and then bubbles right back up. Attaching thousands of individual listeners wastes memory and breaks whenever dynamic rows render, while non-passive scroll listeners stall the browser's compositor thread and cause visible scroll jank. A pro harnesses three-phase propagation to delegate actions through a single ancestor listener, tears down subscriptions cleanly via `AbortController`, and keeps touch scrolling locked at 60/120fps with `{ passive: true }`.
+
+**Practice goal** · Dispatch a bubbling event and distinguish `event.target` from `event.currentTarget`.
 
 ## Quick prediction
 
@@ -15,14 +17,14 @@ What happens here, and why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-console.log(new Event('save').bubbles)
+console.log(new Event("save").bubbles);
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints false. Delegated listeners need the bubbles option set to true.
+Prints `false`. Synthetic `Event` and `CustomEvent` instances default to `bubbles: false`, meaning ancestor delegation listeners will never see them unless you pass `{ bubbles: true }`.
 
 </details>
 
@@ -31,371 +33,220 @@ Prints false. Delegated listeners need the bubbles option set to true.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-parentNode.addEventListener('save', e => console.log(e.target === e.currentTarget))
+const parent = document.createElement("div");
+const child = parent.appendChild(document.createElement("button"));
+parent.addEventListener("save", (e) => console.log(e.target === child, e.currentTarget === parent));
+child.dispatchEvent(new Event("save", { bubbles: true })); // true true
 ```
 ::
 
-Dispatch a bubbling save event on a child of parentNode. The listener prints false because it runs on the ancestor.
+`e.target` points to the node that dispatched the event (`child`), while `e.currentTarget` points to the node currently running the listener (`parent`).
 
 </details>
 
-## Event Propagation: Capture → Target → Bubble
+## Three-Phase Propagation: Capture → Target → Bubble
+
+When a user clicks a `<button>` nested inside `<div>` → `<body>` → `<html>`, the browser dispatches the `MouseEvent` along a deterministic round-trip path:
+
+| Phase | `event.eventPhase` | Direction | Listener Registration |
+|---|---|---|---|
+| **1. Capturing** | `1` (`CAPTURING_PHASE`) | `window` → `document` → `div` | `addEventListener(type, fn, { capture: true })` |
+| **2. Target** | `2` (`AT_TARGET`) | Fires directly on `<button>` | Both capture and bubble listeners on target |
+| **3. Bubbling** | `3` (`BUBBLING_PHASE`) | `div` → `body` → `document` → `window` | `addEventListener(type, fn)` (default `capture: false`) |
+
+During propagation, two properties tell you *where the click started* versus *whose listener is currently executing*:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Events propagate in 3 phases (DOM event model) ──
-//
-//   Capture (top → down): document → ... → parent → target
-//   Target:               target (the element that was clicked)
-//   Bubble (bottom → up): target → parent → ... → document
-//
-//   <html>
-//     <body>
-//       <div>
-//         <button>  ← target (click here)
-//
-//   Phase 1 (Capture): document → html → body → div → button
-//   Phase 2 (Target):  button (both capture and bubble fire on target)
-//   Phase 3 (Bubble):  button → div → body → html → document
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── addEventListener: third arg = useCapture (default: false = bubble phase) ──
-document.querySelector("#parent").addEventListener("click", (e) => {
-    console.log("parent bubble:", e.target.tagName);
-}, false);  // bubble phase (default)
-
-document.querySelector("#parent").addEventListener("click", (e) => {
-    console.log("parent capture:", e.target.tagName);
-}, true);  // capture phase (fires FIRST — during top-down)
-
-// Click on #child inside #parent:
-// Capture order: document → ... → parent (capture fires) → child
-// Target order: child (both capture and bubble fire on the target)
-// Bubble order: child → parent (bubble fires) → ... → document
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── e.target vs e.currentTarget ──
-document.querySelector("#parent").addEventListener("click", (e) => {
-    console.log(e.target);        // the ACTUAL element clicked (e.g., #child or a span inside)
-    console.log(e.currentTarget); // the element with the listener (#parent)
-    // target: where the event originated (deepest element)
-    // currentTarget: the element that has the event listener (this in non-arrow)
+const card = document.querySelector("#card");
+card.addEventListener("click", (e) => {
+  console.log("Origin:", e.target.tagName);        // e.g. "SPAN" inside a button
+  console.log("Listener host:", e.currentTarget.id); // always "card"
 });
+```
+::
+
+Registering `{ capture: true }` intercepts events on the way **down** before any child bubble handler runs:
+
+::code-wrapper{language="javascript"}
+```javascript
+parent.addEventListener("click", () => console.log("1. parent capture"), { capture: true });
+parent.addEventListener("click", () => console.log("2. parent bubble"));
+// Clicking a child inside parent logs: "1. parent capture" → child listeners → "2. parent bubble"
 ```
 ::
 
 ## Event Delegation
 
+Attaching a separate click handler to 1,000 list items allocates 1,000 closures and misses items appended later. Delegation attaches **one** listener on the stable container and uses `e.target.closest()` to resolve the clicked item—even when the user clicks an icon `<span>` nested inside the button.
+
+**❌ Naive — `N` Listeners + Broken Dynamic Rows**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Event delegation: one listener on a parent handles events for all children ──
-// Instead of N listeners on N items, use 1 listener on the parent + event.target.
-
-// ❌ NAIVE — one listener per item (memory + re-binding when items change)
-document.querySelectorAll(".item").forEach(item => {
-    item.addEventListener("click", () => console.log(item.dataset.id));
-});
-// Adding a new item? Must add a listener to it too.
-
-// ✅ CORRECT — one listener on parent (event delegation)
-document.querySelector("#list").addEventListener("click", (e) => {
-    const item = e.target.closest(".item");  // find the closest .item ancestor
-    if (!item) return;  // click wasn't on an .item (or descendant)
-    if (!e.currentTarget.contains(item)) return;  // safety: item is inside the parent
-    console.log("clicked:", item.dataset.id);
-});
-// Adding a new item? No need to add a listener — the parent's delegation handles it automatically.
+document.querySelectorAll(".todo-item").forEach((el) => {
+  el.addEventListener("click", () => toggleTodo(el.dataset.id));
+}); // newly appended .todo-item elements have NO listener!
 ```
 ::
 
+**✅ Pro Fix — Single Delegated Listener with `closest()` + Boundary Guard**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Delegation with data attributes for actions ──
-document.querySelector("#app").addEventListener("click", (e) => {
-    const action = e.target.closest("[data-action]");
-    if (!action) return;
-
-    switch (action.dataset.action) {
-        case "delete":
-            const id = action.dataset.id;
-            deleteItem(id);
-            break;
-        case "edit":
-            editItem(action.dataset.id);
-            break;
-        case "save":
-            saveForm(action.closest("form"));
-            break;
-    }
+const list = document.querySelector("#todo-list");
+list.addEventListener("click", (e) => {
+  const item = e.target.closest(".todo-item");
+  if (!item || !list.contains(item)) return; // ignore clicks outside items
+  toggleTodo(item.dataset.id);
 });
 ```
 ::
 
-## `stopPropagation` vs `stopImmediatePropagation`
+**Why**: Events bubble naturally from any nested `<svg>` or `<span>` up to `#todo-list`; `closest(".todo-item")` walks upward to find the logical row, and `list.contains(item)` ensures a nested portal or outer ancestor wasn't matched accidentally.
+
+## Controlling Propagation & Browser Defaults
+
+Beginners frequently confuse stopping propagation with cancelling the browser's built-in action (like form submission or link navigation). They are completely orthogonal switches:
+
+| Method | Cancels Browser Default Action? | Stops Ancestor Listeners? | Stops Sibling Listeners on Same Node? |
+|---|---|---|---|
+| `e.preventDefault()` | **Yes** (if `e.cancelable`) | No (still bubbles!) | No |
+| `e.stopPropagation()` | No | **Yes** | No (remaining listeners on same node run) |
+| `e.stopImmediatePropagation()` | No | **Yes** | **Yes** (halts right after current listener) |
+
+Notice the exact difference when two listeners sit on the **same** button:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── stopPropagation: stop the event from propagating (bubbling/capturing further) ──
-// But other listeners ON THE SAME ELEMENT still fire.
-document.querySelector("#button").addEventListener("click", (e) => {
-    e.stopPropagation();  // parent listeners won't fire
-    console.log("listener 1");  // fires
+btn.addEventListener("click", (e) => {
+  e.stopPropagation(); // blocks parent, NOT sibling listeners on btn!
+  console.log("first");
 });
-document.querySelector("#button").addEventListener("click", (e) => {
-    console.log("listener 2");  // ALSO fires (same element, different listener)
-});
+btn.addEventListener("click", () => console.log("second")); // STILL FIRES!
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── stopImmediatePropagation: stop propagation AND prevent other listeners on same element ──
-document.querySelector("#button").addEventListener("click", (e) => {
-    e.stopImmediatePropagation();  // no further listeners fire (same element + propagation)
-    console.log("listener 1");  // fires
-});
-document.querySelector("#button").addEventListener("click", (e) => {
-    console.log("listener 2");  // DOES NOT fire (stopImmediatePropagation blocked it)
-});
-```
-::
+To halt sibling listeners registered later on the exact same element, call `e.stopImmediatePropagation()` instead.
+
+## `CustomEvent`, `EventTarget` & `AbortController` Teardown
+
+Any domain store or service can subclass the built-in `EventTarget` interface—no third-party pub/sub package required—and carry typed payloads on `CustomEvent.detail`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── preventDefault: prevent the default browser behavior ──
-document.querySelector("form").addEventListener("submit", (e) => {
-    e.preventDefault();  // prevents form submission (page reload)
-    // handle the form with JS instead
-});
-document.querySelector("a").addEventListener("click", (e) => {
-    e.preventDefault();  // prevents navigation
-    // handle with client-side routing instead
-});
-// ⚠️ preventDefault doesn't stop propagation — the event still bubbles.
-// To stop both: e.preventDefault(); e.stopPropagation();
-```
-::
-
-## Custom Events
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── CustomEvent: create and dispatch custom events ──
-const target = document.querySelector("#app");
-
-// Listen for a custom event
-target.addEventListener("app:ready", (e) => {
-    console.log("app is ready", e.detail);  // detail: custom data
-});
-
-// Create and dispatch a custom event
-const event = new CustomEvent("app:ready", {
-    detail: { version: "1.0", timestamp: Date.now() },  // custom data (accessible via e.detail)
-    bubbles: true,       // event bubbles (default: false)
-    cancelable: true,    // event can be preventDefault'd (default: false)
-    composed: true,      // event crosses Shadow DOM boundaries (default: false)
-});
-target.dispatchEvent(event);
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Use case: component communication ──
-class Store extends EventTarget {
-    #state = {};
-    set(key, value) {
-        this.#state[key] = value;
-        this.dispatchEvent(new CustomEvent("change", {
-            detail: { key, value, state: { ...this.#state } },
-        }));
-    }
+class CartStore extends EventTarget {
+  add(sku) {
+    this.dispatchEvent(new CustomEvent("cart:add", { detail: { sku } }));
+  }
 }
-const store = new Store();
-store.addEventListener("change", (e) => {
-    console.log("state changed:", e.detail.key, e.detail.value);
-});
-store.set("user", { name: "Alice" });  // dispatches "change" event
+const cart = new CartStore();
+cart.addEventListener("cart:add", (e) => console.log("Added:", e.detail.sku));
+cart.add("JS-PRO-01");
 ```
 ::
+
+When tearing down UI components, manually calling `removeEventListener` for six handlers requires saving six function references and matching options. Passing a shared `AbortSignal` unsubscribes every listener in one `.abort()` call:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── AbortController: cancel event listeners (modern cleanup) ──
-const controller = new AbortController();
-document.addEventListener("scroll", handler, { signal: controller.signal });
-// Later: cancel the listener (and any other listeners with the same signal)
-controller.abort();  // removes the scroll listener (no need for removeEventListener)
+function mountModal(modal) {
+  const ac = new AbortController();
+  const opts = { signal: ac.signal };
+  window.addEventListener("keydown", (e) => e.key === "Escape" && close(), opts);
+  window.addEventListener("resize", repositionModal, opts);
+  return () => ac.abort(); // removes BOTH listeners at once, even inline arrows!
+}
 ```
 ::
 
-## Passive Listeners for Scroll Performance
+## Passive Listeners & Compositor Smoothness
+
+On mobile and trackpads, the browser's GPU compositor wants to scroll the page immediately on `touchmove` or `wheel`. If a JS listener might call `e.preventDefault()`, the compositor **must stall every frame** until the main thread finishes running your JS callback!
+
+**❌ Naive — Blocking the Compositor Thread on Touch/Wheel**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Passive listeners: tell the browser the handler won't call preventDefault ──
-// This allows the browser to scroll immediately (without waiting for the handler to finish).
-// Critical for touch/wheel events — non-passive listeners can cause scroll jank.
-
-// ❌ NON-PASSIVE (default): browser waits for the handler before scrolling (can cause jank)
-document.addEventListener("touchmove", (e) => {
-    // if this calls e.preventDefault(), scrolling is blocked
-    // the browser must WAIT for this handler to finish before scrolling
-    updateIndicator();
-}, { passive: false });  // default — browser must wait
-
-// ✅ PASSIVE: browser scrolls immediately (handler runs but can't block)
-document.addEventListener("touchmove", (e) => {
-    updateIndicator();  // runs, but e.preventDefault() does NOTHING (passive ignores it)
-}, { passive: true });  // browser doesn't wait — scrolls immediately
-// Use passive for scroll/touch/wheel handlers that don't need preventDefault.
+document.addEventListener("touchmove", () => {
+  updateScrollProgress(); // browser waits for JS before scrolling if passive is false!
+}, { passive: false });
 ```
 ::
+
+**✅ Pro Fix — Promise Not to Cancel via `{ passive: true }`**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── once: listener auto-removes after first invocation ──
-document.addEventListener("DOMContentLoaded", init, { once: true });
-// equivalent to: document.addEventListener("DOMContentLoaded", () => {
-//     init();
-//     document.removeEventListener("DOMContentLoaded", init);
-// });
+document.addEventListener("touchmove", () => {
+  updateScrollProgress();
+}, { passive: true }); // compositor scrolls immediately on GPU thread; zero jank
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Combining options ──
-document.addEventListener("scroll", handleScroll, {
-    passive: true,   // won't call preventDefault (fast scroll)
-    signal: controller.signal,  // can be aborted (clean removal)
-});
-```
-::
+**Why**: `{ passive: true }` guarantees to the rendering engine upfront that `preventDefault()` will not be honored, decoupling hardware-accelerated scrolling from main-thread JavaScript pauses.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Event delegation with data attributes ──
-list.addEventListener("click", (e) => {
-    const action = e.target.closest("[data-action]");
-    if (action) handleAction(action.dataset.action, action.dataset.id);
-});
-
-// ── Debounced scroll/resize listeners (avoid excessive calls) ──
-const debounce = (fn, ms) => {
-    let timer;
-    return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
-};
-window.addEventListener("scroll", debounce(() => {
-    console.log("scroll position:", window.scrollY);
-}, 100));
-```
-::
+- **Idiom**: Use `{ once: true }` for one-shot lifecycle or transition hooks (`el.addEventListener("animationend", cleanup, { once: true })`) so the engine garbage-collects the listener automatically after its first firing.
+- **Clarity**: Route multiple toolbar buttons through one delegated listener using `data-action` attributes:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── AbortController for bulk listener cleanup ──
-function setupListeners(element) {
-    const controller = new AbortController();
-    element.addEventListener("click", handler1, { signal: controller.signal });
-    element.addEventListener("input", handler2, { signal: controller.signal });
-    element.addEventListener("keydown", handler3, { signal: controller.signal });
-    return () => controller.abort();  // one call removes ALL three listeners
-}
-const cleanup = setupListeners(form);
-// Later: cleanup();  // removes all listeners at once (no individual removeEventListener calls)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Check if default was prevented ──
-element.addEventListener("click", (e) => {
-    if (!e.defaultPrevented) {  // another handler hasn't called preventDefault
-        doSomething();
-    }
+toolbar.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-action]");
+  if (btn) actions[btn.dataset.action]?.(btn.dataset.id);
 });
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Dispatch synthetic events (for testing or automation) ──
-const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
-element.dispatchEvent(clickEvent);  // triggers click listeners as if the user clicked
-```
-::
+- **Shadow DOM**: Set `{ bubbles: true, composed: true }` on `CustomEvent` when an event emitted inside a Shadow DOM web component needs to cross the shadow boundary to outer document listeners.
+- **Safety**: Check `if (e.defaultPrevented) return;` in global shortcut or analytics handlers so you don't double-handle an event a child component already cancelled.
+- **Debug**: Check `e.isTrusted` to distinguish real hardware user input (`true`) from script-generated `dispatchEvent()` calls (`false`).
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Arrow function event listeners can't be removed (no named reference) ──
-element.addEventListener("click", () => doSomething());
-// Can't remove this — there's no reference to the anonymous function.
-// Fix: use a named function (or AbortController):
-function handler() { doSomething(); }
-element.addEventListener("click", handler);
-element.removeEventListener("click", handler);  // ✓ can remove
-```
-::
+- **Gotcha**: Inline arrow functions passed to `addEventListener` cannot be removed with `removeEventListener` unless you stored the exact function reference—or passed `{ signal: controller.signal }`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── removeEventListener must match the exact same function and options ──
-element.addEventListener("click", handler, { passive: true });
-element.removeEventListener("click", handler);  // ⚠️ might not remove (options differ)
-element.removeEventListener("click", handler, { passive: true });  // ✓ exact match
-
-// ── `this` in event listeners ──
-element.addEventListener("click", function() {
-    console.log(this);  // `this` is the element (for regular functions)
-});
-element.addEventListener("click", () => {
-    // console.log(this);  // `this` is NOT the element (arrow — lexical `this`)
-    // Use e.currentTarget instead: console.log(e.currentTarget)
-});
+el.addEventListener("click", () => run());
+el.removeEventListener("click", () => run()); // NO-OP! Two distinct function objects!
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Events on disabled elements don't fire ──
-// <button disabled> — click events don't fire on disabled elements
-// Fix: wrap in a parent and listen on the parent (event delegation)
-
-// ── passive listeners can't call preventDefault (it's a no-op) ──
-element.addEventListener("touchmove", (e) => {
-    e.preventDefault();  // ⚠️ no-op! (passive: true ignores preventDefault)
-    // Console warning: "Unable to preventDefault inside passive event listener"
-}, { passive: true });
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Custom events don't bubble by default ──
-const event = new CustomEvent("myevent");  // bubbles: false (default)
-// Must set { bubbles: true } to bubble up the DOM
-```
-::
+- **Gotcha**: Not all DOM events bubble! `focus` and `blur` do **not** bubble (use `focusin` and `focusout` for delegation); `mouseenter` and `mouseleave` do **not** bubble (use `mouseover` / `mouseout` or `pointerover` / `pointerout`).
+- **Gotcha**: Inside an arrow-function listener, `this` is lexically bound to the outer scope—**not** the element. Read `e.currentTarget` instead of `this`.
+- **Gotcha**: Calling `removeEventListener(type, fn)` fails silently if the listener was registered during the **capture** phase (`{ capture: true }`) unless you also pass `{ capture: true }` to `removeEventListener`.
+- **Gotcha**: Calling `e.preventDefault()` inside a `{ passive: true }` listener is ignored and logs a console error (`Unable to preventDefault inside passive event listener invocation`).
 
 ## 🧠 Quick Quiz
 
-In what order do the handlers fire when you click `#inner`?
+When a user clicks `#inner` inside `<div id="outer"><button id="inner">Go</button></div>`, in what exact order do these four listeners log?
 
-::code-wrapper{language="html"}
-```html
-<div id="outer">
-    <div id="inner"></div>
-</div>
+::code-wrapper{language="javascript"}
+```javascript
+outer.addEventListener("click", () => console.log("A"));
+outer.addEventListener("click", () => console.log("B"), { capture: true });
+inner.addEventListener("click", () => console.log("C"));
+inner.addEventListener("click", () => console.log("D"), { capture: true });
 ```
 ::
+
+<details>
+<summary>Answer</summary>
+
+::code-wrapper{language="shell"}
+```shell
+B
+D
+C
+A
+```
+::
+
+1. **Capture phase (`window` → `#outer`)**: `#outer`'s capture listener fires first → **`B`**.
+2. **Target phase (`#inner`)**: `#inner` is the event target; capture listeners fire before bubble listeners on the target in modern browsers → **`D`**, then **`C`**.
+3. **Bubble phase (`#inner` → `#outer`)**: `#outer`'s default bubble listener fires on the way back up → **`A`**.
+
+</details>

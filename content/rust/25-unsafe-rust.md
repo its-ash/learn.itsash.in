@@ -7,6 +7,8 @@ tags: ["unsafe", "rust"]
 
 # 25 — Unsafe Rust
 
+Operating systems, memory allocators, SIMD kernels, and `Vec<T>` itself require low-level pointer operations whose safety depends on runtime math the borrow checker cannot prove statically. `unsafe` is not an escape hatch that turns off Rust's rules—it is a surgical contract where *you* verify invariants the compiler cannot see, and wrap them behind a 100% safe public API. Under the hood, violating an `unsafe` invariant causes **Undefined Behavior (UB)**: LLVM assumes UB never happens and may silently delete branches, corrupt memory, or miscompile your binary under `--release`.
+
 **Practice goal** · Handle an index exactly equal to the slice length.
 
 ## Quick prediction
@@ -22,203 +24,123 @@ println!("{:?}", [1, 2].get(2));
 <details>
 <summary>Check your reasoning</summary>
 
-Prints None. Keep checked access unless a proven invariant establishes the index bound.
+Prints `None`. Index `2` is one past the end of a 2-element array (`0` and `1`). Checked `.get()` handles the boundary cleanly, whereas `get_unchecked(2)` would silently read out-of-bounds stack memory (**Undefined Behavior**, not a panic!).
 
 </details>
 
-`unsafe` lets you do five things the compiler can't check. Inside an `unsafe` block **you** promise the rules are kept. If you break them, the result is **undefined behavior (UB)**: anything can happen, including "seems to work".
+## The Only Five Superpowers `unsafe` Unlocks
 
-## The Five Unsafe Abilities
+`unsafe` does **not** disable the borrow checker on `&T` / `&mut T`, lifetimes, or type checking. It unlocks strictly five operations:
 
-1. Dereference a raw pointer (`*const T`, `*mut T`)
-2. Call an `unsafe fn` (including C functions)
-3. Read or write a `static mut`
-4. Implement an `unsafe trait` (like `Send`/`Sync`)
-5. Read a `union` field
+| Superpower | Primary Use Case | Core Invariant You Must Uphold |
+|---|---|---|
+| Dereference `*const T` / `*mut T` | Custom data structures, FFI | Non-null, aligned, initialized, valid lifetime, no `&mut` aliasing |
+| Call `unsafe fn` | `get_unchecked`, `from_raw_parts`, C FFI | Every precondition in the callee's `# Safety` docs |
+| Implement `unsafe trait` | `Send`, `Sync`, `GlobalAlloc` | Thread-safety or allocator contracts hold for all safe callers |
+| Access `static mut` | Legacy globals (prefer `Atomic*` / `Mutex`) | Zero concurrent reads/writes or shared aliasing references |
+| Read `union` fields | C ABI tagged/untagged unions | Active bit pattern is valid for the read field's type |
 
-That's all. Everything else — borrow checking, type checking, bounds checks on `v[i]` — still works inside `unsafe`.
+## Raw Pointers (`*const T` and `*mut T`)
 
-## Raw Pointers
-
-**Tricky**: making a raw pointer is safe; **using** it is not:
+Creating raw pointers is completely **safe**; only **dereferencing** them requires `unsafe`:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let mut x = 10;
-    let p1 = &x as *const i32;      // safe — just an address
-    let p2 = &mut x as *mut i32;    // safe — and yes, a *const and *mut to the same place
+let mut x = 10_i32;
+let r_const: *const i32 = &raw const x; // safe: no dereference yet
+let r_mut: *mut i32 = &raw mut x;       // safe: raw pointers may alias!
 
-    // println!("{}", *p1);         // error[E0133]: dereference of raw pointer is unsafe
+// SAFETY: `x` is alive, aligned, and no active `&x`/`&mut x` references coexist.
+unsafe {
+    *r_mut += 5;
+    assert_eq!(*r_const, 15);
+}
+```
+::
+
+Meanwhile, normal Rust references inside an `unsafe` block are **still** strictly borrow-checked:
+
+::code-wrapper{language="rust"}
+```rust
+let mut x = 5;
+unsafe {
+    let a = &mut x;
+    // let b = &mut x; // ❌ STILL E0499! `unsafe` never disables `&mut` rules.
+    *a += 1;
+}
+```
+::
+
+## Soundness: Building a Safe Wrapper
+
+A safe function is **sound** if *no possible input* from safe code can ever trigger UB. Notice how `split_at_mut` validates `mid <= len` **before** entering `unsafe`:
+
+::code-wrapper{language="rust"}
+```rust
+pub fn split_at_mut(slice: &mut [i32], mid: usize) -> (&mut [i32], &mut [i32]) {
+    let len = slice.len();
+    assert!(mid <= len, "mid > len"); // runtime check enforces soundness!
+    let ptr = slice.as_mut_ptr();
+    // SAFETY: `mid <= len` guarantees both ranges are in-bounds and disjoint.
     unsafe {
-        *p2 += 1;
-        println!("{}", *p1);        // 11
+        (std::slice::from_raw_parts_mut(ptr, mid),
+         std::slice::from_raw_parts_mut(ptr.add(mid), len - mid))
     }
 }
 ```
 ::
 
-Raw pointers can be null, dangling or misaligned — the compiler doesn't check:
+Without `assert!(mid <= len)`, a safe caller passing `mid = 999` would manufacture an out-of-bounds slice without ever typing `unsafe`—making `split_at_mut` **unsound**.
 
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let p: *const i32 = std::ptr::null();
-    println!("{:?}", unsafe { p.as_ref() });   // None — as_ref() checks for null for you
+## `unsafe fn` in Edition 2024
 
-    let dangling = {
-        let y = 5;
-        &y as *const i32
-    };                                          // y is gone
-    // unsafe { println!("{}", *dangling) }    // UB — may print 5, garbage, or crash
-}
-```
-::
-
-## `unsafe` Does Not Switch Off the Borrow Checker
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let mut x = 5;
-    unsafe {
-        let a = &mut x;
-        // let b = &mut x;     // error[E0499]: cannot borrow `x` as mutable more than once at a time
-        *a += 1;
-    }
-}
-```
-::
-
-References keep all their rules. Only raw pointers escape them.
-
-## Unchecked Operations
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let v = vec![1, 2, 3];
-    let third = unsafe { *v.get_unchecked(2) };   // no bounds check
-    println!("{third}");                          // 3
-    // unsafe { *v.get_unchecked(10) };           // UB — not a panic, reads random memory
-}
-```
-::
-
-Normal `v[10]` panics safely. `get_unchecked(10)` does **not** panic — it's UB. The safe version is almost always fast enough.
-
-## Writing a Safe Wrapper
-
-The right way to use `unsafe`: hide it inside a small function that **checks the rules first**, so callers can't misuse it:
-
-::code-wrapper{language="rust"}
-```rust
-fn split_at_mut(v: &mut [i32], mid: usize) -> (&mut [i32], &mut [i32]) {
-    let len = v.len();
-    let ptr = v.as_mut_ptr();
-    assert!(mid <= len, "mid out of range");     // the check that makes it safe
-    // SAFETY: mid <= len, so [0, mid) and [mid, len) are in bounds and do not overlap.
-    unsafe {
-        (
-            std::slice::from_raw_parts_mut(ptr, mid),
-            std::slice::from_raw_parts_mut(ptr.add(mid), len - mid),
-        )
-    }
-}
-
-fn main() {
-    let mut arr = [1, 2, 3, 4];
-    let (a, b) = split_at_mut(&mut arr, 1);
-    a[0] = 9;
-    b[0] = 8;
-    println!("{arr:?}");   // [9, 8, 3, 4]
-}
-```
-::
-
-Without the `assert!`, `split_at_mut(&mut arr, 10)` would create slices past the end — UB reachable from **safe** code. That makes the function **unsound**, even though callers never wrote `unsafe`.
-
-## `unsafe fn`
+In Rust Edition 2024 (`unsafe_op_in_unsafe_fn`), writing `unsafe fn` declares that **callers** have preconditions to uphold, while the function body itself stays checked—requiring an explicit inner `unsafe { ... }` block on the exact dangerous line:
 
 ::code-wrapper{language="rust"}
 ```rust
 /// # Safety
-/// `p` must be non-null, aligned, and point to a live `i32`.
-unsafe fn read(p: *const i32) -> i32 {
-    // In edition 2024, the body is NOT automatically unsafe:
-    // `*p` alone gives: warning[E0133]: dereference of raw pointer is unsafe and requires unsafe block
+/// `p` must be non-null, aligned, and point to an initialized `i32`.
+pub unsafe fn read_int(p: *const i32) -> i32 {
+    // SAFETY: caller upholds `read_int` preconditions.
     unsafe { *p }
 }
-
-fn main() {
-    let x = 42;
-    // SAFETY: &x is a valid, aligned pointer to a live i32.
-    let v = unsafe { read(&x) };
-    println!("{v}");
-}
 ```
 ::
 
-## `static mut`
+## Avoid `transmute` and `static mut`
+
+**❌ Naive**: Using `std::mem::transmute` for bit casts or `static mut` for global counters invites instant UB (`transmute::<u8, bool>(2)` is immediate UB; `static mut` makes creating `&` UB under `static_mut_refs`).
+
+**✅ Pro**: Use safe stdlib conversions (`f32::to_bits`, `u32::from_le_bytes`, `ptr.cast::<U>()`) and `AtomicUsize` / `LazyLock<Mutex<T>>`:
 
 ::code-wrapper{language="rust"}
 ```rust
-static mut COUNT: u32 = 0;
-
-fn main() {
-    unsafe { COUNT += 1; }          // fine in one thread; a data race (UB) with two
-    let c = unsafe { COUNT };
-    println!("{c}");
-}
+assert_eq!(1.0_f32.to_bits(), 0x3f80_0000); // 100% safe replacement for transmute!
 ```
 ::
-
-Prefer `AtomicU32` or `Mutex` — they need no `unsafe` (chapter 03, 22).
-
-## `transmute` — Reinterpret Bits
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let bits: u32 = unsafe { std::mem::transmute(1.0f32) };
-    println!("{bits:#x}");                    // 0x3f800000
-    println!("{:#x}", 1.0f32.to_bits());      // same, and safe — prefer this
-
-    // let b: bool = unsafe { std::mem::transmute(2u8) };   // UB — a bool must be 0 or 1
-}
-```
-::
-
-There is almost always a safe function for what you want (`to_bits`, `from_le_bytes`, `as`).
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — keep `unsafe` blocks tiny and put a `// SAFETY:` comment above each one explaining why it is OK.
-- **Idiom** — document `unsafe fn` with a `# Safety` section listing what the caller must guarantee.
-- **Debug** — run tests under Miri (`cargo +nightly miri test`) — it detects many kinds of UB.
-- **Lint** — `#![forbid(unsafe_code)]` in crates that should never need it.
-- **Idiom** — before writing `unsafe`, search the standard library; `split_at_mut`, `swap`, `chunks_mut`, `to_bits` probably already exist.
+- **Debug**: Run `cargo +nightly miri test` on every crate containing `unsafe`—**Miri** interprets MIR and catches out-of-bounds pointer arithmetic, use-after-free, uninitialized reads, and Stacked/Tree Borrows aliasing UB red-handed.
+- **Idiom**: Precede every `unsafe { ... }` block with a `// SAFETY:` comment proving why each precondition holds, and document every `unsafe fn` with a `/// # Safety` section.
+- **Safety**: Add `#![forbid(unsafe_code)]` (or `[workspace.lints.rust] unsafe_code = "deny"`) to business-logic crates that have no reason to touch raw memory.
+- **Idiom**: Use `std::mem::MaybeUninit<T>` instead of `mem::zeroed()` when initializing buffers—zero bytes are instant UB for references (`&T`), `NonNull<T>`, and `Box<T>`!
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Scope** — `unsafe` does not disable borrow checking or type checking.
-- **Raw pointers** — creating them is safe; dereferencing is unsafe.
-- **UB** — out-of-bounds `get_unchecked`, dangling pointers, invalid `bool`/`char`/enum values: no panic, just undefined behavior.
-- **Soundness** — a safe function that lets callers trigger UB is a bug in that function.
-- **Edition 2024** — operations inside an `unsafe fn` still need their own `unsafe { }` block.
-- **"Works for me"** — UB can pass every test and break with a new compiler version or optimization level.
+- **Aliasing `&mut T` is instant UB**: Even if you never write through them, merely *constructing* two live `&mut T` (or `&T` + `&mut T`) to the same address simultaneously violates LLVM `noalias` and triggers UB.
+- **"It passed my tests"**: UB is a time bomb, not a deterministic crash—code that appears to work in `cargo test` routinely miscompiles under `-O3` (`--release`) or the next `rustc` upgrade.
+- **`slice::from_raw_parts` with `len == 0`**: Even for an empty slice (`len == 0`), passing `std::ptr::null()` is **UB**! Empty raw slice pointers must still be non-null and aligned (`NonNull::dangling().as_ptr()`).
+- **`ptr.add(n)` bounds**: `ptr.add(offset)` is UB if either the start or end pointer leaves the single allocated object (even if you never dereference it); use `wrapping_add` if computing sentinel addresses out of bounds.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why is this public function **unsound** even though `first_two(&[7, 8, 9])` passes tests?
 
 ::code-wrapper{language="rust"}
 ```rust
 pub fn first_two(v: &[u8]) -> (u8, u8) {
     unsafe { (*v.get_unchecked(0), *v.get_unchecked(1)) }
-}
-
-fn main() {
-    println!("{:?}", first_two(&[7, 8, 9]));
-    println!("{:?}", first_two(&[7]));
 }
 ```
 ::
@@ -226,15 +148,15 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-`first_two(&[7])` reads index `1` of a 1-element slice — **undefined behavior**. It might print a random byte, crash, or seem fine. Because `first_two` is a public **safe** function, any caller can trigger UB without writing `unsafe`: the function is unsound.
+`first_two` is a **safe** `pub fn` (callers don't write `unsafe`), yet calling `first_two(&[])` or `first_two(&[7])` executes `get_unchecked` out of bounds—triggering **Undefined Behavior from 100% safe caller code**!
 
-Use the safe API — it is just as fast here:
+Furthermore, slice pattern matching generates a single length check (`v.len() >= 2`) with zero need for `unsafe`:
 
 ::code-wrapper{language="rust"}
 ```rust
 pub fn first_two(v: &[u8]) -> Option<(u8, u8)> {
-    match v {
-        [a, b, ..] => Some((*a, *b)),
+    match *v {
+        [a, b, ..] => Some((a, b)),
         _ => None,
     }
 }
@@ -242,9 +164,3 @@ pub fn first_two(v: &[u8]) -> Option<(u8, u8)> {
 ::
 
 </details>
-
-## Summary
-
-`unsafe` unlocks five extra abilities and makes you responsible for upholding the rules. Keep it small, wrap it in safe functions that validate inputs, document every `SAFETY` assumption, and test with Miri.
-
-Next: FFI.

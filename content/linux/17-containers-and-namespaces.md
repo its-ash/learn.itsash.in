@@ -7,7 +7,9 @@ tags: ["containers", "namespaces"]
 
 # 17 — Containers & Namespaces
 
-**Practice goal** · Compare namespace identifiers for two local processes.
+There is no such thing as a "container" object inside the Linux kernel source code. What we call a container is an ordinary Linux process wrapped in three kernel illusions: **namespaces** (controlling what the process *can see*), **cgroups** (controlling how much CPU/RAM/I/O it *can spend*), and **overlay filesystems + `pivot_root`** (swapping out its `/` directory tree). Under the hood, a pro knows that `nginx` inside Docker is just a regular host PID executing syscalls directly against the host kernel—which explains why containers start in milliseconds, why `nsenter` lets you debug distroless images from the host, and why a kernel exploit breaks every container on the node.
+
+**Practice goal** · Inspect kernel namespace links directly, build lean cache-friendly container images, and lock down runtime privileges.
 
 ## Quick prediction
 
@@ -22,291 +24,155 @@ readlink /proc/self/ns/pid
 <details>
 <summary>Check your reasoning</summary>
 
-Identifies the PID namespace. Two containers can both have PID 1 in different namespaces.
+Prints the kernel inode identifier for the current process's PID namespace (e.g., `pid:[4026531836]`). Two processes are in the exact same namespace if and only if their `/proc/<pid>/ns/<type>` symlinks point to the same inode number—allowing ten containers to each have their own "PID 1" simultaneously.
 
 </details>
 
-Containers are a Linux-native technology for isolating processes. They use **namespaces** (isolation) and **cgroups** (resource limits) — both kernel features — to run processes that appear to have their own system, without the overhead of a full virtual machine. This chapter covers the underlying primitives, tools (`podman`, `docker`), images, and security.
-
 ## Containers vs Virtual Machines
 
-| Feature | Virtual Machine | Container |
+Because containers share the host's running kernel instead of booting a guest OS over emulated hardware, they trade hardware-level isolation for near-zero runtime overhead:
+
+| Dimension | Virtual Machine (KVM / Xen) | Linux Container (OCI / `runc`) |
 |---|---|---|
-| Isolation | Full (separate kernel) | Process-level (shared kernel) |
-| Overhead | Heavy (GBs, seconds to start) | Light (MBs, milliseconds) |
-| Security | Strong (hardware virt) | Weaker (shared kernel) |
-| Density | Few per host | Hundreds per host |
+| **Kernel** | Dedicated guest kernel per VM | Shared host Linux kernel |
+| **Boot & Footprint** | Seconds; hundreds of MBs to GBs | Milliseconds; single process overhead |
+| **Isolation Boundary** | Hardware CPU virtualization (`VT-x`/EPT) | Kernel namespaces + seccomp + capabilities |
+| **Blast Radius** | Guest kernel panic stays inside VM | Host kernel vulnerability compromises host |
 
-Containers share the host's kernel — each container is just a set of isolated processes. This makes them lightweight but means a kernel exploit affects all containers.
+## Kernel Namespaces (`unshare` & `nsenter`)
 
-## Namespaces — The Isolation Primitives
+Linux partitions global system resources across eight namespace types:
 
-| Namespace | Isolates | Flag |
+| Namespace | `/proc/<pid>/ns/` | What the Process Sees as "Its Own" |
 |---|---|---|
-| `pid` | Process IDs (container sees its own PID 1) | `CLONE_NEWPID` |
-| `net` | Network stack (interfaces, routes, ports) | `CLONE_NEWNET` |
-| `mnt` | Mount points (filesystem view) | `CLONE_NEWNS` |
-| `uts` | Hostname, domainname | `CLONE_NEWUTS` |
-| `ipc` | IPC (System V, POSIX message queues) | `CLONE_NEWIPC` |
-| `user` | UID/GID mappings (container root ≠ host root) | `CLONE_NEWUSER` |
-| `cgroup` | Cgroup view | `CLONE_NEWCGROUP` |
-| `time` | Clock offsets | `CLONE_NEWTIME` (5.6+) |
+| **PID** | `pid` | Isolated process tree starting at PID `1` |
+| **Network** | `net` | Dedicated `lo`/veth interfaces, routing table, firewall, ports |
+| **Mount** | `mnt` | Independent mount table & root filesystem (`pivot_root`) |
+| **User** | `user` | Remapped UIDs/GIDs (UID `0` inside → unprivileged UID `100000` on host) |
+| **UTS / IPC / Cgroup / Time** | `uts`, `ipc`, `cgroup`, `time` | Hostname, shared memory, cgroup root view, monotonic clock offset |
 
-### `unshare` — Create a Namespace
+Spin up a raw "container" from scratch in one line without Docker using `unshare` (`--map-root-user` gives you root inside a user namespace without needing `sudo`!):
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: create a minimal "container" with unshare
-sudo unshare -p -f -m -u -n bash
-# -p: new PID namespace (be PID 1)
-# -f: fork (needed for PID namespace)
-# -m: new mount namespace
-# -u: new UTS namespace (hostname)
-# -n: new network namespace
-
-echo $$           # 1 (you're PID 1 in this namespace)
-hostname mycontainer
-mount -t proc proc /proc    # remount /proc to see only this namespace's processes
-ps aux            # only sees this namespace's processes
-ip link           # only loopback (isolated network)
+unshare --user --map-root-user --pid --mount-proc --uts --fork bash -c '
+  hostname tinybox && echo "Hostname: $(hostname), My PID: $$" && ps -ef
+'
 ```
 ::
 
-### `nsenter` — Enter a Namespace (Debugging)
+Conversely, when a minimal **distroless** production container has no `/bin/sh`, `curl`, or `ss` installed inside it, enter its network/mount namespaces directly from the host using your host binaries via `nsenter`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: debug a distroless container (no shell inside)
-# — enter its namespaces from the host
-PID=$(docker inspect -f '{{.State.Pid}}' mycontainer)
-sudo nsenter -t $PID -m -u -i -n -p bash
-# Now you're "inside" the container's namespaces, with a full shell
-# (even if the container has no shell — you brought bash from the host)
+PID=$(docker inspect -f '{{.State.Pid}}' api-container)
+sudo nsenter -t "$PID" -n ss -tulpn   # runs host's ss inside container's network stack!
 ```
 ::
 
-## Cgroups — Resource Limits
+## Cgroups v2 & Runtime Architecture
+
+While namespaces hide neighbors, **cgroups v2** (`/sys/fs/cgroup/`) enforce hard ceilings so one runaway container cannot OOM-kill the host:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: manual cgroups v2 (modern, unified hierarchy)
-cat /sys/fs/cgroup/cgroup.controllers    # available controllers
-stat -fc %T /sys/fs/cgroup/              # cgroup2fs (v2) or tmpfs (v1)
-
-# Create a cgroup with CPU + memory limits
-sudo mkdir /sys/fs/cgroup/mygroup
-echo "max 50000 100000" | sudo tee /sys/fs/cgroup/mygroup/cpu.max   # 50% CPU
-echo "536870912" | sudo tee /sys/fs/cgroup/mygroup/memory.max       # 512 MB
-echo $$ | sudo tee /sys/fs/cgroup/mygroup/cgroup.procs              # add this process
+stat -fc %T /sys/fs/cgroup/                 # "cgroup2fs" confirms unified cgroups v2
+cat /sys/fs/cgroup/cgroup.controllers       # e.g., cpuset cpu io memory pids
 ```
 ::
 
-In practice, use systemd or container runtimes — they manage cgroups for you.
+Modern container engines stack cleanly on OCI standards:
+- **`runc` / `crun`**: Low-level CLI that calls `clone()` (namespaces), writes cgroups, applies `seccomp`, and `exec`s your binary.
+- **`containerd`**: Background lifecycle & image-layer daemon used by Docker and Kubernetes.
+- **`docker` vs `podman`**: Docker talks to a root `dockerd` daemon; **Podman** is daemonless and runs **rootless** by default via `user` namespaces (if a Podman container escapes, the attacker only has an unprivileged user UID on the host).
 
-## Container Runtimes
+## Image Layer Caching & Multi-Stage Builds
 
-| Runtime | Role |
-|---|---|
-| `runc` | Low-level (OCI runtime — actually runs the container) |
-| `containerd` | High-level daemon (image management, lifecycle) |
-| `docker` | Developer tool (uses containerd + runc) |
-| `podman` | Daemonless, rootless alternative to docker |
+Every `FROM`, `COPY`, and `RUN` instruction creates an immutable content-addressed filesystem layer. If *any* byte in a `COPY` step changes, the build cache invalidates that layer **and every layer below it**.
 
-### Docker vs Podman
+**❌ Naive**: Shipping the full `800 MB` compiler toolchain in production and copying all source files *before* installing dependencies (busting cache on every 1-line edit).
 
-| Feature | Docker | Podman |
-|---|---|---|
-| Daemon | Yes (`dockerd`) | No (daemonless) |
-| Root | Runs as root | Can run rootless (as regular user) |
-| CLI | `docker` | `podman` (compatible: `alias docker=podman`) |
-
-Podman is recommended for security (rootless, no daemon). Docker is more established in CI/CD.
-
-## Images and Registries
-
-An image is referenced as `registry/repository:tag`. **Avoid `:latest`** — it's a moving target.
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: pin image digest for reproducibility
-docker pull nginx@sha256:abc123...    # immutable (can't be retagged)
-# vs
-docker pull nginx:latest              # changes without warning (non-reproducible)
-docker pull nginx:1.27.2              # pinned tag (reproducible)
-```
-::
-
-## Running Containers
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: production container with security constraints
-docker run -d --name web \
-  -p 8080:80 \
-  --user 1000:1000 \                   # run as non-root user
-  --cap-drop ALL \                     # drop all capabilities
-  --cap-add NET_BIND_SERVICE \        # add only what's needed
-  --security-opt no-new-privileges \  # prevent privilege escalation
-  --read-only \                       # read-only root filesystem
-  --tmpfs /tmp \                      # writable tmpfs for /tmp
-  --memory 512m \                     # memory limit
-  --cpus 1.5 \                        # CPU limit
-  --restart unless-stopped \          # restart policy
-  nginx:1.27
-```
-::
-
-## Building Images
-
-### Multi-Stage Builds
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: multi-stage build (small final image)
-# Build stage — full SDK
-FROM golang:1.22 AS builder
-WORKDIR /src
-COPY . .
-RUN CGO_ENABLED=0 go build -o /app server.go
-
-# Final stage — minimal runtime (Alpine + binary only, no Go toolchain)
-FROM alpine:3.20
-COPY --from=builder /app /app
-CMD ["/app"]
-# Final image: ~5 MB + binary (not 800 MB Go SDK)
-```
-::
-
-### Layer Caching — Order Matters
+**✅ Pro**: Copy lockfiles first so dependency downloads stay cached, compile a static binary, and copy *only* the binary into a tiny runtime stage (`~10 MB`) running as a non-root user.
 
 ::code-wrapper{language="dockerfile"}
 ```dockerfile
-# GOOD: package.json changes rarely → npm ci is cached
-COPY package*.json ./
-RUN npm ci --only=production
-COPY . .          # source changes often, but only this layer rebuilds
-
-# BAD: any source change invalidates the npm ci cache
+FROM golang:1.23-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
 COPY . .
-RUN npm ci        # rebuilds every time a source file changes
+RUN CGO_ENABLED=0 go build -o /out/server ./cmd/server
+
+FROM alpine:3.20
+RUN adduser -D -u 10001 appuser
+USER appuser
+COPY --from=builder /out/server /usr/local/bin/server
+ENTRYPOINT ["/usr/local/bin/server"]
 ```
 ::
 
-## Volumes — Persistent Data
+## Hardened Production Runtime & Persistent Volumes
+
+A container's writable overlay layer vanishes forever on `docker rm`. Store stateful data exclusively in named volumes (`-v pgdata:/var/lib/postgresql/data`), pin immutable image tags/digests (never `:latest`), and strip runtime capabilities to zero:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: persistent data with named volumes
-docker volume create mydata
-docker run -d -v mydata:/data nginx
-
-# Bind mount (host directory — for development, live reload)
-docker run -d -v /home/alice/data:/data nginx
-```
-::
-
-### Edge Case: Data Lost on `docker rm`
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: store database data in the container filesystem
-# docker rm db → ALL DATA LOST (the writable layer is deleted)
-# PRODUCTION: use volumes for anything you need to keep
-docker run -d --name db -v pgdata:/var/lib/postgresql/data postgres:16
-```
-::
-
-## Security Considerations
-
-- **Don't run as root in the container**: use `USER` in the Dockerfile or `--user` at runtime.
-- **Drop capabilities**: `--cap-drop ALL --cap-add NET_BIND_SERVICE` — grant only what's needed.
-- **`--security-opt no-new-privileges`**: prevent the process from gaining more privileges.
-- **`--read-only`**: make the root filesystem read-only (use volumes for writable paths).
-- **Resource limits**: `--memory`, `--cpus`, `--pids-limit` to prevent a container from starving others.
-- **Pin image digests**: `nginx@sha256:abc123...` instead of `nginx:latest`.
-- **Scan images for vulnerabilities**: `trivy`, `grype`, or Snyk.
-
-### Edge Case: Container Root Is Host Root
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: run as root in container (without user namespaces)
-# USER root in a container = UID 0 on the host
-# If the container escapes (a vulnerability), the attacker has HOST ROOT
-docker run --user root myapp
-
-# PRODUCTION: use --user or rootless podman (user namespaces map container root to high UID)
-docker run --user 1000:1000 myapp
-# Or:
-podman run myapp    # rootless by default (container root → high UID on host)
+docker run -d --name api \
+  -p 127.0.0.1:8080:8080 \
+  --user 10001:10001 \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --memory 512m --cpus 1.0 --pids-limit 128 \
+  myorg/api:1.4.2
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: pin image tags (not `:latest`) — `nginx:1.27.2` or `nginx@sha256:...`. `:latest` is a moving target — what you test today isn't what you deploy tomorrow.
-- **Idiom**: use multi-stage builds to shrink images — build in a full SDK image, copy the binary to a minimal runtime image. Reduces image size from GBs to MBs.
-- **Idiom**: order Dockerfile instructions for cache efficiency — copy rarely-changing files (package manifests) first, run expensive commands, then copy frequently-changing source.
-- **Idiom**: use `--rm` for one-off commands — `docker run --rm alpine echo hello` removes the container after it exits. Without `--rm`, stopped containers accumulate.
-- **Idiom**: use `docker exec -it` to get a shell in a running container — use `sh` instead of `bash` on Alpine (no bash by default).
-- **Idiom**: use `podman` for rootless, daemonless containers — no root daemon (more secure). `alias docker=podman` for compatibility.
-- **Debug**: use `nsenter` to enter a container's namespaces directly — gives a full shell even if the container has no shell (e.g., distroless).
+- **Safety**: Bind internal container ports to localhost (`-p 127.0.0.1:5432:5432`) behind Nginx/Caddy — bare `-p 5432:5432` binds `0.0.0.0` and bypasses UFW via Docker's `iptables` NAT rules!
+- **Performance**: Always commit a `.dockerignore` excluding `.git`, `node_modules`, `target`, and `.env` — prevents sending gigabytes of build context to the engine and stops secrets from leaking into image layers.
+- **Idiom**: Use exec-form JSON arrays (`ENTRYPOINT ["/usr/local/bin/server"]`), never shell-form strings (`ENTRYPOINT /usr/local/bin/server`) — shell-form wraps your app in `/bin/sh -c` as PID 1, which swallows `SIGTERM` and causes 10-second `SIGKILL` timeouts on `docker stop`!
+- **Safety**: Prefer `podman` rootless containers or explicit `--user 10001:10001` — without user namespaces, UID `0` inside a container is literal UID `0` (host root) if a mount or kernel escape occurs.
+- **Debug**: Run `docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' <container>` after a mysterious crash — exit code `137` (`128 + 9`) with `OOMKilled=true` proves the container hit its `--memory` cgroup ceiling.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Data in the container filesystem is lost on `docker rm`**: use volumes (`-v`) for anything you need to keep.
-- **`docker run -v /data:/data` creates `/data` on the host if missing**: and it's owned by root. If the container runs as a non-root user, it can't write there.
-- **Port conflicts**: `-p 8080:80` fails if host port 8080 is already in use. Check with `ss -tlnp | grep 8080`.
-- **`ADD` vs `COPY`**: `ADD` auto-extracts tarballs and supports URLs (surprising behavior); `COPY` is simple and explicit. Prefer `COPY`.
-- **`CMD` vs `ENTRYPOINT`**: `CMD` is the default command (overridable). `ENTRYPOINT` is the fixed command (`CMD` becomes args). `docker run image echo hi` with `ENTRYPOINT ["server"]` runs `server echo hi` (probably wrong).
-- **`docker build` sends the entire context to the daemon**: use `.dockerignore` to exclude `node_modules`, `.git`, etc.
-- **Alpine uses musl, not glibc**: binaries compiled against glibc won't run on Alpine. Use `debian-slim` or `ubuntu` base if unsure.
-- **Containers share the host kernel**: a kernel exploit affects all containers (unlike VMs). Don't run untrusted containers on a host with sensitive data.
-- **`:latest` can change without warning**: breaks reproducibility. Pin to a specific tag or digest.
-- **Root in a container is root on the host (without user namespaces)**: use `--user` or rootless podman.
-- **Layer cache can hide security updates**: `RUN apt install nginx` is cached. Use `--no-cache` for production builds, or pin versions.
-- **Container networking defaults to bridge**: the default bridge network doesn't do DNS between containers. Create a user-defined network (`docker network create`) for name-based resolution.
+- **`:latest` Drift**: `nginx:latest` is just a mutable string tag, not a version guarantee; pin exact versions (`nginx:1.27.2`) or SHA-256 digests (`nginx@sha256:...`) so staging and prod run identical bytes.
+- **`musl` vs `glibc` Crashes on Alpine**: Precompiled C/Python/Node native binaries built against `glibc` fail on Alpine (`musl` libc) with a baffling `exec: no such file or directory` error (referring to the missing `/lib64/ld-linux-x86-64.so.2` dynamic linker!). Use `debian:bookworm-slim` when `glibc` is required.
+- **Secrets Deleted in Later `RUN` Layers Still Exist**: Running `COPY secret.key /tmp/` in layer 3 and `RUN rm /tmp/secret.key` in layer 4 leaves `secret.key` permanently readable inside layer 3's tar archive! Use `RUN --mount=type=secret` (BuildKit) instead.
+- **Default Bridge Has No Container DNS**: Containers on Docker's default `bridge` network cannot resolve each other by container name; create a user-defined bridge (`docker network create appnet`) or use Compose.
+- **PID 1 Zombie Reaping**: Inside a PID namespace, PID 1 is responsible for reaping orphaned child processes; if your app spawns subprocesses without `wait()`, pass `--init` (`tini`) so zombies don't exhaust `--pids-limit`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A developer builds a Node.js app image with this Dockerfile:
+A team deploys a Node.js API container. Whenever Kubernetes or `docker stop` rolls out an update, the container ignores shutdown for 10 full seconds before being violently killed (`ExitCode 137`), dropping in-flight HTTP requests:
 
 ::code-wrapper{language="dockerfile"}
 ```dockerfile
-FROM node:20
-COPY . /app
+FROM node:22-bookworm-slim
 WORKDIR /app
-RUN npm install
-EXPOSE 3000
-CMD ["node", "server.js"]
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
+USER node
+CMD node server.js
 ```
 ::
 
-Every time they change a single source file, the build takes 5 minutes (npm install runs every time). What's wrong, and how do they fix it?
+`server.js` properly listens for `process.on('SIGTERM', ...)`, yet the handler never fires on `docker stop`. Why, and what 1-line fix solves it?
 
 <details>
 <summary>Answer</summary>
 
-**Layer caching is invalidated by the `COPY . /app` before `npm install`.** Docker caches layers — if a layer's input hasn't changed, the cache is reused. `COPY . /app` copies *all* files, including source code. When any source file changes, this layer is invalidated, and all subsequent layers (including `RUN npm install`) rebuild.
+`CMD node server.js` uses **shell form**, so the runtime executes `/bin/sh -c "node server.js"` as **PID 1**. Standard `/bin/sh` (`dash` on Debian) does **not** forward `SIGTERM` signals to child processes! `docker stop` sends `SIGTERM` to PID 1 (`/bin/sh`), `node` never receives it, and 10 seconds later Docker sends `SIGKILL` (`137`).
 
-**Fix — copy package manifests first, install deps, then copy source:**
+Switch `CMD` to **JSON exec form** so `node` itself runs as PID 1 (or pass `--init` / `tini`):
 
 ::code-wrapper{language="dockerfile"}
 ```dockerfile
-FROM node:20
-WORKDIR /app
-COPY package*.json ./          # package.json changes rarely → cache survives
-RUN npm ci                     # only rebuilds when package.json changes
-COPY . .                       # source changes often, but only this layer rebuilds
-EXPOSE 3000
 CMD ["node", "server.js"]
 ```
 ::
 
-Now:
-- `package.json` changes rarely → `npm ci` layer is cached → fast rebuilds.
-- Source code changes → only the `COPY . .` layer rebuilds (seconds, not minutes).
-- `npm ci` (not `npm install`) is preferred for reproducible builds (respects lockfile, faster in CI).
-
-The principle: **order Dockerfile instructions from least-frequently-changing to most-frequently-changing** to maximize cache hits.
 </details>

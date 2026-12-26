@@ -7,7 +7,9 @@ tags: ["functional", "programming"]
 
 # 23 — Functional Programming: Immutability, Pure Functions & Monads
 
-**Practice goal** · Define the empty result of a product reduction.
+Shared mutable objects are the silent root cause behind stale UI renders, race conditions, and flaky unit tests that require twenty mocks just to run. Functional programming in JavaScript replaces hidden in-place mutation with pure transformations over immutable values—reusing unchanged subtrees in V8's heap via structural sharing so reference checks (`prevState !== nextState`) finish in `O(1)`. A pro pushes I/O and time to the edges of the app, keeps business logic deterministic, and models expected failures explicitly as values (`Result` / `Either`).
+
+**Practice goal** · Pick the mathematical identity element for an empty product reduction.
 
 ## Quick prediction
 
@@ -15,14 +17,14 @@ What happens here, and why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-console.log([].reduce((sum, n) => sum + n, 0))
+console.log([].reduce((sum, n) => sum + n, 0));
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints zero. An empty input without an initial accumulator throws.
+Prints `0`. Passing `0` (the additive identity) gives `.reduce()` a safe starting accumulator when the input array is empty; omitting the initial value on `[]` throws `TypeError: Reduce of empty array with no initial value`.
 
 </details>
 
@@ -31,334 +33,234 @@ Prints zero. An empty input without an initial accumulator throws.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const product = values => values.reduce((total, n) => total * n, 1)
+const product = (nums) => nums.reduce((acc, n) => acc * n, 1);
+console.log(product([]), product([2, 3, 4])); // 1 24
 ```
 ::
 
-An empty product equals one. Zero would erase every nonempty product too.
+`1` is the multiplicative identity: an empty product evaluates to `1`, whereas starting at `0` would wipe out every non-empty product to `0`.
 
 </details>
 
-## Pure Functions and Referential Transparency
+## Pure Functions & Referential Transparency
+
+A function is **pure** when two guarantees hold simultaneously:
+1. **Deterministic**: Identical arguments always produce an identical return value (no reading `Date.now()`, `Math.random()`, globals, or network state).
+2. **No Side Effects**: It never mutates caller arguments, external bindings, DOM nodes, or I/O streams.
+
+When both hold, an expression is **referentially transparent**—you can memoize it safely, run it in parallel workers, or test it with zero mocks.
+
+**❌ Naive — Mutating Input Arguments & Reading Hidden Time**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── A pure function: same input → same output, no side effects ──
-// Pure functions are:
-//   - Deterministic (same input → same output, always)
-//   - Side-effect-free (no mutation of external state, no I/O, no randomness)
-//   - Referentially transparent (can replace the call with its result)
-
-// ✅ Pure function (deterministic, no side effects)
-const add = (a, b) => a + b;
-add(1, 2);  // always 3 — can replace with `3` anywhere (referential transparency)
-
-// ✅ Pure: no external state, no mutation
-const greet = (name) => `Hello, ${name}!`;
-greet("Alice");  // always "Hello, Alice!"
-
-// ❌ Impure: depends on external state (Date.now changes)
-const getTimeGreeting = (name) => `Hello, ${name}, it's ${new Date().toISOString()}`;
-// Not deterministic — different output each time (depends on current time)
-
-// ❌ Impure: mutates the input (side effect)
-const addItem = (list, item) => { list.push(item); return list; };
-addItem([1, 2], 3);  // mutates the input array — caller's array is modified
-
-// ✅ Pure: returns a new array (no mutation)
-const addItemPure = (list, item) => [...list, item];
-addItemPure([1, 2], 3);  // [1, 2, 3] — original array unchanged
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Why purity matters ──
-// Pure functions are:
-//   - Easy to test (no mocks needed — just call and check the return)
-//   - Easy to cache (memoize — same input → same output, safe to cache)
-//   - Easy to parallelize (no shared state → no race conditions)
-//   - Easy to reason about (no hidden dependencies or side effects)
-```
-::
-
-## Immutability Patterns
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Immutable update patterns (never mutate — always create new structures) ──
-
-// ── Object updates ──
-const user = { name: "Alice", age: 30 };
-// ❌ Mutable: user.age = 31;
-// ✅ Immutable: spread + override
-const updatedUser = { ...user, age: 31 };  // new object, original unchanged
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Nested object updates ──
-const state = { user: { profile: { name: "Alice" } } };
-// ✅ Immutable nested update (spread at each level):
-const newState = {
-    ...state,
-    user: { ...state.user, profile: { ...state.user.profile, name: "Bob" } },
-};
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Array updates ──
-const items = [1, 2, 3];
-// Add: [...items, 4]
-// Remove: items.filter(x => x !== 2)  → [1, 3]
-// Update: items.map(x => x === 2 ? 99 : x)  → [1, 99, 3]
-// Insert at index: [...items.slice(0, 1), 99, ...items.slice(1)]  → [1, 99, 2, 3]
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Immutable update at a nested array index ──
-const lists = [{ id: 1, name: "A" }, { id: 2, name: "B" }];
-const updated = lists.map(item =>
-    item.id === 2 ? { ...item, name: "B updated" } : item
-);
-// → [{ id: 1, name: "A" }, { id: 2, name: "B updated" }] (original unchanged)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Freeze for immutability enforcement (dev mode) ──
-const frozen = Object.freeze({ count: 0, nested: { value: 1 } });
-// frozen.count = 1;  // silently fails (strict mode: TypeError)
-// frozen.nested.value = 2;  // ⚠️ works! (freeze is shallow — nested is not frozen)
-```
-::
-
-## The Either Monad for Error Handling
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Either: represent success (Right) or failure (Left) without throwing ──
-// Instead of try/catch, use a value that represents success or failure.
-
-const Left = (value) => ({
-    map: () => Left(value),  // Left short-circuits (skips the operation)
-    chain: () => Left(value),  // same for chain (flatMap)
-    fold: (onLeft, _) => onLeft(value),  // run the error handler
-    getOrElse: (fallback) => fallback,
-    isLeft: true,
-    value,
-});
-
-const Right = (value) => ({
-    map: (fn) => Right(fn(value)),  // Right applies the function
-    chain: (fn) => fn(value),  // chain (flatMap): returns a new Either
-    fold: (_, onRight) => onRight(value),  // run the success handler
-    getOrElse: () => value,
-    isLeft: false,
-    value,
-});
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Usage: validate without try/catch ──
-const parseJSON = (str) => {
-    try {
-        return Right(JSON.parse(str));
-    } catch (e) {
-        return Left(e.message);
-    }
-};
-
-const result = parseJSON('{"name": "Alice"}')
-    .map(obj => obj.name)
-    .map(name => name.toUpperCase())
-    .fold(
-        err => `Error: ${err}`,
-        name => `Success: ${name}`
-    );
-console.log(result);  // "Success: ALICE"
-
-const failed = parseJSON('invalid')
-    .map(obj => obj.name)  // skipped (Left short-circuits)
-    .fold(
-        err => `Error: ${err}`,
-        name => `Success: ${name}`
-    );
-console.log(failed);  // "Error: Unexpected token 'i' at..." (Left propagated)
-```
-::
-
-## Production Pattern: Immutable State Updates (Redux-style)
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Reducer pattern: pure function that produces a new state ──
-const initialState = {
-    items: [],
-    loading: false,
-    error: null,
-};
-
-function reducer(state = initialState, action) {
-    switch (action.type) {
-        case "FETCH_START":
-            return { ...state, loading: true, error: null };
-        case "FETCH_SUCCESS":
-            return { ...state, loading: false, items: action.payload };
-        case "FETCH_ERROR":
-            return { ...state, loading: false, error: action.payload };
-        case "ADD_ITEM":
-            return { ...state, items: [...state.items, action.payload] };
-        case "UPDATE_ITEM":
-            return {
-                ...state,
-                items: state.items.map(item =>
-                    item.id === action.payload.id ? { ...item, ...action.payload } : item
-                ),
-            };
-        case "REMOVE_ITEM":
-            return {
-                ...state,
-                items: state.items.filter(item => item.id !== action.payload),
-            };
-        default:
-            return state;  // pure: return same state for unknown actions
-    }
+function appendStamped(items, label) {
+  items.push({ label, at: Date.now() }); // mutates caller's array + non-deterministic clock!
+  return items;
 }
 ```
 ::
 
+**✅ Pro Fix — Inject Time Explicitly & Return a Fresh Array**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── State transitions are predictable and testable ──
-const s1 = reducer(initialState, { type: "ADD_ITEM", payload: { id: 1, name: "A" } });
-const s2 = reducer(s1, { type: "ADD_ITEM", payload: { id: 2, name: "B" } });
-const s3 = reducer(s2, { type: "REMOVE_ITEM", payload: 1 });
-console.log(s3.items);  // [{ id: 2, name: "B" }]
-// Each state is a new object — previous states are unchanged (can time-travel debug).
+const appendStamped = (items, label, now) => [...items, { label, at: now }];
+```
+::
+
+**Why**: Passing `now` as data makes every test 100% reproducible (`appendStamped([], "boot", 1700000000)`), and `[...items, newEntry]` leaves the caller's original array reference untouched.
+
+## Immutability & ES2023 Copying Array Methods
+
+Historically, JavaScript's `Array.prototype` mixed non-mutating methods (`map`, `filter`, `slice`) with in-place mutators (`sort`, `reverse`, `splice`). Calling `.sort()` directly on state arrays is one of the classic React/Vue/Redux bugs—ES2023 introduced non-mutating counterparts you should reach for by default:
+
+| In-Place Mutator (Avoid on Shared State) | Immutable ES2023+ Equivalent | What It Returns |
+|---|---|---|
+| `arr.sort(cmp)` | `arr.toSorted(cmp)` | Sorted shallow copy |
+| `arr.reverse()` | `arr.toReversed()` | Reversed shallow copy |
+| `arr.splice(i, del, ...add)` | `arr.toSpliced(i, del, ...add)` | Spliced shallow copy |
+| `arr[i] = val` | `arr.with(i, val)` | Shallow copy with index `i` replaced |
+
+**❌ Naive — `.sort()` Silently Mutates Original State Array**
+
+::code-wrapper{language="javascript"}
+```javascript
+const scores = [40, 10, 90];
+const topFirst = scores.sort((a, b) => b - a);
+console.log(scores === topFirst, scores); // true [90, 40, 10] — original mutated!
+```
+::
+
+**✅ Pro Fix — `.toSorted()` Preserves Structural Immutability**
+
+::code-wrapper{language="javascript"}
+```javascript
+const scores = [40, 10, 90];
+const topFirst = scores.toSorted((a, b) => b - a);
+console.log(scores, topFirst); // [40, 10, 90] [90, 40, 10]
+```
+::
+
+**Why**: `.toSorted()` allocates a new backing array before sorting, keeping `scores` unchanged while sharing object references inside the array.
+
+For nested object updates, shallow-spread only the spine of ancestors leading to the changed property (**structural sharing**) so untouched sibling branches reuse the exact same memory pointers:
+
+::code-wrapper{language="javascript"}
+```javascript
+const nextState = {
+  ...state,
+  user: { ...state.user, role: "staff" }, // state.posts & state.theme stay reference-equal!
+};
+```
+::
+
+## Composition, Piping & Currying
+
+Small unary functions snap together cleanly through `pipe` (left-to-right data flow), avoiding deeply nested `f(g(h(x)))` parentheses:
+
+::code-wrapper{language="javascript"}
+```javascript
+const pipe = (...fns) => (x) => fns.reduce((v, fn) => fn(v), x);
+
+const normalizeSlug = pipe(
+  (s) => s.trim().toLowerCase(),
+  (s) => s.replace(/[^a-z0-9]+/g, "-"),
+  (s) => s.replace(/^-|-$/g, "")
+);
+console.log(normalizeSlug("  Hello, V8 Engine! ")); // "hello-v8-engine"
+```
+::
+
+Currying turns a multi-argument helper into specialized, reusable unary stages ready to drop straight into `pipe` or `.map()`:
+
+::code-wrapper{language="javascript"}
+```javascript
+const prop = (key) => (obj) => obj[key];
+const multiply = (factor) => (n) => n * factor;
+
+console.log([{ price: 10 }, { price: 25 }].map(prop("price")).map(multiply(1.2))); // [12, 30]
+```
+::
+
+## Errors as Values: The `Either` / `Result` Pattern
+
+Exceptions jump non-locally up the call stack like `goto`, invisible in function signatures. Wrapping fallible pipelines in `Right(val)` (success) or `Left(err)` (short-circuited failure) lets transformations chain cleanly without nested `try / catch` blocks:
+
+::code-wrapper{language="javascript"}
+```javascript
+const Left = (err) => ({ map: () => Left(err), chain: () => Left(err), fold: (f) => f(err) });
+const Right = (val) => ({ map: (fn) => Right(fn(val)), chain: (fn) => fn(val), fold: (_, g) => g(val) });
+
+const safeParse = (raw) => {
+  try { return Right(JSON.parse(raw)); } catch (e) { return Left(e.message); }
+};
+```
+::
+
+Downstream `.map()` and `.chain()` steps automatically run on `Right` and short-circuit as no-ops on `Left`:
+
+::code-wrapper{language="javascript"}
+```javascript
+const requireEmail = (obj) => (obj?.email ? Right(obj.email.trim()) : Left("Missing email"));
+
+const parseUserEmail = (raw) =>
+  safeParse(raw)
+    .chain(requireEmail)
+    .map((e) => e.toLowerCase())
+    .fold((err) => ({ ok: false, err }), (email) => ({ ok: true, email }));
+
+console.log(parseUserEmail('{"email":" ALICE@Dev.io "}')); // { ok: true, email: "alice@dev.io" }
+console.log(parseUserEmail("{bad"));                       // { ok: false, err: ... }
+```
+::
+
+## Pure Reducers for Predictable State Machines
+
+A reducer `(state, action) => nextState` models complex UI or workflow transitions as a pure state machine—trivial to unit-test and replay:
+
+::code-wrapper{language="javascript"}
+```javascript
+function todosReducer(state, action) {
+  switch (action.type) {
+    case "ADD":
+      return [...state, { id: action.id, text: action.text, done: false }];
+    case "TOGGLE":
+      return state.map((t) => (t.id === action.id ? { ...t, done: !t.done } : t));
+    case "REMOVE":
+      return state.filter((t) => t.id !== action.id);
+    default:
+      return state;
+  }
+}
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Function composition (pipe and compose) ──
-const pipe = (...fns) => (x) => fns.reduce((acc, fn) => fn(acc), x);
-const compose = (...fns) => (x) => fns.reduceRight((acc, fn) => fn(acc), x);
-
-const formatName = pipe(
-    name => name.trim(),
-    name => name.toLowerCase(),
-    name => name.replace(/\b\w/g, c => c.toUpperCase()),  // title case
-);
-formatName("  aLICE jones  ");  // "Alice Jones"
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Currying for reusable partial functions ──
-const curry = (fn) => (...args) =>
-    args.length >= fn.length ? fn(...args) : curry(fn.bind(null, ...args));
-
-const log = curry((level, message) => console.log(`[${level}] ${message}`));
-const info = log("INFO");
-const error = log("ERROR");
-info("started");   // [INFO] started
-error("crashed");  // [ERROR] crashed
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Lens pattern for immutable deep updates ──
-const lens = (get, set) => ({ get, set });
-const propLens = (key) => lens(
-    obj => obj[key],
-    (val, obj) => ({ ...obj, [key]: val })
-);
-const nameLens = propLens("name");
-const user = { name: "Alice", age: 30 };
-nameLens.set("Bob", user);  // { name: "Bob", age: 30 } (new object, original unchanged)
-```
-::
+- **Performance**: Prefer **structural sharing** (`{ ...state, count: state.count + 1 }`) over `structuredClone(state)` inside hot state reducers—`structuredClone` deep-copies every untouched sub-object in `O(N)` and breaks `===` memoization checks in UI frameworks!
+- **Performance**: Avoid chaining `.map(...).filter(...).map(...)` across million-element arrays when allocation churn matters; fuse passes with a single `.reduce()` or lazy Iterator Helpers (`Iterator.from(arr).map(f).filter(p).take(10).toArray()`).
+- **Safety**: Use `Object.freeze()` in development/test builds to catch accidental state mutations immediately (`TypeError` in strict mode).
+- **Architecture**: Follow the **Functional Core, Imperative Shell** pattern—keep 90% of domain rules in pure data-in/data-out functions, and isolate `fetch`, DB writes, `Date.now()`, and DOM mutations in a thin outer controller.
 
 ## ⚠️ Edge Cases & Gotchas
 
+- **Gotcha**: Passing unary functions directly to `.map()` when those functions accept optional second/third arguments causes classic bugs because `.map(fn)` passes `(element, index, array)`!
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Immutability has a performance cost (copying) ──
-// For large data structures, deep copies are expensive.
-// Use structural sharing (like Immer) for efficient immutable updates.
-
-// ── Object.freeze is shallow ──
-const frozen = Object.freeze({ nested: { value: 1 } });
-frozen.nested.value = 2;  // works! (nested is not frozen)
-// Use deepFreeze (recursive) or Immer for deep immutability.
-
-// ── `const` doesn't make objects immutable ──
-const obj = { x: 1 };
-obj.x = 2;  // ✓ works (const prevents reassignment, not mutation)
-// obj = { x: 3 };  // ✗ TypeError (can't reassign const)
-
-// ── Arrow functions can't be used for everything in FP ──
-// Arrow functions are great for pure functions (short, no `this`).
-// But they can't be constructors, don't have `arguments`, and can't be generators.
-
-// ── Functional doesn't mean "no mutation ever" ──
-// Performance-critical code may need mutation (e.g., game loops, data processing).
-// Use immutability at the architectural level (state management), mutation in hot paths.
+console.log(["10", "10", "10"].map(parseInt)); // [10, NaN, 2] — index passed as radix!
+console.log(["10", "10", "10"].map((s) => Number.parseInt(s, 10))); // [10, 10, 10]
 ```
 ::
 
-## 🧠 Quick Quiz
-
-Is this function pure? Why or why not?
+- **Gotcha**: `const` only freezes the **variable binding**, never the object's properties, and `Object.freeze(obj)` is **shallow**—nested objects inside a frozen parent remain completely mutable!
 
 ::code-wrapper{language="javascript"}
 ```javascript
-let counter = 0;
-const getId = () => ++counter;
+const cfg = Object.freeze({ db: { port: 5432 } });
+cfg.db.port = 9999; // succeeds silently even in strict mode!
+console.log(cfg.db.port); // 9999
+```
+::
+
+- **Gotcha**: Recursive functional algorithms in V8 do **not** get Tail-Call Optimization (TCO—only Safari's JavaScriptCore implements PTC). Recursing over 15,000 items throws `RangeError: Maximum call stack size exceeded`; use `.reduce()` or an iterative loop under a pure function boundary instead.
+- **Gotcha**: Accumulating objects inside `.reduce((acc, x) => ({ ...acc, [x.id]: x }), {})` is `O(N²)` because it copies the growing object `N` times! Mutating a **fresh local** accumulator inside a pure function (`acc[x.id] = x; return acc;`) stays `O(N)` while remaining 100% pure to external callers.
+
+## 🧠 Quick Quiz
+
+Is `memoize` below completely pure and safe for any pure unary function `fn`? Spot the subtle bug when `fn` accepts object keys or returns `undefined`:
+
+::code-wrapper{language="javascript"}
+```javascript
+const memoize = (fn) => {
+  const cache = {};
+  return (x) => cache[x] || (cache[x] = fn(x));
+};
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-**No, it's impure** for two reasons:
+There are **three** classic bugs hidden in those 4 lines:
 
-1. **Side effect**: it mutates the external variable `counter` (modifies shared state).
-2. **Non-deterministic**: each call returns a different value (1, 2, 3, ...) — the same "input" (no arguments) produces different outputs each time.
+1. **Key coercion collision**: Plain `{}` coerces object keys via `ToString()`, so `{ a: 1 }` and `{ b: 2 }` both become `"[object Object]"` and collide!
+2. **Falsy value cache miss**: `cache[x] || ...` re-computes `fn(x)` every single time `fn(x)` legitimately returns `0`, `""`, `false`, or `NaN`!
+3. **`__proto__` / prototype pollution**: Passing `"toString"` or `"constructor"` returns `Object.prototype.toString` from `cache[x]` instead of calling `fn`!
 
-A pure version would take the counter as an argument and return the new value:
-
-::code-wrapper{language="javascript"}
-```javascript
-const nextId = (counter) => counter + 1;  // pure — same input → same output
-```
-::
-
-Or use a closure with explicit state management (accepting that it's impure by design for IDs):
+Fix all three at once using a `Map` and `.has()`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const createIdGenerator = () => {
-    let counter = 0;
-    return () => ++counter;  // impure, but encapsulated (state is private)
+const memoize = (fn) => {
+  const cache = new Map();
+  return (x) => {
+    if (!cache.has(x)) cache.set(x, fn(x));
+    return cache.get(x);
+  };
 };
-const getId = createIdGenerator();
 ```
 ::
-
-**The lesson**: a pure function's output depends only on its inputs and has no side effects. Functions that mutate external state or return different values on repeated calls with the same arguments are impure.
 
 </details>

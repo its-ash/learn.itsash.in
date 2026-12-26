@@ -7,209 +7,159 @@ tags: ["performance"]
 
 # 19 — CSS Performance: Render Path, Containment & GPU Layers
 
-**Practice goal** · Measure scroll movement when a delayed section becomes visible.
+Every 60Hz frame gives the browser just **16.6ms** (and 8.3ms on 120Hz ProMotion displays) to recalculate styles, compute geometry, rasterize pixels, and composite GPU textures. Blocking `<head>` stylesheets stall First Contentful Paint on the network, while animating layout properties like `width` or `top` forces the main thread to reflow entire DOM subtrees on every single tick. A pro treats CSS as instructions to the browser's rendering pipeline — isolating off-screen subtrees with `content-visibility` and keeping motion strictly on the GPU compositor thread.
+
+**Practice goal** · Eliminate main-thread layout thrashing and skip off-screen rendering without scrollbar jumps.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+What happens to the page scrollbar as a user scrolls down a 500-item feed if you omit `contain-intrinsic-size` here?
 
 ::code-wrapper{language="css"}
 ```css
-section { content-visibility: auto; contain-intrinsic-size: auto 30rem; }
+.feed-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 18rem;
+}
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Reserves an estimate while rendering is skipped. Compare scroll jumps with an inaccurate estimate.
+Without `contain-intrinsic-size`, skipped off-screen `.feed-card` elements collapse to **`0px` height**, making the scrollbar thumb jitter wildly as items enter the viewport and suddenly expand to their real height. `contain-intrinsic-size: auto 18rem` reserves an `18rem` placeholder height while off-screen and remembers the card's *exact* rendered height (`auto`) once visited.
 
 </details>
 
-CSS performance has two domains: **load** (parse, render-blocking → FCP/LCP) and **runtime** (layout, paint, composite → scroll/input smoothness). The render pipeline is: style → layout → paint → composite. Animating `transform`/`opacity` skips layout and paint (compositor-only). Everything else triggers layout or paint — the source of jank.
+## The Browser Rendering Pipeline
 
-## Render-Blocking CSS — inline critical, async the rest
+Every CSS mutation enters the pipeline at a specific stage — and automatically pays for every downstream stage after it:
 
-::code-wrapper{language="html"}
-```html
-<head>
-  <style>
-    /* Critical above-the-fold CSS inlined → removes a render-blocking round trip. */
-    body { font-family: system-ui, sans-serif; }
-    .hero { /* above-the-fold only */ }
-  </style>
-  <!-- Non-critical CSS: preload without blocking, swap to stylesheet on load. -->
-  <link rel="preload" href="/assets/app.[hash].css" as="style" onload="this.rel='stylesheet'">
-  <noscript><link rel="stylesheet" href="/assets/app.[hash].css"></noscript>
-</head>
-```
-::
+| Mutated Property | Pipeline Stages Triggered | Thread | 60/120fps Safe? |
+| :--- | :--- | :--- | :--- |
+| `width`, `height`, `top`, `left`, `margin`, `font-size` | **Style → Layout → Paint → Composite** | Main + GPU | ❌ Never animate per-frame |
+| `background-color`, `color`, `box-shadow`, `outline` | **Style → Paint → Composite** (skips Layout) | Main + GPU | ⚠️ Fine for short hover states |
+| `transform` (`translate`/`scale`), `opacity`, `clip-path` | **Style → Composite** (skips Layout & Paint) | Compositor (GPU) | ✅ Butter-smooth even under JS load |
 
-## Selector Matching — right-to-left
+## Smooth Motion Without Per-Frame Reflows
+
+**❌ Naive — Animating `width` or `box-shadow` directly**:
 
 ::code-wrapper{language="css"}
 ```css
-/* The engine matches the RIGHTMOST selector (the "key") first, then walks UP the DOM.
-   Deep descendant chains are O(depth) per key match. BEM's flat single-class is O(1). */
-.nav a { }              /* find every <a>, check if ancestor is .nav */
-.card:hover .title { } /* find every .title, check if ancestor is .card AND .card:hover */
-/* Tips: avoid universal keys (*, [class]); prefer classes over tags; keep chains shallow. */
-/* In practice, selector perf rarely matters on modern browsers — focus on layout/paint costs. */
+.drawer { width: 0; transition: width 0.25s ease-out; }
+.drawer.open { width: 280px; } /* forces main-thread layout + paint every frame! */
 ```
 ::
 
-## Layout Thrashing — batch reads and writes
+**✅ Pro — Compositor-only `translate` (and pseudo-element `opacity` for shadows)**:
+
+::code-wrapper{language="css"}
+```css
+.drawer {
+  inline-size: 280px;
+  translate: -100% 0;
+  transition: translate 0.25s cubic-bezier(0.2, 0, 0, 1);
+}
+.drawer.open { translate: 0 0; }
+```
+::
+
+**Why**: Changing `width` invalidates the geometry of `.drawer` and its children 60–120 times per second on the CPU. Translating a fixed-size layer moves an already-painted texture directly on the GPU compositor, staying smooth even when React or heavy scripts occupy the main thread.
+
+## Layout Thrashing — Read/Write Interleaving
+
+In JavaScript, reading geometric properties (`offsetWidth`, `getBoundingClientRect()`) immediately after mutating styles forces the browser to abort batching and execute a **synchronous reflow** mid-loop.
+
+**❌ Naive — Interleaved DOM reads and writes inside a loop (`N` forced reflows)**:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ❌ Alternating read (forces sync reflow) and write (schedules layout) in a loop → reflow EACH iteration.
-items.forEach(item => {
-  item.style.width = item.offsetWidth + 10 + 'px';  // read (reflow), write (schedule) — reflow per item
-});
-
-// ✓ Batch all reads first, then all writes → ONE reflow.
-const widths = items.map(item => item.offsetWidth);  // all reads (one reflow)
-items.forEach((item, i) => { item.style.width = widths[i] + 10 + 'px'; });  // all writes (one layout)
-```
-::
-
-## The Performance Rule — what triggers what
-
-::code-wrapper{language="text"}
-```text
-Change              Cost              Animate?
-transform           Compositor (GPU)  ✅ 60fps
-opacity             Compositor (GPU)  ✅ 60fps
-filter              Compositor (mostly) ✅
-color/bg-color      Paint             ⚠️ OK
-box-shadow          Paint             ⚠️ (use pseudo-element opacity instead)
-width/height        Layout            ❌ expensive (re-flows descendants)
-top/left/margin     Layout            ❌ expensive
-font-family/size    Layout            ❌ re-renders text
-display/position    Layout            ❌ significant
-```
-::
-
-### Anti-pattern: animating width triggers layout every frame
-
-::code-wrapper{language="css"}
-```css
-/* ❌ width triggers layout every frame → janky, especially on mobile. */
-.sidebar { width: 250px; transition: width 0.3s ease; }
-.sidebar.collapsed { width: 0; }
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ transform (compositor-only, GPU, no layout). */
-.sidebar { width: 250px; transition: transform 0.3s ease; transform: translateX(0); }
-.sidebar.collapsed { transform: translateX(-100%); }
-
-/* ✓ grid-template-columns: Xfr → Yfr (interpolable, resizes both sidebar and content smoothly). */
-.layout { display: grid; grid-template-columns: 250px 1fr; transition: grid-template-columns 0.3s ease; }
-.layout.collapsed { grid-template-columns: 0fr 1fr; }
-.sidebar { overflow: hidden; }
-```
-::
-
-## `content-visibility: auto` — skip off-screen rendering
-
-::code-wrapper{language="css"}
-```css
-/* Skips layout + paint for off-screen elements → massive win for long lists/feeds.
-   contain-intrinsic-size gives a placeholder so the scrollbar is accurate (no jumps). */
-.long-list-item {
-  content-visibility: auto;
-  contain-intrinsic-size: 0 50px;  /* (width height) placeholder estimate */
+for (const el of cards) {
+  el.style.height = `${el.offsetHeight + 8}px`; // sync read forces instant reflow every iteration!
 }
-/* Support: Chrome 85+, Safari 18+, Firefox 125+. */
 ```
 ::
 
-## `contain` — isolate a subtree
+**✅ Pro — Batch all geometry reads first, then batch all style writes (`1` reflow)**:
+
+::code-wrapper{language="javascript"}
+```javascript
+const nextHeights = cards.map((el) => el.offsetHeight + 8);
+cards.forEach((el, i) => { el.style.height = `${nextHeights[i]}px`; });
+```
+::
+
+## Subtree Isolation: `content-visibility` & `contain`
+
+For long documentation pages, feeds, or complex dashboard widgets, tell the engine that internal layout cannot escape the box boundary:
 
 ::code-wrapper{language="css"}
 ```css
-/* Tells the browser the element's internals don't affect the rest of the page → optimization. */
-.card { contain: layout paint style; }  /* layout + paint + style isolation */
-/* Values: layout, paint, style, size, strict (all), content (all except size).
-   Use on isolated components (cards, widgets, third-party embeds). */
+.article-section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 400px;
+}
+.widget-card { contain: layout paint; }
 ```
 ::
 
-## GPU Layers & `will-change` — memory cost
+`content-visibility: auto` skips style, layout, and paint for off-screen sections completely (often cutting initial render work by 50–80%), while still keeping text searchable via Ctrl+F / Cmd+F.
 
-::code-wrapper{language="css"}
-```css
-/* transform/opacity/filter/will-change promote to GPU layers. Good for animation, costs RAM. */
-.modal { will-change: transform, opacity; }  /* hint: promote before animating */
-.modal.closed { will-change: auto; }          /* remove after → frees GPU memory */
-/* ❌ * { will-change: transform; } → every element gets a GPU layer → OOM on mobile.
-   Add will-change just before the animation, remove after. Never leave it permanently. */
+## Critical CSS & Zero-CLS Web Fonts
+
+Stylesheets in `<head>` are **render-blocking by design** to prevent Flash of Unstyled Content (FOUC). Keep above-the-fold styles lean, never chain CSS `@import`, and preload at most 1–2 self-hosted subsetted WOFF2 fonts with metric overrides so text swaps without shifting layout (CLS):
+
+::code-wrapper{language="html"}
+```html
+<link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
 ```
 ::
-
-## Font Performance
 
 ::code-wrapper{language="css"}
 ```css
 @font-face {
   font-family: "Inter";
-  src: url("inter.woff2") format("woff2");  /* woff2 = best compression */
-  font-display: swap;  /* show fallback immediately, swap when loaded → no FOIT */
-  unicode-range: U+0000-00FF;  /* subset to Latin only → smaller download */
+  src: url("/fonts/inter-latin.woff2") format("woff2");
+  font-display: swap;
+  size-adjust: 100.5%; /* matches fallback x-height to eliminate font-swap CLS */
 }
-```
-::
-
-::code-wrapper{language="html"}
-```html
-<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
-```
-::
-
-## Measuring
-
-::code-wrapper{language="bash"}
-```bash
-# Chrome DevTools → Performance: record → see layout/paint/composite times per frame.
-# Rendering tab: Paint flashing (repaint regions), Layout Shift Regions (CLS), FPS meter.
-# Coverage tab: % unused CSS per file → purge targets.
-# Lighthouse: audits render-blocking CSS, unused CSS, FCP/LCP.
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: animate `transform`/`opacity` (compositor-only, GPU) — never `width`/`height`/`top`/`left` (layout). `transform: translateX()` for position, `scale()` for size, `grid-template-columns: Xfr → Yfr` for collapsible panels.
-- **Idiom**: `content-visibility: auto` + `contain-intrinsic-size` for long lists — skips rendering off-screen items. Massive perf win for feeds/tables. The browser only layouts/paints visible items.
-- **Idiom**: `contain: layout paint` on isolated components — tells the browser the subtree doesn't affect the page → optimization. Use on cards, widgets, third-party embeds.
-- **Idiom**: inline critical CSS, preload the rest — `<style>` for above-the-fold, `<link rel="preload" as="style" onload="this.rel='stylesheet'">` for the rest. Removes the render-blocking CSS for first paint.
-- **Idiom**: `font-display: swap` + `<link rel="preload">` for critical fonts — fallback text shows instantly, font swaps when loaded, preload minimizes the swap window. Use `woff2` + `unicode-range` subsetting.
+- **Performance**: Animate intense drop-shadow hover elevations by pre-rendering the deep `box-shadow` on a `::after` pseudo-element at `opacity: 0` and transitioning only `opacity` on hover — zero per-frame shadow repainting!
+- **Performance**: Reserve exact media aspect ratios before images arrive (`img { aspect-ratio: 16 / 9; inline-size: 100%; block-size: auto; }`) and put `fetchpriority="high"` (never `loading="lazy"`) on your above-the-fold LCP hero image.
+- **Debug**: Open Chrome DevTools → **Rendering** tab and enable **Paint flashing** (green rectangles show unexpected repaints) and **Layout Shift Regions** (blue flashes pinpoint exact CLS culprits).
+- **Idiom**: Browser engines match CSS selectors **right-to-left** (starting at the key selector). Keep selectors flat (`.nav-link`) rather than universal descendant chains (`.sidebar *`) so style invalidation stays O(1).
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Layout thrashing**: alternating `offsetWidth` reads and `style.width` writes in a loop forces reflow each iteration. Batch reads (all first), then writes.
-- **`will-change` on too many elements wastes memory**: each gets a GPU layer (RAM). Use only for elements about to animate, remove after.
-- **`content-visibility: auto` needs `contain-intrinsic-size`**: without it, off-screen elements have 0 height → scrollbar jumps as you scroll.
-- **Render-blocking CSS is intentional**: CSS in `<head>` blocks rendering to avoid FOUC. Don't make all CSS async — only non-critical. Inline the critical.
-- **`@import` is serial + render-blocking**: CSS importing CSS importing CSS. Use `<link>` (parallel) or bundle. Never `@import` in production.
-- **`font-display: swap` causes FOUT**: fallback shows, then swaps — a flash. Acceptable for body text; `optional` avoids the swap (may not load).
-- **Unused CSS**: large frameworks ship CSS you don't use. Purge (PurgeCSS, Tailwind purge) or check the Coverage tab.
+- **GPU VRAM Exhaustion (`will-change` Abuse)**: Every promoted compositor layer allocates an uncompressed bitmap texture in GPU memory (a fullscreen 4K Retina layer eats ~33MB of VRAM). Writing `* { will-change: transform; }` crashes mobile Safari tabs! Apply `will-change` sparingly only when profiling proves a first-frame stutter, and reset it to `auto` when idle.
+- **Layer Explosion (Implicit Promotion)**: An element with `z-index: 10` overlapping a GPU-promoted sibling (`transform`, `will-change`, `<video>`) gets **implicitly promoted** to its own GPU texture too — silently spawning dozens of unintended layers unless you isolate stacking contexts (`isolation: isolate`).
+- **CSS `@import` Waterfall**: Using `@import url("tokens.css");` inside a `.css` file forces serial network round-trips (the browser cannot discover `tokens.css` until it downloads and parses the parent CSS). Always use parallel `<link rel="stylesheet">` tags or bundle at build time.
+- **`backdrop-filter: blur()` Overdraw Cost**: Large blurred glass panels force the GPU to sample surrounding background pixels every frame during scroll. Keep blur radii reasonable (`8px`–`16px`), avoid stacking multiple blurred layers, and provide a `prefers-reduced-transparency` opaque fallback.
+- **`contain: paint` Clips Overflows**: Turning on `contain: paint` (or `content-visibility: auto`, which implies containment when active) clips overflowing tooltips/dropdowns and traps `position: fixed` descendants relative to that container!
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+A developer tried to make every card on a 200-product mobile catalog feel "hardware-accelerated", plus chained their theme file at the top of `app.css`. Spot the two performance bugs:
 
 ::code-wrapper{language="css"}
 ```css
-.sidebar { width: 250px; transition: width 0.3s ease; }
-.sidebar.collapsed { width: 0; }
+@import url("/styles/tokens.css");
+
+.product-card, .product-card * {
+  will-change: transform, opacity;
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Animating `width` triggers **layout** every frame — the browser recomputes the width of `.sidebar` and the layout of everything depending on it (the main content, descendants). On mobile (slower CPUs), this drops frames → janky. Fix: `transform: translateX(-100%)` (compositor-only, GPU, no layout) or `grid-template-columns: 250px 1fr → 0fr 1fr` (interpolable, resizes sidebar + content smoothly). The lesson: never animate `width`/`height`/`top`/`left` — use `transform` or `grid-template`.
+1. **Serial network waterfall**: `@import url("/styles/tokens.css")` blocks rendering for a second sequential HTTP round-trip after `app.css` finishes downloading. Load it via `<link rel="stylesheet">` in HTML or bundle it at build time.
+2. **GPU memory explosion**: `.product-card, .product-card *` promotes all 200 cards *and every single child node inside them* (thousands of DOM nodes) into dedicated GPU bitmap textures, exhausting mobile VRAM and causing severe scroll jank or tab crashes. Remove `will-change` completely; browsers automatically promote an element during an active `transform` or `opacity` transition.
 
 </details>

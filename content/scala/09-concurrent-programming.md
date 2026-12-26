@@ -7,7 +7,9 @@ tags: ["concurrent", "programming"]
 
 # 09 — Concurrency: Futures, ExecutionContext & Backpressure
 
-**Practice goal** · Delay a calculation until a worker schedules it.
+Standard library concurrency in Scala centers on `Future[T]` (an **eager**, write-once handle to an asynchronous result) and `ExecutionContext` (the thread pool that schedules the work). Unlike lazy effect systems (`Cats Effect IO` or `ZIO`) where building a value only *describes* work, calling `Future { ... }` submits a runnable to a thread pool **that exact microsecond**. Pros think about every `Future` pipeline along three axes: *when does each task start* (parallel vs sequential), *which thread pool runs it* (CPU vs blocking I/O), and *how many tasks can run in flight before downstream connections collapse* (backpressure).
+
+**Practice goal** · Run independent async work in parallel, isolate blocking I/O from CPU pools, and eliminate shared-state data races.
 
 ## Quick prediction
 
@@ -15,362 +17,198 @@ What happens here, and why?
 
 ::code-wrapper{language="scala"}
 ```scala
-Future.successful(1 + 2)
+val f = scala.concurrent.Future.successful {
+  println("computing!")
+  1 + 2
+}
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Computes the argument before wrapping it. Use Future.apply to schedule work on an execution context.
+`"computing!"` prints **synchronously on the calling thread** *before* `Future.successful` is even invoked! `Future.successful(x)` takes a strict by-value parameter for values you already have in hand. Use `Future { ... }` (which takes a by-name `=> T` and an `ExecutionContext`) to schedule computation asynchronously.
 
 </details>
 
-## `Future[T]` — The Async Computation Model
+## `Future` Is Eager — Sequential `for` vs Parallel `zip`
+
+Because `Future { ... }` starts running as soon as it is constructed, *where* you construct your futures decides whether your latency is `A + B` (sequential) or `max(A, B)` (parallel)!
+
+**❌ Naive — constructing inside `for` runs sequentially (200 ms total)**
 
 ::code-wrapper{language="scala"}
 ```scala
-import scala.concurrent.{Future, Promise, ExecutionContext}
-import scala.concurrent.duration.*
-import scala.util.{Success, Failure}
+def slow(v: Int)(using scala.concurrent.ExecutionContext) =
+  scala.concurrent.Future { Thread.sleep(100); v }
 
-// Future[T] represents an async computation that will produce T or fail with Throwable.
-// A Future is either: Incomplete | Completed(Success(T)) | Completed(Failure(ex))
-// Once completed, it's IMMUTABLE — you can't change its result.
-
-// Future starts executing IMMEDIATELY upon construction (eager, not lazy)
-// on the provided ExecutionContext (thread pool).
-def fetchUser(id: Long)(using ec: ExecutionContext): Future[User] = Future {
-  httpClient.get(s"/users/$id").as[User]   // runs on ec's thread pool
-}
-
-// Transformations return NEW Futures — they don't mutate the original
-// map: runs after the source Future completes successfully
-val withName: Future[String] = fetchUser(42).map(_.name)
-
-// flatMap: sequencng — the returned Future determines the next async step
-val withPosts: Future[(User, List[Post])] = fetchUser(42).flatMap { user =>
-  fetchPosts(user.id).map(posts => (user, posts))  // only starts after fetchUser succeeds
-}
-
-// for-comprehension is sugar for flatMap/map — sequential, not parallel
-val pipeline: Future[String] =
+// b doesn't even START until a finishes!
+def seq(using scala.concurrent.ExecutionContext) =
   for
-    user  <- fetchUser(42)                // starts immediately
-    posts <- fetchPosts(user.id)          // starts AFTER fetchUser completes
-    top   <- fetchTopPost(posts)          // starts AFTER fetchPosts completes
-  yield top.title
-// Each step waits for the previous — total time = sum of all steps
+    a <- slow(10) // 100ms
+    b <- slow(20) // +100ms = 200ms
+  yield a + b
 ```
 ::
 
-## Parallel vs Sequential — `zip` vs `flatMap`
+**✅ Pro — start independent futures first, or use `.zip` (~100 ms total)**
 
 ::code-wrapper{language="scala"}
 ```scala
-// ❌ ANTI-PATTERN: sequential when you want parallel
-for
-  users <- fetchUsers()                    // 100ms
-  stats <- fetchStats()                    // 100ms — doesn't start until fetchUsers done
-yield (users, stats)
-// Total: 200ms (sequential)
-
-// ✅ CORRECT: start both immediately, wait for both
-val users = fetchUsers()                    // starts NOW
-val stats = fetchStats()                    // starts NOW (parallel with users)
-val combined: Future[(List[User], Stats)] = users.zip(stats)
-// Total: ~100ms (parallel, limited by slowest)
-
-// zip vs zipPar:
-//   zip: completes when both complete; if one fails, the result fails
-//   In Scala stdlib, Future.zip already runs both in parallel (both are already started)
-
-// Future.sequence — N parallel futures → one Future of List
-val futures: List[Future[User]] = userIds.map(fetchUser)  // all start immediately
-val allUsers: Future[List[User]] = Future.sequence(futures)  // completes when all complete
-
-// ❌ ANTI-PATTERN: sequence on a HUGE list → overwhelming downstream service
-// 10,000 parallel fetches → connection pool exhaustion → timeouts
-// ✅ CORRECT: use batching or a semaphore to limit concurrency
-def fetchBatched(ids: List[Long], batchSize: Int = 50): Future[List[User]] =
-  ids.grouped(batchSize).toList            // List[List[Long]] of 50 each
-    .foldLeft(Future.successful(List.empty[User])) { (acc, batch) =>
-      acc.flatMap(done => Future.sequence(batch.map(fetchUser)).map(done ++ _))
-    }
+def par(using scala.concurrent.ExecutionContext) =
+  slow(10).zip(slow(20)).map(_ + _) // both start immediately in parallel!
 ```
 ::
 
-## `Promise[T]` — Manual Future Completion
+### Backpressure — Why Raw `Future.sequence` Melts Servers
+
+Mapping 10,000 IDs directly into `Future.sequence(ids.map(fetchUser))` fires **10,000 concurrent HTTP/DB requests at once**, exhausting connection pools. Batch or bound concurrency explicitly:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Promise is the write-side of a Future. Future is the read-side.
-// A Promise can be completed exactly once — success or failure.
+import scala.concurrent.{ExecutionContext, Future}
 
-// Use case: bridge callback-based APIs to Future-based code
-def fromCallback[A](register: (A => Unit, Throwable => Unit) => Unit): Future[A] =
-  val p = Promise[A]()
-  register(
-    value => p.success(value),             // complete the promise with a value
-    error => p.failure(error)              // complete the promise with an exception
-  )
-  p.future                                  // the read-side Future
+def fetchBatched[A, B](items: List[A], width: Int)(fn: A => Future[B])(using ExecutionContext): Future[List[B]] =
+  items.grouped(width).foldLeft(Future.successful(List.empty[B])) { (accF, batch) =>
+    accF.flatMap(acc => Future.traverse(batch)(fn).map(acc ++ _))
+  }
+```
+::
 
-// Use case: timeout race
-def withTimeout[T](f: Future[T], timeout: FiniteDuration)(using ec: ExecutionContext): Future[T] =
+## `ExecutionContext` Tuning — CPU Pools vs Blocking I/O
+
+`ExecutionContext.global` is backed by a `ForkJoinPool` sized to `Runtime.getRuntime.availableProcessors()` (e.g., 8 threads on an 8-core machine). Blocking those threads with JDBC, file I/O, or `Thread.sleep` starves the entire process!
+
+| Workload Type | Right `ExecutionContext` | Why |
+| :--- | :--- | :--- |
+| Pure CPU (`map`, JSON parse, crypto) | `ExecutionContext.global` | Matches hardware cores; zero context-switch thrashing |
+| Occasional stdlib block | `scala.concurrent.blocking { ... }` on `global` | Signals `ForkJoinPool` to spawn a temporary compensation thread |
+| Dedicated Blocking I/O (JDBC, legacy SDKs) | Separate bounded pool or Java 21+ **Virtual Threads** | Keeps CPU pool 100% responsive under heavy I/O wait |
+
+::code-wrapper{language="scala"}
+```scala
+import java.util.concurrent.Executors
+import scala.concurrent.{ExecutionContext, Future}
+
+// Java 21+ on JVM: lightweight virtual-thread executor for blocking I/O!
+val blockingIoEc = ExecutionContext.fromExecutorService(Executors.newVirtualThreadPerTaskExecutor())
+
+def queryDb(sql: String): Future[String] =
+  Future { s"rows for $sql" }(using blockingIoEc) // explicit I/O pool, never starves global!
+```
+::
+
+## `Promise[T]` — Bridging Callbacks & Non-Blocking Timeouts
+
+A `Promise[T]` is a single-assignment write handle whose read side is `promise.future`. Never burn a thread with `Thread.sleep` just to implement a timeout—use a single `ScheduledExecutorService`:
+
+::code-wrapper{language="scala"}
+```scala
+import java.util.concurrent.{Executors, TimeUnit, TimeoutException}
+import scala.concurrent.{ExecutionContext, Future, Promise}
+
+val timer = Executors.newSingleThreadScheduledExecutor()
+
+def withTimeout[T](f: Future[T], ms: Long)(using ExecutionContext): Future[T] =
   val p = Promise[T]()
-  f.onComplete(p.complete)                  // complete p with f's result (success or failure)
-  ec.execute(() =>                          // schedule timeout on the same EC
-    Thread.sleep(timeout.toMillis)
-    p.tryFailure(new TimeoutException(s"timed out after $timeout"))
+  val tick = timer.schedule(
+    (() => p.tryFailure(new TimeoutException(s"${ms}ms"))): Runnable, ms, TimeUnit.MILLISECONDS
   )
+  f.onComplete { res => tick.cancel(false); p.tryComplete(res) }
+  p.future
+```
+::
+
+## Composable Error Recovery (`recover`, `recoverWith`, `Try`)
+
+Exceptions thrown inside `Future { ... }` are caught automatically (as long as they satisfy `scala.util.control.NonFatal` — fatal JVM errors like `OutOfMemoryError` are never swallowed) and stored as `Failure(ex)`.
+
+::code-wrapper{language="scala"}
+```scala
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Try
+
+def parsePort(raw: String): Try[Int] = Try(raw.toInt).filter(p => p > 0 && p <= 65535)
+
+def resilientFetch(primary: => Future[String], backup: => Future[String])(using ExecutionContext): Future[String] =
+  primary
+    .recoverWith { case _: java.io.IOException => backup } // async fallback on IO failure
+    .recover { case _: IllegalArgumentException => "{}" }  // pure fallback value
+```
+::
+
+### Non-Blocking Exponential Backoff Retry
+
+Using the non-blocking `timer` scheduler above, you can retry transient failures with jitter without pinning a single worker thread during the wait:
+
+::code-wrapper{language="scala"}
+```scala
+def delay(ms: Long): Future[Unit] =
+  val p = Promise[Unit]()
+  timer.schedule((() => p.success(())): Runnable, ms, TimeUnit.MILLISECONDS)
   p.future
 
-// trySuccess / tryFailure: returns Boolean — true if this call completed the promise
-// success / failure: throws if already completed (shouldn't happen, but defensive)
+def retry[T](n: Int, waitMs: Long)(op: => Future[T])(using ExecutionContext): Future[T] =
+  op.recoverWith { case _ if n > 1 => delay(waitMs).flatMap(_ => retry(n - 1, waitMs * 2)(op)) }
 ```
 ::
 
-## ExecutionContext — Thread Pool Tuning
+## Shared Mutable State — Atomics Over `var`
+
+Incrementing a shared `var count += 1` across threads loses updates because read-add-store is three separate CPU instructions with no memory barrier. Reach for lock-free JVM atomics or `TrieMap`:
 
 ::code-wrapper{language="scala"}
 ```scala
-import java.util.concurrent.{Executors, ThreadPoolExecutor, TimeUnit}
-import scala.concurrent.ExecutionContext
+import java.util.concurrent.atomic.AtomicLong
+import scala.collection.concurrent.TrieMap
 
-// ❌ ANTI-PATTERN: using ExecutionContext.global for blocking I/O
-// global is a ForkJoinPool with parallelism = CPU cores.
-// Blocking calls (Thread.sleep, JDBC, HTTP) consume threads — pool starvation.
-implicit val global: ExecutionContext = ExecutionContext.global
-Future { Thread.sleep(5000); 42 }  // occupies a thread for 5s — with 8 cores, 8 of these = deadlock
+val hits  = AtomicLong(0L)
+val cache = TrieMap.empty[String, String]
 
-// ✅ CORRECT: separate ECs for CPU-bound vs blocking I/O
-val cpuEC: ExecutionContext = ExecutionContext.global   // for CPU-bound (map, filter, compute)
-
-val ioEC: ExecutionContext = ExecutionContext.fromExecutor(
-  Executors.newFixedThreadPool(50)  // 50 threads for I/O — higher than CPU count
-  // Each thread can block on I/O without starving CPU-bound work
-)
-
-// Use the right EC for the right work:
-Future { parseHugeJson(data) }(cpuEC)       // CPU-bound → use cpuEC
-Future { jdbc.query("SELECT ...") }(ioEC)   // blocking I/O → use ioEC
-
-// blocking { } — tells the EC this code will block, provision extra threads
-// ONLY works with ExecutionContext.global (ForkJoinPool manages spare threads)
-import scala.concurrent.blocking
-Future {
-  blocking {
-    Thread.sleep(5000)                    // FJP creates a spare thread to compensate
-  }
-  42
-}(global)
-```
-::
-
-## Error Handling — `recover` / `recoverWith` / `fallbackTo`
-
-::code-wrapper{language="scala"}
-```scala
-// recover: transform a failure into a success (catch + fallback value)
-val withDefault: Future[Int] = riskyFuture.recover {
-  case _: TimeoutException => 0            // timeout → default to 0
-  case _: ConnectionRefused => -1          // connection refused → -1
-  // other exceptions propagate as Failure
-}
-
-// recoverWith: transform a failure into a new Future (retry/fallback computation)
-val withRetry: Future[String] = fetch(url).recoverWith {
-  case _: TimeoutException => fetch(fallbackUrl)  // try different URL on timeout
-}
-
-// fallbackTo: try another Future if the first fails
-val withFallback = primary.fetch().fallbackTo(secondary.fetch())
-// ⚠️ fallbackTo swallows the original exception — you lose error diagnostics
-
-// ❌ ANTI-PATTERN: using try/catch inside a Future
-Future {
-  try riskyOp()
-  catch case e: Exception => default       // catches ALL exceptions including fatal ones!
-}
-// ✅ CORRECT: use recover — only catches non-fatal, composable
-riskyFuture.recover { case _: NonFatal => default }
-```
-::
-
-## Retry with Exponential Backoff — Production Pattern
-
-::code-wrapper{language="scala"}
-```scala
-import scala.concurrent.{Future, ExecutionContext}
-import scala.concurrent.duration.*
-import scala.util.{Success, Failure, Random}
-
-// Production-grade retry: exponential backoff + jitter + max retries + circuit breaking
-def retryWithBackoff[T](
-  operation: () => Future[T],
-  maxRetries: Int = 3,
-  initialDelay: FiniteDuration = 100.millis,
-  maxDelay: FiniteDuration = 10.seconds,
-  jitter: Double = 0.2                     // ±20% jitter to avoid thundering herd
-)(using ec: ExecutionContext): Future[T] =
-
-  def backoff(attempt: Int): FiniteDuration =
-    val base = initialDelay * math.pow(2, attempt - 1).toLong  // 100ms, 200ms, 400ms...
-    val capped = base.min(maxDelay)
-    val jittered = capped * (1.0 + (Random.nextDouble() * 2 - 1) * jitter)
-    jittered.asInstanceOf[FiniteDuration]
-
-  def attempt(n: Int): Future[T] =
-    operation().recoverWith {
-      case ex if n < maxRetries =>
-        val delay = backoff(n)
-        Future.sleep(delay).flatMap(_ => attempt(n + 1))  // schedule retry after delay
-      case ex =>
-        Future.failed(ex)                  // exhausted retries → propagate original error
-    }
-
-  attempt(1)
-
-// Usage:
-retryWithBackoff(() => httpClient.post(url, payload), maxRetries = 5)
-  .map(response => println(s"Success: $response"))
-  .recover { case ex => println(s"All retries exhausted: $ex") }
-```
-::
-
-## Shared Mutable State — Race Conditions & Atomics
-
-::code-wrapper{language="scala"}
-```scala
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
-import java.util.concurrent.ConcurrentHashMap
-
-// ❌ ANTI-PATTERN: shared var in Futures — data race
-var counter = 0
-val futures = (1 to 1000).map(_ => Future { counter += 1 })
-Future.sequence(futures).map(_ => counter)  // → some number < 1000 (lost updates!)
-// counter += 1 is read-modify-write: 3 instructions, non-atomic, interleaved across threads
-
-// ✅ CORRECT: AtomicInteger for counter-like state
-val atomicCounter = new AtomicLong(0)
-val futures2 = (1 to 1000).map(_ => Future { atomicCounter.incrementAndGet() })
-Future.sequence(futures2).map(_ => atomicCounter.get())  // → 1000 (guaranteed)
-
-// ✅ CORRECT: CAS (compare-and-swap) for conditional updates
-val state = new AtomicReference[String]("initial")
-Future {
-  var success = false
-  while !success do
-    val current = state.get()
-    val updated = transform(current)
-    success = state.compareAndSet(current, updated)  // atomic: only sets if still == current
-}
-
-// ✅ CORRECT: ConcurrentHashMap for shared maps (lock-free reads, striped writes)
-val cache = new ConcurrentHashMap[String, Array[Byte]]()
-cache.put("key", data)                     // thread-safe
-cache.computeIfAbsent("key", k => fetch(k)) // atomic compute — fetch only if missing
-
-// ✅ CORRECT: for Scala-native concurrent collections
-val concurrentMap = scala.collection.concurrent.TrieMap.empty[String, Int]
-concurrentMap("key") = 42                  // lock-free, thread-safe
-```
-::
-
-## `Try[T]` — Synchronous Error Handling
-
-::code-wrapper{language="scala"}
-```scala
-import scala.util.{Try, Success, Failure}
-
-// Try is the synchronous analog of Future — wraps a computation that may throw.
-// Same API as Future: map, flatMap, filter, recover, fold
-
-val result: Try[Int] = Try {
-  "42".toInt                              // Success(42)
-}
-val failed: Try[Int] = Try {
-  "abc".toInt                             // Failure(NumberFormatException)
-}
-
-// Chaining with for-comprehension — same as Future/Option
-val pipeline: Try[Int] =
-  for
-    n <- Try("100".toInt)
-    d <- Try("4".toInt)
-    if d != 0                              // guard → throws if false? No, returns Failure
-  yield n / d
-
-// fold — handle both cases in one call
-val message: String = pipeline.fold(
-  ex => s"Error: ${ex.getMessage}",
-  value => s"Result: $value"
-)
-
-// toOption / toEither — convert to other error types
-val asOption: Option[Int] = result.toOption
-val asEither: Either[Throwable, Int] = result.toEither
-
-// ❌ ANTI-PATTERN: using Try for expected control flow
-// Try is for wrapping truly exceptional code (JDBC, parsing). For expected errors,
-// use Either from the start — it's explicit, not exception-based.
+val current = hits.incrementAndGet()               // single atomic CPU instruction (LOCK XADD)
+val token   = cache.getOrElseUpdate("u1", "jwt-a") // thread-safe concurrent TrieMap lookup
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**`Future.successful` / `Future.failed` for already-completed values**: No thread pool dispatch — the Future is already complete. Use when you need to return a `Future` from a value you already have.
-
-::code-wrapper{language="scala"}
-```scala
-def findUser(id: Long): Future[Option[User]] =
-  if id < 0 then Future.successful(None)    // no async needed — immediate completion
-  else db.find(id)                          // actual async DB call
-```
-::
-
-**`Future.unit` and `Future.never`**: `Future.unit` is a pre-completed `Future[Unit]`. `Future.never` (Cats) is a Future that never completes — useful for races where you want the other branch to always win.
-
-**`zip` is parallel, `flatMap` is sequential**: This is the fundamental distinction. Use `zip` when operations are independent, `flatMap` when each depends on the previous result.
+- **Performance**: Use `Future.unit` (a pre-allocated singleton `Future[Unit]`) and `Future.successful(v)` when no async work is needed — zero runnable allocation, zero thread-pool queue hops.
+- **Performance**: Prefer `Future.traverse(xs)(fn)` over `Future.sequence(xs.map(fn))` to avoid allocating an intermediate `List[Future[B]]`.
+- **Operations**: On JDK 21+, `Executors.newVirtualThreadPerTaskExecutor()` makes wrapping legacy blocking JDBC/HTTP clients in an isolated `ExecutionContext` cheap and scalable without tuning fixed pool sizes.
+- **Clarity**: Reserve `Try[T]` for wrapping Java/stdlib calls that throw exceptions; return `Either[DomainError, T]` for expected business validation failures so callers don't pay stack-trace generation costs (`Throwable.fillInStackTrace`).
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`Future` is eager**: Construction immediately schedules execution. `Future { ... }` starts NOW, not when you `map` or `await`. If you need laziness, use `Cats Effect IO` or `ZIO`.
+- **Operations — Deadlocking with `Await.result` inside a `Future`**: Calling `Await.result` inside tasks running on a fixed-size `ExecutionContext` can consume every worker thread while waiting for child tasks queued behind them — instant total deadlock! Reserve `Await.result` strictly for `main` entrypoints or synchronous test boundaries.
+- **Safety — `Future.fallbackTo` hides the fallback's error**: In `primary.fallbackTo(secondary)`, if *both* fail, the returned `Future` fails with **`primary`'s exception**, silently discarding `secondary`'s failure reason.
+- **Gotcha — `Promise.success` throws if already completed**: In race patterns (timeout vs response), calling `.success` or `.failure` twice throws `IllegalStateException`. Always use `.trySuccess`, `.tryFailure`, or `.tryComplete` in races!
+- **Safety — `for`-comprehension `if` guards fail with `NoSuchElementException`**: Writing `if user.isActive` inside a `Future` `for`-comprehension fails the future with an uninformative `NoSuchElementException: Future.filter predicate is not satisfied`. Map to `Either` or fail explicitly with a domain exception instead.
 
-**`onComplete` returns `Unit`**: It's a side-effect callback — you can't chain from it. Use `map`/`flatMap`/`recover` for composable transformations.
+## 🔍 Spot the Bug
 
-**`Await.result` blocks the current thread**: If called on a thread that the Future's EC uses, you get thread starvation or deadlock. Never `Await` inside a `Future`.
-
-**Exception in `Future` are wrapped**: A `throw` inside a `Future` doesn't propagate to the calling thread — it completes the Future as `Failure(ex)`. You must handle it via `recover` or `onComplete`.
-
-**`Promise.complete` is idempotent? No — it's once-only**: Calling `success` twice throws `IllegalStateException`. Use `trySuccess` / `tryFailure` for best-effort completion (returns false if already complete).
-
-## 🧠 Quick Quiz
-
-What's wrong with this code, and what happens at runtime?
+Why does `loadDashboard` take **300 ms** instead of **150 ms**, even though `fetchProfile` and `fetchOrders` don't depend on each other?
 
 ::code-wrapper{language="scala"}
 ```scala
-implicit val ec: ExecutionContext = ExecutionContext.global
+def fetchProfile(id: Long): Future[String] = Future { Thread.sleep(150); "Alice" }
+def fetchOrders(id: Long): Future[Int]     = Future { Thread.sleep(150); 5 }
 
-val f1 = Future { Thread.sleep(10000); "done" }   // blocks for 10s
-val f2 = Future { 42 }                             // should be instant
-
-f2.map(_ * 2).foreach(println)                     // when does this print?
+def loadDashboard(id: Long): Future[(String, Int)] =
+  for
+    name  <- fetchProfile(id)
+    count <- fetchOrders(id)
+  yield (name, count)
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-It might print `84` immediately, OR it might be delayed up to 10 seconds. Here's why:
+A `for`-comprehension desugars directly to nested `flatMap`:
+`fetchProfile(id).flatMap(name => fetchOrders(id).map(count => (name, count)))`.
+Because `fetchOrders(id)` is inside the `flatMap` callback, it isn't even *called* until `fetchProfile(id)` completes 150 ms later!
 
-`ExecutionContext.global` is a `ForkJoinPool` with parallelism equal to the number of CPU cores (e.g., 8). If all 8 threads are occupied by blocking operations (like `Thread.sleep`), then `f2` — despite being instant — has no thread to run on. It sits in the pool's queue until a thread frees up.
+**Fix**: Start both futures *before* the `for`-comprehension, or combine them directly with `.zip`:
+`fetchProfile(id).zip(fetchOrders(id))` — both start immediately and complete together in ~150 ms.
 
-With just `f1` blocking one thread, `f2` runs immediately on another. But if you have 8+ blocking futures, the pool is exhausted and even trivial work is delayed.
-
-**Fix**: Use `blocking { Thread.sleep(10000) }` to let the ForkJoinPool provision a spare thread, OR use a dedicated `ioEC` (fixed thread pool with many threads) for blocking work.
-
-This is the #1 concurrency bug in Scala codebases: **blocking on the global EC**.
 </details>

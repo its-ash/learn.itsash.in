@@ -7,11 +7,13 @@ tags: ["security"]
 
 # 25 — Security
 
+React eliminates classic template-concatenation Cross-Site Scripting (XSS) by binding JSX text expressions directly to DOM `textContent` nodes instead of parsing strings as raw HTML. Because that default is so solid, engineers often drop their guard at the exact boundaries where React steps aside: raw HTML injection (`dangerouslySetInnerHTML`), dynamic URL attributes (`href`, `src`, `formAction`), SSR JSON hydration payloads, and secrets bundled into public client JavaScript. Thinking like a Staff Frontend Architect means mapping every trust boundary where untrusted bytes cross into executable browser contexts—and layering sanitization, URL parsing, HTTP-only cookies, and Content Security Policy (CSP) headers around them.
+
 **Practice goal** · Render a user-supplied tag literally.
 
 ## Quick prediction
 
-What happens in this component or test?
+What renders on screen—and does the script execute—when `comment` is `'<img src=x onerror=alert(1)>'`?
 
 ::code-wrapper{language="javascript"}
 ```javascript
@@ -22,267 +24,206 @@ What happens in this component or test?
 <details>
 <summary>Check your reasoning</summary>
 
-Renders string markup as text. Keep user comments out of raw HTML insertion.
+The literal string `<img src=x onerror=alert(1)>` renders visibly as harmless plain text, and **zero JavaScript executes**. React assigns string children via DOM text nodes (and escapes `<`, `>`, `&`, `"`, `'` during SSR), so the browser's HTML parser never interprets `{comment}` as an element tag.
 
 </details>
 
-## React's Automatic XSS Protection
+## Where React Protects You—and Where It Doesn't
 
-::code-wrapper{language="javascript" filename="automatic_escaping.js"}
+| Rendering Surface | Protected by React? | Browser Execution Risk | Required Defense |
+| :--- | :--- | :--- | :--- |
+| `{userText}` in JSX children | **Yes** | None (rendered as `textContent`) | Keep untrusted strings inside `{}` |
+| `dangerouslySetInnerHTML` | **No** | Full DOM XSS (`<img onerror=...>`, `<svg onload=...>`) | Sanitize with `DOMPurify.sanitize()` right before render |
+| `<a href={url}>` / `<iframe src={url}>` | **Partial / No** | `javascript:` or `data:text/html` URI execution | Parse with `new URL()` and allowlist `http:` / `https:` |
+| `ref.current.innerHTML = str` | **No** | Direct imperative DOM XSS bypassing React | Use `textContent` or sanitize with DOMPurify |
+| `import.meta.env.VITE_*` / `NEXT_PUBLIC_*` | **No** | Inlined verbatim into public `.js` bundle | Keep secrets on the server; proxy via `/api/*` |
+
+## The Raw HTML Escape Hatch: `dangerouslySetInnerHTML`
+
+Whenever product requirements demand rendering rich HTML or converted Markdown, `dangerouslySetInnerHTML` hands raw strings straight to the browser's `innerHTML` parser.
+
+**❌ Naive: Injecting unsanitized HTML into the DOM**
+
+::code-wrapper{language="javascript"}
 ```javascript
-// React automatically escapes all values rendered in {}.
-// This prevents XSS for the overwhelming majority of rendering.
-
-const userInput = '<script>alert("xss")</script>'
-
-function SafeComponent() {
-  return <div>{userInput}</div>
-  // Renders as literal text: <script>alert("xss")</script>
-  // The script is NOT executed — React escapes <, >, &, ", ' in string values.
-}
-
-// The escaping happens because React uses textContent (not innerHTML) for string
-// children. The browser treats the content as text, not as HTML markup.
-```
-::
-
-## The Escape Hatch: dangerouslySetInnerHTML
-
-::code-wrapper{language="javascript" filename="dangerously_set_inner_html.js"}
-```javascript
-// ANTI-PATTERN: dangerouslySetInnerHTML with user-controlled content
-function UnsafeComment({ content }) {
-  return <div dangerouslySetInnerHTML={{ __html: content }} />
-  // If `content` comes from a user and contains <img onerror=alert(1) src=x>,
-  // it EXECUTES the onerror handler. This is a direct XSS vector.
-}
-
-// PRODUCTION: sanitize before injecting, using a trusted library
-import DOMPurify from 'dompurify'
-
-function SafeComment({ content }) {
-  const clean = DOMPurify.sanitize(content, {
-    ALLOWED_TAGS: ['b', 'i', 'em', 'strong', 'a', 'p', 'br'],
-    ALLOWED_ATTR: ['href', 'target', 'rel'],
-  })
-  return <div dangerouslySetInnerHTML={{ __html: clean }} />
-  // DOMPurify strips event handlers, javascript: URLs, and disallowed tags.
-  // NEVER use dangerouslySetInnerHTML without sanitization — the name is a warning.
+function UnsafeComment({ html }) {
+  return <div dangerouslySetInnerHTML={{ __html: html }} />
 }
 ```
 ::
 
-## URL / href Injection
-
-::code-wrapper{language="javascript" filename="href_injection.js"}
-```javascript
-// ANTI-PATTERN: user-controlled href without validation
-function UserLink({ href, children }) {
-  return <a href={href}>{children}</a>
-  // If href = "javascript:alert(document.cookie)" → clicking the link executes JS.
-  // If href = "data:text/html,<script>alert(1)</script>" → same.
-}
-
-// PRODUCTION: validate the protocol
-function SafeLink({ href, children, ...props }) {
-  // Only allow http, https, mailto, tel — block javascript:, data:, vbscript:
-  const SAFE_PROTOCOLS = ['http:', 'https:', 'mailto:', 'tel:']
-  const url = new URL(href, window.location.origin)  // resolve relative URLs
-  if (!SAFE_PROTOCOLS.includes(url.protocol)) {
-    return null  // or render as plain text
-  }
-  // Additional check: block data: URIs even if someone adds them to the allowlist
-  if (url.protocol === 'data:' && !href.startsWith('data:image/')) {
-    return null
-  }
-  return <a href={href} rel="noopener noreferrer" target="_blank" {...props}>{children}</a>
-}
-```
-::
-
-## Content Security Policy (CSP)
-
-::code-wrapper{language="text" filename="csp_header.txt"}
-```text
-# CSP header — defense in depth against XSS even if a sanitization bug exists.
-# Set as a response header: Content-Security-Policy: ...
-
-# STRICT (recommended for React apps):
-default-src 'self';
-script-src 'self';
-style-src 'self' 'unsafe-inline';  # React injects styles inline — 'unsafe-inline' needed for styles
-img-src 'self' data: https:\;
-connect-src 'self' https://api.example.com\;
-font-src 'self' https://fonts.gstatic.com\;
-frame-ancestors 'none';  # clickjacking protection
-base-uri 'self';
-form-action 'self';
-
-# For apps using nonces (if you can't avoid inline scripts):
-# script-src 'self' 'nonce-{RANDOM}'
-# Each <script> tag must include nonce="{RANDOM}" — nonces are unique per request.
-```
-::
-
-## Dependency Auditing
-
-::code-wrapper{language="bash" filename="dependency_audit.sh"}
-```bash
-# Check for known vulnerabilities in dependencies
-npm audit
-
-# Fix automatically where possible
-npm audit fix
-
-# Check for specific package: does it have known CVEs?
-npm audit --audit-level=high
-
-# Use Snyk for deeper scanning (catches more than npm audit)
-npx snyk test
-
-# Lockfile discipline: commit package-lock.json (or yarn.lock / pnpm-lock.yaml)
-# to ensure CI and production install the EXACT same versions.
-# NEVER run `npm install` without --save-exact or caret ranges you haven't reviewed.
-```
-::
-
-## Client-Side Security Limitations
-
-::code-wrapper{language="javascript" filename="client_limitations.js"}
-```javascript
-// CRITICAL MINDSET: anything in the client bundle is PUBLIC.
-// Never put secrets, API keys, or passwords in React source code.
-
-// ANTI-PATTERN: API key in client-side code
-const API_KEY = 'sk-live-1234567890'  // ← visible in the browser bundle to anyone
-fetch(`https://api.example.com/data?key=${API_KEY}`)
-
-// PRODUCTION: proxy through your backend
-fetch('/api/data')  // your server adds the API key server-side
-// The key never reaches the browser. The browser only talks to YOUR server.
-
-// Even "hidden" env vars (import.meta.env.VITE_API_KEY) are embedded in the
-// client bundle at build time — they're not secrets, they're build-time constants.
-// Only env vars WITHOUT the VITE_ prefix stay server-side in SSR frameworks.
-
-// NEVER trust client-side validation alone — always validate on the server.
-// Client validation is for UX (instant feedback), not security (trivially bypassed).
-```
-::
-
-## 💡 Tips & Tricks
-
-::code-wrapper{language="javascript" filename="tips.js"}
-```javascript
-// [Safety] React's automatic escaping covers 99% of XSS scenarios. The danger
-// zones are: dangerouslySetInnerHTML, href={userInput}, and eval/execScript.
-// Audit these three patterns regularly.
-
-// [Idiom] For rich-text rendering from user input, use a library (DOMPurify,
-// sanitize-html) — never try to write your own HTML sanitizer. Regex-based
-// sanitizers are bypassable.
-
-// [Safety] Add rel="noopener noreferrer" to all target="_blank" links. Without
-// it, the opened page can access window.opener (your original window) — a
-// reverse tabnabbing attack.
-
-// [Debug] Check your production bundle for secrets: search the built JS files
-// for any string that looks like a key, token, or password. If it's in the
-// bundle, it's public.
-
-// [Idiom] Use HTTP-only cookies for auth tokens instead of localStorage.
-// HTTP-only cookies can't be read by JavaScript (document.cookie) — immune to
-// XSS-based token theft. localStorage tokens are readable by any script on the page.
-```
-::
-
-## ⚠️ Edge Cases & Gotchas
-
-::code-wrapper{language="javascript" filename="edge_cases.js"}
-```javascript
-// [Gotcha] dangerouslySetInnerHTML bypasses ALL of React's escaping. The prop
-// name is a warning for a reason — it means "I take responsibility for this
-// being safe." Always sanitize with DOMPurify, never trust user content directly.
-
-// [Gotcha] href injection works with ANY attribute that accepts a URL:
-// <a href={x}>, <img src={x}>, <iframe src={x}>, <form action={x}>, <link href={x}>.
-// Validate the protocol on ALL of these, not just <a href>.
-
-// [Gotcha] CSS injection via style={{...}} is limited (React uses inline styles,
-// not CSS text), but className={userInput} can inject arbitrary class names.
-// This isn't XSS, but it can enable CSS-based attacks (data exfiltration via
-// attribute selectors + background-image URLs on internal-facing apps).
-
-// [Gotcha] target="_blank" without rel="noopener" is a reverse tabnabbing vector.
-// The opened page can redirect your original tab to a phishing site via
-// window.opener.location = 'phishing.com'. React 18+ adds rel="noopener" by
-// default for target="_blank" — but older versions don't.
-
-// [Safety] PostMessage events: if your app uses window.postMessage for cross-origin
-// communication, ALWAYS verify event.origin before trusting event.data.
-// window.addEventListener('message', e => { if (e.origin !== 'https://trusted.com') return; ... })
-```
-::
-
-## 🧠 Spot the Bug
-
-A blog renders user-submitted comments with rich text (bold, links). The developer uses `dangerouslySetInnerHTML` because the content comes from "trusted" admin users:
-
-::code-wrapper{language="javascript" filename="spot_the_bug.js"}
-```javascript
-function Comment({ content }) {
-  // Content comes from admin users — "trusted"
-  return <div dangerouslySetInnerHTML={{ __html: content }} />
-}
-```
-::
-
-What's the risk?
-
-<details>
-<summary>Answer</summary>
-
-"Trusted" is not a security boundary — admin accounts can be compromised, and stored XSS in admin content affects every user who views the comment. If an attacker compromises an admin account (or an admin pastes content from an untrusted source), the `content` can contain `<script>`, `<img onerror=...>`, or `<a href="javascript:...">` tags that execute in every visitor's browser.
-
-**Fix**: sanitize with DOMPurify regardless of the source:
+**✅ Pro Fix: Strict allowlist sanitization with DOMPurify**
 
 ::code-wrapper{language="javascript"}
 ```javascript
 import DOMPurify from 'dompurify'
 
-function Comment({ content }) {
-  const clean = DOMPurify.sanitize(content, {
-    ALLOWED_TAGS: ['b', 'i', 'em', 'strong', 'a', 'p', 'br', 'ul', 'ol', 'li'],
-    ALLOWED_ATTR: ['href', 'target', 'rel'],
+function SafeComment({ html }) {
+  const clean = DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: ['b', 'i', 'em', 'strong', 'a', 'p', 'br', 'code'],
+    ALLOWED_ATTR: ['href', 'rel'],
   })
   return <div dangerouslySetInnerHTML={{ __html: clean }} />
 }
 ```
 ::
 
-The lesson: never bypass React's escaping without sanitization, regardless of the content source. "Trusted" users can be compromised, and stored XSS is the most dangerous type — it persists and affects every viewer.
+**Why**: Even without `<script>` tags (which browsers ignore when inserted via `innerHTML` per the HTML5 spec), attackers execute arbitrary JS through `<img src=x onerror="fetch(...)">` or `<svg onload="...">`. `DOMPurify` parses the markup into an inert DOM tree and strips every event handler, dangerous tag, and `javascript:` attribute before React touches it.
 
-</details>
+## URL & `href` Protocol Injection
 
-## Key Takeaways
+React escapes quotes inside attributes (`href={userUrl}` cannot break out of the `href="..."` attribute), **but the URL value itself is still interpreted by the browser when clicked or loaded**.
 
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
+**❌ Naive: Prefix string check or unvalidated `href`**
+
+::code-wrapper{language="javascript"}
 ```javascript
-// 1. React automatically escapes all {} values — XSS is prevented by default.
-//   The escape hatches that bypass this: dangerouslySetInnerHTML, href={url},
-//   and eval/execScript. Audit these patterns regularly.
-
-// 2. dangerouslySetInnerHTML REQUIRES sanitization (DOMPurify). The name is a
-//    warning. "Trusted" source is not a security boundary — admins can be compromised.
-
-// 3. URL injection: validate protocol on ALL URL attributes (href, src, action).
-//    Block javascript:, data: (except images), vbscript:. Use new URL() to parse.
-
-// 4. CSP headers are defense-in-depth — even if a sanitization bug exists, CSP
-//    blocks inline script execution. Set script-src 'self' (or nonce-based).
-
-// 5. Client bundle is PUBLIC — never put secrets in React source. Proxy through
-//   your backend. Use HTTP-only cookies for auth tokens (immune to XSS theft).
-//   Client-side validation is UX, not security — always validate on the server.
+function BadLink({ url, children }) {
+  if (url.startsWith('javascript:')) return null
+  return <a href={url}>{children}</a>
+}
 ```
 ::
+
+**✅ Pro Fix: Canonical `URL` parsing with strict protocol allowlisting**
+
+::code-wrapper{language="javascript"}
+```javascript
+const SAFE_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:'])
+
+function SafeLink({ href, children }) {
+  let parsed
+  try { parsed = new URL(href, window.location.origin) } catch { return null }
+  if (!SAFE_PROTOCOLS.has(parsed.protocol)) return null
+  return <a href={parsed.href} target="_blank" rel="noopener noreferrer">{children}</a>
+}
+```
+::
+
+**Why**: Attackers bypass `url.startsWith('javascript:')` effortlessly with uppercase letters, leading control characters, or HTML whitespace (`"  JaVaScRiPt:alert(1)"` or `"\tjavascript:alert(1)"`). The native `new URL()` parser normalizes case, strips leading/tab whitespace per the WHATWG URL standard, and exposes the true canonical `parsed.protocol`.
+
+## Client Bundle Secrets & Auth Storage
+
+Every byte imported by a Client Component is shipped to the user's browser and readable in DevTools Sources. Environment prefixes like `VITE_` or `NEXT_PUBLIC_` are **build-time string replacements**, not secret vaults.
+
+**❌ Naive: Bundling API keys and storing JWTs in `localStorage`**
+
+::code-wrapper{language="javascript"}
+```javascript
+const token = localStorage.getItem('auth_jwt') // Any XSS script reads this instantly
+fetch(`https://api.vendor.com/pay?key=${import.meta.env.VITE_SECRET_KEY}`)
+```
+::
+
+**✅ Pro Fix: Backend BFF proxy with `HttpOnly` session cookies**
+
+::code-wrapper{language="javascript"}
+```javascript
+// Browser calls your own backend; server attaches vendor key & reads HttpOnly cookie
+const res = await fetch('/api/pay', {
+  method: 'POST',
+  credentials: 'same-origin',
+})
+```
+::
+
+**Why**: `localStorage` is readable by any JavaScript running on your origin (one XSS bug or compromised npm package drains every active user token). An `HttpOnly; Secure; SameSite=Lax` cookie is invisible to `document.cookie` while automatically authenticating same-origin `/api/*` requests—provided your backend enforces CSRF defenses on state-changing endpoints.
+
+## Defense-in-Depth: Content Security Policy (CSP) & Dependency Audits
+
+Even if an XSS payload slips past sanitization, a strict **Content Security Policy** HTTP response header instructs the browser to refuse executing unauthorized inline scripts or exfiltrating data to attacker domains.
+
+::code-wrapper{language="ini" filename="csp-response-header.ini"}
+```ini
+Content-Security-Policy:
+  default-src 'self';
+  script-src 'self' 'nonce-rAnd0mPerReq';
+  style-src 'self' 'unsafe-inline';
+  img-src 'self' data: https:;
+  connect-src 'self' https://api.example.com;
+  frame-ancestors 'none';
+  base-uri 'self';
+```
+::
+
+Pair CSP with automated supply-chain hygiene in CI so vulnerable transitive packages fail the build before reaching production:
+
+::code-wrapper{language="bash" filename="ci-security.sh"}
+```bash
+npm ci                        # Enforce exact lockfile hashes from package-lock.json
+npm audit --audit-level=high  # Fail CI on high/critical CVEs
+```
+::
+
+## 💡 Tips & Tricks
+
+- **Safety**: Never write regex-based HTML sanitizers—nested tags like `<scr<script>ipt>` and malformed SVG attributes defeat regexes reliably. Always delegate to `DOMPurify` (and `isomorphic-dompurify` when rendering on Node/SSR).
+- **Safety**: Audit all URL-bearing props across your design system—`<a href>`, `<iframe src>`, `<form action>`, `<button formAction>`, and `<object data>` all accept dangerous URI schemes if unvalidated.
+- **Operations**: Search your production `dist/` assets in CI for accidental secret leaks before deploying:
+
+::code-wrapper{language="bash"}
+```bash
+grep -RInE "(sk_live_|ghp_|AKIA[0-9A-Z]{16})" dist/ && exit 1 || true
+```
+::
+
+- **Idiom**: When listening to `window.addEventListener('message', handler)` for cross-window `postMessage` workflows, check `event.origin` against an exact allowlist as line 1 of the handler.
+
+::code-wrapper{language="javascript"}
+```javascript
+window.addEventListener('message', (e) => {
+  if (e.origin !== 'https://checkout.trusted.com') return
+  handleCheckoutResult(e.data)
+})
+```
+::
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Gotcha**: SSR frameworks that serialize initial state into an inline `<script>window.__DATA__ = ${JSON.stringify(data)}</script>` suffer full XSS if `data` contains `"</script><script>alert(1)</script>"`, because the browser's HTML parser closes the `<script>` tag before JS even parses! Escape `<` as `\u003c`:
+
+::code-wrapper{language="javascript"}
+```javascript
+const safeJson = JSON.stringify(initialState).replace(/</g, '\\u003c')
+```
+::
+
+- **Gotcha**: In React Server Components (Next.js App Router), passing a full database user record from a Server Component into a Client Component prop (`<ProfileCard user={dbUser} />`) serializes *every* field—including `passwordHash` or `stripeSecret`—into the public RSC flight payload visible in the Network tab. Map to a minimal DTO or guard server modules with `import 'server-only'`.
+- **Gotcha**: `<iframe srcDoc={userHtml} />` executes scripts inside your **own origin** unless you lock it down with an empty `sandbox=""` attribute (never combine `allow-scripts` and `allow-same-origin` on untrusted `srcDoc` content, or the iframe can remove its own sandbox attribute!).
+- **Gotcha**: Spreading untrusted JSON directly onto DOM elements (`<div {...untrustedProps} />`) lets an attacker pass `{ dangerouslySetInnerHTML: { __html: '<img src=x onerror=alert(1)>' } }` in the JSON payload and trigger XSS without your source code ever mentioning `dangerouslySetInnerHTML`! Always destructure explicit, known props.
+
+## 🔍 Spot the Bug
+
+An internal dashboard renders rich announcements authored only by authenticated staff members, so the team skips sanitization because "the API only returns admin-created HTML":
+
+::code-wrapper{language="javascript"}
+```javascript
+function StaffBanner({ announcement }) {
+  return (
+    <section className="banner">
+      <div dangerouslySetInnerHTML={{ __html: announcement.bodyHtml }} />
+    </section>
+  )
+}
+```
+::
+
+<details>
+<summary>Answer</summary>
+
+"Internal/admin-only content" is **not a sanitization boundary**—it turns any single compromised staff account, poisoned webhook, or copy-pasted third-party snippet into **Stored XSS** executing inside every administrator's browser session simultaneously.
+
+Always sanitize untrusted or database-stored HTML right at the sink (or transform Markdown into React elements without raw HTML enabled):
+
+::code-wrapper{language="javascript"}
+```javascript
+import DOMPurify from 'dompurify'
+
+function StaffBanner({ announcement }) {
+  const safeHtml = DOMPurify.sanitize(announcement.bodyHtml)
+  return <section className="banner" dangerouslySetInnerHTML={{ __html: safeHtml }} />
+}
+```
+::
+
+</details>

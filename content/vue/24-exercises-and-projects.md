@@ -7,495 +7,346 @@ tags: ["exercises", "projects"]
 
 # 24 — Exercises & Projects
 
+Isolated features are easy; real applications break at the seams where reactivity meets network latency, browser storage, server hydration, and type boundaries. These four capstone architectures combine everything you have learned into production-ready blueprints. Under the hood, a Staff Vue engineer treats every feature as an isolated reactive state machine with explicit lifecycle cleanup, deterministic SSR data keys, and zero-overhead compile-time generics.
+
 **Practice goal** · Cancel a pending search and ignore a late response.
 
 ## Quick prediction
 
-What happens in this Vue example?
+What happens when the user types rapidly into `search` in this Vue 3.5+ watcher?
 
 ::code-wrapper{language="typescript"}
 ```typescript
-watch(search, (q, _, cleanup) => { const id = setTimeout(() => load(q), 250); cleanup(() => clearTimeout(id)) })
+watch(search, (q) => {
+  const ctrl = new AbortController()
+  const id = setTimeout(() => load(q, ctrl.signal), 250)
+  onWatcherCleanup(() => { clearTimeout(id); ctrl.abort() })
+})
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Cancels a pending timer when the query changes. Abort in-flight requests separately to prevent stale results.
+Each keystroke within 250 ms clears the previous debounce timer before `load()` ever fires. If 250 ms already elapsed and a fetch is in flight when the user types again, `ctrl.abort()` cancels that request immediately so a slow older response can never overwrite newer results.
 
 </details>
 
 ## Project 1 — Reactive Kanban Board
 
+A Kanban board needs normalized state, O(N) column grouping, atomic card moves, and persistence that does not block the main thread. Beginners often store nested card objects directly inside each column and save synchronously on every mutation.
+
+### State Shape & Derived Grouping
+
+Keep `columns` and `cards` flat so moving a card or editing its title never requires scanning deeply nested arrays. Derive the grouped view with `computed`.
+
+❌ **Naive: Filtering inside the template per column**
+
+::code-wrapper{language="html"}
+```html
+<div v-for="col in columns" :key="col.id">
+  <CardItem v-for="c in cards.filter(x => x.columnId === col.id)" :key="c.id" />
+</div>
+```
+::
+
+✅ **Pro Fix: Single-pass `computed` lookup map**
+
 ::code-wrapper{language="typescript" filename="kanban/useBoard.ts"}
 ```typescript
-import { ref, computed, watch, type Ref } from 'vue'
+const cardsByColumn = computed(() => {
+  const map = new Map<string, Card[]>(columns.value.map(c => [c.id, []]))
+  for (const card of cards.value) map.get(card.columnId)?.push(card)
+  for (const list of map.values()) list.sort((a, b) => a.order - b.order)
+  return map
+})
+```
+::
 
-// ── Capstone: build a Kanban board with drag-and-drop, persistence ──
-// Concepts: reactive state, computed derived state, watch for persistence,
-// composable composition, scoped slots for column rendering.
+**Why**: Filtering inside `v-for` re-runs O(C × N) array allocations on every unrelated component re-render. A `computed` `Map` caches the grouped, sorted lists and only recomputes when `columns` or `cards` actually mutate.
 
-interface Column {
-  id: string
-  title: string
-  cardIds: string[]
-}
+### Atomic Card Movement
 
-interface Card {
-  id: string
-  title: string
-  description: string
-  columnId: string
-  order: number
-  createdAt: number
-}
+When dragging a card across columns, splice its ID into the target position and re-index `order` sequentially so sort order never drifts.
 
-export function useKanbanBoard() {
-  const columns: Ref<Column[]> = ref([])
-  const cards: Ref<Card[]> = ref([])
+::code-wrapper{language="typescript" filename="kanban/moveCard.ts"}
+```typescript
+function moveCard(cardId: string, toColId: string, toIdx: number) {
+  const card = cards.value.find(c => c.id === cardId)
+  const from = columns.value.find(c => c.id === card?.columnId)
+  const to = columns.value.find(c => c.id === toColId)
+  if (!card || !from || !to) return
 
-  // ── Computed: cards grouped by column for rendering ──
-  const cardsByColumn = computed(() => {
-    const map = new Map<string, Card[]>()
-    for (const col of columns.value) {
-      map.set(col.id, cards.value
-        .filter(c => c.columnId === col.id)
-        .sort((a, b) => a.order - b.order))
-    }
-    return map
+  from.cardIds = from.cardIds.filter(id => id !== cardId)
+  to.cardIds.splice(toIdx, 0, cardId)
+  card.columnId = toColId
+  to.cardIds.forEach((id, i) => {
+    const item = cards.value.find(c => c.id === id)
+    if (item) item.order = i
   })
-
-  // ── Move card: update column + order ────────────────────
-  function moveCard(cardId: string, toColumnId: string, toIndex: number) {
-    const card = cards.value.find(c => c.id === cardId)
-    if (!card) return
-
-    const oldColumn = columns.value.find(c => c.id === card.columnId)
-    const newColumn = columns.value.find(c => c.id === toColumnId)
-    if (!oldColumn || !newColumn) return
-
-    // Remove from old column's card list
-    oldColumn.cardIds = oldColumn.cardIds.filter(id => id !== cardId)
-
-    // Insert at new position in new column
-    newColumn.cardIds.splice(toIndex, 0, cardId)
-    card.columnId = toColumnId
-
-    // Re-order all cards in the new column
-    newColumn.cardIds.forEach((id, i) => {
-      const c = cards.value.find(card => card.id === id)
-      if (c) c.order = i
-    })
-  }
-
-  function addCard(columnId: string, title: string) {
-    const card: Card = {
-      id: crypto.randomUUID(),
-      title,
-      description: '',
-      columnId,
-      order: cards.value.filter(c => c.columnId === columnId).length,
-      createdAt: Date.now(),
-    }
-    cards.value.push(card)
-    columns.value.find(c => c.id === columnId)?.cardIds.push(card.id)
-  }
-
-  // ── Persistence: auto-save to localStorage on every change ──
-  watch([columns, cards], () => {
-    localStorage.setItem('kanban', JSON.stringify({
-      columns: columns.value,
-      cards: cards.value,
-    }))
-  }, { deep: true })
-
-  // ── Restore from localStorage on init ──────────────────
-  function loadFromStorage() {
-    const saved = localStorage.getItem('kanban')
-    if (saved) {
-      const data = JSON.parse(saved)
-      columns.value = data.columns
-      cards.value = data.cards
-    } else {
-      // Default columns
-      columns.value = [
-        { id: 'todo', title: 'To Do', cardIds: [] },
-        { id: 'progress', title: 'In Progress', cardIds: [] },
-        { id: 'done', title: 'Done', cardIds: [] },
-      ]
-    }
-  }
-
-  loadFromStorage()
-
-  return { columns, cards, cardsByColumn, moveCard, addCard }
 }
 ```
 ::
+
+### Debounced `localStorage` Persistence
+
+❌ **Naive: Synchronous deep watcher on every keystroke**
+
+::code-wrapper{language="typescript"}
+```typescript
+watch([columns, cards], () => {
+  localStorage.setItem('kanban', JSON.stringify({ columns: columns.value, cards: cards.value }))
+}, { deep: true })
+```
+::
+
+✅ **Pro Fix: Debounced persistence with cleanup**
+
+::code-wrapper{language="typescript" filename="kanban/persist.ts"}
+```typescript
+watch([columns, cards], () => {
+  const id = setTimeout(() => {
+    const payload = JSON.stringify({ columns: columns.value, cards: cards.value })
+    localStorage.setItem('kanban', payload)
+  }, 300)
+  onWatcherCleanup(() => clearTimeout(id))
+}, { deep: true })
+```
+::
+
+**Why**: `localStorage.setItem` and `JSON.stringify` are synchronous main-thread blockers. Debouncing inside `watch` with `onWatcherCleanup` coalesces rapid card edits or drag events into a single disk write.
+
+---
 
 ## Project 2 — Real-Time Chat with WebSocket
 
+A production WebSocket composable must handle connection drops with exponential backoff, buffer or reject sends when disconnected, and tear down cleanly when its owning effect scope is disposed.
+
+### Lifecycle & Exponential Backoff Reconnection
+
+| Event | State Transition | Action |
+|---|---|---|
+| `onopen` | `connected = true` | Reset `attempts = 0` and clear `error` |
+| `onmessage` | Append parsed payload | Push validated message into `messages.value` |
+| `onclose` (unexpected) | `connected = false` | Schedule retry in `min(1000 * 2^attempts, 30_000)` ms |
+| `onScopeDispose` | `disposed = true` | Cancel retry timer and close socket without reconnecting |
+
 ::code-wrapper{language="typescript" filename="chat/useChat.ts"}
 ```typescript
-import { ref, onScopeDispose, type Ref } from 'vue'
-
-// ── Capstone: real-time chat with WebSocket composable ──
-// Concepts: WebSocket lifecycle, reconnection, message buffering,
-// onScopeDispose for cleanup, reactive message list.
-
-interface ChatMessage {
-  id: string
-  userId: string
-  text: string
-  timestamp: number
-}
-
 export function useChat(roomId: string) {
-  const messages: Ref<ChatMessage[]> = ref([])
-  const connected = ref(false)
-  const error = ref<Error | null>(null)
-
-  let ws: WebSocket | null = null
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
-  let reconnectAttempts = 0
-
+  const messages = ref<ChatMessage[]>([]), connected = ref(false)
+  let ws: WebSocket | null = null, timer: ReturnType<typeof setTimeout> | undefined
+  let attempts = 0, disposed = false
   function connect() {
-    // ── Clean up existing connection ──
     ws?.close()
-
-    const url = `wss://chat.example.com/rooms/${roomId}`
-    ws = new WebSocket(url)
-
-    ws.onopen = () => {
-      connected.value = true
-      error.value = null
-      reconnectAttempts = 0  // reset on successful connect
-    }
-
-    ws.onmessage = (event) => {
-      const message: ChatMessage = JSON.parse(event.data)
-      messages.value.push(message)
-    }
-
-    ws.onerror = (e) => {
-      error.value = new Error('WebSocket error')
-    }
-
+    ws = new WebSocket(`wss://chat.example.com/rooms/${roomId}`)
+    ws.onopen = () => { connected.value = true; attempts = 0 }
+    ws.onmessage = (e) => messages.value.push(JSON.parse(e.data))
     ws.onclose = () => {
       connected.value = false
-      // ── Exponential backoff reconnection ────────────
-      if (reconnectAttempts < 5) {
-        const delay = Math.min(1000 * 2 ** reconnectAttempts, 30_000)
-        reconnectTimer = setTimeout(() => {
-          reconnectAttempts++
-          connect()
-        }, delay)
-      }
+      if (!disposed && attempts < 5) timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30_000))
     }
   }
-
-  function send(text: string) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      error.value = new Error('Not connected')
-      return
-    }
-    ws.send(JSON.stringify({ text, timestamp: Date.now() }))
-  }
-
-  // ── Cleanup: close WebSocket + clear timer on scope dispose ──
-  onScopeDispose(() => {
-    ws?.close()
-    if (reconnectTimer) clearTimeout(reconnectTimer)
-  })
-
-  connect()  // start immediately
-
-  return { messages, connected, error, send, reconnect: connect }
+  onScopeDispose(() => { disposed = true; clearTimeout(timer); ws?.close() })
+  connect()
+  return { messages, connected }
 }
 ```
 ::
+
+### Safe Outbound Messaging
+
+Always check `WebSocket.OPEN` before calling `ws.send()`. Calling `send()` while the socket is still in `CONNECTING` (`0`) throws a synchronous `InvalidStateError`.
+
+::code-wrapper{language="typescript" filename="chat/send.ts"}
+```typescript
+function send(text: string): boolean {
+  if (ws?.readyState !== WebSocket.OPEN) return false
+  ws.send(JSON.stringify({ text, timestamp: Date.now() }))
+  return true
+}
+```
+::
+
+---
 
 ## Project 3 — SSR Blog with Nuxt
 
-::code-wrapper{language="vue" filename="blog/pages/[slug].vue"}
-```vue
-<script setup>
-// ── Capstone: Nuxt SSR blog with dynamic routes, SEO, markdown ──
-// Concepts: useAsyncData for SSR data fetching, useHead for SEO,
-// markdown rendering, static generation (SSG).
+In Nuxt, dynamic content pages must fetch once on the server, serialize the payload for zero-refetch client hydration, emit reactive SEO tags, and sanitize rendered Markdown against XSS.
 
-const route = useRoute()
-const { data: post } = await useAsyncData(`post-${route.params.slug}`, async () => {
-  // ── Fetch from API during SSR, hydrate on client ──
-  const res = await $fetch(`/api/posts/${route.params.slug}`)
-  return res
-})
+### Route-Keyed SSR Fetching
 
-// ── SEO: dynamic meta tags from post data ──────────────
-useHead({
-  title: () => post.value?.title ?? 'Loading...',
-  meta: [
-    { name: 'description', content: () => post.value?.excerpt ?? '' },
-    { property: 'og:title', content: () => post.value?.title ?? '' },
-    { property: 'og:type', content: 'article' },
-  ],
-})
+❌ **Naive: Raw `$fetch` or static `useAsyncData` key**
 
-// ── Markdown rendering with sanitization ──────────────
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
-
-const renderedHtml = computed(() => {
-  if (!post.value?.content) return ''
-  return DOMPurify.sanitize(marked.parse(post.value.content))
-})
-</script>
-
-<template>
-  <article v-if="post">
-    <h1>{{ post.title }}</h1>
-    <time :datetime="post.publishedAt">{{ new Date(post.publishedAt).toLocaleDateString() }}</time>
-
-    <!-- Sanitized markdown content -->
-    <div class="prose" v-html="renderedHtml" />
-
-    <RouterLink to="/">Back to all posts</RouterLink>
-  </article>
-
-  <div v-else>Post not found</div>
-</template>
+::code-wrapper{language="typescript"}
+```typescript
+const post = await $fetch(`/api/posts/${route.params.slug}`) // Runs twice: SSR + client!
 ```
 ::
 
-::code-wrapper{language="typescript" filename="blog/server/api/posts/[slug].get.ts"}
-```typescript
-// ── Nuxt server route: API endpoint for blog posts ─────
-// File-based: server/api/posts/[slug].get.ts → GET /api/posts/:slug
+✅ **Pro Fix: Reactive getter key in `useAsyncData`**
 
+::code-wrapper{language="typescript" filename="app/pages/blog/[slug].vue"}
+```typescript
+const route = useRoute()
+const { data: post, error } = await useAsyncData(
+  () => `post:${route.params.slug}`,
+  () => $fetch(`/api/posts/${route.params.slug}`)
+)
+```
+::
+
+**Why**: Calling `$fetch` directly in `<script setup>` executes on the server and *again* during client hydration (double network hit + potential hydration mismatch). `useAsyncData` serializes the SSR response into `window.__NUXT__` and re-fetches automatically when the reactive key getter changes across client routes.
+
+### Reactive SEO & XSS-Safe Markdown
+
+Use getter functions inside `useHead` so meta tags update dynamically on client-side navigation, and always sanitize HTML before binding to `v-html`.
+
+::code-wrapper{language="typescript" filename="app/pages/blog/[slug]-seo.ts"}
+```typescript
+useHead({
+  title: () => post.value?.title ?? 'Post Not Found',
+  meta: [{ name: 'description', content: () => post.value?.excerpt ?? '' }],
+})
+
+const safeHtml = computed(() =>
+  post.value?.content ? DOMPurify.sanitize(marked.parse(post.value.content) as string) : ''
+)
+```
+::
+
+::code-wrapper{language="html" filename="app/pages/blog/[slug]-template.html"}
+```html
+<article v-if="post">
+  <h1>{{ post.title }}</h1>
+  <div class="prose" v-html="safeHtml" />
+</article>
+<p v-else-if="error">Post not found.</p>
+```
+::
+
+### Nitro Server Endpoint
+
+Server routes in `server/api/` map file names directly to HTTP verbs (`[slug].get.ts` → `GET /api/posts/:slug`) and return structured HTTP errors via `createError`.
+
+::code-wrapper{language="typescript" filename="server/api/posts/[slug].get.ts"}
+```typescript
 export default defineEventHandler(async (event) => {
   const slug = getRouterParam(event, 'slug')
-
-  // ── Fetch from database (parameterized query — injection-safe) ──
   const post = await db.prepare('SELECT * FROM posts WHERE slug = ?').get(slug)
-
-  if (!post) {
-    throw createError({
-      statusCode: 404,
-      statusMessage: 'Post not found',
-    })
-  }
-
+  if (!post) throw createError({ statusCode: 404, statusMessage: 'Post not found' })
   return post
 })
 ```
 ::
 
+---
+
 ## Project 4 — Component Library with TypeScript Generics
 
-::code-wrapper{language="vue" filename="library/DataSelect.vue"}
-```vue
-<script setup lang="ts" generic="T extends { id: string }">
-// ── Capstone: reusable type-safe DataSelect component ──
-// Concepts: generic components (3.3+), defineModel, defineEmits,
-// typed props with generics, composable integration.
+Vue 3.3+ `<script setup lang="ts" generic="T">` lets you build reusable UI primitives (`DataSelect`, `DataTable`) where TypeScript infers row and key types directly from the props passed at the call site.
 
-// ── Generic prop: T extends { id: string } constrains the item type ──
-// Parent: <DataSelect :items="users" v-model="selectedUserId" />
-// T is inferred as User (where User has an id property).
-const props = defineProps<{
-  items: T[]
-  labelKey: keyof T  // which property to display as the label
-  placeholder?: string
-}>()
+### Generic `DataSelect` with `defineModel`
 
-const model = defineModel<string>()  // selected id (string)
+Constrain `T extends { id: string }` so the component knows every item has a unique `id`, while restricting `labelKey` to valid keys of `T`.
 
-// ── Computed: selected item object (derived from id + items) ──
-const selectedItem = computed(() =>
-  props.items.find(item => item.id === model.value) ?? null
-)
-
-// ── Computed: display labels ────────────────────────────
-const labels = computed(() =>
-  props.items.map(item => ({
-    id: item.id,
-    label: String(item[props.labelKey]),  // cast to string for display
-  }))
-)
-
+::code-wrapper{language="typescript" filename="library/DataSelect.ts"}
+```typescript
+// Inside <script setup lang="ts" generic="T extends { id: string }">
+const props = defineProps<{ items: T[]; labelKey: keyof T; placeholder?: string }>()
+const model = defineModel<string>()
 const isOpen = ref(false)
 
-function select(id: string) {
-  model.value = id  // defineModel handles the emit automatically
-  isOpen.value = false
-}
-
-function close() { isOpen.value = false }
-
-// ── Click outside: close dropdown when clicking elsewhere ──
-const rootRef = ref<HTMLElement | null>(null)
-onClickOutside(rootRef, close)
-</script>
-
-<template>
-  <div ref="rootRef" class="data-select">
-    <button @click="isOpen = !isOpen">
-      {{ selectedItem ? selectedItem[labelKey] : placeholder ?? 'Select...' }}
-    </button>
-
-    <ul v-if="isOpen" class="options">
-      <li
-        v-for="item in items"
-        :key="item.id"
-        @click="select(item.id)"
-        :class="{ selected: item.id === model }"
-      >
-        {{ item[labelKey] }}
-      </li>
-    </ul>
-  </div>
-</template>
+const selected = computed(() => props.items.find(i => i.id === model.value) ?? null)
+function select(id: string) { model.value = id; isOpen.value = false }
 ```
 ::
 
-::code-wrapper{language="vue" filename="library/DataTable.vue"}
-```vue
-<script setup lang="ts" generic="T extends Record<string, any>">
-// ── Generic DataTable: type-safe columns + data ──
-// Concepts: generic components, scoped slots with typed props,
-// dynamic column configuration, renderless data layer.
+::code-wrapper{language="html" filename="library/DataSelect.html"}
+```html
+<div class="data-select">
+  <button type="button" @click="isOpen = !isOpen">
+    {{ selected ? selected[labelKey] : (placeholder ?? 'Select...') }}
+  </button>
+  <ul v-if="isOpen">
+    <li v-for="item in items" :key="item.id" @click="select(item.id)">
+      {{ item[labelKey] }}
+    </li>
+  </ul>
+</div>
+```
+::
 
-interface Column<K extends string> {
-  key: K
-  label: string
-  sortable?: boolean
-}
+### Generic `DataTable` with `defineSlots` & Immutable Sort
 
-const props = defineProps<{
-  data: T[]
-  columns: Column<keyof T & string>[]
-}>()
+❌ **Naive: Sorting `props.data` in place and untyped slots**
 
-const sortBy = ref<keyof T | null>(null)
-const sortDir = ref<'asc' | 'desc'>('asc')
+::code-wrapper{language="typescript"}
+```typescript
+const sorted = computed(() => props.data.sort((a, b) => (a[key] > b[key] ? 1 : -1)))
+```
+::
 
-// ── Computed: sorted data (immutable — doesn't mutate prop) ──
-const sortedData = computed(() => {
-  if (!sortBy.value) return props.data
-  return [...props.data].sort((a, b) => {
-    const av = a[sortBy.value!]
-    const bv = b[sortBy.value!]
-    const cmp = av < bv ? -1 : av > bv ? 1 : 0
-    return sortDir.value === 'asc' ? cmp : -cmp
-  })
+✅ **Pro Fix: Copy-before-sort (`toSorted`) + `defineSlots` for typed `#cell`**
+
+::code-wrapper{language="typescript" filename="library/DataTable.ts"}
+```typescript
+// Inside <script setup lang="ts" generic="T extends Record<string, unknown>">
+const props = defineProps<{ data: T[]; columns: { key: keyof T & string; label: string }[] }>()
+defineSlots<{ cell(props: { row: T; key: keyof T & string; value: T[keyof T] }): any }>()
+
+const sortBy = ref<(keyof T & string) | null>(null)
+const sorted = computed(() => {
+  const k = sortBy.value
+  return k ? props.data.toSorted((a, b) => (a[k] < b[k] ? -1 : a[k] > b[k] ? 1 : 0)) : props.data
 })
+```
+::
 
-function toggleSort(col: Column<keyof T & string>) {
-  if (!col.sortable) return
-  if (sortBy.value === col.key) {
-    sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
-  } else {
-    sortBy.value = col.key
-    sortDir.value = 'asc'
-  }
-}
+**Why**: `Array.prototype.sort()` mutates the source array in place — violating Vue's one-way data flow and triggering unexpected parent watchers. `toSorted()` returns a fresh sorted shallow copy, and `defineSlots` propagates `T` directly into the parent's `#cell="{ row, value }"` template scope.
 
-// ── Scoped slot: pass row + column data to parent for custom rendering ──
-// Parent: <DataTable :data="users" :columns="cols">
-//   <template #cell="{ row, column, value }">{{ value }}</template>
-// </DataTable>
-</script>
-
-<template>
-  <table>
-    <thead>
-      <tr>
-        <th
-          v-for="col in columns"
-          :key="col.key"
-          @click="toggleSort(col)"
-          :class="{ sortable: col.sortable }"
-        >
-          {{ col.label }}
-          <span v-if="sortBy === col.key">{{ sortDir === 'asc' ? '↑' : '↓' }}</span>
-        </th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr v-for="(row, index) in sortedData" :key="index">
-        <td v-for="col in columns" :key="col.key">
-          <!-- Scoped slot: parent gets row, column, and value ── -->
-          <slot name="cell" :row="row" :column="col" :value="row[col.key]">
-            {{ row[col.key] }}  <!-- default rendering if slot not filled -->
-          </slot>
-        </td>
-      </tr>
-    </tbody>
-  </table>
-</template>
+::code-wrapper{language="html" filename="library/DataTable.html"}
+```html
+<table>
+  <thead>
+    <tr><th v-for="c in columns" :key="c.key" @click="sortBy = c.key">{{ c.label }}</th></tr>
+  </thead>
+  <tbody>
+    <tr v-for="(row, i) in sorted" :key="i">
+      <td v-for="c in columns" :key="c.key">
+        <slot name="cell" :row="row" :key="c.key" :value="row[c.key]">{{ row[c.key] }}</slot>
+      </td>
+    </tr>
+  </tbody>
+</table>
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-// ── 1. Generic components: use <script setup generic="T"> for type-safe reuse ──
-// T is inferred from props — no manual type annotation needed at call site.
-// Constraint: generic="T extends { id: string }" ensures T has an id property.
-
-// ── 2. Persistence with watch deep:true — auto-save on any nested change ──
-// watch(state, saveToStorage, { deep: true }) — fires on any nested mutation.
-// Debounce the save for frequent updates (don't write to localStorage per keystroke).
-
-// ── 3. WebSocket reconnection: exponential backoff with max attempts ──
-// delay = min(1000 * 2^attempts, 30_000) — caps at 30s, gives up after N tries.
-// Reset attempts to 0 on successful connection.
-
-// ── 4. Nuxt useAsyncData: unique key per route for cache isolation ──
-// useAsyncData(`post-${slug}`, fetcher) — each post has its own cache entry.
-// Without unique keys, navigating between posts shows stale data.
-
-// ── 5. Component library: expose API via defineExpose + TypeScript ──
-// Generic components can expose typed methods (validate, focus, reset) for
-// parent use via template refs — fully type-checked at the call site.
-```
-::
+- **Type Safety**: Use `<script setup lang="ts" generic="T extends { id: string }">` with `defineSlots` so consumers get autocomplete on both props and scoped slot variables without manual type casting.
+- **Performance**: Debounce `localStorage` writes inside `watch` (250–500 ms) or offload large board state to IndexedDB; synchronous `JSON.stringify` on large reactive graphs drops animation frames during drag-and-drop.
+- **Resilience**: Cap WebSocket exponential backoff with jitter (`Math.min(1000 * 2 ** attempts, 30_000) + Math.random() * 250`) so thousands of clients do not stampede your server simultaneously after a deploy.
+- **Caching**: Always give Nuxt `useAsyncData` a route-derived getter key (`() => \`post:\${route.params.slug}\``) so navigating from `/blog/a` to `/blog/b` never renders stale cached payload from post A.
+- **Idiom**: Use `onScopeDispose` instead of `onUnmounted` inside framework-agnostic composables (`useChat`, `useKanbanBoard`) so cleanup works inside Pinia setup stores and standalone `effectScope()` blocks too.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
-```typescript
-// ── 1. Generic components: T is erased at runtime — no instanceof checks ──
-// generic="T" exists only at compile time. At runtime, all generics are `any`.
-// Don't rely on T for runtime logic — use props for runtime values.
+- **Runtime Erasure**: Generic `T` in `<script setup generic="T">` vanishes at compile time. Never attempt `item instanceof T` or runtime type checks on `T`; pass an explicit validator prop or key string when runtime branching is required.
+- **Zombie Sockets**: Calling `ws.close()` during unmount still fires `ws.onclose` asynchronously. Without a `disposed` boolean guard, your `onclose` backoff handler will silently spawn a zombie WebSocket in the background!
+- **Serialization Loss**: `JSON.stringify` turns `Date` into ISO strings, `Map`/`Set` into `{}`, and drops `undefined` keys. Store plain primitives (`timestamp: number`, `ids: string[]`) in persisted state.
+- **SSR 500 Crashes**: If `useAsyncData`'s fetcher throws an unhandled error during SSR, Nuxt aborts rendering unless you handle the `error` ref returned by `useAsyncData` instead of letting an awaited `$fetch` reject raw in setup.
+- **HTML5 Drag Trap**: Native `drop` events never fire unless `dragover` explicitly calls `event.preventDefault()`.
 
-// ── 2. WebSocket: onclose fires even on intentional close() ──
-// If you close() on unmount, onclose still fires → triggers reconnection.
-// Set a flag (intentionalClose = true) before close() and check in onclose.
-
-// ── 3. localStorage persistence: non-serializable values break ──
-// Date objects → strings, Map/Set → {}, class instances lose methods.
-// Use a replacer/reviver in JSON.stringify/parse, or store primitives only.
-
-// ── 4. Nuxt useAsyncData: errors during SSR crash the page ──
-// If the fetcher throws on server, the entire page render fails (500).
-// Wrap in try/catch, or use the `default` option for fallback data.
-
-// ── 5. Kanban drag-and-drop: HTML5 drag events are finicky ──
-// dragstart, dragover (preventDefault!), drop — order and preventDefault matter.
-// Use a library (vuedraggable, @vueuse/integrations/useSortable) for reliability.
-
-// ── 6. Component library generics: scoped slot props are NOT typed with T ──
-// <slot :row="row" /> — row is T, but the parent's slot prop is `any` unless
-// the parent explicitly types it. Vue 3.4+ improves this with defineSlots.
+::code-wrapper{language="html"}
+```html
+<section @dragover.prevent @drop="onDrop($event, col.id)" />
 ```
 ::
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A WebSocket chat reconnects even after the user intentionally navigates away.
+A WebSocket chat composable keeps reconnecting in the background even after the user leaves the chat page. Why?
 
 ::code-wrapper{language="typescript" filename="WSBug.ts"}
 ```typescript
@@ -503,45 +354,31 @@ let ws: WebSocket | null = null
 
 function connect() {
   ws = new WebSocket(url)
-  ws.onclose = () => {
-    // ⚠️ Reconnects even after intentional close() on unmount
-    setTimeout(connect, 1000)
-  }
+  ws.onclose = () => setTimeout(connect, 1000)
 }
 
-onScopeDispose(() => {
-  ws?.close()  // this triggers onclose → reconnection!
-})
+onScopeDispose(() => ws?.close())
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`ws.close()` triggers the `onclose` handler, which schedules a reconnection. The component is unmounted, but the WebSocket reconnects in the background — wasting resources and potentially causing errors when it tries to update unmounted reactive state.
+Calling `ws.close()` inside `onScopeDispose` triggers the socket's `onclose` event listener, which schedules `setTimeout(connect, 1000)` and opens a brand-new leaking connection after disposal.
 
-**Fix** — set a flag before closing and check it in `onclose`:
+ Guard `onclose` with an explicit `disposed` flag (and clear any pending timer) before closing:
 
 ::code-wrapper{language="typescript" filename="WSFixed.ts"}
 ```typescript
-let ws: WebSocket | null = null
-let intentionalClose = false
+let ws: WebSocket | null = null, disposed = false, timer: ReturnType<typeof setTimeout>
 
 function connect() {
   ws = new WebSocket(url)
-  ws.onclose = () => {
-    if (intentionalClose) return  // don't reconnect on intentional close
-    setTimeout(connect, 1000)
-  }
+  ws.onclose = () => { if (!disposed) timer = setTimeout(connect, 1000) }
 }
 
-onScopeDispose(() => {
-  intentionalClose = true  // set flag before close
-  ws?.close()               // onclose sees the flag → no reconnect
-})
+onScopeDispose(() => { disposed = true; clearTimeout(timer); ws?.close() })
 ```
 ::
-
-**The lesson**: `WebSocket.close()` triggers `onclose`, which runs reconnection logic. Set an `intentionalClose` flag before closing to prevent the reconnect handler from firing after the component unmounts.
 
 </details>

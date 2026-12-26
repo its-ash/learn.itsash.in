@@ -7,287 +7,188 @@ tags: ["filesystem", "hierarchy"]
 
 # 03 — Filesystem Hierarchy
 
-**Practice goal** · Compare canonical locations of two executable paths.
+Unlike Windows with separate `C:` and `D:` drive letters, Linux stitches every local disk, NVMe partition, RAM disk, and network share into **one unified directory tree** rooted at `/`. Beneath those directory names, filesystems don't actually care about filenames — a filename is just a human-friendly pointer inside a directory table mapping to a numbered **inode** holding the file's real metadata and data blocks. Once you picture mounts and inodes separately from paths, mysteries like "No space left on device with 40 GB free" and disappearing files after mounting become crystal clear.
+
+**Practice goal** · Inspect canonical paths, inode link counts, and mount tables safely without breaking boot.
 
 ## Quick prediction
 
-What happens here, and why?
+On a modern Ubuntu, Debian, or Fedora host, what does this command output, and why does it matter when auditing binaries?
 
 ::code-wrapper{language="bash"}
 ```bash
-readlink -f /bin
+readlink -f /bin/ls
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-May resolve to /usr/bin on merged systems. Compare canonical paths before counting installations.
+It prints `/usr/bin/ls`. Modern distributions implement **merged-`/usr`**, making `/bin`, `/sbin`, and `/lib` top-level symlinks into `/usr/bin`, `/usr/sbin`, and `/usr/lib`. `readlink -f` resolves every symlink in a path so you always know the single canonical file on disk.
 
 </details>
 
-Linux organizes every file under a single root directory, `/`. There are no drive letters (`C:`, `D:`) — additional disks are **mounted** into the tree at directories (mount points). This chapter covers the standard layout, virtual filesystems, inodes, and mount mechanics — through production patterns and edge-case behavior.
+## The Unified Root Tree (FHS)
 
-## The Root Directory
+The Filesystem Hierarchy Standard (FHS) assigns a predictable job to each top-level directory under `/`:
+
+| Directory | Lifecycle & Mutability | What Lives Here |
+|---|---|---|
+| `/usr` (`/bin`, `/sbin`, `/lib`) | Read-only during normal operation | OS packages, binaries, shared libraries, man pages (`/usr/local` for custom installs) |
+| `/etc` | Static text configs | System-wide configuration (`fstab`, `ssh/sshd_config`, `systemd/system`) |
+| `/var` | Persistent variable data | Logs (`/var/log`), databases/Docker (`/var/lib`), caches, spools |
+| `/home` & `/root` | Persistent user data | Regular user homes (`/home/alice`) and root's separate home (`/root`, available even if `/home` fails to mount) |
+| `/run` & `/tmp` | Volatile (`tmpfs` / cleared on boot) | Runtime PID files & Unix sockets (`/run`); scratch files (`/tmp`) |
+| `/proc`, `/sys`, `/dev` | Kernel virtual filesystems (RAM) | Process/kernel state (`/proc`), hardware topology (`/sys`), device nodes (`/dev`) |
+| `/boot`, `/opt`, `/mnt` | Boot & add-on paths | Kernel/initramfs (`/boot`), self-contained vendor apps (`/opt`), temporary manual mounts (`/mnt`) |
+
+## `/proc` — Live Process & Kernel Inspection
+
+Every running process gets a live directory at `/proc/<pid>/` generated on the fly by the kernel. Even on a minimal distroless container without `ps` or `lsof`, you can inspect any PID directly:
 
 ::code-wrapper{language="bash"}
 ```bash
-/
-├── bin/      → /usr/bin    (user binaries)
-├── sbin/     → /usr/sbin   (system binaries)
-├── lib/      → /usr/lib    (shared libraries)
-├── usr/                    (most user-facing software lives here)
-│   ├── bin/
-│   ├── sbin/
-│   ├── lib/
-│   ├── local/             (locally compiled software)
-│   └── share/             (architecture-independent data, man pages)
-├── etc/                   (system configuration — text files)
-├── home/                  (user home directories)
-│   └── alice/
-├── root/                  (root user's home — NOT under /home)
-├── var/                   (variable data: logs, mail, caches, spool)
-│   ├── log/
-│   ├── lib/
-│   ├── cache/
-│   └── spool/
-├── tmp/                   (temporary files — cleared on reboot)
-├── proc/                  (virtual: kernel & process info)
-├── sys/                   (virtual: hardware & kernel info)
-├── dev/                   (device files)
-├── boot/                  (kernel, initramfs, bootloader)
-├── opt/                   (optional, third-party software)
-├── mnt/                   (temporary mount points)
-├── media/                 (removable media — USB, CD)
-└── run/                   (runtime data: PID files, sockets)
+tr '\0' ' ' < /proc/1/cmdline; echo    # Null-delimited argv of PID 1
+readlink -f /proc/1/exe                # Exact binary executing right now
+ls -l /proc/$$/fd                      # Every open file descriptor of current shell
+grep -E '^(Name|State|VmRSS):' /proc/$$/status
 ```
 ::
 
-## `/proc` — Process & Kernel Info (Virtual)
+## Inodes — How Files Actually Live on Disk
 
-`/proc` is a **virtual filesystem** — the files don't exist on disk; the kernel generates their content on the fly when you read them.
+A file is split into two distinct structures:
+1. **Directory entry (dentry)**: A row inside the parent directory mapping `"report.txt" → inode 142891`.
+2. **Inode (index node)**: Stored in the filesystem's inode table; holds file type, permissions, owner UID/GID, size, timestamps (`mtime`, `ctime`, `atime`), **hard-link count**, and pointers to the actual data blocks. Notably, **an inode does not store its own filename!**
+
+Inspect any file's inode and your filesystem's total inode pool:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: read per-process state from /proc/<pid>/
-# — no ps/top needed; the kernel exposes everything as files
-pid=1
-cat /proc/$pid/comm                    # process name (e.g., "systemd")
-cat /proc/$pid/cmdline | tr '\0' ' '   # args (null-separated → space)
-ls -l /proc/$pid/cwd                   # symlink to working directory
-ls -l /proc/$pid/exe                   # symlink to the executable
-ls -l /proc/$pid/fd/                   # open file descriptors (symlinks)
-cat /proc/$pid/environ | tr '\0' '\n'  # environment (null-separated → newline)
-cat /proc/$pid/status | head -15       # human-readable status (UID, memory, state)
-
-# Kernel tunables — read AND write (writing changes live kernel state):
-cat /proc/sys/net/ipv4/ip_forward      # 0 or 1
-echo 1 | sudo tee /proc/sys/net/ipv4/ip_forward  # enable IP forwarding NOW
-# (prefer: sudo sysctl -w net.ipv4.ip_forward=1)
+stat /etc/passwd         # Shows Inode number, Links count, UID/GID, and timestamps
+df -h / && df -i /       # Compare free disk blocks (-h) vs free inodes (-i)
 ```
 ::
 
-### Edge Case: `/proc` and `/sys` Are RAM-Only
+### Diagnosing Inode Exhaustion
+
+Most `ext4` filesystems allocate a fixed number of inodes when formatted (1 inode per 16 KB). Millions of 100-byte cache or session files can consume **100% of inodes** while `df -h` still reports tens of gigabytes free! Locate the directory hoarding file entries without crossing into other mounts (`-xdev`):
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: try to measure /proc size (it's all virtual, in-kernel)
-du -sh /proc                          # reports 0 or errors
-# Anti-Pattern: backing up /proc, /sys, /dev — they're generated at read time
-# sudo tar -czf backup.tar.gz /                     → includes garbage
-# PRODUCTION: always exclude virtual filesystems
-sudo tar -czf backup.tar.gz --exclude=/proc --exclude=/sys --exclude=/dev --exclude=/run /
+sudo find / -xdev -printf '%h\n' | sort | uniq -c | sort -rn | head -n 10
 ```
 ::
 
-## Inodes — How Files Actually Work
+### Hard Links vs Symbolic Links
 
-A filesystem stores files as **inodes** (index nodes), not names. An inode holds the file's metadata and data block pointers; the directory just maps names to inode numbers.
+Because filenames just point to inodes, Linux supports two radically different link types:
+
+| Feature | Hard Link (`ln a b`) | Symbolic Link (`ln -s a b`) |
+|---|---|---|
+| **Under the hood** | Second directory entry pointing to the **exact same inode** | Separate tiny inode storing a **text path string** |
+| **If original name is deleted** | Data survives intact until link count hits `0` | Breaks immediately (becomes a **dangling symlink**) |
+| **Crosses filesystem mounts?** | No (inode numbers are only unique per filesystem) | Yes |
+| **Links directories?** | Forbidden (prevents directory tree loops) | Yes |
+
+See the difference in one experiment:
 
 ::code-wrapper{language="bash"}
 ```bash
-Directory entry:        Inode (stored in the filesystem):
-  "passwd" → inode 123     inode 123:
-                              type: regular file
-                              size: 3218
-                              mode: 0644
-                              owner UID: 0
-                              mtime: 2026-06-15
-                              data blocks: [block 42, block 87, ...]
+printf 'secret\n' > orig.txt
+ln orig.txt hard.txt && ln -s orig.txt sym.txt
+ls -li orig.txt hard.txt sym.txt    # orig.txt & hard.txt share the same inode number!
+rm orig.txt
+cat hard.txt                        # Still prints "secret"; cat sym.txt fails!
 ```
 ::
 
+Find broken (dangling) symlinks anywhere under a directory with `find /etc -xtype l`.
+
+## Mounts & `/etc/fstab`
+
+**Mounting** grafts a filesystem (from a partition, LVM volume, NFS share, or `tmpfs` RAM disk) onto an existing directory called a **mount point**. Inspect active real mounts cleanly as a tree with `findmnt`:
+
 ::code-wrapper{language="bash"}
 ```bash
-ls -i /etc/passwd         # show inode number (e.g., 12345)
-stat /etc/passwd          # full inode info
-df -i /                   # inode usage per filesystem (you can run out!)
+lsblk -f                                 # Block devices, filesystem types, and UUIDs
+findmnt -t ext4,xfs,btrfs,vfat           # Clean mount tree excluding virtual noise
 ```
 ::
 
-### Edge Case: Inode Exhaustion
+### ❌ Naive vs ✅ Pro: Unmounting a "Target Is Busy" Disk
+
+If any process has its working directory (`cwd`) or an open file inside `/mnt/data`, `umount` refuses with `target is busy`.
+
+❌ **Naive**: Blindly forcing `umount -f` or rebooting the server.
+
+✅ **Pro**: Identify the exact offending PIDs with `lsof` or `fuser` so you can stop them cleanly:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: diagnose "No space left on device" when df shows free space
-df -h /                  # space: 40 GB free
-df -i /                  # inodes: IUse% = 100% (exhausted!)
-
-# Find the directory consuming the most inodes:
-for d in /*; do echo $(find "$d" -xdev 2>/dev/null | wc -l) "$d"; done | sort -rn | head
-# Typical culprit: millions of tiny files (cache, mail queue, session files)
-
-# Fix: delete the files, or reformat with more inodes:
-# sudo mkfs.ext4 -i 4096 /dev/sdb1   # one inode per 4 KB (default is 16384)
+sudo lsof +f -- /mnt/data     # List every PID & open file on the /mnt/data mount
+sudo fuser -vm /mnt/data      # Compact summary of users/PIDs holding the mount
 ```
 ::
 
-### Hard Links vs Symlinks
+### Persistent Mounts in `/etc/fstab` — Always Verify Before Reboot!
 
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: demonstrate the inode-level difference
-echo "hello" > original.txt
-ln original.txt hardlink.txt        # hard link (same inode)
-ln -s original.txt symlink.txt      # symbolic link (path pointer)
+`/etc/fstab` controls what `systemd` mounts automatically at boot. Device names like `/dev/sda1` and `/dev/sdb1` can swap order between reboots as kernel drivers initialize in parallel — always mount by filesystem **`UUID=`** (from `blkid` or `lsblk -f`) and add `nofail` to optional secondary/external disks:
 
-ls -li original.txt hardlink.txt symlink.txt
-# 12345 -rw-r--r-- 2 alice alice 6 ... original.txt
-# 12345 -rw-r--r-- 2 alice alice 6 ... hardlink.txt    ← same inode (12345)
-# 67890 lrwxrwxrwx 1 alice alice 12 ... symlink.txt -> original.txt  ← different
-
-rm original.txt
-cat hardlink.txt    # still "hello" (inode still has link count 1)
-cat symlink.txt     # error: No such file or directory (dangling symlink)
-
-# Find broken symlinks:
-find / -xtype l 2>/dev/null
+::code-wrapper{language="ini"}
+```ini
+# <file system>                          <mount>    <type>  <options>           <dump> <pass>
+UUID=8f3c12a4-52b0-4d1e-9a11-001122334455 /          ext4    errors=remount-ro   0      1
+UUID=2b91e770-c4a1-4f88-b321-66778899aabb /mnt/data  xfs     defaults,noatime,nofail 0  2
+tmpfs                                    /tmp       tmpfs   defaults,nosuid,nodev,size=2G 0 0
 ```
 ::
 
-- Hard links: can't cross filesystems, can't link directories (on most filesystems), survive deletion of the "original".
-- Symlinks: can cross filesystems, can link directories, break if the target is moved/deleted.
-
-## Mounts — How Disks Join the Tree
-
-A **mount** attaches a filesystem's root to a directory in the tree. Before mounting, the directory is just an empty folder; after, its contents are the mounted filesystem's contents.
+A single typo in `/etc/fstab` without `nofail` drops your server into an unbootable emergency root console on next reboot! **Always** validate edits live before closing your session:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: mount with explicit type + options + UUID
-sudo blkid                                    # get UUIDs
-sudo mount -t ext4 -o noatime UUID=abcd-1234 /mnt/data
-sudo umount /mnt/data                          # unmount
-
-# Edge Case: umount fails if filesystem is busy
-# NAIVE: sudo umount /mnt/usb   → "target is busy"
-# PRODUCTION: find what's using it
-sudo lsof +D /mnt/usb                          # processes with open files
-sudo fuser -vm /mnt/usb                        # alternative
-# Force kill (dangerous):
-sudo fuser -k /mnt/usb
-# Lazy unmount (detaches now, cleans up when busy files close):
-sudo umount -l /mnt/usb
-```
-::
-
-### `/etc/fstab` — Persistent Mounts
-
-::code-wrapper{language="bash"}
-```bash
-# <device>       <mountpoint>  <type>  <options>     <dump>  <pass>
-UUID=ab12...   /             ext4    errors=remount-ro  0  1
-UUID=cd34...   /home         ext4    defaults,noatime  0  2
-tmpfs          /tmp          tmpfs   defaults,size=2G   0  0
-/dev/sdb1      /mnt/data     ext4    noatime,nofail     0  2
-```
-::
-
-- **`UUID=`** — identify by filesystem UUID (survives device name changes). Get with `blkid` or `lsblk -f`.
-- **`nofail`** — boot continues if the device is absent (critical for USB/external disks).
-- **`pass`** — `fsck` order at boot (0 = skip, 1 = root first, 2 = others).
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: validate fstab BEFORE rebooting (prevents emergency mode)
-sudo findmnt --verify                        # syntax check
-sudo mount -a                                # mount everything not already mounted
-# If mount -a succeeds, reboot is safe
-```
-::
-
-### Edge Case: Mounting Over a Non-Empty Directory
-
-::code-wrapper{language="bash"}
-```bash
-# If /mnt/data has files and you mount a filesystem there:
-sudo mount /dev/sdb1 /mnt/data
-# The existing files are HIDDEN (not deleted) until you unmount.
-# Confusing if you forgot a mount is active. Unmount to see them again:
-sudo umount /mnt/data
-ls /mnt/data                # original files reappear
-```
-::
-
-## Filesystem Types
-
-| Type | Use |
-|---|---|
-| `ext4` | Default on most Linux distros — mature, journaling, widely supported |
-| `xfs` | Default on RHEL/Rocky — excellent for large files, online grow |
-| `btrfs` | Copy-on-write, snapshots, compression, subvolumes |
-| `zfs` | Enterprise: integrity, snapshots, RAID, compression (via OpenZFS) |
-| `tmpfs` | RAM-backed (used for `/tmp`, `/run`) — fast, volatile |
-| `vfat`/`exfat` | FAT32/exFAT — cross-platform USB drives |
-| `ntfs` | Windows filesystem (via `ntfs-3g` or kernel `ntfs3`) |
-| `overlay` | OverlayFS — containers (Docker/Podman layers) |
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: identify all mounted filesystems with types
-findmnt -t ext4,xfs,btrfs              # only real filesystems
-df -hT                                 # type + size/used/avail
-df -x tmpfs -x devtmpfs -x squashfs   # exclude virtual FS from df output
+sudo findmnt --verify     # Catches syntax errors, bad options, and missing UUIDs
+sudo mount -a             # Attempts to mount all fstab entries right now
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `findmnt` over `mount` for reading mounts — `findmnt` shows a readable tree, supports `--source`, `--target`, `--type` filters.
-- **Idiom**: use `lsblk` to see the disk layout at a glance — block devices, partitions, sizes, mount points, filesystem types, in one tree.
-- **Idiom**: use UUIDs in `fstab`, not `/dev/sda1` — device names can change across reboots. UUIDs are unique per filesystem and stable. Get them with `blkid` or `lsblk -f`.
-- **Idiom**: add `noatime` to SSD mounts in `fstab` — disables access-time updates on every read, reducing writes and improving SSD lifespan/performance.
-- **Idiom**: use `du -x /` to measure one filesystem only — `-x` (`--one-file-system`) prevents descending into other mounts, so you measure just `/` not `/home` or `/proc`.
-- **Debug**: use `lsof +D /mnt/usb` (or `fuser -vm /mnt/usb`) to find what's blocking an unmount — shows processes with open files in that directory.
+- **Idiom**: Prefer `findmnt` and `findmnt -T /some/path` over raw `mount` output. `findmnt -T /var/lib/docker` immediately tells you which exact partition, filesystem type, and mount options back a specific path.
+- **Performance**: Add `noatime` to data-heavy SSD/NVMe mounts in `/etc/fstab` if applications don't rely on read-access timestamps — Linux defaults to `relatime`, and `noatime` eliminates metadata writes completely on pure reads.
+- **Idiom**: Pass `-x` (`--one-file-system`) to `du -xhd1 /` when hunting what filled up your root partition so `du` doesn't waste 20 minutes summing `/mnt/nas` or `/home` on separate disks.
+- **Operations**: On `xfs` filesystems (default on RHEL/Rocky), inodes are allocated dynamically so you rarely run out — unlike `ext4`, whose inode count is fixed at `mkfs.ext4` format time.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **You can run out of inodes before disk space**: millions of tiny files (e.g., a cache, mail queue) exhaust inodes first. `df -h` shows space free, but `df -i` shows inodes exhausted. Fix: delete files or reformat with more inodes (`mkfs.ext4 -i 4096`).
-- **Hard links can't cross filesystems**: `ln /home/alice/file /tmp/link` fails if `/home` and `/tmp` are different filesystems. Use `ln -s` (symlink) instead — but it breaks if the target moves.
-- **Moving a file across filesystems is copy + delete**: `mv /home/bigfile /mnt/usb/` copies then deletes. If it runs out of space mid-copy, the destination has a partial file and the source may be gone. Use `rsync -a --remove-source-files` for safer cross-FS moves.
-- **`/etc/fstab` errors can prevent booting**: a bad `fstab` entry causes boot to drop to emergency mode. Test with `sudo mount -a` before rebooting. Use `nofail` for non-critical mounts (e.g., USB) so boot continues if absent.
-- **`/boot` can fill up from old kernels**: `apt` keeps old kernel images. `df -h /boot` filling up causes upgrade failures. Clean with `sudo apt autoremove --purge` (Debian/Ubuntu) or `dnf remove --oldinstallonly` (Fedora).
+- **Operations**: Mounting a disk onto a **non-empty** directory (e.g., `/mnt/backup` where a cron job already wrote files while the disk was unmounted!) **hides** the underlying files without deleting them — they still consume space on `/` while invisible until you `umount /mnt/backup`! Prevent cron writes to unmounted directories with `chattr +i /mnt/backup` while unmounted, or check `mountpoint -q /mnt/backup` first.
+- **Safety**: Never skip `sudo findmnt --verify && sudo mount -a` after editing `/etc/fstab`. An unreachable network share or unplugged disk without `nofail` (or `_netdev` for network mounts) halts boot for 90 seconds and drops into `emergency.target`.
+- **Portability**: `mv big.iso /mnt/usb/` inside the *same* filesystem takes 1 millisecond (just updates directory entries pointing to the same inode). Across *different* mounts, `mv` silently degrades into a full byte-by-byte copy + delete; use `rsync -aP --remove-source-files` for large cross-disk moves so partial failures can resume safely.
+- **Operations**: `/boot` is often a small 500 MB–1 GB partition that fills up with old kernel images, breaking `apt`/`dnf` updates. Prune unused kernels cleanly with `sudo apt autoremove --purge` or `sudo dnf remove --oldinstallonly`.
 
 ## 🧠 Quick Quiz
 
-A user runs `df -h /` and sees 40 GB free, but `touch /testfile` fails with "No space left on device". What's likely happening, and how do you confirm it?
+Your monitoring alerts that `/` is 98% full (`49G / 50G used`), yet running `sudo du -xhd1 /` only accounts for **18 GB** of files on the root filesystem. You already checked `lsof +L1` and found zero deleted-but-open files. Where could the missing **31 GB** on `/` be hiding?
 
 <details>
 <summary>Answer</summary>
 
-Two likely causes:
+The 31 GB is almost certainly **hidden underneath an active mount point**!
 
-1. **Inode exhaustion** — the filesystem has free space but no free inodes (too many tiny files). Confirm with `df -i /` — if `IUse%` is 100%, you're out of inodes. Fix by deleting files (especially many small ones), or reformat with more inodes.
+Suppose `/mnt/backups` was unmounted last week, a nightly backup job wrote 31 GB directly into the `/mnt/backups` folder on the `/` root partition, and someone later mounted a separate disk onto `/mnt/backups`.
+- `df -h /` reads the `/` filesystem superblock and accurately reports 49 GB of blocks allocated.
+- `du -x /` walks visible directories and skips `/mnt/backups` because another filesystem is now mounted over top of it!
 
-2. **A separate small filesystem is full** — `/` might have space, but the file is being created on a different mounted filesystem (e.g., `/tmp` is `tmpfs` with a `size=` limit, or `/var` is a separate partition). Confirm with `df -h /testfile` (resolves the actual filesystem) or `findmnt /testfile`.
+You can verify what sits underneath mounts without unmounting production traffic by bind-mounting `/` alone to a temporary location:
 
 ::code-wrapper{language="bash"}
 ```bash
-df -i /                 # check inode usage
-df -h /testfile         # which filesystem does /testfile live on?
-findmnt -T /testfile    # same, more readable
+sudo mkdir -p /mnt/root-inspect
+sudo mount --bind / /mnt/root-inspect          # Bind mount does NOT copy sub-mounts!
+sudo du -sh /mnt/root-inspect/mnt/*            # Reveals hidden files under mount points!
+sudo umount /mnt/root-inspect
 ```
 ::
 
-Also check filesystem quotas (`quota -v`) if enabled — a user can hit their quota even if the filesystem has space.
 </details>

@@ -7,7 +7,9 @@ tags: ["common", "table", "expressions"]
 
 # 07 — Common Table Expressions (CTEs)
 
-**Practice goal** · Use one filtered result twice without repeating its definition.
+Deeply nested subqueries read inside-out, forcing your brain to jump to the bottom of a query just to see where the data starts. A Common Table Expression (`WITH`) flips SQL right-side up into a clean, top-to-bottom pipeline of named stages — and in PostgreSQL, even lets you chain `INSERT`, `UPDATE`, and `DELETE` into a single atomic statement. Under the hood, PostgreSQL 12+ treats single-reference non-recursive CTEs like zero-cost macros (inlining predicates directly into base indexes) while giving you explicit `MATERIALIZED` control when an expensive intermediate result should be computed once and cached in memory.
+
+**Practice goal** · Reuse a computed intermediate dataset multiple times and chain atomic data modifications safely.
 
 ## Quick prediction
 
@@ -15,381 +17,222 @@ What happens in PostgreSQL?
 
 ::code-wrapper{language="sql"}
 ```sql
-WITH x AS (SELECT 1 AS n) SELECT a.n + b.n FROM x a CROSS JOIN x b;
+WITH x AS (SELECT 1 AS n)
+SELECT a.n + b.n FROM x a CROSS JOIN x b;
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Returns 2. Both references belong to this statement. A later statement cannot reuse x.
+Returns **`2`**. A CTE can be referenced multiple times within the single SQL statement that defines it, unlike an inline `FROM (...)` derived table. Once the semicolon ends the statement, `x` ceases to exist.
 
 </details>
 
-A Common Table Expression (CTE) is a named temporary result set defined with `WITH`, usable within a single `SELECT`/`INSERT`/`UPDATE`/`DELETE`. CTEs make complex queries readable by breaking them into named stages — and enable recursion (chapter 19).
+## Turning Inside-Out Subqueries into Flat Pipelines
 
-## Basic Syntax
+Compare three levels of nested subqueries against a flat CTE pipeline:
 
 ::code-wrapper{language="sql"}
 ```sql
--- Single CTE: name a subquery, reference it in the main query.
--- The CTE 'big_orders' is a named subquery whose result is available in the main SELECT.
--- PostgreSQL 12+ inlines non-recursive CTEs by default (folds into main query like a macro).
-WITH big_orders AS (
-  SELECT customer_id, SUM(amount) AS total
-  FROM orders
-  GROUP BY customer_id
-  HAVING SUM(amount) > 100
+-- ❌ Naive: Inside-out nesting — hard to read and impossible to reuse per_customer
+SELECT city, AVG(customer_total) AS avg_spend
+FROM (
+  SELECT c.city, c.id, SUM(o.amount) AS customer_total
+  FROM (SELECT id, city FROM customers WHERE status = 'active') c
+  JOIN orders o ON o.customer_id = c.id
+  GROUP BY c.city, c.id
+) per_customer
+GROUP BY city;
+```
+::
+
+::code-wrapper{language="sql"}
+```sql
+-- ✅ Pro: Top-to-bottom pipeline where each stage reads the previous one
+WITH active_customers AS (
+  SELECT id, city FROM customers WHERE status = 'active'
+),
+customer_totals AS (
+  SELECT c.city, c.id, SUM(o.amount) AS customer_total
+  FROM active_customers c
+  JOIN orders o ON o.customer_id = c.id
+  GROUP BY c.city, c.id
 )
-SELECT c.name, b.total
-FROM big_orders b
-JOIN customers c ON c.id = b.customer_id
-ORDER BY b.total DESC;
+SELECT city, AVG(customer_total) AS avg_spend
+FROM customer_totals
+GROUP BY city;
 ```
 ::
 
-## Multiple Chained CTEs
+Later CTEs can reference any CTE defined **above** them (separated by commas, using only a single `WITH` keyword at the top). To debug stage 2, simply swap the final `SELECT` for `SELECT * FROM customer_totals LIMIT 10;`.
 
-Chain multiple CTEs, separating with commas. Later CTEs can reference earlier ones — top-to-bottom pipeline flow:
+## Reusing a CTE Multiple Times
 
-::code-wrapper{language="sql"}
-```sql
--- Pipeline: customer_totals → city_totals → final filter.
--- Each CTE reads the prior one. This reads like English: "compute totals, then city averages, then filter."
-WITH
-  customer_totals AS (
-    SELECT customer_id, SUM(amount) AS total
-    FROM orders
-    GROUP BY customer_id
-  ),
-  city_totals AS (
-    -- References customer_totals (defined above) — forward references are allowed.
-    SELECT c.city, AVG(ct.total) AS avg_customer_spend
-    FROM customer_totals ct
-    JOIN customers c ON c.id = ct.customer_id
-    GROUP BY c.city
-  )
-SELECT * FROM city_totals
-WHERE avg_customer_spend > 50
-ORDER BY avg_customer_spend DESC;
-```
-::
-
-## CTEs Reused Multiple Times
-
-A derived table can be referenced once; a CTE can be referenced **multiple times** in the same statement:
+Unlike a derived table, a CTE can be queried several times in the same statement — ideal for comparing individual rows against summary statistics:
 
 ::code-wrapper{language="sql"}
 ```sql
--- Compare each customer's spend to the overall mean and median.
--- 'totals' is referenced THREE times: main query + two scalar subqueries.
--- With MATERIALIZED (PG12+), it's computed once and reused; without, it may be inlined.
 WITH totals AS (
   SELECT customer_id, SUM(amount) AS total
   FROM orders
   GROUP BY customer_id
 )
-SELECT
-  t.customer_id,
-  t.total,
-  t.total - (SELECT AVG(total) FROM totals) AS diff_from_mean,
-  t.total - (
-    SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total) FROM totals
-  ) AS diff_from_median
+SELECT t.customer_id,
+       t.total,
+       t.total - (SELECT AVG(total) FROM totals) AS diff_from_mean
 FROM totals t
 ORDER BY t.total DESC;
 ```
 ::
 
-## MATERIALIZED vs NOT MATERIALIZED (PostgreSQL 12+)
+When a non-recursive CTE is referenced **more than once**, PostgreSQL materializes it automatically if it contains side effects or expensive volatile work, or folds/evaluates it based on cost.
 
-By default, PostgreSQL 12+ **inlines** non-recursive CTEs — folds them into the main query like a macro, allowing predicate pushdown and join reordering.
+## `MATERIALIZED` vs `NOT MATERIALIZED` (PostgreSQL 12+)
 
-`MATERIALIZED` forces the CTE to be computed once and stored (like a temp table):
+Before PostgreSQL 12, every CTE acted as an **optimization fence** (always materialized into a scratch buffer, blocking index predicate pushdown). Today, PostgreSQL inlines single-use CTEs by default, and gives you explicit override keywords:
+
+| Mode | Planner Behavior | Best Used When |
+|---|---|---|
+| Default (PG 12+) | Inlined if referenced once; planner decides if referenced 2+ times | 95% of everyday queries |
+| `AS MATERIALIZED` | Computed once into a tuple store (`work_mem` / disk); blocks pushdown | Heavy CPU/regex/JSON parsing referenced multiple times |
+| `AS NOT MATERIALIZED` | Forced inline expansion into each caller so outer `WHERE` hits indexes | Multi-referenced CTE where each caller filters a tiny indexed slice |
 
 ::code-wrapper{language="sql"}
 ```sql
--- MATERIALIZED: compute once, store result, reuse.
--- Use when: expensive computation + referenced multiple times.
--- Warning: prevents predicate pushdown from the outer query into the CTE.
-WITH expensive AS MATERIALIZED (
-  SELECT id, complex_function(data) AS result FROM big_table  -- runs ONCE, full scan
+-- ❌ Naive: MATERIALIZED blocks WHERE customer_id = 42 from using orders' index!
+WITH all_orders AS MATERIALIZED (
+  SELECT id, customer_id, amount FROM orders
 )
-SELECT * FROM expensive WHERE result > 0.5;
-
--- NOT MATERIALIZED: force inlining even when planner would materialize
--- (e.g., recursive CTEs or multiply-referenced CTEs with costly re-evaluation).
-WITH cheap AS NOT MATERIALIZED (
-  SELECT id, name FROM small_table
-)
-SELECT * FROM cheap WHERE name LIKE 'A%';
+SELECT * FROM all_orders WHERE customer_id = 42;
 ```
 ::
 
-**When to use `MATERIALIZED`**:
-
-- CTE is **expensive** and referenced **multiple times** → compute once, reuse.
-- You want to **fence** the optimizer out of a transformation that would be slower (rare — measure first).
-- CTE has **side effects** (data-modifying CTEs are always materialized).
-
-**When NOT to use `MATERIALIZED`**:
-
-- CTE referenced once + outer query filters heavily → inlining lets the filter reach the CTE's tables.
-- Before PostgreSQL 12, all CTEs were materialized (CTEs were "optimization fences"). Now opt-in.
-
-## CTEs with INSERT/UPDATE/DELETE
-
-CTEs work with DML — use them to drive data modifications:
-
 ::code-wrapper{language="sql"}
 ```sql
--- Archive old orders: CTE identifies rows, INSERT copies them.
-WITH old_orders AS (
-  SELECT id FROM orders WHERE ordered_on < '2023-01-01'
+-- ✅ Pro: Force single evaluation ONLY when an expensive function is reused
+WITH parsed AS MATERIALIZED (
+  SELECT id, expensive_json_extract(payload) AS meta
+  FROM webhook_events
+  WHERE received_at >= CURRENT_DATE
 )
-INSERT INTO orders_archive
-SELECT * FROM orders WHERE id IN (SELECT id FROM old_orders);
-
--- Update the top spender's status: CTE finds the top spender, UPDATE applies.
-WITH top AS (
-  SELECT customer_id
-  FROM orders
-  GROUP BY customer_id
-  ORDER BY SUM(amount) DESC
-  LIMIT 1
-)
-UPDATE customers SET status = 'vip'
-WHERE id IN (SELECT customer_id FROM top);
+SELECT p1.id, p2.id
+FROM parsed p1 JOIN parsed p2 ON p1.meta = p2.meta AND p1.id < p2.id;
 ```
 ::
 
-## Data-Modifying CTEs (PostgreSQL)
+## Data-Modifying CTEs (`INSERT` / `UPDATE` / `DELETE` + `RETURNING`)
 
-PostgreSQL lets DML statements *be* CTEs, with `RETURNING` feeding subsequent CTEs — atomic multi-step operations:
+PostgreSQL allows DML statements inside `WITH`, piping affected rows straight into downstream steps via `RETURNING` inside one atomic transaction:
+
+### Atomic Archive-and-Delete ("Move Rows")
 
 ::code-wrapper{language="sql"}
 ```sql
--- Atomic "move": DELETE from orders, INSERT into archive, all in one statement.
--- The DELETE's RETURNING rows feed the INSERT. Both run in the same transaction.
--- Note: data-modifying CTEs see the PRE-statement snapshot — they don't see
--- each other's changes within the same statement (only RETURNING rows are visible).
 WITH moved AS (
-  DELETE FROM orders WHERE ordered_on < '2023-01-01'
+  DELETE FROM orders
+  WHERE ordered_on < '2024-01-01'
   RETURNING *
 )
-INSERT INTO orders_archive SELECT * FROM moved;
+INSERT INTO orders_archive
+SELECT * FROM moved;
+```
+::
 
--- Multi-table atomic operation: insert customer, use RETURNING id for their first order.
+If the `INSERT` fails a constraint, the `DELETE` rolls back automatically — zero chance of lost or duplicated rows.
+
+### Parent + Child Insert Without Round-Trips
+
+::code-wrapper{language="sql"}
+```sql
 WITH new_customer AS (
   INSERT INTO customers (name, email)
   VALUES ('Alice', 'alice@example.com')
   RETURNING id
 )
 INSERT INTO orders (customer_id, amount, ordered_on)
-SELECT id, 100.00, CURRENT_DATE
-FROM new_customer;
+SELECT id, 100.00, CURRENT_DATE FROM new_customer;
 ```
 ::
 
-## Complex Implementation: Multi-Stage ETL Pipeline
+### Deduplicate & Upsert Pipeline
+
+Chain a window-function dedup stage directly into an `ON CONFLICT` upsert:
 
 ::code-wrapper{language="sql"}
 ```sql
--- Production ETL: stage → dedup → aggregate → upsert.
--- Each CTE is a named stage in the pipeline. All run in one atomic statement.
-WITH
-  -- Stage 1: Read raw events from staging table, filter invalid rows.
-  staged AS (
-    SELECT
-      event_id,
-      customer_id,
-      product_id,
-      amount,
-      event_ts,
-      source                                  -- track provenance for debugging
-    FROM raw_events_staging
-    WHERE event_ts >= '2024-01-01'
-      AND customer_id IS NOT NULL             -- drop rows with NULL FK (would poison later joins)
-      AND amount > 0                          -- drop negative/zero amounts (data quality)
-  ),
-
-  -- Stage 2: Deduplicate by event_id (keep latest by event_ts).
-  -- ROW_NUMBER partitioned by event_id, ordered by event_ts DESC → rn=1 is the latest.
-  deduped AS (
-    SELECT *
-    FROM (
-      SELECT
-        *,
-        ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY event_ts DESC) AS rn
-      FROM staged
-    ) ranked
-    WHERE rn = 1                               -- only the latest version of each event
-  ),
-
-  -- Stage 3: Aggregate to daily customer-product totals.
-  aggregated AS (
-    SELECT
-      customer_id,
-      product_id,
-      DATE(event_ts) AS event_date,
-      SUM(amount) AS daily_total,
-      COUNT(*) AS event_count
-    FROM deduped
-    GROUP BY customer_id, product_id, DATE(event_ts)
-  ),
-
-  -- Stage 4: Upsert into the fact table (PostgreSQL ON CONFLICT).
-  -- INSERT new rows; on conflict, UPDATE the daily_total and event_count.
-  upserted AS (
-    INSERT INTO fact_daily_sales (customer_id, product_id, event_date, daily_total, event_count)
-    SELECT customer_id, product_id, event_date, daily_total, event_count
-    FROM aggregated
-    ON CONFLICT (customer_id, product_id, event_date)
-    DO UPDATE SET
-      daily_total = EXCLUDED.daily_total,
-      event_count = EXCLUDED.event_count,
-      updated_at = CURRENT_TIMESTAMP
-    RETURNING id, customer_id, product_id, event_date
-  )
-
--- Final: log what was upserted (for audit/monitoring).
-SELECT COUNT(*) AS rows_upserted, COUNT(DISTINCT customer_id) AS customers_affected
-FROM upserted;
-```
-::
-
-## Anti-Pattern: Deeply Nested Subqueries vs Flat CTE Pipeline
-
-### ❌ Wrong Way — Nested Subqueries
-
-::code-wrapper{language="sql"}
-```sql
--- Three levels of nesting: unreadable, unmaintainable, can't inspect intermediate stages.
-SELECT city, AVG(customer_total) AS avg_spend
-FROM (
-  SELECT c.city, c.id, SUM(o.amount) AS customer_total
-  FROM (
-    SELECT * FROM customers WHERE status = 'active'
-  ) c
-  JOIN orders o ON c.id = o.customer_id
-  GROUP BY c.city, c.id
-) per_customer
-GROUP BY city
-HAVING AVG(customer_total) > (
-  SELECT AVG(total) FROM (
-    SELECT SUM(amount) AS total FROM orders GROUP BY customer_id
-  ) avg_per_customer
-);
-```
-::
-
-### ✅ Right Way — Flat CTE Pipeline
-
-::code-wrapper{language="sql"}
-```sql
--- Each stage is named and inspectable. Comment out the final SELECT and
--- replace with 'SELECT * FROM aggregated' to debug any intermediate stage.
-WITH active_customers AS (
-  SELECT * FROM customers WHERE status = 'active'
-),
-customer_totals AS (
-  SELECT c.city, c.id, SUM(o.amount) AS customer_total
-  FROM active_customers c
-  JOIN orders o ON c.id = o.customer_id
-  GROUP BY c.city, c.id
-),
-overall_avg AS (
-  SELECT AVG(customer_total) AS avg_total FROM customer_totals
+WITH ranked AS (
+  SELECT event_id, customer_id, amount,
+         ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY event_ts DESC) AS rn
+  FROM raw_events_staging
+  WHERE customer_id IS NOT NULL AND amount > 0
 )
-SELECT c.city, AVG(c.customer_total) AS avg_spend
-FROM customer_totals c
-CROSS JOIN overall_avg oa
-GROUP BY c.city
-HAVING AVG(c.customer_total) > oa.avg_total
-ORDER BY avg_spend DESC;
+INSERT INTO fact_orders (event_id, customer_id, amount)
+SELECT event_id, customer_id, amount FROM ranked WHERE rn = 1
+ON CONFLICT (event_id) DO UPDATE SET amount = EXCLUDED.amount;
 ```
 ::
 
-## CTEs vs Derived Tables vs Subqueries
+## CTEs vs Derived Tables vs Temp Tables
 
-| Feature | CTE | Derived table | Subquery |
+| Feature | CTE (`WITH`) | Derived Table (`FROM (...)`) | `TEMP TABLE` |
 |---|---|---|---|
-| Named | ✅ | ✅ (alias) | inline |
-| Reusable in same query | ✅ (multiple refs) | ❌ (one use) | ❌ |
-| Can reference earlier CTEs | ✅ | ❌ | ❌ |
-| Recursion | ✅ (`WITH RECURSIVE`) | ❌ | ❌ |
-| Readability for multi-stage | ✅✅ | ✅ | ❌ |
-| Inlined by optimizer (PG 12+) | ✅ (default) | ✅ | ✅ |
+| Scope | Single SQL statement | Single `FROM` clause | Current DB session / transaction |
+| Multiple references | ✅ Yes | ❌ No | ✅ Yes (across statements) |
+| Custom indexes & stats | ❌ No | ❌ No | ✅ `CREATE INDEX` + `ANALYZE` |
+| Recursion | ✅ `WITH RECURSIVE` | ❌ No | ❌ Procedural loops only |
+| Atomic DML piping | ✅ PostgreSQL `RETURNING` | ❌ No | ❌ Separate statements |
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — name CTEs by **what they compute**, not by the table they scan. `big_orders`, `customer_totals`, `city_avg` are good; `cte1`, `data`, `temp` are bad. The name is the documentation.
-- **Performance** — in PostgreSQL 12+, default (inlined) CTEs perform like derived tables — no penalty. But `MATERIALIZED` + single reference may *prevent* predicate pushdown and slow the query. Use `MATERIALIZED` deliberately (expensive + reused), not reflexively.
-- **Idiom** — chain CTEs as a pipeline (each reads the prior). This top-to-bottom flow matches how you'd explain the query in English. Define them flat at the top, in dependency order — don't nest CTEs inside CTEs.
-- **Idiom** — use data-modifying CTEs for atomic multi-table operations. `WITH ins AS (INSERT ... RETURNING), sel AS (SELECT ... FROM ins)` keeps everything in one transaction — no partial state on failure.
-- **Debug** — to debug a multi-CTE pipeline, comment out the final `SELECT` and replace it with `SELECT * FROM some_cte` to inspect an intermediate stage — much easier than unwinding nested subqueries.
-- **Portability** — `WITH` is standard SQL (PostgreSQL, MySQL 8.0+, SQLite 3.8+, SQL Server, Oracle). `MATERIALIZED`/`NOT MATERIALIZED` hints are PostgreSQL-specific. Data-modifying CTEs are PostgreSQL-specific (SQL Server uses `OUTPUT` differently).
+- **Clarity**: Name CTEs after **what the data represents** (`active_subscribers`, `deduped_events`, `monthly_mrr`), never `cte1`, `tmp`, or `data`.
+- **Debug**: Build complex reports stage by stage — end with `SELECT * FROM stage_2 LIMIT 20` to verify row counts before writing `stage_3`.
+- **Performance**: When a massive intermediate result is reused across 3+ joins and spills `work_mem`, promote the CTE to a `CREATE TEMP TABLE ... ON COMMIT DROP`, index its join key, and run `ANALYZE`.
+- **Safety**: Never name a CTE the exact same name as a real table (`WITH orders AS (...)`) — the CTE shadows the real table for the rest of the statement and confuses reviewers.
+- **Portability**: `WITH` works in PostgreSQL, MySQL 8.0+, SQLite 3.8.3+, SQL Server, and Oracle, whereas `MATERIALIZED` hints and data-modifying CTEs (`WITH d AS (DELETE ... RETURNING *)`) are PostgreSQL superpowers.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **CTE materialization in PG12+ (inlining)** — by default, non-recursive CTEs are inlined (folded into the main query). This is usually good (predicate pushdown), but if you relied on pre-PG12 fence behavior, queries may change performance characteristics. Use `MATERIALIZED` to restore the fence.
-- **CTE referencing order** — a CTE can reference CTEs defined *before* it in the same `WITH`, but not *after* (no forward references). Define CTEs in dependency order.
-- **CTE name shadows tables** — a CTE named `orders` shadows the real `orders` table in the main query. Legal but confusing — avoid reusing table names as CTE names.
-- **A CTE is only valid for one statement** — `WITH ... SELECT ...` — the CTE doesn't persist to the next query. For cross-query reuse, use a temp table or a view.
-- **`MATERIALIZED` + single reference can hurt** — materializing prevents predicate pushdown. If the outer query filters heavily, inlining lets the filter reach the CTE's tables; materializing computes the full CTE first. Measure before forcing.
-- **Data-modifying CTEs see a snapshot** — in `WITH ins AS (INSERT ... RETURNING), sel AS (SELECT ... FROM ins)`, `sel` sees the `RETURNING` rows, but a *separate* CTE reading the same table the `INSERT` targets sees the pre-`INSERT` state. All data-modifying CTEs execute against the same snapshot.
-- **CTE in `UPDATE`/`DELETE` can't target the CTE's own table** — you can't `WITH t AS (SELECT ...) DELETE FROM t`. The CTE is read-only. You can reference a CTE in the `WHERE` of a `DELETE` from a real table.
-- **Recursive CTEs require the `RECURSIVE` keyword** — `WITH RECURSIVE ...` — forgetting `RECURSIVE` on a self-referencing CTE is a syntax error. See chapter 19.
-- **Column names from a CTE** — a CTE's columns are named by its `SELECT`. If an expression has no alias, the column name is implementation-defined (PostgreSQL uses `?column?`). Always alias expressions in CTEs you'll reference by name.
-- **Scope of CTE names** — a CTE name is visible only within the `WITH` statement that defines it. It's not visible in subqueries outside the `WITH`, in functions, or in subsequent statements.
+- **Snapshot Isolation Inside Data-Modifying CTEs**: All CTEs in a single `WITH` statement share the **exact same pre-statement snapshot**. A second CTE reading `SELECT * FROM customers` will **not** see rows just inserted by an earlier CTE in the same `WITH` — you *must* read from the earlier CTE's `RETURNING` alias!
+- **Unreferenced Data-Modifying CTEs Still Execute**: In PostgreSQL, every `INSERT`/`UPDATE`/`DELETE` CTE inside `WITH` is guaranteed to run to completion even if the outer `SELECT` never queries it (or has `LIMIT 1`).
+- **Execution Order of Multiple DML CTEs**: Sibling DML CTEs modifying the *same* row in one `WITH` block execute in an unspecified interleaved order and can miss each other's updates. Never mutate the same target table twice in one `WITH`.
+- **Single `WITH` Keyword**: Chaining CTEs uses commas (`WITH a AS (...), b AS (...)`), **not** `WITH a AS (...) WITH b AS (...)` — repeating `WITH` is a syntax error.
+- **Anonymous Expression Columns**: Always alias computed columns (`SUM(amount) AS total`) inside a CTE; otherwise downstream stages have no clean column name to reference.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A developer writes this data-modifying CTE and expects to see the newly inserted rows in the `audit_log` CTE. But `audit_log` returns zero rows. Why?
+A developer inserts a customer in the first CTE and tries to verify the row by querying `customers` in the second CTE, but `audit_check` returns **zero rows**. Why?
 
 ::code-wrapper{language="sql"}
 ```sql
-WITH
-  inserted AS (
-    INSERT INTO customers (name, email)
-    VALUES ('Bob', 'bob@example.com')
-    RETURNING id, name
-  ),
-  audit_log AS (
-    -- Intent: log that a new customer was added by reading the customers table.
-    SELECT id, name FROM customers WHERE name = 'Bob'
-  )
-SELECT * FROM audit_log;
+WITH inserted AS (
+  INSERT INTO customers (name, email)
+  VALUES ('Bob', 'bob@example.com')
+  RETURNING id, name
+),
+audit_check AS (
+  SELECT id, name FROM customers WHERE email = 'bob@example.com'
+)
+SELECT * FROM audit_check;
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`audit_log` reads the `customers` **table**, not the `inserted` CTE. Data-modifying CTEs all execute against the **same pre-statement snapshot** — so `audit_log` sees the `customers` table as it was *before* the `INSERT` ran. The newly inserted row doesn't exist in `audit_log`'s snapshot, so it returns zero rows.
+Every sub-statement inside a `WITH` clause executes against the **same MVCC snapshot taken before the statement began**. `audit_check` scans the `customers` base table as it existed *before* `inserted` wrote `'Bob'`, so `'bob@example.com'` is invisible to it.
 
-To see the inserted rows, `audit_log` must reference the `inserted` CTE (which exposes the `RETURNING` rows), not the `customers` table:
+**Fix**: Read directly from the `inserted` CTE, which streams its `RETURNING` tuples to downstream clauses:
 
 ::code-wrapper{language="sql"}
 ```sql
-WITH
-  inserted AS (
-    INSERT INTO customers (name, email)
-    VALUES ('Bob', 'bob@example.com')
-    RETURNING id, name
-  ),
-  audit_log AS (
-    -- ✅ Read from the 'inserted' CTE, which exposes RETURNING rows.
-    SELECT id, name FROM inserted
-  )
-SELECT * FROM audit_log;
+WITH inserted AS (
+  INSERT INTO customers (name, email)
+  VALUES ('Bob', 'bob@example.com')
+  RETURNING id, name
+)
+SELECT id, name FROM inserted;
 ```
 ::
 
-**The lesson**: within a data-modifying CTE statement, CTEs that read a table see the *pre-statement* snapshot. Only `RETURNING` rows (accessed via the CTE name) reflect the DML changes. Never read the target table of a data-modifying CTE expecting to see that CTE's writes.
-
 </details>
-
-## Summary
-
-You can now write single and chained CTEs, reuse them multiple times, drive DML from them, and choose between inlining and materialization — turning multi-stage queries into readable, atomic pipelines. Next: set operations for combining result sets.

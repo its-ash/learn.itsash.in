@@ -7,7 +7,9 @@ tags: ["troubleshooting", "recovery"]
 
 # 18 — Troubleshooting & Recovery
 
-**Practice goal** · Explain a gap between directory usage and filesystem usage.
+At 3 AM during a production outage, amateurs immediately reboot the server—wiping volatile `/proc` state, socket tables, and `dmesg` clues—only for the exact same failure to recur ten minutes later (or worse, fail to boot at all). Senior SREs work systematically from observable kernel evidence: checking failed units, journal error streams, open file descriptors, and live syscalls before mutating a single file. Under the hood, every mysterious Linux error ("disk full" with empty folders, "permission denied" on `0755` files, silent hangs) leaves an exact fingerprint in file descriptors, inode link counts, or syscall return codes (`ENOENT`, `EACCES`, `ENOSPC`).
+
+**Practice goal** · Diagnose disk, permission, network, and syscall mysteries from live kernel state and recover unbootable filesystems safely.
 
 ## Quick prediction
 
@@ -15,333 +17,178 @@ What happens here, and why?
 
 ::code-wrapper{language="bash"}
 ```bash
-df -h .; du -sh .
+df -h /var/log && sudo du -sh /var/log
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Can disagree because an open deleted file still consumes blocks. Check open handles before removing more files.
+`df` reads the filesystem superblock's allocated block count (`99% full`), whereas `du` walks directory entries (`only 400 MB`). They disagree whenever a process still holds an **open file descriptor** to a huge deleted file (`rm /var/log/app.log` unlinks the directory name, but the kernel cannot free disk blocks until the last FD closes!).
 
 </details>
 
-Things break. A service won't start, a disk fills up, boot fails, performance degrades. This chapter is your field guide for diagnosing and fixing Linux problems — the tools, the methodology, and the recovery procedures for when a system is truly stuck.
+## The 60-Second Incident Triage
 
-## The Troubleshooting Methodology
-
-1. **Don't panic, don't reboot (yet).** Rebooting destroys evidence (logs, process state, `/proc`). Gather information first.
-2. **Check the logs.** The system tells you what's wrong — `journalctl`, `dmesg`, `/var/log/`. Read the error.
-3. **Isolate the layer.** Is it the network? Disk? The app? The kernel? Test each layer independently.
-4. **Reproduce.** If you can reproduce the issue, you can test fixes.
-5. **Change one thing at a time.** Multiple changes obscure which fix worked (or which broke something else).
-6. **Have a rollback plan.** Before changing a config, back it up.
-7. **Document.** Once fixed, record the cause and solution.
-
-## The First Questions
+Resist the urge to reboot. Capture volatile evidence first with a fast health sweep:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: system health snapshot in 10 commands
-systemctl list-units --state=failed  # failed services
-journalctl -b -p err                 # current boot, errors only
-journalctl -b -1 -p err              # previous boot, errors (if rebooted)
-dmesg --level=err,crit               # kernel errors
-uptime                               # load average
-free -h                              # memory
-df -h                                # disk space
-df -i                                # inodes
-ss -tlnp                             # listening ports
-top -b -n 1 | head -20               # top processes
+systemctl --failed                   # any crashed systemd units?
+journalctl -b -p err -n 30           # top errors from current boot (-b -1 for prior boot)
+dmesg -T --level=err,crit,alert      # hardware, ext4/xfs, or OOM kernel errors
+df -h && df -i                       # block space AND inode exhaustion!
+ss -tulpn                            # what is actually listening on sockets?
 ```
 ::
 
-## Common Problems & Solutions
+## Classic Production Mysteries & Exact Fixes
 
-### "No space left on device"
+### 1. `No space left on device` (Even When `df -h` or `du` Looks Fine!)
 
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: full disk-space diagnosis
-df -h                    # which filesystem is full?
-df -i                    # maybe inodes are full (not space)?
+Three distinct mechanisms trigger `ENOSPC`:
+1. **Block exhaustion**: Normal large files (`sudo du -xhd1 /var | sort -hr`).
+2. **Inode exhaustion**: Millions of tiny session/cache files consume 100% of `IFree` (`df -i`) while gigabytes of block space remain free.
+3. **Unlinked open files**: Someone ran `rm huge.log` instead of rotating/truncating while the daemon still had FD `9` open.
 
-# Find the biggest consumers:
-sudo du -sh /* 2>/dev/null | sort -rh | head
-sudo du -sh /var/* 2>/dev/null | sort -rh | head
-sudo ncdu /              # interactive (if installed)
+**❌ Naive**: Restarting random daemons or rebooting the box when `df` and `du` disagree.
 
-# Common culprits:
-journalctl --disk-usage   # journald size
-sudo du -sh /var/log /var/cache /var/lib/docker 2>/dev/null
-
-# Find deleted-but-open files (space not freed until fd closes):
-sudo lsof +L1
-# COMMAND   PID  USER  FD  SIZE  NLINK  NAME
-# nginx    1234  root  9w  50G   0      /var/log/nginx/access.log (deleted)
-# Fix: restart the process (closes the fd, frees the space)
-sudo systemctl restart nginx
-```
-::
-
-### "Permission denied" (but permissions look right)
+**✅ Pro**: Find open files with zero directory links (`+L1`) via `lsof`, then either reload the daemon or zero the file in-place through `/proc/<pid>/fd/<n>` with zero downtime!
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: multi-layer permission diagnosis
-ls -l file                      # check owner, group, mode
-namei -l /path/to/file          # permissions on EACH path component (parent dirs!)
-getfacl file                    # ACLs (might deny even if base perms allow)
-ls -Z file                      # SELinux label (RHEL — SELinux might be blocking)
-sudo ausearch -m AVC -ts recent # SELinux denials
-lsattr file                     # extended attributes (immutable?)
-```
-::
-
-Common causes:
-- **Parent directory lacks `x`**: you can't access a file if you can't traverse its parent. `namei -l` reveals this.
-- **SELinux**: "Permission denied" with correct Unix perms = SELinux. Check `ausearch -m AVC`.
-- **Immutable attribute**: `chattr +i file` makes it undeletable. Check with `lsattr`, remove with `chattr -i`.
-
-### "Service won't start"
-
-::code-wrapper{language="bash"}
-```bash
-systemctl status nginx              # status + last log lines
-journalctl -u nginx -n 50           # full logs
-sudo nginx -t                       # test config (if it has a config test)
-systemctl cat nginx                 # see the unit file (ExecStart, etc.)
-# Run the ExecStart command manually to see the error:
-/usr/sbin/nginx -g 'daemon off;'
-```
-::
-
-### "Disk full" but `du` Doesn't Show It
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: find deleted-but-open files hogging disk space
-# — a process holds a large file OPEN but DELETED; space not freed until fd closes
-sudo lsof +L1               # list open files with link count 0 (deleted but open)
-# COMMAND   PID  USER  FD  SIZE  NLINK  NAME
-# nginx    1234  root  9w  50G   0      /var/log/nginx/access.log (deleted)
-
-# Fix: restart the process (closes the fd, frees the space)
-sudo systemctl restart nginx
-# Or truncate the file via /proc (without restarting):
+sudo lsof +L1 /var/log               # lists open files with NLINK == 0 (deleted)
+# Zero the open file descriptor live without killing the daemon:
 sudo truncate -s 0 /proc/1234/fd/9
 ```
 ::
 
-### DNS Not Resolving
+### 2. `Permission denied` When `ls -l` Looks Right
+
+Unix file access checks **five** independent gates, not just the file's own `rwx` bits. Check every gate in order:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: full DNS diagnostic chain
-dig example.com                     # direct DNS query (bypasses cache)
-getent hosts example.com            # via NSS (checks /etc/hosts, then DNS)
-cat /etc/resolv.conf                # nameservers
-cat /etc/hosts                      # stale override?
-cat /etc/nsswitch.conf | grep hosts # order: files dns?
-ping 8.8.8.8                        # is the network up?
-dig @8.8.8.8 example.com            # query a specific server
-resolvectl status                   # systemd-resolved
-sudo resolvectl flush-caches        # flush DNS cache
+namei -l /srv/app/config/secret.env  # checks execute (+x) traversal on EVERY parent dir!
+getfacl /srv/app/config/secret.env   # hidden POSIX ACL mask restricting group perms?
+ls -Z /srv/app/config/secret.env     # wrong SELinux type context? (check ausearch -m AVC)
+lsattr /srv/app/config/secret.env    # immutable (+i) flag blocking even root writes?
 ```
 ::
 
-### "Read-only file system"
+### 3. DNS vs Network Reachability
+
+Separate routing failures, firewall drops, NSS `/etc/hosts` overrides, and upstream DNS failures cleanly:
+
+| Symptom | Meaning | Diagnostic Command |
+|---|---|---|
+| `ping 1.1.1.1` fails | IP routing / gateway / NIC down | `ip route`, `ip addr` |
+| `dig @1.1.1.1 example.com` works, `getent hosts` fails | Broken `/etc/resolv.conf` or `systemd-resolved` | `resolvectl status`, `cat /etc/resolv.conf` |
+| `Connection refused` (`ECONNREFUSED`) | Host reachable, RST returned (nothing listening or `REJECT`) | `ss -tlnp` on target |
+| `Connection timed out` (`ETIMEDOUT`) | Packets silently dropped (`DROP` firewall or dead route) | `sudo tcpdump -ni any port 443` |
+
+## X-Ray Vision: `strace`, `lsof` & `tcpdump`
+
+When an opaque binary exits with a vague `"Failed to initialize"` message and zero helpful logs, `strace` intercepts the exact kernel syscalls and return codes:
 
 ::code-wrapper{language="bash"}
 ```bash
-# The filesystem remounted itself read-only (ext4 does this on journal errors to prevent corruption)
-mount | grep "ro,"               # which is read-only?
-dmesg | grep -i "error\|ext4"    # why? (disk errors, corruption)
-sudo fsck /dev/sda1              # check + repair (must be unmounted)
-sudo mount -o remount,rw /       # try to remount read-write (if safe)
+# Spot the exact missing config file or denied socket in seconds:
+strace -f -e trace=file,network ./myapp 2>&1 | grep -E "ENOENT|EACCES|ECONNREFUSED"
+# Summarize syscall latency/counts on a live stuck PID (detach safely with Ctrl+C):
+sudo strace -c -p 1234
 ```
 ::
 
-## Recovery Procedures
-
-### Boot to Rescue Mode
-
-At the GRUB menu:
-1. Press `e` to edit the default entry.
-2. Find the `linux` line.
-3. Append `systemd.unit=rescue.target`.
-4. `Ctrl+X` to boot.
+Inspect open sockets/files with `lsof` and verify wire-level traffic with `tcpdump`:
 
 ::code-wrapper{language="bash"}
 ```bash
-mount -o remount,rw /     # if root is read-only
+sudo lsof -iTCP:8080 -sTCP:LISTEN    # which PID owns port 8080?
+sudo tcpdump -ni eth0 'tcp port 443 and (tcp-syn|tcp-rst) != 0' -c 20
 ```
 ::
 
-### `init=/bin/bash` (When systemd is broken)
+## Filesystem Repair (`fsck`), Live USB `chroot` & Magic SysRq
+
+When `ext4` detects disk controller errors, it remounts `/` **read-only** (`errors=remount-ro`) to halt further corruption. **Never** run `fsck -y` on a writable mounted filesystem—repair from unmounted rescue media!
+
+To repair a broken bootloader, `initramfs`, or package state from a Live USB, mount the installed root volume, bind virtual kernel filesystems, and `chroot` inside:
 
 ::code-wrapper{language="bash"}
 ```bash
-# No systemd, no services, root mounted read-only. Raw shell as PID 1:
-mount -o remount,rw /
-# fix the problem (e.g., edit /etc/fstab, reinstall a package)
-sync
-mount -o remount,ro /
-exec /sbin/init             # start systemd normally
+sudo vgchange -ay                                 # activate LVM volumes (if used)
+sudo mount /dev/nvme0n1p2 /mnt
+sudo mount /dev/nvme0n1p1 /mnt/boot/efi           # mount EFI partition if UEFI
+for d in dev dev/pts proc sys run; do sudo mount --bind "/$d" "/mnt/$d"; done
+sudo chroot /mnt /bin/bash
 ```
 ::
 
-### Live USB / Rescue ISO + chroot
+When a host is completely locked up (SSH dead, console unresponsive) and `kernel.sysrq = 1` is enabled, use the kernel's interrupt-level **Magic SysRq (`REISUB`)** sequence (`Alt+SysRq+<key>`, pausing a few seconds after `e` and `s`) instead of yanking power:
+
+| Key | Action | Why Order Matters |
+|---|---|---|
+| **R** (`unRaw`) | Reclaim keyboard from X11/Wayland | Lets console receive subsequent keys |
+| **E** (`tErm`) | Send `SIGTERM` to all processes except PID 1 | Graceful DB/app flush |
+| **I** (`kIll`) | Send `SIGKILL` to stubborn survivors | Clears hung processes |
+| **S** (`Sync`) | Flush dirty page cache buffers to disk | Prevents filesystem data loss |
+| **U** (`Unmount`) | Remount all filesystems read-only | Marks superblocks clean |
+| **B** (`reBoot`) | Immediate hardware reset | Safe only *after* `S` and `U`! |
+
+Over a serial/out-of-band root shell when normal `reboot` hangs on D-state mounts, trigger the safe subset via `/proc/sysrq-trigger`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: chroot to fix an installed system from a live USB
-sudo mount /dev/sda2 /mnt               # root partition
-sudo mount /dev/sda1 /mnt/boot/efi      # ESP (if UEFI)
-# For LVM:
-sudo vgchange -a y                      # activate all LVM volumes
-sudo mount /dev/vg_root/lv_root /mnt
-
-# Bind-mount virtual filesystems for chroot:
-sudo mount --bind /dev /mnt/dev
-sudo mount --bind /dev/pts /mnt/dev/pts
-sudo mount --bind /proc /mnt/proc
-sudo mount --bind /sys /mnt/sys
-sudo mount --bind /run /mnt/run
-
-sudo chroot /mnt
-# Now you're "inside" the installed system — apt/dnf, fsck, etc. work
-exit
-sudo reboot
+echo s | sudo tee /proc/sysrq-trigger
+echo u | sudo tee /proc/sysrq-trigger
+echo b | sudo tee /proc/sysrq-trigger
 ```
 ::
-
-### Fixing a Broken `fstab`
-
-::code-wrapper{language="bash"}
-```bash
-# In emergency mode:
-mount -o remount,rw /
-journalctl -b | grep -i "mount\|fstab"
-nano /etc/fstab                # comment out the bad line
-mount -a                       # test
-systemctl default              # continue boot
-```
-::
-
-## Diagnostic Tools
-
-### `strace` — Trace Syscalls
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: find why a program can't open a file
-strace -e trace=open,openat myapp 2>&1 | grep ENOENT
-# openat(AT_FDCWD, "/etc/myapp/config.yaml", O_RDONLY) = -1 ENOENT (No such file or directory)
-
-# Count syscalls (summary):
-strace -c command
-# Attach to a running process:
-strace -p 1234
-# Follow child processes:
-strace -f command
-```
-::
-
-### `lsof` — List Open Files
-
-::code-wrapper{language="bash"}
-```bash
-sudo lsof /var/log/syslog          # who has this file open?
-sudo lsof -i :80                   # what's using port 80?
-sudo lsof -p 1234                  # all files opened by PID 1234
-sudo lsof +L1                     # deleted but still open (disk space mystery)
-```
-::
-
-### `tcpdump` — Packet Capture
-
-::code-wrapper{language="bash"}
-```bash
-sudo tcpdump -i eth0 port 80               # capture port 80
-sudo tcpdump -i eth0 host 8.8.8.8          # capture to/from a host
-sudo tcpdump -i eth0 -w capture.pcap       # save (for Wireshark)
-sudo tcpdump -i any -n -A 'tcp port 80'    # all interfaces, numeric, ASCII
-```
-::
-
-### `sysrq` (Magic SysRq) — REISUB
-
-For when the system is completely frozen:
-
-::code-wrapper{language="bash"}
-```bash
-echo 1 | sudo tee /proc/sys/kernel/sysrq   # enable
-```
-::
-
-Mnemonic: **REISUB** (R-E-I-S-U-B) — the safe reboot sequence when frozen:
-
-- `Alt+SysRq+r` — take back control of keyboard from X.
-- `Alt+SysRq+e` — SIGTERM all processes (except PID 1).
-- `Alt+SysRq+i` — SIGKILL all processes.
-- `Alt+SysRq+s` — sync all filesystems.
-- `Alt+SysRq+u` — remount all filesystems read-only.
-- `Alt+SysRq+b` — reboot (force).
-
-Always `s` (sync) before `b` (reboot) to avoid data loss.
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `journalctl -b -p err` as your first "what went wrong?" query — limits to current boot, errors only. Add `--since` for a time window.
-- **Idiom**: use `journalctl -b -1 -p err` for previous-boot debugging — when a reboot happened (crash, OOM), shows what happened before.
-- **Idiom**: use `lsof +L1` to find deleted-but-open files — explains "disk full but `du` doesn't show it." A process holds a large deleted file open; space not freed until fd closes.
-- **Idiom**: use `strace -e trace=open,openat <cmd> 2>&1 | grep ENOENT` to find missing files — reveals exactly which path a program can't find.
-- **Idiom**: use `namei -l /path/to/file` to see permissions on each path component — reveals when a "Permission denied" is due to a parent directory lacking `x`, not the file itself.
-- **Debug**: use `sudo ausearch -m AVC -ts recent` when SELinux blocks something — shows the exact denial. Common on RHEL.
-- **Debug**: REISUB is the safe reboot sequence when the system is frozen — always `s` (sync) before `b` (reboot) to avoid data loss.
+- **Debug**: Run `namei -l /full/path/to/file` first on every `Permission denied` mystery — 80% of the time a parent directory (`0700` on `/home/alice`) is missing traversal `+x` for the service user (`www-data`).
+- **Safety**: Truncate active growing logs with `truncate -s 0 app.log` (or `: > app.log`), never `rm app.log` — `rm` orphans the inode while the daemon keeps writing to disk invisibly.
+- **Performance**: Avoid attaching raw `strace -p` to high-throughput production databases/proxies without `-c` or narrow `-e` filters — `ptrace` pauses the target thread twice *per syscall*, which can slash throughput by 10–50x!
+- **Operations**: Cap `systemd-journald` disk usage (`SystemMaxUse=500M` in `/etc/systemd/journald.conf`) or vacuum immediately during disk emergencies via `sudo journalctl --vacuum-size=200M`.
+- **Portability**: Query SSH auth failures via `sudo journalctl -u ssh -u sshd` instead of hardcoding `/var/log/auth.log` (Debian/Ubuntu) vs `/var/log/secure` (RHEL/Rocky).
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Don't reboot immediately**: rebooting destroys evidence (logs, process state, `/proc`). Gather information first.
-- **"Connection refused" vs "Connection timed out"**: refused = something is listening but refused you (port closed, or firewall REJECT). Timed out = nothing responded (firewall DROP, or network issue). The distinction matters.
-- **`fsck` on a mounted filesystem can corrupt it**: never `fsck` a mounted ext4/xfs. Unmount first, or boot from a live USB.
-- **`/var/log` can fill up**: if logs aren't rotated, `/var/log` fills up, causing services to fail. Set `SystemMaxUse=` in `journald.conf` and configure `logrotate`.
-- **Auth log locations differ by distro**: Debian/Ubuntu uses `/var/log/auth.log`; RHEL/Rocky uses `/var/log/secure`. Use `journalctl -u ssh` for portability.
-- **`dmesg` is cleared on reboot**: for persistent kernel logs, rely on `journalctl -k` (which persists if journald is persistent).
-- **Locked package manager**: `sudo rm /var/lib/dpkg/lock-frontend` only if you're SURE no apt is running. Check with `lsof /var/lib/dpkg/lock-frontend` first.
+- **`fsck` on Mounted Read-Write Disks Corrupts Data**: Running `fsck` while the kernel page cache still holds dirty mounted metadata causes superblock split-brain and severe filesystem corruption; unmount first!
+- **Inode Exhaustion (`ENOSPC` at 40% Disk Usage)**: `df -h` can show `50 GB free` while every write fails with `No space left on device` because `df -i` is at `100% IUse%` (e.g., `/var/spool` or PHP/Node cache small-file storms).
+- **Mount Hiding Existing Data**: Mounting a new disk over a non-empty `/var/lib/docker` hides the underlying files from `ls` and `du`, yet those hidden blocks still consume `/` space in `df`! Check hidden mounts with `sudo mount --bind / /mnt && sudo du -sh /mnt/var/*`.
+- **Blindly Deleting Package Locks**: `sudo rm /var/lib/dpkg/lock-frontend` while unattended-upgrades is actively running corrupts `/var/lib/dpkg/status`; always check `sudo fuser /var/lib/dpkg/lock-frontend` first!
+- **Immutable Files Defeat `root`**: A file marked `chattr +i` rejects `rm` and `chmod` even from UID `0` with `Operation not permitted`; inspect with `lsattr` and clear via `sudo chattr -i`.
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Flaw
 
-A production server is suddenly unresponsive — SSH hangs, `top` freezes, even `ls` takes 30 seconds. You can't get a shell. The system doesn't respond to Ctrl+Alt+Del. What tool can save you, and what's the procedure?
+Disk usage on `/` hits `98%`, threatening to crash PostgreSQL. A junior admin finds a `42 GB` unrotated `/var/log/custom-worker.log`, runs `rm` on it, checks `ls`, and celebrates—until PostgreSQL crashes with `No space left on device` two minutes later:
+
+::code-wrapper{language="bash"}
+```bash
+sudo rm /var/log/custom-worker.log
+ls -lh /var/log/custom-worker.log   # ls: cannot access: No such file or directory
+df -h /                             # Use% is STILL 98%!
+```
+::
+
+Why did `sudo rm` reclaim zero bytes of disk space, and how do you reclaim the `42 GB` immediately without restarting `custom-worker`?
 
 <details>
 <summary>Answer</summary>
 
-**Magic SysRq (REISUB)** — the kernel's built-in emergency recovery mechanism, accessible even when the system is completely frozen.
+`rm` is just an `unlink()` syscall: it deletes the filename entry from `/var/log`, decrementing the inode's link count (`NLINK`) to `0`. Because `custom-worker` still holds an open write file descriptor to that inode, the kernel keeps all `42 GB` of blocks allocated on disk until the FD closes!
 
-**Prerequisites**: `kernel.sysrq` must be enabled (`echo 1 | sudo tee /proc/sys/kernel/sysrq`). If it's not enabled, you may not be able to use it (enable it in `/etc/sysctl.d/` before you need it).
-
-**Procedure — REISUB:**
-
-1. **R** (`Alt+SysRq+r`) — take back control of the keyboard from X/display manager.
-2. **E** (`Alt+SysRq+e`) — SIGTERM all processes (except PID 1). Gives processes a chance to shut down gracefully.
-3. **I** (`Alt+SysRq+i`) — SIGKILL all processes that didn't respond to SIGTERM.
-4. **S** (`Alt+SysRq+s`) — sync all filesystems (flush dirty pages to disk). **Wait for the disk light to stop.**
-5. **U** (`Alt+SysRq+u`) — remount all filesystems read-only (clean state for reboot).
-6. **B** (`Alt+SysRq+b`) — reboot.
-
-The critical steps are **S** (sync) and **U** (remount read-only) before **B** (reboot) — this prevents filesystem corruption.
-
-If you don't have a SysRq key (some laptops don't), you can trigger via command line (if you have ANY shell access, even a serial console):
+Find the PID and FD number with `lsof +L1`, then truncate the open file descriptor to `0` bytes through `/proc` without restarting the worker:
 
 ::code-wrapper{language="bash"}
 ```bash
-echo s | sudo tee /proc/sysrq-trigger   # sync
-echo u | sudo tee /proc/sysrq-trigger   # remount ro
-echo b | sudo tee /proc/sysrq-trigger   # reboot
+sudo lsof +L1 /var/log                  # e.g., PID 2841, FD 4w
+sudo truncate -s 0 /proc/2841/fd/4      # frees all 42 GB instantly!
+df -h /
 ```
 ::
 
-**Why this matters**: yanking the power on a frozen system can corrupt the filesystem (dirty pages not flushed). REISUB ensures a clean shutdown even when nothing else works.
 </details>

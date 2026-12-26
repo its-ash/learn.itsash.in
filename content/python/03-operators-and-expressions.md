@@ -7,11 +7,13 @@ tags: ["operators", "expressions"]
 
 # 03 — Operators & Expressions
 
-**Practice goal** · Reconstruct a negative dividend from quotient and remainder.
+Operators look nearly identical across C, JavaScript, and Python, which lulls newcomers into dangerous assumptions. Under the hood, Python translates operators into dunder method calls (`a + b` invokes `a.__add__(b)`), floors integer division toward $-\infty$ so modular wrap-around never breaks on negative numbers, and returns raw operands—not booleans—from `and`/`or`. Knowing these mechanics keeps subtle off-by-one, precedence, and falsy-default bugs out of production.
+
+**Practice goal** · Reconstruct negative dividends, guard falsy defaults properly, and understand in-place `+=` desugaring.
 
 ## Quick prediction
 
-What happens here, and why?
+What does this print, and how does it differ from C or JavaScript?
 
 ::code-wrapper{language="python"}
 ```python
@@ -22,448 +24,259 @@ print(-7 // 3, -7 % 3)
 <details>
 <summary>Check your reasoning</summary>
 
-Prints -3 and 2. Floor division rounds down and the remainder restores the dividend.
+It prints `-3 2` (whereas C and JavaScript produce `-2` and `-1`). Python's `//` floors toward $-\infty$ (`-2.333...` → `-3`) so that `(a // b) * b + (a % b) == a` (`-3 * 3 + 2 == -7`) holds with a non-negative remainder whenever the divisor is positive.
 
 </details>
 
-## Arithmetic — Floor Division and Modulo Are Not C-Style
+## Arithmetic: Floor Division & Modulo Invariants
+
+In Python 3, `/` **always** performs true float division (`6 / 2` is `3.0`), while `//` performs floor division:
 
 ::code-wrapper{language="python"}
 ```python
-print(7 / 2)      # 3.5  — `/` ALWAYS returns a float
-print(6 / 2)      # 3.0  — even when it divides evenly
-print(7 // 2)     # 3    — floor division
-print(7 % 2)      # 1
-print(2 ** 10)    # 1024
+print(7 / 2, 6 / 2)            # 3.5 3.0 — / always yields float
+print(-7 // 2, int(-7 / 2))    # -4 (floor) vs -3 (truncate toward zero)
+print(-7 % 2, 7 % -2)          # 1 -1 — % always takes the sign of the DIVISOR
 ```
 ::
 
-**Tricky**: Python's `//` rounds **down** (toward −∞), not toward zero like C, Java or JavaScript:
-
-::code-wrapper{language="python"}
-```python
-print(-7 // 2)        # -4   (C gives -3)
-print(int(-7 / 2))    # -3   — int() truncates toward zero
-print(-7 % 2)         # 1    — result takes the sign of the DIVISOR
-print(7 % -2)         # -1
-print(7.5 // 2)       # 3.0  — // on floats returns a float
-```
-::
-
-**Why**: Python keeps this rule true for every input: `(a // b) * b + (a % b) == a`. With `-7 // 2 == -4`, the remainder must be `1`.
-
-This makes `%` great for wrap-around (clocks, circular lists):
+Because `a % n` always lands in `0 .. n-1` for positive `n`, negative wrap-around indexing (clocks, ring buffers, calendar math) works cleanly without `((x % n) + n) % n` hacks:
 
 ::code-wrapper{language="python"}
 ```python
 days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-today = 0                       # Mon
-print(days[(today - 1) % 7])    # 'Sun' — never a negative index
-print((10 - 13) % 12)           # 9    — 3 hours before 10 o'clock
-
-q, r = divmod(-17, 5)           # quotient and remainder in one call
-print(q, r)                     # -4 3
+print(days[(0 - 1) % 7])       # 'Sun' — 1 day before Monday wraps cleanly
+print(divmod(-17, 5))          # (-4, 3) — quotient & remainder in one call
 ```
 ::
 
-Edge cases:
+Note also that `1.0 / 0.0` raises `ZeroDivisionError` (unlike IEEE-754 in C/JS returning `Infinity`), and `0 ** 0` evaluates to `1`.
+
+## Identity (`is`) vs. Value Equality (`==`) & Sentinels
+
+`==` checks value equality via `__eq__`, whereas `is` checks whether two expressions point to the **exact same memory address** (`id()`):
 
 ::code-wrapper{language="python"}
 ```python
-print(1 / 0)       # ZeroDivisionError: division by zero
-print(1.0 / 0)     # ZeroDivisionError — Python does NOT return inf like C
-print(0 ** 0)      # 1
-print(10 ** -1)    # 0.1 — negative power gives a float
-print(True + 1)    # 2   — bool is an int
+a = [1, 2]
+b = [1, 2]
+print(a == b, a is b)  # True False
 ```
 ::
 
-## Comparison Operators
+Pros use a private `object()` instance with `is` to build **unforgeable sentinels**—essential when `None` itself is a valid value a caller might store or pass:
 
 ::code-wrapper{language="python"}
 ```python
-print(3 < 5)         # True
-print(3 <= 3)         # True
-print(3 == 3.0)        # True  — value equality across numeric types
-print(3 != "3")         # True — different types, never equal
-print([1, 2] == [1, 2])  # True — lists compare by value, element-wise
-print([1, 2] is [1, 2])  # False — two distinct list objects
-```
-::
+_MISSING = object()
 
-## `is` vs `==` — Identity vs Equality
-
-This is the single most important distinction in this chapter.
-
-- **`==`** calls `__eq__` and asks: "do these objects have the same *value*?"
-- **`is`** asks: "are these literally the *same object* in memory (same `id()`)?"
-
-::code-wrapper{language="python"}
-```python
-a = [1, 2, 3]
-b = [1, 2, 3]
-c = a
-
-print(a == b)   # True  — same contents
-print(a is b)   # False — two distinct list objects with equal contents
-print(a is c)   # True  — c is literally a, same object
-print(id(a), id(b), id(c))  # a and c share an id; b is different
-```
-::
-
-**Rule of thumb**: use `==` for value comparisons (the overwhelming majority of cases). Use `is` only for:
-1. Comparing against `None`: `if x is None`
-2. Comparing against other singletons: `if x is Ellipsis`, `if x is NotImplemented`
-3. Deliberate identity checks (e.g., "is this the exact cached instance", sentinel objects)
-
-::code-wrapper{language="python"}
-```python
-_SENTINEL = object()  # a unique, unforgeable sentinel
-
-def get(d, key, default=_SENTINEL):
-    if key in d:
-        return d[key]
-    if default is _SENTINEL:
-        raise KeyError(key)
+def pop_or_default(d, key, default=_MISSING):
+    val = d.get(key, _MISSING)
+    if val is not _MISSING: return val
+    if default is _MISSING: raise KeyError(key)
     return default
 ```
 ::
 
-Using a private `object()` instance as a sentinel (rather than `None`) lets a function distinguish "no default was passed" from "the caller explicitly passed `None` as the default" — a pattern impossible to express correctly with `is None` checks alone.
+## Chained Comparisons & the `or` Precedence Trap
 
-## Chained Comparisons
-
-Python allows mathematical-style chaining, which is evaluated left-to-right with implicit `and`, and — critically — **each subexpression is evaluated only once**.
+Python chains comparisons mathematically (`a < b < c` means `(a < b) and (b < c)`), evaluating the middle expression **only once**:
 
 ::code-wrapper{language="python"}
 ```python
-x = 5
-print(1 < x < 10)          # True — equivalent to (1 < x) and (x < 10)
-print(10 > x > 1)          # True
-print(1 < x < 10 < 3)      # False — chains can mix any comparison operators
+def fetch():
+    print("fetched!")
+    return 5
 
-# The single-evaluation guarantee matters with side effects:
-def noisy(n):
-    print(f"checked {n}")
-    return n
-
-print(0 < noisy(5) < 10)
-# prints "checked 5" ONCE — not twice, unlike a naive `0 < noisy(5) and noisy(5) < 10`
+print(0 < fetch() < 10)  # prints "fetched!" ONCE, then True
 ```
 ::
 
-### The gotcha: chained comparisons with `==` create surprising boolean logic
+Watch out for a classic beginner trap when testing multiple values with `or`:
+
+❌ **Naive** (`x == 1 or 2` parses as `(x == 1) or 2`, which is **always truthy**!):
 
 ::code-wrapper{language="python"}
 ```python
-# A beginner might write this expecting "is x equal to 1 OR 2?"
-x = 3
-print(x == 1 or 2)        # 2 — this is (x == 1) or 2, and 2 is truthy!
-print(bool(x == 1 or 2))  # True — ALWAYS true, whatever x is
-
-# What they meant:
-print(x == 1 or x == 2)   # False — correct
-print(x in (1, 2))         # False — idiomatic
+role = "guest"
+if role == "admin" or "owner":   # ("guest" == "admin") or "owner" -> "owner"!
+    print("Granted!")            # BUG: grants access to EVERY user!
 ```
 ::
 
-## Logical Operators — `and`/`or` Return Operands, Not Booleans
-
-Unlike C-family languages, `and`/`or` in Python don't coerce to `bool` — they short-circuit and return one of the **original operands**.
+✅ **Pro** (use `in` with a tuple or set):
 
 ::code-wrapper{language="python"}
 ```python
-print(3 and 5)        # 5   — both truthy, returns the LAST evaluated operand
-print(0 and 5)         # 0   — first is falsy, short-circuits, returns it
-print(3 or 5)           # 3   — first is truthy, short-circuits, returns it
-print(None or "default") # "default" — classic default-value idiom
-print([] or {})           # {}  — both falsy-ish, returns the last one evaluated
+role = "guest"
+if role in ("admin", "owner"):
+    print("Granted!")            # safely skipped
 ```
 ::
 
-This enables the extremely common **default-value idiom**:
+## `and` / `or` Return Operands, Not Booleans
+
+`and` and `or` short-circuit and return the **actual operand** that decided the result:
 
 ::code-wrapper{language="python"}
 ```python
-def greet(name=None):
-    name = name or "stranger"
-    return f"Hello, {name}!"
+print(3 and 5, 0 and 5)          # 5 0
+print(3 or 5, "" or "fallback")  # 3 'fallback'
 ```
 ::
 
-**Gotcha**: this idiom breaks when a legitimate, intentionally-falsy value should be accepted:
+Using `or` for defaults is fine when empty strings should fall back, **but breaks silently whenever `0`, `False`, or `[]` is a valid input**:
+
+❌ **Naive**:
 
 ::code-wrapper{language="python"}
 ```python
 def set_volume(level=None):
-    level = level or 50          # BUG: set_volume(0) becomes 50, not 0!
-    return level
-
-print(set_volume(0))    # 50 — wrong! Caller explicitly wanted silence.
-
-# Correct: check for None explicitly, don't rely on truthiness
-def set_volume_fixed(level=None):
-    level = 50 if level is None else level
-    return level
-
-print(set_volume_fixed(0))   # 0 — correct
+    return level or 50           # BUG: set_volume(0) returns 50 instead of muting!
 ```
 ::
 
-## Bitwise Operators
+✅ **Pro**:
 
 ::code-wrapper{language="python"}
 ```python
-print(5 & 3)     # 1    — AND
-print(5 | 3)      # 7    — OR
-print(5 ^ 3)       # 6    — XOR
-print(~5)           # -6   — NOT (two's complement: ~x == -x - 1)
-print(5 << 2)         # 20   — left shift (multiply by 2**2)
-print(5 >> 1)           # 2    — right shift (floor-divide by 2**1)
-
-# Sets also overload these for set algebra (see chapter 08)
-print({1, 2, 3} & {2, 3, 4})   # {2, 3} — intersection
-print({1, 2, 3} | {2, 3, 4})   # {1, 2, 3, 4} — union
+def set_volume(level=None):
+    return 50 if level is None else level  # set_volume(0) -> 0
 ```
 ::
 
-Simple flags with bits:
+## Bitwise Operators & Precedence Traps
+
+Python integers support bitwise `&` (AND), `|` (OR), `^` (XOR), `~` (two's-complement NOT, where `~x == -x - 1`), `<<`, and `>>` (sets also overload `&`, `|`, `^`, `-` for set algebra):
 
 ::code-wrapper{language="python"}
 ```python
-READ, WRITE, EXEC = 1, 2, 4      # 0b001, 0b010, 0b100
-
-perm = READ | WRITE              # 3 → combine flags
-print(bool(perm & WRITE))        # True  — is WRITE set?
-print(bool(perm & EXEC))         # False
-perm &= ~WRITE                   # remove WRITE
-print(perm)                      # 1
+READ, WRITE = 0b01, 0b10
+perm = READ | WRITE
+print(bool(perm & WRITE), ~5)    # True -6
 ```
 ::
 
-**Tricky**: `&` binds **weaker** than `==`, so this "is even" check is wrong:
+**Precedence trap**: Bitwise `&`, `|`, `^` bind *tighter* than `and`/`or`, **but looser than `==`**! Always parenthesize bitwise masks:
 
 ::code-wrapper{language="python"}
 ```python
 x = 4
-print(x & 1 == 0)      # False!  parsed as x & (1 == 0) → 4 & False → 0
-print((x & 1) == 0)    # True    — parenthesize bitwise ops
+print(x & 1 == 0)    # False! Parsed as 4 & (1 == 0) -> 4 & False -> 0
+print((x & 1) == 0)  # True
 ```
 ::
 
-## Augmented Assignment (`+=`, `-=`, etc.)
+## Augmented Assignment (`+=`) & the Tuple-List Paradox
+
+`a += b` tries `a.__iadd__(b)` (in-place mutation) first, falling back to `a = a + b` (new object) for immutable types:
 
 ::code-wrapper{language="python"}
 ```python
-x = 5
-x += 3     # x = x + 3
-print(x)   # 8
+def rebind(lst): lst = lst + [4]   # allocates new list; caller unchanged
+def mutate(lst): lst += [4]        # list.__iadd__ mutates caller's list!
+
+a, b = [1, 2], [1, 2]
+rebind(a); mutate(b)
+print(a, b)                        # [1, 2] [1, 2, 4]
 ```
 ::
 
-### The gotcha: `+=` on a list is an in-place mutation, but reassignment inside a function is not
-
-::code-wrapper{language="python"}
-```python
-def append_wrong(lst):
-    lst = lst + [4]    # creates a NEW list, rebinds the LOCAL name `lst`
-                        # the caller's list is untouched
-    return lst
-
-def append_right(lst):
-    lst += [4]          # for lists, += calls __iadd__ -> mutates IN PLACE
-    return lst           # (also rebinds locally, but the object itself changed)
-
-original = [1, 2, 3]
-result = append_wrong(original)
-print(original)    # [1, 2, 3]        — unchanged
-print(result)        # [1, 2, 3, 4]
-
-original2 = [1, 2, 3]
-result2 = append_right(original2)
-print(original2)    # [1, 2, 3, 4]     — MUTATED, because list defines __iadd__
-print(result2)        # [1, 2, 3, 4]
-```
-::
-
-The underlying mechanism: `lst = lst + [4]` calls `__add__`, which returns a *brand-new* list, and rebinding only affects the local name. `lst += [4]` calls `__iadd__` if it exists (lists define it, tuples don't) which mutates the object in place and returns `self` — so the caller's original object is affected too. For **tuples** (immutable, no `__iadd__`), `+=` silently falls back to `__add__` and just rebinds, exactly like the list `+` case — no mutation is possible because tuples can't be mutated.
-
-::code-wrapper{language="python"}
-```python
-t = (1, 2, 3)
-t += (4,)     # falls back to t = t + (4,) — creates a new tuple
-print(t)       # (1, 2, 3, 4)
-```
-::
-
-### The genuinely infamous one: `+=` inside a tuple element
+Now look at one of Python's most famous brainteasers—running `+=` on a list stored *inside* a tuple both **raises `TypeError` and mutates the list anyway**:
 
 ::code-wrapper{language="python"}
 ```python
 t = ([1, 2], 3)
-t[0] += [4]
-# TypeError: 'tuple' object does not support item assignment
-# ...BUT the list was mutated anyway before the error!
-print(t)   # ([1, 2, 4], 3)
+try:
+    t[0] += [4]
+except TypeError as e:
+    print(e)     # 'tuple' object does not support item assignment
+print(t)         # ([1, 2, 4], 3) <- list mutated BEFORE tuple slot assignment failed!
 ```
 ::
 
-**Why**: `t[0] += [4]` desugars to `t[0] = t[0].__iadd__([4])`. The `__iadd__` call *succeeds* (lists are mutable, so `t[0]` — the list — is mutated to `[1, 2, 4]` in place and returns itself). But then Python tries to execute `t[0] = <result>` — assigning into the tuple's slot — which raises `TypeError` because tuples don't support item assignment. The mutation already happened before the failed assignment step, leaving the tuple in a state that looks "impossible" if you don't know the two-step desugaring.
+Why? `t[0] += [4]` compiles into two steps: first `res = t[0].__iadd__([4])` mutates the list in place, and second `t[0] = res` tries to write back into the immutable tuple, raising `TypeError`. Use `t[0].extend([4])` instead.
 
 ## The Walrus Operator `:=` (Assignment Expressions)
 
-Introduced in Python 3.8 ([PEP 572](https://peps.python.org/pep-0572/)), `:=` lets you assign a value **as part of a larger expression**, avoiding redundant computation or a separate statement.
-
-::code-wrapper{language="python"}
-```python
-# Before 3.8 — compute twice or add a throwaway statement
-data = get_data()
-if data:
-    process(data)
-
-# With walrus — assign and test in one expression
-if (data := get_data()):
-    process(data)
-```
-::
-
-### Real-world use: avoiding repeated expensive calls in a loop
+`:=` assigns to a variable *inside* an expression and returns that value—eliminating redundant regex calls, duplicate stream reads, or double work in comprehensions:
 
 ::code-wrapper{language="python"}
 ```python
 import re
+PAT = re.compile(r"order (\d+)")
+lines = ["order 42 shipped", "ping", "order 108 shipped"]
 
-pattern = re.compile(r"(\d+)")
-lines = ["order 42 shipped", "no numbers here", "order 108 shipped"]
-
-# Without walrus — the match object is computed, discarded, computed again
-results = []
-for line in lines:
-    if pattern.search(line):
-        results.append(pattern.search(line).group(1))   # searches TWICE
-
-# With walrus — search once, bind it, reuse it
-results = []
-for line in lines:
-    if (match := pattern.search(line)):
-        results.append(match.group(1))
-
-print(results)   # ['42', '108']
+ids = [m.group(1) for line in lines if (m := PAT.search(line))]
+print(ids)  # ['42', '108'] — regex runs once per line, not twice
 ```
 ::
 
-### Walrus inside comprehensions
+**Scope nuance**: Unlike a comprehension's loop variable (`line`), a walrus target (`m`) **leaks into the enclosing scope**!
+
+## Operator Precedence Highlights
+
+| Priority | Operators | Tricky Rule to Remember |
+|---|---|---|
+| Highest | `**` | **Right-associative**: `2 ** 3 ** 2` is `2 ** 9 == 512`, not `64`! |
+| | `+x`, `-x`, `~x` | Binds **looser** than `**` on the left: `-2 ** 2` is `-(2 ** 2) == -4`! |
+| | `*`, `/`, `//`, `%`, `@` | Standard multiplicative + matrix multiply (`@`). |
+| | `+`, `-` | Addition / subtraction. |
+| | `<<`, `>>`, `&`, `^`, `\|` | Bitwise ops bind **tighter** than `<`/`==`! |
+| | `<`, `<=`, `>`, `>=`, `==`, `!=`, `is`, `in` | All comparisons chain left-to-right! |
+| Lowest | `not`, then `and`, then `or` | Boolean logic (`not` > `and` > `or`). |
 
 ::code-wrapper{language="python"}
 ```python
-# Filter and transform using a value that's expensive to compute, without
-# calling the expensive function twice per element
-def expensive_check(n):
-    return n * n
-
-numbers = [1, 2, 3, 4, 5, 6]
-squared_evens = [y for n in numbers if (y := expensive_check(n)) % 2 == 0]
-print(squared_evens)   # [4, 16, 36]
-```
-::
-
-**Gotcha**: the walrus operator creates a binding that **leaks into the enclosing scope** — unlike the loop variable of a comprehension (which is scoped to the comprehension in Python 3), a walrus target is NOT scoped to the comprehension.
-
-::code-wrapper{language="python"}
-```python
-result = [y := x * 2 for x in range(3)]
-print(y)    # 4 — leaked out of the comprehension into the enclosing scope!
-print(x)    # NameError — the comprehension's own loop variable `x` did NOT leak
-```
-::
-
-## Operator Precedence (Abbreviated)
-
-From highest to lowest (a small but high-value subset):
-
-| Precedence | Operators |
-|---|---|
-| Highest | `**` (exponentiation, right-associative) |
-| | unary `+x`, `-x`, `~x` |
-| | `*`, `/`, `//`, `%` |
-| | `+`, `-` |
-| | `<<`, `>>` |
-| | `&` |
-| | `^` |
-| | `\|` |
-| | comparisons: `<`, `<=`, `>`, `>=`, `!=`, `==`, `in`, `not in`, `is`, `is not` |
-| | `not x` |
-| | `and` |
-| Lowest | `or` |
-
-::code-wrapper{language="python"}
-```python
-# ** is right-associative — surprising if you expect left-to-right
-print(2 ** 3 ** 2)   # 512, NOT 64!  Evaluated as 2 ** (3 ** 2) = 2 ** 9
-
-# Unary minus binds tighter than ** on the LEFT but not cleanly on both sides
-print(-2 ** 2)    # -4, NOT 4 — this is -(2 ** 2), because ** binds tighter than unary -
-print((-2) ** 2)   # 4 — parenthesize to get what you probably meant
+print(2 ** 3 ** 2)        # 512 (2 ** (3 ** 2))
+print(-2 ** 2, (-2) ** 2) # -4 vs 4
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **`math.isclose()` for float comparisons** — Never compare floats with `==`; `math.isclose(a, b, rel_tol=1e-9)` handles the inherent binary rounding error correctly, with configurable relative/absolute tolerance.
-- **`divmod()` for quotient and remainder together** — `divmod(17, 5)` returns `(3, 2)` in one call, avoiding two separate `//` and `%` operations when you need both (common in time/unit conversion code).
-- **Chained comparisons replace verbose range checks** — `if 0 <= age < 120:` is both more readable and marginally faster than `if age >= 0 and age < 120:` since the shared subexpression is evaluated once.
-- **The walrus operator shines in `while` loops reading streams** — `while (chunk := file.read(8192)):` is the idiomatic replacement for the old `chunk = file.read(8192); while chunk: ...; chunk = file.read(8192)` duplicated-read anti-pattern.
-- **`operator` module gives you operators as functions** — `from operator import add, itemgetter, attrgetter` lets you pass `+`, item access, or attribute access as first-class callables to `sorted(key=...)`, `reduce`, or `map` without writing a `lambda`.
+- **Performance**: Use `divmod(total_seconds, 60)` when converting units (timestamps, pagination, byte sizes) to compute quotient and remainder in a single VM operation.
+- **Idiom**: Stream chunked files cleanly with the walrus operator: `while (chunk := f.read(8192)): process(chunk)`.
+- **Idiom**: Pass operators as fast C functions using the `operator` module (`from operator import itemgetter, attrgetter`) instead of slower `lambda x: x[1]` wrappers in `sorted()`.
+- **Clarity**: Replace `x >= lo and x < hi` with `lo <= x < hi`—it reads like math and evaluates `x` once.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`or`/`and` return operands, not booleans, and the truthy-default idiom silently breaks on legitimate falsy values** — `x = value or default` treats `0`, `""`, `[]`, and `False` as "absent," which is wrong whenever those are valid inputs (see the `set_volume(0)` example above). Use `x = default if value is None else value` whenever `None` specifically (not any falsy value) means "absent."
-- **Floor division floors toward negative infinity, not toward zero** — `-7 // 2 == -4`, not `-3`. Code ported from C/Java that assumes truncation-toward-zero semantics for negative operands will be off by one.
-- **`**` is right-associative; unary minus has lower precedence than `**`** — `2 ** 3 ** 2` is `512` (right-associative), and `-2 ** 2` is `-4` (unary minus applies after exponentiation). Both surprise programmers coming from languages with different precedence tables — parenthesize when in doubt.
-- **`a += b` mutates in place for mutable types with `__iadd__` (list) but rebinds for immutable types (tuple, str, int)** — the same syntax has different aliasing consequences depending entirely on the type of `a`, which is invisible at the call site without knowing the type.
-- **Chained `is` comparisons across `and`/`or` don't chain like `<`** — `a is b is c` DOES chain (`(a is b) and (b is c)`), but mixing `is` with `or` doesn't do what a beginner porting mathematical-notation intuition expects, per the `x == 1 or 2` example — `or`/`and` never implicitly distribute across a value the way chained comparisons do.
+- **Falsy `or` corruption**: `val = data.get("count") or 10` overwrites a valid `0` with `10`. Use `data.get("count", 10)` (if missing key) or `10 if val is None else val` (if `None`).
+- **Exponent unary minus**: `-3 ** 2` evaluates to `-9`, not `9`. Always write `(-3) ** 2` when squaring a negative literal.
+- **Accidental comparison chaining**: `a == b is None` chains as `(a == b) and (b is None)`! Parenthesize `(a == b) is False` if you ever compare a comparison's result.
+- **Walrus comprehension leakage**: `[last := x for x in range(3)]` binds `last = 2` in the surrounding function scope, potentially overwriting an outer local variable `last`.
+- **Negative C-port bugs**: Porting binary-search or hash-math code from C/Java? Remember `-7 // 2` is `-4` in Python; use `int(a / b)` (or `math.trunc`) if an algorithm strictly requires truncation toward zero.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-What does this print?
+Why does this cache helper report a cache miss for `"count"`?
 
 ::code-wrapper{language="python"}
 ```python
-def get_cache_entry(cache, key):
-    value = cache.get(key) or "MISS"
-    return value
+def get_cached(cache, key):
+    return cache.get(key) or "MISS"
 
 cache = {"count": 0, "name": "widget"}
-print(get_cache_entry(cache, "count"))
-print(get_cache_entry(cache, "name"))
-print(get_cache_entry(cache, "missing"))
+print(get_cached(cache, "count"), get_cached(cache, "name"))
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Prints `MISS`, `widget`, `MISS`. The bug: `cache.get("count")` correctly returns `0` (a legitimate cached value), but `0 or "MISS"` evaluates to `"MISS"` because `0` is falsy — the function can never distinguish "the cached value is genuinely `0`" from "the key is absent." Only the second call behaves as intended, because `"widget"` happens to be truthy.
+It prints `MISS widget`. `cache.get("count")` finds `0`, which is falsy, so `0 or "MISS"` evaluates to `"MISS"`.
 
-The fix uses a sentinel or explicit `None` check against a dict's actual absence signal:
+Use `dict.get`'s default parameter (or a private `_MISSING = object()` sentinel if `None` itself can be cached):
+
 ::code-wrapper{language="python"}
 ```python
-def get_cache_entry(cache, key):
-    value = cache.get(key)
-    return "MISS" if value is None else value
+_MISSING = object()
+
+def get_cached(cache, key):
+    val = cache.get(key, _MISSING)
+    return "MISS" if val is _MISSING else val
 ```
 ::
 
-This still has a narrower edge case if `None` is itself a valid cached value — in that case use `key in cache` or `cache.get(key, _SENTINEL) is _SENTINEL` instead.
-
-**The lesson**: `or` as a "use this if the left side is missing" idiom conflates *falsy* with *absent* — they are only the same thing if you've proven the valid value space never includes `0`, `""`, `[]`, or `False`.
-
 </details>
-
-## Key Takeaways
-
-- `/` always returns a `float` (true division); `//` floors toward negative infinity, it does not truncate toward zero.
-- Use `==` for value comparisons and `is` only for `None`/singleton/sentinel identity checks — never for general value comparison, even on ints or strings.
-- `and`/`or` short-circuit and return one of the original operands, not a coerced boolean — this powers (and can silently break) the `x = value or default` idiom.
-- `+=` mutates in place for types with `__iadd__` (like `list`) but rebinds for immutable types (like `tuple`) — the same syntax, different aliasing behavior depending on type.
-- The walrus operator (`:=`) assigns as part of an expression and is invaluable for avoiding duplicate computation in `if`/`while`/comprehensions, but its binding leaks into the enclosing scope.

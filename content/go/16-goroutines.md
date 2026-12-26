@@ -7,7 +7,9 @@ tags: ["goroutines"]
 
 # 16 — Goroutines
 
-**Practice goal** · Make main wait for two independent workers.
+OS threads start with 1–8 MB of fixed stack memory and require expensive kernel context switches, making "one thread per concurrent socket or sub-request" collapse at scale. A Go **goroutine** starts with just **2 KB** of dynamically resizable heap-backed stack and is multiplexed onto a small pool of OS threads in user space by Go's runtime scheduler. That makes launching 50,000 concurrent I/O tasks genuinely cheap — *provided* you treat every goroutine as an owned resource with a bounded concurrency limit and a guaranteed cancellation exit path.
+
+**Practice goal** · Fan out concurrent work safely, wait for completion without races, and guarantee every spawned goroutine can exit.
 
 ## Quick prediction
 
@@ -15,416 +17,201 @@ What happens here, and why?
 
 ::code-wrapper{language="go"}
 ```go
-go fmt.Print("done")
+func main() {
+	go fmt.Println("done")
+}
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-May print nothing if main exits immediately. Wait for completion explicitly.
+Usually prints **nothing**. `go` schedules the goroutine asynchronously and returns immediately; when `main()` returns, the Go runtime terminates the entire process immediately without waiting for background goroutines or running their `defer` blocks.
 
 </details>
 
-## The G-M-P Scheduling Model
+## Under the Hood — The G-M-P Scheduler
+
+Go multiplexes user-space goroutines across OS threads using three runtime structs:
+
+| Entity | Meaning | Role Under the Hood |
+|---|---|---|
+| **G** (Goroutine) | Your `go fn()` task | Starts at 2 KB stack (contiguous copying up to 1 GB); holds instruction/stack pointers |
+| **M** (Machine) | Kernel OS thread | Executes code on a CPU core; parks when idle or blocked in a raw blocking syscall |
+| **P** (Processor) | Logical execution slot (`GOMAXPROCS`) | Holds a lock-free local run queue of up to 256 runnable Gs + per-P memory cache (`mcache`) |
+
+When a goroutine makes a network or timer call, Go's integrated **netpoller** (`epoll`/`kqueue`/`IOCP`) parks **only** the `G` while the `M` immediately grabs the next runnable `G` from its `P` — or **work-steals** half of another `P`'s queue if its own queue is empty. Since Go 1.14, the runtime also uses **asynchronous signal-based preemption** (~10 ms quantum) so tight CPU loops cannot starve sibling goroutines.
+
+## Launching & Waiting — `WaitGroup` & `WaitGroup.Go` (Go 1.25+)
+
+Never use `time.Sleep` to wait for goroutines. Use `sync.WaitGroup` — and on **Go 1.25+**, prefer `wg.Go(fn)` which handles `Add(1)` and `defer Done()` atomically for you so you can never misplace `Add`!
+
+❌ **Naive (`wg.Add(1)` inside `go func()` races with `wg.Wait()`)**:
 
 ::code-wrapper{language="go"}
 ```go
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ Go's scheduler uses a G-M-P model:                                   │
-// │                                                                      │
-// │   G (Goroutine)  — a goroutine (your `go func()`)                    │
-// │   M (Machine)    — an OS thread (managed by the runtime)             │
-// │   P (Processor)  — a logical processor (GOMAXPROCS of these)         │
-// │                                                                      │
-// │   Each P has a local run queue of Gs.                                │
-// │   M executes Gs from its P's queue.                                  │
-// │   When a G blocks (syscall, channel), the M is parked and the P      │
-// │   is handed to another M to keep running Gs.                         │
-// │                                                                      │
-// │   Work stealing: if a P's queue is empty, it steals Gs from other Ps.│
-// │   This keeps all CPUs busy without OS-level thread management.       │
-// │                                                                      │
-// │   Goroutine stack: starts at 2KB (Go 1.4+), grows on demand.         │
-// │   You can have millions of goroutines (each ~2-8KB).                 │
-// └──────────────────────────────────────────────────────────────────────┘
-
-func schedulingModel() {
-	// GOMAXPROCS = number of Ps = concurrent CPU-bound goroutines.
-	// Default = runtime.NumCPU().
-	fmt.Println("GOMAXPROCS:", runtime.GOMAXPROCS(0))  // e.g., 8 on 8-core
-
-	// I/O-bound goroutines block on syscalls — the M parks, the P gets
-	// a new M. So you can have MORE goroutines than GOMAXPROCS (they
-	// block on I/O, yielding the thread).
-}
-```
-::
-
-## Starting Goroutines
-
-::code-wrapper{language="go"}
-```go
-// `go f(args)` starts f in a new goroutine and returns immediately.
-// The caller continues while f runs concurrently.
-
-func fetchURL(url string, wg *sync.WaitGroup) {
-	defer wg.Done()
-	resp, err := http.Get(url)
-	if err != nil {
-		log.Printf("fetch %s: %v", url, err)
-		return
-	}
-	defer resp.Body.Close()
-	// process resp
-}
-
-func main() {
-	urls := []string{"https://a.com", "https://b.com", "https://c.com"}
-	var wg sync.WaitGroup
-	for _, url := range urls {
-		wg.Add(1)
-		go fetchURL(url, &wg)  // launch one goroutine per URL
-	}
-	wg.Wait()  // block until all fetches complete
-}
-
-// ⚠️ The main goroutine can exit before others finish — all goroutines
-// are killed when main returns. ALWAYS synchronize (WaitGroup, channel).
-```
-::
-
-## The Main Exit Problem
-
-::code-wrapper{language="go"}
-```go
-// ❌ ANTI-PATTERN: no synchronization — goroutine may not run
-func badMain() {
+var wg sync.WaitGroup
+for _, u := range urls {
 	go func() {
-		fmt.Println("hello from goroutine")  // might never print!
-	}()
-	// main returns immediately — the goroutine is killed.
-}
-
-// ✅ CORRECT: WaitGroup — block until goroutines finish
-func goodMain() {
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
+		wg.Add(1) // BUG: wg.Wait() can return before this goroutine even starts!
 		defer wg.Done()
-		fmt.Println("hello from goroutine")
+		fetch(u)
 	}()
-	wg.Wait()  // blocks until Done is called
 }
-
-// ✅ CORRECT: channel — block until signal received
-func channelMain() {
-	done := make(chan struct{})
-	go func() {
-		fmt.Println("working...")
-		close(done)  // signal completion
-	}()
-	<-done  // block until done is closed
-}
+wg.Wait()
 ```
 ::
 
-## Goroutine Leaks — Detection and Prevention
+✅ **Pro Fix (Go 1.25+ `wg.Go`, or `wg.Add(1)` strictly *before* `go`)**:
 
 ::code-wrapper{language="go"}
 ```go
-// A leaked goroutine is one that's blocked forever and can't be reached.
-// It stays alive, consuming memory (stack + any captured variables).
-
-// ❌ LEAK: goroutine blocks forever — no one sends to ch
-func leakyFunc() {
-	ch := make(chan int)  // unbuffered
-	go func() {
-		val := <-ch  // blocks forever — no sender
-		fmt.Println(val)
-	}()
-	// leakyFunc returns; the goroutine is stuck, never freed.
-}
-
-// ✅ FIX: pass a context so the goroutine can exit
-func nonLeaky(ctx context.Context) <-chan int {
-	ch := make(chan int, 1)
-	go func() {
-		defer close(ch)
-		select {
-		case ch <- compute():
-		case <-ctx.Done():  // exit path — prevents leak
-			return
-		}
-	}()
-	return ch
-}
-
-// ❌ LEAK: goroutine blocks on send — no receiver
-func leakyProducer() {
-	ch := make(chan int)  // unbuffered
-	go func() {
-		for i := 0; i < 1000; i++ {
-			ch <- i  // blocks if no one receives — leak
-		}
-	}()
-	// receiver never starts → goroutine stuck on first send
-}
-
-// ✅ FIX: buffered channel + context, or select with ctx.Done
-func safeProducer(ctx context.Context) <-chan int {
-	ch := make(chan int, 100)  // buffer absorbs bursts
-	go func() {
-		defer close(ch)
-		for i := 0; ; i++ {
-			select {
-			case ch <- i:
-			case <-ctx.Done():
-				return  // exit when cancelled
-			}
-		}
-	}()
-	return ch
-}
-```
-::
-
-## Detecting Leaks with `pprof`
-
-::code-wrapper{language="go"}
-```go
-// import _ "net/http/pprof"
-// go func() {
-//     log.Println(http.ListenAndServe("localhost:6060", nil))
-// }()
-
-// Then, in another terminal:
-// go tool pprof http://localhost:6060/debug/pprof/goroutine
-// (pprof) top
-// (pprof) traces
-
-// This shows all live goroutines and their stack traces.
-// Leaked goroutines appear as stuck on a channel send/receive.
-// Look for goroutines that don't have a <-ctx.Done() exit path.
-
-// In tests, use go.uber.org/goleak to detect leaks:
-//
-// import "go.uber.org/goleak"
-// func TestMain(m *testing.M) {
-//     goleak.VerifyTestMain(m)  // fails if goroutines leak after tests
-// }
-```
-::
-
-## Unbounded Fan-Out — The Resource Exhaustion Trap
-
-::code-wrapper{language="go"}
-```go
-// ❌ ANTI-PATTERN: unbounded goroutine creation
-func fetchAllBad(urls []string) {
-	for _, url := range urls {
-		go fetch(url)  // creates len(urls) goroutines at once!
-	}
-	// With 1M URLs: 1M goroutines, 1M HTTP connections, 1M DNS lookups.
-	// Exhausts memory, file descriptors, and overwhelms the server.
-}
-
-// ✅ CORRECT: worker pool — bounded concurrency
-func fetchAllGood(urls []string, maxWorkers int) {
-	jobs := make(chan string, len(urls))
-	results := make(chan error, len(urls))
-	var wg sync.WaitGroup
-
-	// Start a fixed number of workers:
-	for i := 0; i < maxWorkers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for url := range jobs {
-				results <- fetch(url)
-			}
-		}()
-	}
-
-	// Send all jobs:
-	for _, url := range urls {
-		jobs <- url
-	}
-	close(jobs)
-
-	// Wait for all workers to finish:
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	// Collect results:
-	for err := range results {
-		if err != nil {
-			log.Printf("fetch error: %v", err)
-		}
-	}
-}
-```
-::
-
-## The Closure Capture Trap (Pre-1.22)
-
-::code-wrapper{language="go"}
-```go
-// ❌ Pre-1.22: all goroutines capture the SAME i — print "3 3 3"
-func captureBad() {
-	for i := 0; i < 3; i++ {
-		go func() {
-			fmt.Println(i)  // captures i by reference — sees final value
-		}()
-	}
-	time.Sleep(time.Second)
-}
-
-// ✅ Fix (portable): pass i as an argument — fresh copy per goroutine
-func captureGood() {
-	for i := 0; i < 3; i++ {
-		go func(i int) {
-			fmt.Println(i)  // i is a parameter — distinct per call
-		}(i)
-	}
-}
-
-// ✅ Fix (portable): shadow i — new variable per iteration
-func captureShadow() {
-	for i := 0; i < 3; i++ {
-		i := i  // shadow — new i per iteration
-		go func() { fmt.Println(i) }()
-	}
-}
-
-// Go 1.22+: the original code is safe — each iteration has its own i.
-// The `go func(i int) { ... }(i)` pattern is still correct on 1.22+.
-```
-::
-
-## Panic in Goroutines — Program Crash
-
-::code-wrapper{language="go"}
-```go
-// ❌ An unrecovered panic in a goroutine CRASHES THE ENTIRE PROGRAM.
-//   go func() {
-//       panic("boom")  // terminates the whole process, not just this goroutine
-//   }()
-
-// ✅ Always recover in goroutines that handle external input:
-func safeGo(fn func()) {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("goroutine panic: %v\n%s", r, debug.Stack())
-			}
-		}()
-		fn()
-	}()
-}
-
-// Usage in an HTTP server — one bad request shouldn't crash the server:
-func handler(w http.ResponseWriter, r *http.Request) {
-	safeGo(func() {
-		processBackgroundJob(r.Context())
+var wg sync.WaitGroup
+for _, u := range urls {
+	wg.Go(func() { // Go 1.25+: calls wg.Add(1) before spawn and defer wg.Done() inside
+		fetch(u)
 	})
 }
+wg.Wait()
 ```
 ::
 
-## GOMAXPROCS — When to Change It
+*(On Go 1.22–1.24, call `wg.Add(1)` on the line **before** `go func() { defer wg.Done(); fetch(u) }()`.)*
+
+## Goroutine Leaks — The Silent Memory Killer
+
+The garbage collector **never** collects a blocked goroutine. If a goroutine blocks waiting to send or receive on a channel that nobody ever touches again, its 2 KB+ stack and every heap object it references stay pinned in RAM until OOM.
+
+❌ **Naive (unbuffered channel leaks sender when caller times out early)**:
 
 ::code-wrapper{language="go"}
 ```go
-func gomaxprocs() {
-	// Default = NumCPU. Don't change it unless you have a specific reason.
-
-	// Reasons to REDUCE GOMAXPROCS:
-	//   - In containers with CPU limits, set GOMAXPROCS = the limit
-	//     (Go reads the host's CPU count, not the cgroup limit — this
-	//     over-allocates threads. Use automaxprocs or set it manually.)
-	//   - In a shared environment where you want to leave cores for other
-	//     processes.
-
-	// Reasons to INCREASE GOMAXPROCS (rare):
-	//   - I/O-bound workload with many goroutines blocking on syscalls.
-	//     More Ps allow more syscalls to run concurrently. But each P
-	//     can spawn an M (OS thread), so this increases thread count.
-
-	// ⚠️ In Kubernetes/Docker with CPU limits:
-	//   Go 1.22+ respects cgroup CPU limits automatically (GOMAXPROCS
-	//   = the cgroup quota). Pre-1.22, use go.uber.org/automaxprocs or
-	//   set GOMAXPROCS explicitly.
-	runtime.GOMAXPROCS(4)  // cap at 4 Ps
-
-	// Query without changing:
-	n := runtime.GOMAXPROCS(0)
-	fmt.Println("Ps:", n)
+func querySlow(ctx context.Context) (Result, error) {
+	ch := make(chan Result) // unbuffered!
+	go func() {
+		ch <- runQuery() // LEAK: blocks forever if ctx expires first!
+	}()
+	select {
+	case r := <-ch:
+		return r, nil
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
 }
 ```
 ::
+
+✅ **Pro Fix (buffer size `1` + pass `ctx` down into the work)**:
+
+::code-wrapper{language="go"}
+```go
+func querySlow(ctx context.Context) (Result, error) {
+	ch := make(chan Result, 1) // buffer of 1 lets sender deposit and exit even if abandoned
+	go func() {
+		ch <- runQueryContext(ctx)
+	}()
+	select {
+	case r := <-ch:
+		return r, nil
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
+}
+```
+::
+
+**Why**: With `make(chan Result, 1)` and a context-aware query, even if `ctx.Done()` wins the `select` race, the worker goroutine finishes sending into the 1-slot buffer without a receiver and terminates cleanly.
+
+## Unbounded Fan-Out vs Bounded Concurrency
+
+Spawning one goroutine per item in an input slice (`for _, item := range millionItems { go handle(item) }`) won't crash the Go scheduler first — it will exhaust your **Postgres connection pool**, **OS file descriptors (`EMFILE`)**, or downstream API rate limits. Always bound concurrency with a fixed worker pool or `errgroup.SetLimit`:
+
+::code-wrapper{language="go"}
+```go
+func processAll(ctx context.Context, urls []string) error {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(16) // at most 16 concurrent goroutines in flight!
+	for _, u := range urls {
+		g.Go(func() error {
+			return fetchWithContext(ctx, u)
+		})
+	}
+	return g.Wait() // cancels ctx on first error and waits for in-flight workers
+}
+```
+::
+
+## `GOMAXPROCS` & Containers
+
+`runtime.GOMAXPROCS(0)` reports how many `P`s run Go code simultaneously. Starting in **Go 1.25**, the runtime natively reads Linux cgroup CPU quotas (e.g., a Kubernetes pod with `limits.cpu: "2"` on a 64-core node sets `GOMAXPROCS=2` automatically and adjusts dynamically). On older Go versions (≤ 1.24), import `go.uber.org/automaxprocs` so 64 `P`s don't thrash a 2-core container quota into CFS throttling latency spikes.
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: always pass `context.Context` to goroutines and `select` on `<-ctx.Done()` — this gives every goroutine an exit path, preventing leaks. A goroutine that can block forever with no exit is a leak waiting to happen.
-- **Idiom**: use `sync.WaitGroup` to wait for a known set of goroutines — `wg.Add(1)` before `go f()`, `defer wg.Done()` inside, `wg.Wait()` to block. Never `Add` inside the goroutine (race with `Wait`).
-- **Idiom**: use a worker pool for bounded concurrency — unbounded `go f()` in a loop can create millions of goroutines, exhausting memory and overwhelming downstream resources (DB connections, API rate limits).
-- **Debug**: `go tool pprof http://localhost:6060/debug/pprof/goroutine` shows all live goroutines and their stack traces — leaked goroutines appear stuck on a channel send/receive with no `<-ctx.Done()` path.
-- **Safety**: always `recover` in goroutines that handle external input — a single bad request causing a panic shouldn't crash the server. Log the panic + stack trace for debugging.
-- **Debug**: `go.uber.org/goleak.VerifyTestMain(m)` in tests — fails if goroutines leak after the test suite. Catches leaks in CI before they hit production.
+- **Ownership Rule**: Before typing `go`, answer two questions: **How will this goroutine know when to stop?** (`ctx.Done()` or closed input channel) and **Who waits for it to finish?** (`WaitGroup`, `errgroup`, or result channel).
+- **Idiom**: Reach for `golang.org/x/sync/errgroup` (`errgroup.WithContext` + `g.SetLimit(N)`) whenever concurrent sub-tasks can fail or need concurrency caps.
+- **Debug**: Expose `net/http/pprof` on an internal admin port and inspect `/debug/pprof/goroutine?debug=2` (or Go 1.27's `goroutineleak` profile) to spot thousands of goroutines parked at the same channel line.
+- **Testing**: Add `goleak.VerifyTestMain(m)` (`go.uber.org/goleak`) in `TestMain` and run `go test -race ./...` in CI so leaked goroutines and unsynchronized memory writes fail builds immediately.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Main exiting kills all goroutines**: `main` returning terminates the program immediately — goroutines are stopped without running deferred functions. Use `WaitGroup`/channels to wait.
-- **Goroutine leak**: a goroutine blocked forever with no exit path consumes memory forever. Use `context`/`done` channels and `select` to ensure exit paths.
-- **Closure capturing loop variables (pre-1.22)**: `for i := 0; ... { go func() { use(i) }() }` — all goroutines see the final `i`. Pass as argument or use Go 1.22+.
-- **No goroutine ID**: Go deliberately doesn't expose goroutine IDs (no `goroutine.ID()`) to discourage goroutine-local state. Use `context` for request-scoped values.
-- **Panic in a goroutine crashes the program**: unrecovered panics terminate the whole process. Recover in goroutines that handle external input.
-- **Goroutines aren't free**: ~2KB stack minimum + scheduler overhead. Millions of goroutines doing trivial work waste resources — use a worker pool.
-- **`GOMAXPROCS` default = CPU count**: usually correct. In containers with CPU limits (pre-1.22), set it explicitly or use `automaxprocs` — Go reads the host's CPU count, not the cgroup limit.
-- **`runtime.LockOSThread`**: binds a goroutine to an OS thread — needed for some C libraries (CGO) or runtime-specific APIs. Rare; don't use without a specific reason.
-- **Goroutine scheduling is preemptive (Go 1.14+)**: a goroutine can be preempted even without blocking (async preemption). Long CPU loops don't starve other goroutines.
-- **Starting goroutines in a loop without bounds**: `for _, item := range huge { go process(item) }` creates len(huge) goroutines at once — exhausts memory. Use a worker pool.
+- **Loop variable capture across Go versions**: In **Go 1.22+**, `for _, u := range urls` creates a fresh `u` per iteration, making `go func() { fetch(u) }()` safe. In legacy modules with `go 1.21` or earlier in `go.mod`, all closures shared one variable and saw the final element unless you passed `u` as `go func(u string) { ... }(u)`.
+- **Unrecovered panic in ANY goroutine kills the whole binary**: `recover()` only catches panics on the **same** goroutine stack. Wrap untrusted background handlers with a deferred `recover()`.
+- **Stack growth invalidates raw stack addresses (handled by runtime)**: Because Go grows stacks by allocating a 2× buffer and copying the stack, pointers into stack variables are rewritten automatically by the runtime — which is why `cgo` pins memory and imposes ~10–20× higher call overhead than pure Go calls.
+- **No goroutine-local storage (`ThreadLocal`)**: Go intentionally omits goroutine IDs so request state flows explicitly through `ctx context.Context` as the first parameter (`func Do(ctx context.Context, ...)`).
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+What happens when `search` returns early on the first fast replica response?
 
 ::code-wrapper{language="go"}
 ```go
-func main() {
-	for i := 0; i < 3; i++ {
+func search(ctx context.Context, replicas []string) (string, error) {
+	res := make(chan string)
+	for _, addr := range replicas {
 		go func() {
-			time.Sleep(100 * time.Millisecond)
-			fmt.Print(i, " ")
+			res <- queryReplica(ctx, addr)
 		}()
 	}
-	time.Sleep(time.Second)
+	select {
+	case first := <-res:
+		return first, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 ```
 ::
 
-On Go 1.22+, what's printed? (Order may vary.)
-::
 <details>
 <summary>Answer</summary>
 
-Go 1.22+:
-::code-wrapper{language="text"}
-```text
-0 1 2
+**Permanent goroutine leak!**
+
+If `len(replicas)` is 3, `search` launches 3 goroutines sending into an **unbuffered** channel `res`, then reads **at most once** (or **zero** times if `ctx.Done()` fires first) and returns. The remaining 2–3 goroutines block forever on `res <- ...` because no receiver will ever read from `res` again!
+
+Fix: buffer `res` to `len(replicas)` (and cancel sibling requests via a derived context so slow replicas stop working once the winner arrives):
+
+::code-wrapper{language="go"}
+```go
+func search(ctx context.Context, replicas []string) (string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	res := make(chan string, len(replicas)) // every worker can send without blocking
+	for _, addr := range replicas {
+		go func() { res <- queryReplica(ctx, addr) }()
+	}
+	select {
+	case first := <-res:
+		return first, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
 ```
 ::
-(order may vary because goroutines run concurrently)
-
-Go 1.22 makes each iteration's loop variable distinct. Each goroutine captures its own `i`, so they print 0, 1, 2 (in some order).
-
-On pre-1.22, the output would be `3 3 3` — all goroutines capture the same `i`, which is 3 after the loop ends.
-
-The fix for pre-1.22 (portable to all versions): `go func(i int) { ... }(i)` — pass `i` as an argument, creating a fresh copy per goroutine.
 
 </details>
 
 ## 📚 What's Next
 
-→ [17 — Channels](/go/17-channels) — unbuffered vs buffered semantics, close rules, directional channels, and nil channel patterns in select.
+→ [17 — Channels](/go/17-channels) — `hchan` memory mechanics, channel state rules, directional signatures, `chan struct{}` broadcast signals, and nil-channel `select` gating.

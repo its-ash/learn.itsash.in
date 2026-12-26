@@ -3,29 +3,45 @@ name: Lua
 category: Languages
 icon: "ph:moon-stars"
 order: 13
-title: Learn Lua — Zero to Hero
-description: A comprehensive, code-first Lua curriculum for mid-to-senior engineers. Covers the runtime architecture, types, functions, tables, metatables, coroutines, I/O, performance, testing, and capstone projects. Production-grade examples with edge cases, anti-patterns, and real-world system patterns.
+title: Learn Lua — Zero to Pro
+description: An inviting, zero-to-pro Lua curriculum powered by punchy examples, VM mental models, and real-world edge cases. Master chunks, tables, metatables, coroutines, sandboxing, and LuaJIT performance.
 ---
 
-# 📖 Learn Lua — Zero to Hero
+# 📖 Learn Lua — Zero to Pro
 
-A code-first, production-grade Lua curriculum. Every chapter is structured around annotated code blocks: complex implementations, anti-patterns with fixes, performance tips, edge cases, and debugging challenges. Minimal prose, maximum signal.
+## What Lua Really Is & Who You Become
 
-Lua is a lightweight, embeddable scripting language with a register-based VM, used in game engines (Roblox, Garry's Mod, Defold), configuration (Neovim, AwesomeWM), databases (Redis), networking (OpenResty, Nginx), and embedded systems. Its entire runtime is a C library — the `lua` executable is a 200-line wrapper.
+Lua is a tiny, fast, embeddable scripting language built around a clean register-based virtual machine. Its entire runtime is an ANSI C library (`liblua`) small enough to fit inside almost anything, which is why Lua powers game engines (Roblox, Defold, World of Warcraft, Garry's Mod), editor ecosystems (Neovim, AwesomeWM), database transactions (Redis `EVAL`), and high-throughput edge proxies (OpenResty / NGINX).
 
-## How to Use This Course
+By completing this track, you grow from a curious newcomer into a **Lua VM & Embedded Scripting Engineer**. You will read any Lua codebase with total clarity, design leak-free sandboxes and zero-allocation iterators, and understand exactly what happens inside `_ENV`, upvalue cells, metatables, and coroutines.
 
-1. **Read sequentially** (01 → 16) for a structured path from runtime architecture to capstone projects.
-2. **Jump to a chapter** as a reference when you hit a concept in production.
-3. **Run every code example** — they're written as self-contained, executable scripts.
-4. **Solve the Spot the Bug challenges** before reading the answers.
+## How Will I Learn This? (The Beginner-to-Pro Roadmap)
+
+Instead of burying you in 100-line boilerplate files or dry academic prose, every chapter teaches through **short, punchy 3–15 line snippets**, clear mental models, and **❌ Naive → ✅ Pro** comparisons:
+
+1. **Phase 1 — Foundations & VM Mental Model (01–04)**: Learn how Lua compiles chunks, how `_ENV` and lexical upvalues work, why only `nil` and `false` are falsy, and how multiple return values, proper tail calls, and iterator protocols behave.
+2. **Phase 2 — Tables & Text Processing (05–06)**: Master Lua's single composite data structure (the dual array/hash table), prototype OOP, cycle-safe copying, interned byte strings, and Lua's fast pattern engine.
+3. **Phase 3 — Metaprogramming, Modules & Coroutines (07, 08, 11)**: Unlock operator overloading, proxy tables, `require` caching and hot-reloading, and stackful cooperative concurrency.
+4. **Phase 4 — Robustness, I/O & Standard Library (09, 10, 12)**: Handle failures cleanly with `pcall`/`xpcall` and `<close>` resources, stream files safely, and wield the built-in libraries without external bloat.
+5. **Phase 5 — Performance, Testing & Production Craft (13–16)**: Profile garbage collection, squeeze maximum speed out of PUC-Rio Lua and LuaJIT, write deterministic test suites, and integrate everything in capstone challenges.
+
+**How to practice**: Predict the output of every **Quick prediction** box before opening the answer, run the one-liners in your terminal `lua` REPL, and solve the **Spot the Bug** puzzle at the end of each chapter.
+
+## What Separates a Beginner from a Pro in Lua
+
+| Beginner Habit | Pro Mental Model |
+|---|---|
+| Treating tables like Python dicts or JS arrays blindly | Knowing every table splits into a contiguous `1..n` array part and a hash part, and that `nil` holes break `#t` |
+| Writing `x and a or b` as a universal ternary | Knowing `x and a or b` fails whenever `a` can be `false` or `nil`, and using explicit `nil` checks for options |
+| Using `dofile()` on external or plugin scripts | Compiling with `loadfile(path, "t", sandbox_env)` + `pcall` so syntax errors, bytecode injection, and crashes are isolated |
+| Concatenating strings with `..` inside loops | Understanding strings are immutable and interned (`O(n²)` copies in loops) and accumulating into `table.concat` (`O(n)`) |
+| Guessing how globals, closures, and OOP work | Picturing globals as `_ENV["k"]` table lookups, closures as shared heap upvalue cells, and classes as `__index` fallback chains |
 
 ## Prerequisites
 
-- Lua 5.4+ installed (`brew install lua` / `apt install lua5.4`), or LuaJIT 2.1+.
-- `luarocks` for package management (`brew install luarocks`).
-- `luacheck` for linting (`luarocks install luacheck`).
-- Comfort with at least one other dynamic language (Python, JS, Ruby).
+- **Minimal coding background**: Basic familiarity with variables, loops, and functions in any language (or willingness to type short snippets into a terminal). No C experience is required.
+- **Lua 5.4+** (`brew install lua` on macOS, `sudo apt install lua5.4` on Ubuntu/Debian) or **LuaJIT 2.1+** (`brew install luajit`).
+- Optional helpful tools: `luarocks` (package manager) and `luacheck` (linter for catching accidental globals).
 
 ## Curriculum
 
@@ -33,113 +49,56 @@ Lua is a lightweight, embeddable scripting language with a register-based VM, us
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 01 | [Runtime Architecture & Execution](/lua/01-getting-started) | Chunk compilation, `load`/`loadfile`/`require` pipeline, `_G` registry, sandboxing, hot-reload. |
-| 02 | [Types, Scoping & Memory](/lua/02-variables-and-data-types) | 8-type system, integer/float duality, `_ENV` mechanics, upvalue cells, table reference semantics, weak tables. |
-| 03 | [Functions, Closures & TCO](/lua/03-functions) | First-class functions, MRV truncation rules, varargs with `select`/`pack`, proper tail calls, state machines. |
-| 04 | [Control Flow & Iterators](/lua/04-control-flow) | `if` as statement, numeric/generic `for` with the iterator protocol, table dispatch as `switch`, `goto` for state machines. |
+| 01 | [Runtime Architecture & Execution](/lua/01-getting-started) | Chunk compilation, `load`/`loadfile`/`require` pipeline, `_G` registry, sandboxing, and hot-reload. |
+| 02 | [Types, Scoping & Memory](/lua/02-variables-and-data-types) | 8-type system, integer/float duality, `_ENV` mechanics, upvalue cells, truthiness traps, and weak tables. |
+| 03 | [Functions, Closures & TCO](/lua/03-functions) | First-class functions, multiple return value truncation rules, varargs (`select`/`table.pack`), and proper tail calls. |
+| 04 | [Control Flow & Iterators](/lua/04-control-flow) | Statement-only `if`, numeric and generic `for` iterator protocols, `goto` escapes, and `O(1)` dispatch tables. |
 
-### Part II — Tables & Data Structures
-
-| # | Topic | Why It Matters |
-|---|---|---|
-| 05 | [Tables, OOP & Data Structures](/lua/05-tables-and-objects) | Array/hash internals, reference vs value, shallow/deep copy with cycles, OOP via `__index`, mixins, linked list, ring buffer, object pool. |
-| 06 | [Strings, Patterns & Binary](/lua/06-string-manipulation) | Immutable interned strings, Lua pattern engine (not regex), captures, frontier `%f`, UTF-8, `string.byte`/`char` for binary protocols. |
-
-### Part III — Metaprogramming & Concurrency
+### Part II — Tables & Strings
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 07 | [Metatables & Metamethods](/lua/07-metatables-and-metamethods) | Full metamethod reference, operator overloading, `__index`/`__newindex` proxies, read-only tables, `__gc`/`__close` for resources. |
-| 08 | [Modules & Packages](/lua/08-modules-and-packages) | `require` cache, `package.searchers`/`preload`, circular dependency resolution, hot-reload, dependency injection, `luarocks`. |
-| 11 | [Coroutines & Generators](/lua/11-coroutines) | `create`/`resume`/`yield` protocol, stackful yielding, generators as iterators, producer-consumer pipelines, cooperative scheduler. |
+| 05 | [Tables, OOP & Data Structures](/lua/05-tables-and-objects) | Array/hash split internals, reference vs copy semantics, `__index` OOP and inheritance, queues, and object pools. |
+| 06 | [Strings, Patterns & Binary](/lua/06-string-manipulation) | Immutable interned strings, Lua's fast pattern engine (vs regex), captures, frontier `%f`, UTF-8, and binary packing. |
 
-### Part IV — Robustness & I/O
-
-| # | Topic | Why It Matters |
-|---|---|---|
-| 09 | [Error Handling](/lua/09-error-handling) | `error` levels, `pcall`/`xpcall`, structured errors with metatables, retry with backoff, circuit breaker, `<close>` cleanup. |
-| 10 | [I/O, Files & Binary](/lua/10-io-and-files) | File handle lifecycle, streaming with `:lines()`, `seek`/`tell`, binary I/O, `io.popen` subprocess, atomic writes, CSV/INI parsers. |
-
-### Part V — Standard Library & Performance
+### Part III — Metaprogramming, Modules & Concurrency
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 12 | [Standard Library Deep-Dive](/lua/12-standard-library) | `math` (random/precision/integer), `os` (time/date/env), `table` (sort/move/pack), `debug` (introspection/hooks), `package` (searchers/preload). |
-| 13 | [Performance & LuaJIT](/lua/13-performance) | Global vs local cost, table rehash avoidance, `table.concat` vs `..`, closure allocation, `collectgarbage` profiling, LuaJIT FFI. |
+| 07 | [Metatables & Metamethods](/lua/07-metatables-and-metamethods) | Operator overloading, `__index`/`__newindex` proxies, read-only guards, callable tables, and `__gc`/`__close` hooks. |
+| 08 | [Modules & Packages](/lua/08-modules-and-packages) | `require` caching, `package.searchers` and `package.preload`, circular dependencies, hot-reloading, and `luarocks`. |
+| 09 | [Error Handling](/lua/09-error-handling) | Error levels, `pcall`/`xpcall` stack traces, structured error objects, retries, and deterministic `<close>` cleanup. |
+| 10 | [I/O, Files & Binary](/lua/10-io-and-files) | File handles, streaming line iterators, `seek`, binary streams, subprocess pipes, and safe atomic file writes. |
+| 11 | [Coroutines & Generators](/lua/11-coroutines) | Stackful `create`/`resume`/`yield` mechanics, custom generators, producer-consumer pipelines, and cooperative schedulers. |
 
-### Part VI — Engineering & Capstone
+### Part IV — Standard Library, Performance & Engineering
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 14 | [Testing & Mocking](/lua/14-testing) | Assertion library, parametric/table-based tests, `package.preload` mocking, dependency injection, coverage with `debug.sethook`, `busted`. |
-| 15 | [Best Practices & Patterns](/lua/15-best-practices) | Strict mode, module design, error architecture, RAII via `<close>`, config layering, logging, anti-patterns catalog. |
-| 16 | [Capstone Projects](/lua/16-exercises-and-projects) | JSON parser, coroutine pipeline, ORM query builder, plugin sandbox system, LRU cache, binary search, type checker, mini-REPL. |
+| 12 | [Standard Library Deep-Dive](/lua/12-standard-library) | High-leverage tools in `math`, `os`, `table`, `utf8`, `package`, and `debug` introspection hooks. |
+| 13 | [Performance & LuaJIT](/lua/13-performance) | Localizing hot globals, avoiding table rehashes and closure churn, tuning GC pauses, and LuaJIT FFI basics. |
+| 14 | [Testing & Mocking](/lua/14-testing) | Table-driven tests, mocking modules via `package.preload`, dependency injection, and `busted` workflows. |
+| 15 | [Best Practices & Patterns](/lua/15-best-practices) | Strict global guards, clean module boundaries, RAII with `<close>`, config layering, and common anti-patterns. |
+| 16 | [Capstone Projects](/lua/16-exercises-and-projects) | End-to-end challenges combining parsers, coroutine pipelines, sandboxes, caches, and custom data structures. |
 
-## Learning Path Suggestions
-
-### If you're coming from Python/Ruby
-
-Focus on:
-- **02** — `_ENV` and integer/float duality are unique to Lua
-- **05** — tables are not dicts; array/hash duality
-- **07** — metatables are not `__getattr__`; `__index`/`__newindex` as proxies
-- **11** — coroutines are stackful (can yield from nested calls)
-
-### If you're coming from JavaScript
-
-Focus on:
-- **01** — `load()` with custom env is like `new Function()` + `with`
-- **02** — 1-indexed arrays, only `nil`/`false` are falsy (0 and "" are truthy)
-- **06** — Lua patterns are NOT regex (no `|`, no lookahead, `%` instead of `\`)
-- **07** — metatables are like `Proxy` but older and more limited
-- **11** — coroutines are like generators but stackful (no `yield*` needed)
-
-### If you're embedding Lua in C / a game engine
-
-Read all chapters, then focus on:
-- **01** — `load()` with sandbox env is your security boundary
-- **02** — types map to C types (table → `lua_Table`, userdata → C object)
-- **05** — tables are the data interchange format with C
-- **07** — metatables for custom C types and operator overloading
-- **08** — `package.preload` for embedded modules (no filesystem)
-- **15** — strict mode for catching bugs in untrusted scripts
-
-### If you're a senior engineer
-
-Skim 01–04. Read deeply:
-- **05** (Tables — the data model)
-- **07** (Metatables — the extension mechanism)
-- **11** (Coroutines — the concurrency primitive)
-- **13** (Performance — where LuaJIT changes the game)
-- **16** (Capstone — integration of all concepts)
-
-## Key Differences from Other Languages
+## Quick Reference: Coming from JavaScript or Python
 
 | Concept | Lua | JavaScript | Python |
 |---|---|---|---|
-| Array indexing | 1-based | 0-based | 0-based |
-| Falsy values | `nil`, `false` only | `0`, `""`, `null`, `false` | `0`, `""`, `None`, `False` |
-| Composite type | Table (only) | Object/Array/Map | dict/list/tuple/set |
-| Regex | Lua patterns (simpler) | Full regex | `re` module |
-| Inheritance | `__index` chain | Prototype chain | Class-based |
-| Concurrency | Coroutines (cooperative) | `async`/`await` (event loop) | `asyncio` (event loop) |
-| Ternary | `a and b or c` (trap!) | `a ? b : c` | `b if a else c` |
-| Block scope | `local` in blocks | `let`/`const` in blocks | Yes (functions/classes) |
-| Tail calls | Guaranteed (PTC) | No (most engines) | No (recursion limit) |
-| String interning | Yes (all strings) | Some (interned literals) | Some (interned literals) |
-| Module system | `require` + `package.loaded` | `import`/`require` | `import`/`__import__` |
+| Array indexing | **1-based** (`t[1]`) | 0-based | 0-based |
+| Falsy values | **Only `nil` and `false`** (`0` and `""` are truthy!) | `false`, `0`, `""`, `null`, `undefined`, `NaN` | `False`, `0`, `""`, `[]`, `{}`, `None` |
+| Inequality operator | `~=` | `!==` / `!=` | `!=` |
+| Default variable scope | **Global unless prefixed with `local`** | Global unless `let`/`const`/`var` | Function-local on assignment |
+| Composite data type | **Table** (handles arrays, dicts, objects, sets) | `Object`, `Array`, `Map`, `Set` | `dict`, `list`, `tuple`, `set` |
+| Text matching | Compact Lua patterns (`%d+`, `%w+`) | RegExp | `re` module |
+| Tail-call optimization | **Guaranteed** (`return f(...)` uses 0 extra stack) | Not reliable across engines | Not supported |
 
-## Tooling
+## Essential Tooling
 
-| Tool | Purpose | Install |
+| Tool | Purpose | Typical Install |
 |---|---|---|
-| `lua` | Reference interpreter (PUC-Rio) | `brew install lua` |
-| `luajit` | JIT compiler (10-100x faster) | `brew install luajit` |
-| `luarocks` | Package manager | `brew install luarocks` |
-| `luacheck` | Static analyzer (globals, shadowing) | `luarocks install luacheck` |
-| `busted` | BDD test framework | `luarocks install busted` |
-| `luaunit` | Lightweight test framework | `luarocks install luaunit` |
-| `lfs` | LuaFileSystem (directory access) | `luarocks install luafilesystem` |
-| `lpeg` | Parsing Expression Grammars | `luarocks install lpeg` |
-| `cjson` | Fast JSON (C-backed) | `luarocks install lua-cjson` |
-| `luasocket` | Networking (TCP/UDP/HTTP) | `luarocks install luasocket` |
+| `lua` | Official PUC-Rio reference interpreter (Lua 5.4) | `brew install lua` |
+| `luajit` | Tracing JIT compiler (Lua 5.1 ABI + extensions, 10–100x faster) | `brew install luajit` |
+| `luarocks` | Package manager for Lua and C modules | `brew install luarocks` |
+| `luacheck` | Static linter for accidental globals, unused locals, and shadowing | `luarocks install luacheck` |
+| `busted` | Popular BDD unit-testing runner | `luarocks install busted` |

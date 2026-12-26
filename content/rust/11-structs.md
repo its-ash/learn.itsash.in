@@ -7,6 +7,8 @@ tags: ["structs"]
 
 # 11 — Structs
 
+A **struct** packs related fields into a single contiguous block of memory with zero object-header overhead — no hidden vtable pointer, no boxed fields unless you explicitly ask for `Box<T>`. Under the hood, the Rust compiler even reorders your fields to eliminate alignment padding bytes, while `impl` blocks attach methods whose receiver (`&self`, `&mut self`, or `self`) makes borrowing vs consuming explicit at every call site.
+
 **Practice goal** · Reject an order ID where a user ID is required.
 
 ## Quick prediction
@@ -22,119 +24,96 @@ struct Id(u64);
 <details>
 <summary>Check your reasoning</summary>
 
-Creates a distinct type. A type alias would still accept a plain integer.
+Creates a distinct **newtype** with the exact same runtime representation as a raw `u64` (8 bytes, zero pointer indirection), but the type checker rejects passing a plain `u64` or another ID wrapper in its place. Unlike `type Id = u64` (a transparent alias), a tuple struct enforces type safety at compile time.
 
 </details>
 
-A **struct** groups related values under one name.
+## Three Struct Flavors & Shorthand Construction
 
-## Three Kinds of Struct
+Rust gives you named-field structs for domain records, tuple structs for positional/newtype wrappers, and zero-sized unit structs for marker types:
 
 ::code-wrapper{language="rust"}
 ```rust
-struct User {               // named fields
-    name: String,
-    age: u32,
-    active: bool,
-}
+struct User { name: String, age: u32 } // named fields
+struct Point(i32, i32);                // tuple struct (fields .0, .1)
+struct Utc;                            // unit struct (0 bytes at runtime!)
 
-struct Point(i32, i32);     // tuple struct — fields by position
-struct Meters(f64);         // newtype — wraps one value in a distinct type
-struct Marker;              // unit struct — no fields, takes 0 bytes
-
-fn main() {
-    let u = User { name: String::from("Ada"), age: 36, active: true };
-    let p = Point(3, 4);
-    let m = Meters(5.0);
-    println!("{} {} {} {}", u.name, p.0, p.1, m.0);
+fn build_user(name: String, age: u32) -> User {
+    User { name, age } // field init shorthand when variable matches field name
 }
 ```
 ::
 
-**Field init shorthand** — when a variable has the same name as a field:
+### Zero-Cost Domain Safety with Newtypes
+
+**❌ Naive** — Passing primitive `u64` IDs or `type UserId = u64` aliases lets callers silently swap arguments:
 
 ::code-wrapper{language="rust"}
 ```rust
-struct User { name: String, age: u32 }
-
-fn build(name: String, age: u32) -> User {
-    User { name, age }      // same as User { name: name, age: age }
-}
-
-fn main() {
-    let u = build("Ada".into(), 36);
-    let u2 = User { age: 1, name: "Bob".into() };   // field order in the literal doesn't matter
-    println!("{} {}", u.name, u2.age);
-}
+fn cancel_naive(user_id: u64, order_id: u64) {}
+// cancel_naive(order_id, user_id); // Compiles silently — catastrophic production bug!
 ```
 ::
 
-## Printing and Comparing Need Derives
-
-**Tricky**: a fresh struct can't be printed or compared:
+**✅ Pro** — Wrap primitives in single-field tuple structs (newtypes) so the compiler catches transposed IDs at zero runtime cost:
 
 ::code-wrapper{language="rust"}
 ```rust
-struct P { x: i32 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UserId(u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct OrderId(u64);
 
-fn main() {
-    let p = P { x: 1 };
-    // println!("{:?}", p);       // error[E0277]: `P` doesn't implement `Debug`
-    // p == P { x: 1 };           // error[E0369]: binary operation `==` cannot be applied to type `P`
-}
+fn cancel(user: UserId, order: OrderId) {}
+// cancel(OrderId(42), UserId(7)); // error[E0308]: mismatched types
 ```
 ::
+
+## Opt-In Capabilities via `#[derive(...)]`
+
+Fresh structs do not implement printing, cloning, or equality automatically — Rust makes heap-cloning and comparison semantics explicit:
 
 ::code-wrapper{language="rust"}
 ```rust
-#[derive(Debug, Clone, PartialEq)]
-struct P { x: i32 }
-
-fn main() {
-    let p = P { x: 1 };
-    println!("{:?}", p);              // P { x: 1 }
-    println!("{:#?}", p);             // pretty, multi-line
-    println!("{}", p == P { x: 1 });  // true
-    let q = p.clone();
-    println!("{q:?}");
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Endpoint {
+    host: String,
+    port: u16,
 }
+
+let ep = Endpoint { port: 8080, ..Default::default() };
+println!("{ep:?} | eq={}", ep == ep.clone()); // Endpoint { host: "", port: 8080 } | eq=true
 ```
 ::
 
-## Struct Update Syntax
+## Struct Update Syntax & Partial Moves
+
+Struct update syntax (`..base`) copies or **moves** remaining fields from an existing struct into a new one.
 
 ::code-wrapper{language="rust"}
 ```rust
 #[derive(Debug)]
-struct User { name: String, age: u32, active: bool }
+struct Config { host: String, port: u16, tls: bool }
 
-fn main() {
-    let a = User { name: "Ada".into(), age: 36, active: true };
-    let b = User { name: "Bob".into(), ..a };     // copy the REST from a
-    println!("{a:?}");                            // fine — only Copy fields (age, active) were taken
-    println!("{b:?}");
-}
+let base = Config { host: "api.local".into(), port: 80, tls: false };
+let prod = Config { port: 443, tls: true, ..base }; // `base.host` MOVES into `prod`!
+println!("{}", base.port); // OK: `port` is Copy (`u16`)
+// println!("{base:?}");   // error[E0382]: borrow of partially moved value: `base`
 ```
 ::
 
-**Tricky**: if `..a` takes a non-Copy field, `a` is **partially moved**:
+If `..base` only touches `Copy` fields (because you supplied a new `host: String` yourself), `base` remains completely valid and unmoved.
 
-::code-wrapper{language="rust"}
-```rust
-#[derive(Debug)]
-struct User { name: String, age: u32, active: bool }
+## Methods & Ownership Receivers (`&self`, `&mut self`, `self`)
 
-fn main() {
-    let a = User { name: "Ada".into(), age: 36, active: true };
-    let b = User { age: 2, ..a };      // a.name (a String) MOVES into b
-    println!("{}", a.age);             // still OK — age is Copy
-    // println!("{a:?}");              // error[E0382]: borrow of partially moved value: `a`
-    println!("{}", b.name);
-}
-```
-::
+Inside an `impl` block, the first parameter dictates how a method interacts with ownership:
 
-## Methods
+| Receiver | Desugared Form | When to Use It |
+|---|---|---|
+| *(none)* | `Rect::new(w, h)` | Constructors and associated factory functions (`Self` aliases the type). |
+| `&self` | `self: &Self` | Read-only inspection (default choice — callers keep full access). |
+| `&mut self` | `self: &mut Self` | In-place mutation (caller's variable binding must be `let mut`). |
+| `self` | `self: Self` | Consuming transformations (`into_inner`, fluent builders, closing handles). |
 
 ::code-wrapper{language="rust"}
 ```rust
@@ -142,150 +121,67 @@ fn main() {
 struct Rect { w: u32, h: u32 }
 
 impl Rect {
-    fn new(w: u32, h: u32) -> Self {          // associated function (no self) — called as Rect::new
-        Self { w, h }
-    }
-    fn square(size: u32) -> Self {
-        Self { w: size, h: size }
-    }
-    fn area(&self) -> u32 {                   // read only
-        self.w * self.h
-    }
-    fn grow(&mut self, by: u32) {             // modifies
-        self.w += by;
-        self.h += by;
-    }
-    fn into_tuple(self) -> (u32, u32) {       // consumes the Rect
-        (self.w, self.h)
-    }
+    fn square(size: u32) -> Self { Self { w: size, h: size } }
+    fn area(&self) -> u32 { self.w * self.h }
+    fn scale(&mut self, k: u32) { self.w *= k; self.h *= k; }
+    fn into_pair(self) -> (u32, u32) { (self.w, self.h) } // consumes `self`
 }
 
-fn main() {
-    let mut r = Rect::new(2, 3);
-    println!("{}", r.area());     // 6
-    r.grow(1);
-    println!("{r:?}");            // Rect { w: 3, h: 4 }
-    let t = r.into_tuple();
-    // r.area();                  // error[E0382]: borrow of moved value: `r`
-    println!("{t:?} {:?}", Rect::square(2));
-}
+let mut r = Rect::square(3);
+r.scale(2);                     // auto-borrows `&mut r`
+let dims = r.into_pair();       // moves `r`; using `r` afterward fails to compile
+println!("{dims:?}");           // (6, 6)
 ```
 ::
 
-**Tricky**: calling a `&mut self` method needs a `mut` binding:
+## Under the Hood: Field Reordering & Drop Order
+
+Unlike C, Rust's default `repr(Rust)` automatically reorders struct fields to pack alignment holes. Use `#[repr(C)]` only when passing structs across C FFI boundaries or mapping binary wire headers:
 
 ::code-wrapper{language="rust"}
 ```rust
-struct Counter { n: u32 }
-impl Counter {
-    fn inc(&mut self) { self.n += 1; }
-}
+struct PackedByRust { a: u8, b: u64, c: u8 }
+#[repr(C)]
+struct CLayout { a: u8, b: u64, c: u8 }
 
-fn main() {
-    let c = Counter { n: 0 };
-    // c.inc();      // error[E0596]: cannot borrow `c` as mutable, as it is not declared as mutable
-    let mut c = c;   // re-bind as mutable
-    c.inc();
-    println!("{}", c.n);
-}
+println!("{} vs {}", size_of::<PackedByRust>(), size_of::<CLayout>()); // 16 vs 24
 ```
 ::
 
-`r.area()` is just sugar for `Rect::area(&r)`. Rust adds the `&`, `&mut` or `*` for you ("auto-ref").
-
-## Newtypes Prevent Mix-Ups
-
-::code-wrapper{language="rust"}
-```rust
-struct UserId(u64);
-struct OrderId(u64);
-
-fn cancel(user: UserId, order: OrderId) {
-    println!("user {} cancels order {}", user.0, order.0);
-}
-
-fn main() {
-    let u = UserId(7);
-    let o = OrderId(42);
-    // cancel(o, u);     // error[E0308]: mismatched types — caught at compile time
-    cancel(u, o);
-}
-```
-::
-
-Same memory as a plain `u64`, but the compiler won't let you swap them.
-
-## Memory Layout Surprise
-
-**Tricky**: Rust may reorder fields to save space; C-style layout does not:
-
-::code-wrapper{language="rust"}
-```rust
-struct A { a: u8, b: u64, c: u8 }
-
-#[repr(C)]               // keep declaration order (needed for FFI)
-struct B { a: u8, b: u64, c: u8 }
-
-fn main() {
-    println!("{}", std::mem::size_of::<A>());   // 16 — Rust packs a and c together
-    println!("{}", std::mem::size_of::<B>());   // 24 — padding after a and after c
-}
-```
-::
-
-## Drop Order
-
-**Tricky**: struct **fields** drop in declaration order, but **local variables** drop in reverse:
-
-::code-wrapper{language="rust"}
-```rust
-struct Loud(&'static str);
-impl Drop for Loud {
-    fn drop(&mut self) { println!("drop {}", self.0); }
-}
-struct Pair { first: Loud, second: Loud }
-
-fn main() {
-    let _p = Pair { first: Loud("first"), second: Loud("second") };
-    let _x = Loud("local1");
-    let _y = Loud("local2");
-}
-// drop local2
-// drop local1
-// drop first     ← fields: top to bottom
-// drop second
-```
-::
+Also watch **drop order**: local variables in a block drop in **reverse** order (LIFO), whereas fields inside a struct drop in **top-to-bottom declaration** order!
 
 ## 💡 Tips & Tricks
 
-- **Debug** — `#[derive(Debug)]` on almost every struct; use `{:#?}` for nested data.
-- **Idiom** — `Self` inside `impl` means "this type"; use it instead of repeating the name.
-- **Idiom** — `#[derive(Default)]` + `..Default::default()` fills the fields you don't care about.
-- **Idiom** — take `&self` by default; only use `&mut self` or `self` when you need to.
-- **Safety** — don't derive `Debug` on structs holding passwords or tokens; write a manual impl that hides them.
+- **Debug**: Put `#[derive(Debug)]` on almost every struct, and use `{:#?}` or `dbg!(&val)` to pretty-print deeply nested trees.
+- **Security**: Never derive `Debug` on structs containing API keys, passwords, or session tokens — implement `std::fmt::Debug` manually and print `"[REDACTED]"` so secrets never leak into logs.
+- **Idiom**: Combine `#[derive(Default)]` with `Config { timeout: 30, ..Default::default() }` for clean partial configuration without writing 10 constructor overloads.
+- **Idiom**: Prefer `&self` unless you actually mutate (`&mut self`) or intentionally invalidate the old state (`self`, as in typestate builders).
+- **Performance**: Unit structs (`struct Marker;`) have `size_of::<Marker>() == 0` — the compiler eliminates them completely from registers and heap allocations.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Derives** — no `Debug`, `Clone`, `PartialEq` unless you derive them.
-- **Update syntax** — `..old` moves non-Copy fields; `old` becomes partially moved.
-- **Mutability** — the whole binding is `mut` or not; there is no per-field `mut`.
-- **Layout** — never assume field order in memory unless the struct is `#[repr(C)]`.
-- **Drop order** — fields drop top-to-bottom; locals drop bottom-to-top.
-- **Consuming methods** — after `r.into_tuple()` (takes `self`), `r` is gone.
+- **No per-field `mut`**: Mutability belongs to the variable binding (`let mut user = ...`), never individual fields. If one field needs mutation behind `&self`, wrap that specific field in `Cell<T>` or `RefCell<T>`.
+- **Partial move trap**: Using `..base` when an omitted field is `String` or `Vec<T>` partially moves `base` — individual `Copy` fields on `base` still work, but passing `&base` as a whole fails with `E0382`.
+- **Auto-ref convenience**: Rust automatically inserts `&`, `&mut`, or `*` on the method receiver (`r.area()` works whether `r` is `Rect`, `&Rect`, or `Box<Rect>`), which can occasionally surprise you if a consuming `self` method is called on a `Copy` struct (it consumes a silent copy!).
+- **`PartialEq` on floats**: A struct holding an `f64` can derive `PartialEq`, not `Eq`, because `f64::NAN != f64::NAN`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does creating `staging` and `prod` from the same `base` struct fail to compile?
 
 ::code-wrapper{language="rust"}
 ```rust
 #[derive(Debug, Clone)]
-struct Config { host: String, port: u16 }
+struct ServerConfig {
+    region: String,
+    port: u16,
+}
 
 fn main() {
-    let base = Config { host: "localhost".into(), port: 80 };
-    let dev = Config { port: 8080, ..base };
-    let prod = Config { port: 443, ..base };
-    println!("{dev:?} {prod:?}");
+    let base = ServerConfig { region: "us-east-1".into(), port: 80 };
+    let staging = ServerConfig { port: 8080, ..base };
+    let prod = ServerConfig { port: 443, ..base };
+    println!("{staging:?} {prod:?}");
 }
 ```
 ::
@@ -293,51 +189,15 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-`..base` in `dev` moves `base.host` (a `String`) out. The second `..base` needs `host` again:
+`..base` in `staging` **moves** `base.region` (`String` is not `Copy`) into `staging`. When `prod` tries `..base` on the next line, `base.region` is already gone (`error[E0382]: use of partially moved value: base`).
 
-::code-wrapper{language="bash"}
-```bash
-error[E0382]: use of partially moved value: `base`
-```
-::
-
-Clone the base for each copy:
+Clone `base` (or clone just the `String` field) for the earlier struct, then move `base` on the final use:
 
 ::code-wrapper{language="rust"}
 ```rust
-let dev = Config { port: 8080, ..base.clone() };
-let prod = Config { port: 443, ..base };
+let staging = ServerConfig { port: 8080, ..base.clone() };
+let prod = ServerConfig { port: 443, ..base };
 ```
 ::
 
 </details>
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="rust"}
-```rust
-struct W(u32);
-impl W {
-    fn bump(mut self) -> Self { self.0 += 1; self }
-}
-
-fn main() {
-    let w = W(1);
-    let w2 = w.bump().bump();
-    println!("{}", w2.0);
-}
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-`3`. `bump` takes `self` by value — `mut self` only makes the local copy mutable — and returns it, so calls can be chained. The original `w` is moved and can't be used afterwards.
-
-</details>
-
-## Summary
-
-Structs group data; `impl` blocks add methods taking `&self`, `&mut self` or `self`. Derive `Debug`/`Clone`/`PartialEq` when you need them, watch `..old` partial moves, and use newtypes to make wrong arguments impossible.
-
-Next: Enums.

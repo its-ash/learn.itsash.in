@@ -1,341 +1,287 @@
 ---
 title: "10 — Decomposition & Task Breakdown"
-description: "Pipelines of focused prompts, structured handoffs, parallel vs. sequential, and error compounding."
+description: "Break overloaded mega-prompts into focused multi-stage workflows with clean text handoffs, parallel execution, conditional routing, and stage-gate validation."
 section: "Intermediate"
 tags: ["decomposition", "task", "breakdown"]
 ---
 
 # 10 — Decomposition & Task Breakdown
 
-**Practice goal** · List the rows blocking a total and ask only for missing values.
+When a prompt starts failing on a complex real-world job, a beginner's instinct is to keep bolting more rules onto the same mega-prompt: *"Read this 12-page vendor contract, summarize the commercial terms, flag non-standard liability clauses, verify arithmetic on the fee schedule, draft a negotiation email to opposing counsel, and translate that email into German—making sure you don't miss anything!"*
 
-## Quick prediction
+Individually, a capable language model handles every single one of those tasks cleanly. Jammed into one generation, quality quietly degrades across all five. Why? Because every sub-task competes for the same finite self-attention budget and output token ceiling ([Chapter 01](/prompt-engineering/01-introduction-and-how-llms-work)), and later sub-tasks condition on unverified, sprawling prose generated milliseconds earlier.
 
-What would a reliable answer look like?
+In this chapter, you will think like a systems architect of language: decomposing messy compound objectives into focused, single-responsibility prompt stages, distinguishing genuine sequential dependencies from parallelizable views, designing structured text handoffs that prevent context bloat, and containing multiplicative error compounding across multi-step pipelines.
 
-> Extract invoice lines before computing totals. One row lacks a price.
+::request-flow{steps="Raw Source Input/Stage 1 Extraction/Stage Gate Check/Stage 2 Synthesis" actions="Extract,Validate,Draft" notes="Feed the raw document into a narrow, single-responsibility prompt whose only job is pulling exact facts and flagging missing values.|Inspect the structured text artifact for completeness, missing fields, or invalid labels before allowing downstream calls to run.|Route clean, compact extracted records—not rambling prose—into the specialized reasoning or drafting prompt that needs them.|Generate the final user-facing deliverable from verified intermediate facts, keeping every stage independently testable."}
+::
+
+## Quick Prediction
+
+An operations team wants an assistant to process messy vendor invoices pasted as plain text. Compare two approaches when an invoice lists four line items, **one of which has `"Price: TBD"` instead of a dollar figure**:
+
+> **Approach A (Single Prompt):** *"Extract every line item from this invoice and state the final grand total owed."*
+>
+> **Approach B (Two-Stage Prompt Breakdown):**
+> - *Stage 1 Prompt:* *"List every line item with its verbatim quantity and unit price. Explicitly mark any missing or non-numeric price as `MISSING_VALUE`."*
+> - *Stage 2 Rule:* Only run the total-calculation prompt if Stage 1 reports zero `MISSING_VALUE` rows; otherwise ask the user for the missing price.
+
+What happens under Approach A on the `"Price: TBD"` invoice, and why does Approach B prevent a dangerous silent failure?
 
 <details>
 <summary>Check your reasoning</summary>
 
-Flag the missing price before aggregation. Treating it as zero hides incomplete input.
+Under **Approach A**, the prompt demands *"state the final grand total owed"* in the same breath as extraction. Once the model commits to fulfilling the grand-total instruction at the end of its generation, autoregressive momentum pushes it to either silently treat `"TBD"` as `$0.00` (understating the bill while sounding authoritative) or guess a plausible number from nearby rows.
+
+Under **Approach B**, Stage 1's sole success criterion is faithful inventory—including explicit `MISSING_VALUE` tagging—with zero pressure to produce a sum. The stage gate between Stage 1 and Stage 2 catches the incomplete row deterministically and halts aggregation before bad math can ever be generated.
 
 </details>
 
-## One Giant Prompt vs. Several Focused Ones
+---
 
-::code-wrapper{language="python" filename="monolithic_vs_decomposed.py"}
-```python
-# ANTI-PATTERN: one monolithic prompt doing 5 things at once
-MONOLITHIC_PROMPT = """
-Read this contract. Summarize it, flag risky clauses, draft a response email
-addressing the risky clauses, and translate the email to Spanish.
+## Why Mega-Prompts Degrade Under Cognitive Load
 
-Contract: [long legal document]
-"""
-# Every part is individually something the model handles well. Bundled, quality
-# on each part quietly degrades — the model divides a fixed attention and output
-# budget across 5 sub-tasks, each competing for the same context, with no ability
-# to fully "finish" one before starting the next.
+To understand why bundling five jobs into one prompt hurts reliability, trace what happens inside the transformer's context window during generation:
 
-# PRODUCTION: decompose into a pipeline, each step with one job
-DECOMPOSED_PIPELINE = [
-    {"step": 1, "job": "summarize", "input": "contract_text", "output": "summary"},
-    {"step": 2, "job": "risk_analysis", "input": "summary + contract", "output": "risk_list"},
-    {"step": 3, "job": "draft_email", "input": "risk_list", "output": "email_draft"},
-    {"step": 4, "job": "translate", "input": "email_draft", "output": "spanish_email"},
-]
-# Each step: one job, independently testable, can use different techniques/models,
-# and produces an intermediate artifact a human can inspect/correct BEFORE it feeds
-# into the next step — rather than only reviewing a single opaque final output.
-```
-::
+1. **Attention Dilution:** When your system prompt contains 35 rules spanning extraction, legal risk scoring, email etiquette, and German translation idioms, every generated token must attend across competing instruction clusters. Edge-case constraints buried in the middle of the mega-prompt suffer from **middle-context amnesia** ([Chapter 08](/prompt-engineering/08-context-and-memory-management)).
+2. **Autoregressive Drift & Shortcut Taking:** Models have soft length priors learned during post-training—they rarely emit 4,000 exhaustive words when asked five questions in one turn. Instead, the model compresses each section to fit a "normal-sized" response: your 14 risky clauses quietly shrink to the top 3 most obvious ones so it still has room to write the email and translation.
+3. **Opaque Debugging:** When the final German email misstates a termination penalty, where did the failure happen? Did it misread the contract, misjudge the legal risk, soften the claim while drafting English prose, or mistranslate a legal term into German? In a monolithic prompt, intermediate states are invisible—and fixing the German phrasing often destabilizes the risk extraction!
 
-## Sequential vs. Parallel Decomposition
+Let us compare a monolithic contract-review prompt against a clean 3-stage decomposed workflow.
 
-::code-wrapper{language="python" filename="parallel_decomposition.py"}
-```python
-import asyncio
+**❌ Weak Prompt (Monolithic Five-in-One):**
 
-async def call_model(prompt: str) -> str:
-    """Simulated model call."""
-    await asyncio.sleep(0.5)  # simulate latency
-    return f"result for: {prompt[:50]}"
+> Read the SaaS Master Services Agreement in `<contract>`. Summarize the agreement, identify all high-risk clauses for us as the buyer, calculate our maximum first-year financial exposure, and write a polite pushback email to the vendor's legal team asking to revise the unacceptable terms.
+>
+> <contract>
+> {contract_text}
+> </contract>
 
-async def analyze_document(doc: str) -> dict:
-    """Three independent views of the same document — run concurrently."""
-    # These don't depend on each other's outputs → parallel, not sequential.
-    # Cost: ~latency of the SLOWEST single call, not the SUM of all three.
-    summary_task = call_model(f"Summarize: {doc}")
-    entities_task = call_model(f"Extract all named entities as JSON: {doc}")
-    sentiment_task = call_model(f"Classify sentiment (positive/negative/neutral): {doc}")
+**🔎 What the Model Sees & Predicts:**
+The prompt asks for four different cognitive modes simultaneously: compression (summary), adversarial auditing (risk spotting), arithmetic synthesis (financial exposure), and diplomatic persuasion (vendor email). As the model begins generating the polite summary, those cooperative, neutral summary tokens enter the active context window—priming a conciliatory tone that makes the subsequent risk analysis overlook subtle traps like uncapped indemnification or automatic 15% renewal hikes. Worse, if the model miscalculates financial exposure, it immediately bakes that wrong dollar figure straight into the outgoing vendor email with no human or structural checkpoint in between.
 
-    summary, entities, sentiment = await asyncio.gather(
-        summary_task, entities_task, sentiment_task
-    )
-    return {"summary": summary, "entities": entities, "sentiment": sentiment}
+**✅ Pro Decomposed Workflow (Three Single-Responsibility Prompts):**
 
-# PRINCIPLE: decompose along GENUINE dependencies. Only serialize steps that are
-# actually sequential. A common mistake: chaining steps sequentially out of habit
-# when nothing in step 2 needs step 1's output — paying sequential latency for a
-# dependency that doesn't exist.
-```
-::
+> **Stage 1 Prompt — Clause & Number Extraction (Zero Opinion, Verbatim Facts Only):**
+> Extract commercial and liability terms from `<contract>` using the exact labeled fields below. Quote contract text verbatim inside quotation marks for each clause, and copy exact numbers. If a term is not stated in `<contract>`, write `NOT_STATED`. Do not evaluate risk or draft recommendations.
+>
+> Annual Base Fee:
+> Auto-Renewal Notice Window & Price Cap:
+> Limitation of Liability Cap:
+> Indemnification Carve-Outs (Uncapped):
+> Termination for Convenience Rights:
+>
+> <contract>
+> {contract_text}
+> </contract>
 
-## Structured Handoffs Between Stages
+*(Stage Gate: Verify all five fields are populated and verbatim quotes appear in `<contract>`.)*
 
-::code-wrapper{language="python" filename="structured_handoff.py"}
-```python
-import json
+> **Stage 2 Prompt — Buyer Risk Scoring (Focused Evaluation on Extracted Facts):**
+> Evaluate the extracted contract terms inside `<extracted_terms>` against `<buyer_policy>`. For each term that violates `<buyer_policy>`, output one structured block with `Clause`, `Policy Violation`, `Severity` (`BLOCKER` or `NEGOTIABLE`), and `Required Redline`. Output `NO_VIOLATIONS` if all terms comply.
+>
+> <buyer_policy>
+> 1. Liability cap must be at least 2x Annual Base Fee.
+> 2. Auto-renewal price increases must be capped at 5% or less.
+> 3. Buyer must never accept uncapped indemnification for third-party IP claims.
+> </buyer_policy>
+>
+> <extracted_terms>
+> {stage_1_output}
+> </extracted_terms>
 
-# The quality of a decomposed pipeline lives or dies on what gets passed between
-# steps. Passing raw prose is brittle — the next step must parse meaning from free
-# text. Passing STRUCTURED output is far more robust.
+*(Stage Gate: Filter strictly to `Severity: BLOCKER` items; pause for human review if desired before drafting external communication.)*
 
-RISK_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "risks": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "clause_quote": {"type": "string"},
-                    "risk_description": {"type": "string"},
-                    "severity": {"type": "string", "enum": ["low", "medium", "high"]},
-                },
-                "required": ["clause_quote", "risk_description", "severity"],
-            },
-        }
-    },
-}
+> **Stage 3 Prompt — Outbound Counsel Email (Pure Communication Craft):**
+> Draft a concise, collaborative email to the vendor's counsel requesting revisions strictly for the `BLOCKER` items listed in `<approved_blockers>`. Reference the exact quoted contract language for each item and state our proposed revision clearly. Keep the email under 180 words and omit any clauses not listed in `<approved_blockers>`.
+>
+> <approved_blockers>
+> {filtered_stage_2_blockers}
+> </approved_blockers>
 
-async def risk_pipeline(contract_text: str) -> str:
-    # Step 1: extract risks with enforced schema
-    risks = extract_with_schema(contract_text, RISK_SCHEMA)
+**💡 Why This Works:**
+Each stage runs in a clean, unpolluted context window with **one cognitive job** and **one verifiable output contract**:
+- Stage 1 cannot gloss over missing caps because every field demands a verbatim quote or `NOT_STATED`.
+- Stage 2 compares five compact lines against three explicit buyer rules—zero distraction from 12 pages of boilerplate definitions.
+- Stage 3 sees *only* verified `BLOCKER` items, making it structurally impossible for the email to ramble about minor clauses or hallucinate contract sections.
+- Best of all, you can build separate 15-case evaluation tables ([Chapter 09](/prompt-engineering/09-iterative-refinement-and-prompt-testing)) for Stage 1, Stage 2, and Stage 3, upgrading the email tone without ever risking a regression in clause extraction!
 
-    # Step 2: application code filters — no model call needed for this logic
-    high_severity = [r for r in risks["risks"] if r["severity"] == "high"]
+---
 
-    # Step 3: draft email using only high-severity risks (structured input)
-    email_draft = await call_model(
-        f"Draft a firm-but-collaborative email raising these specific concerns: "
-        f"{json.dumps(high_severity)}"
-    )
-    return email_draft
+## Sequential Chains vs. Parallel Fan-Out
 
-# Structured handoffs let ordinary application code validate, filter, and branch
-# on intermediate results — cheaper and more reliable than asking a later prompt
-# to re-derive "only mention the important ones" from unstructured prior output.
-```
-::
+Once beginners discover decomposition, they fall into the opposite trap: turning *everything* into a slow, four-step sequential chain even when step two does not need step one's output.
 
-## Conditional Branching
+Before writing multi-step prompts, map the **true data dependencies** across sub-tasks:
 
-::code-wrapper{language="python" filename="conditional_branching.py"}
-```python
-# A step's output can determine which step runs next — a flowchart, not a line.
+| Topology Pattern | Dependency Shape | Concrete Example | Latency Profile | Key Design Rule |
+|---|---|---|---|---|
+| **Sequential Chain** (`A → B → C`) | Stage B literally cannot start without Stage A's output | Extract clinical timeline (`A`) → Check guideline adherence against timeline (`B`) → Draft physician alert (`C`) | Sum of all stages (`T_A + T_B + T_C`) | Pass compact structured artifacts forward; validate between every link |
+| **Parallel Fan-Out & Merge** (`[A, B, C] → D`) | Multiple independent lenses analyze the same source simultaneously, then one synthesizer merges them | Analyze earnings call transcript simultaneously for: Financial Metrics (`A`), Competitor Mentions (`B`), and Guidance Risk Tone (`C`) → Merge into 1-page Exec Brief (`D`) | Slowest parallel branch + Merge (`max(T_A, T_B, T_C) + T_D`) | Keep parallel prompts blind to each other so one branch's framing bias cannot contaminate another |
+| **Conditional Router** (`Router → Branch X or Y`) | Lightweight classifier inspects input first and dispatches to a specialized downstream prompt | Triage incoming message (`Router`) → Route billing dispute to Refund Audit Prompt (`X`), or stack trace to Bug Repro Prompt (`Y`) | Router + 1 chosen branch (`T_R + T_Branch`) | Keep the router prompt ultra-narrow; test rare branches deliberately so they don't rot |
 
-async def triage_pipeline(ticket: str) -> str:
-    # Step 1: classify (always runs)
-    category = await call_model(f"Classify as BILLING, BUG_REPORT, or OTHER: {ticket}")
-    category = category.strip()
+Notice an underappreciated accuracy advantage of **Parallel Fan-Out**: beyond cutting wall-clock wait time by 60%, running three specialist prompts in parallel prevents **anchoring bias**. If one sequential prompt extracts negative executive sentiment first, that gloomy summary sits in context and biases metric interpretation. In parallel fan-out, the Financial Metrics prompt reads the raw transcript cold without seeing the Sentiment prompt's opinion.
 
-    # Branch in APPLICATION CODE, not in a single "handle all three cases" prompt.
-    # This makes behavior explicit, testable per-branch (Chapter 9), and easy to
-    # extend with a new category without touching other branches' prompts.
-    if category == "BILLING":
-        result = await call_model(f"Extract invoice number and disputed amount, then draft billing response: {ticket}")
-    elif category == "BUG_REPORT":
-        result = await call_model(f"Extract reproduction steps and severity, then draft engineering triage: {ticket}")
-    else:
-        result = await call_model(f"Draft general response: {ticket}")
+---
 
-    return result
+## Designing Clean Text Handoffs Between Stages
 
-# Each branch can have its own prompt, its own model, its own tool set.
-# Adding a new category = adding a new branch — existing branches are untouched.
-```
-::
+A multi-stage workflow is only as strong as the **handoff artifact** passed from Stage N to Stage N+1. Two opposite handoff mistakes wreck decomposed systems:
 
-## Error Compounding Across Stages
+1. **The Conversational Prose Handoff (Too Loose):** Stage 1 outputs three paragraphs of chatty commentary (*"Sure! Looking over the customer's chat transcript, it seems they tried restarting their router twice on Tuesday, though maybe also Wednesday..."*). Stage 2 must now waste attention re-parsing ambiguous prose—and softly hedged guesses from Stage 1 harden into stated facts in Stage 2!
+2. **The Lossy Over-Compression Handoff (Context Starvation):** Stage 1 extracts three terse fields (`Product: Pro Plan`, `Issue: Cancel`, `Date: June 3`), discarding the customer's mention that their workspace stores HIPAA-regulated patient archives. Stage 2 drafts an immediate account-deletion confirmation—causing catastrophic advice because Stage 1 threw away a critical constraint and Stage 2 never saw the original message.
 
-::code-wrapper{language="python" filename="error_compounding.py"}
-```python
-# CRITICAL: errors compound MULTIPLICATIVELY across chained stages.
-# A pipeline with four 95%-reliable stages has a combined success rate of:
-#   0.95^4 ≈ 0.815 → 81.5%, NOT 95%
+### The Gold-Standard Handoff Contract
 
-stage_reliability = 0.95
-num_stages = 4
-combined = stage_reliability ** num_stages
-print(f"Pipeline reliability: {combined:.1%}")  # 81.5%
+Design every inter-prompt handoff as a **labeled, deterministic record** containing an explicit **Uncertainties / Constraints** escape hatch:
 
-# This means "each step usually works" does NOT add up to "the pipeline usually works."
-# Mitigations:
-# 1. VALIDATE at each stage — catch broken intermediate results before they propagate
-# 2. RETRY or fall back at each stage individually
-# 3. Don't assume step reliability compounds linearly — measure end-to-end
+> **Stage 1 Output Contract (Passed to Stage 2):**
+> Customer Tier: Enterprise Annual
+> Requested Action: Immediate workspace deletion
+> Stated Effective Date: End of current billing cycle (July 31)
+> Verbatim Supporting Quote: "Please wipe our workspace at the end of July once our audit wraps up."
+> Special Constraints / Flags: Customer mentioned ongoing compliance audit wrapping up before deletion; verify data-retention hold requirements before scheduling wipe.
+> Missing Required Info: Workspace ID not provided in message.
 
-def pipeline_with_validation(stages: list, input_data):
-    """Each stage validates its input before processing and output before returning."""
-    data = input_data
-    for i, stage in enumerate(stages):
-        # Validate input to this stage
-        if not stage.validate_input(data):
-            raise PipelineError(f"Stage {i} received invalid input from stage {i-1}")
+Look at how clean Stage 2's job becomes when receiving those six labeled lines:
+- `Missing Required Info: Workspace ID not provided` tells a deterministic check—or Stage 2—to ask for the Workspace ID rather than guessing.
+- `Verbatim Supporting Quote` gives Stage 2 proof of what the user actually said without pasting 4,000 words of raw chat history.
+- `Special Constraints / Flags` preserves unexpected edge-case context (the compliance audit) that rigid 3-field extraction would have dropped on the floor.
 
-        data = stage.process(data)
+---
 
-        # Validate output from this stage before passing forward
-        if not stage.validate_output(data):
-            raise PipelineError(f"Stage {i} produced invalid output")
+## The Mathematics of Error Compounding
 
-    return data
-```
-::
+Here is the cold arithmetic every prompt architect must keep on a sticky note: **errors across sequential stages multiply rather than average.**
 
-## CoT vs. Decomposition
+Suppose you decompose a task into a 5-stage sequential chain, and you test each prompt individually until every single stage achieves **92% reliability**. Beginners feel great about 92%. Look at what happens end-to-end across independent failures:
 
-::code-wrapper{language="python" filename="cot_vs_decomposition.py"}
-```python
-# CoT and decomposition solve related but DISTINCT problems:
+| Number of Chained Stages (Each 92% Reliable) | Calculation | End-to-End Pipeline Reliability | Failure Rate Seen by Users |
+|---|---|---|---|
+| **1 Stage** | `0.92` | **92.0%** | ~1 in 12 requests fails |
+| **2 Stages** | `0.92 × 0.92` | **84.6%** | ~1 in 6.5 requests fails |
+| **3 Stages** | `0.92 × 0.92 × 0.92` | **77.9%** | ~1 in 4.5 requests fails |
+| **5 Stages** | `0.92⁵` | **65.9%** | **More than 1 in 3 requests fails!** |
 
-# CHAIN-OF-THOUGHT (Chapter 5):
-# - ONE model call reasons through multiple steps internally
-# - Single context, single generation
-# - Cheaper (one call), keeps reasoning within the model's working context
-# - No inspection points between steps
+"Each prompt mostly works" easily adds up to "the product fails a third of the time."
 
-# DECOMPOSITION (this chapter):
-# - MULTIPLE separate calls, each with its own context
-# - Human or program can inspect between steps
-# - More expensive but: inspectable intermediate results, different techniques/
-#   models per step, resilience to any single stage's context/output overload
+How do professionals beat multiplicative decay without retreating back to brittle mega-prompts?
+1. **Minimize Sequential Depth:** Never split a 2-stage task into 6 micro-stages out of theoretical purity. Only split when a single prompt measurably drops quality on your evaluation set ([Chapter 09](/prompt-engineering/09-iterative-refinement-and-prompt-testing)) or when an intermediate security/validation gate is required.
+2. **Stage-Gate Validation & Targeted Retry:** Place fast structural checks *between* stages (Are all required labels present? Does the verbatim quote exist in the source text? Is `Severity` one of the allowed labels?). Catching and retrying a 5% formatting glitch at Stage 1 before Stage 2 ever runs raises effective stage reliability from 92% toward 99%.
+3. **Explicit `INSUFFICIENT_DATA` Halting:** Teach every stage a clean halt token instead of forcing downstream stages to improvise over broken upstream outputs.
 
-# FREQUENT EFFECTIVE PATTERN: combine both.
-# Decompose a task into major stages, and use CoT WITHIN any individual stage
-# that benefits from step-by-step reasoning.
+---
 
-async def combined_approach(document: str) -> dict:
-    # Stage 1: decomposed — extract entities (structured, no CoT needed)
-    entities = extract_with_schema(document, ENTITY_SCHEMA)
+## Chain-of-Thought vs. Multi-Prompt Decomposition
 
-    # Stage 2: decomposed + CoT — analyze risk (needs reasoning, structured output)
-    risk_analysis = await call_model(f"""
-        Think step by step about the risks in this document.
-        Document: {document}
-        Entities found: {json.dumps(entities)}
-        Then output risks as JSON matching this schema: {RISK_SCHEMA}
-    """)
+Newcomers frequently ask: *"Wait—in [Chapter 05](/prompt-engineering/05-chain-of-thought-prompting) we told the model to think step-by-step inside one prompt. When should I use internal Chain-of-Thought (CoT) versus splitting into separate prompts?"*
 
-    # Stage 3: decomposed — draft response (generation, no CoT)
-    response = await call_model(f"Draft a response addressing these risks: {risk_analysis}")
-    return {"entities": entities, "risks": risk_analysis, "response": response}
-```
-::
+They solve different bottlenecks—and pros routinely combine both:
+
+| Decision Factor | Single-Prompt Chain-of-Thought (CoT) | Multi-Prompt Decomposition |
+|---|---|---|
+| **Context Window Visibility** | Every step sees the full original source text and prior reasoning tokens simultaneously | Downstream stages see *only* the curated handoff artifact you choose to pass forward |
+| **Intermediate Verification** | None during generation—if Step 1 makes a bad assumption, Steps 2–4 build fluently on top of it | Full inspection, filtering, branch routing, or human approval between stages |
+| **Security & Untrusted Input** | Untrusted user text stays live in the same context while final instructions execute | Stage 1 can extract sanitized labels from untrusted text so Stage 2 never touches raw adversarial prose ([Chapter 18](/prompt-engineering/18-prompt-injection-and-security)) |
+| **Token Cost & Latency** | Lowest (single prompt prefill, single output stream) | Higher (multiple request round-trips, repeated system instructions) |
+| **Ideal Use Case** | Multi-hop math, logic puzzles, nuanced single-rubric judgment where steps fit comfortably in one focus | Multi-deliverable workflows, conditional routing, noisy long documents, or high-stakes verified pipelines |
+
+**The Pro Hybrid Pattern:** Decompose along **deliverable and verification boundaries** (Stage 1: Extract facts → Stage 2: Audit policy violations → Stage 3: Draft client memo), and use **Chain-of-Thought inside Stage 2**, where deep multi-clause reasoning actually happens! Stage 1 (pure extraction) and Stage 3 (formatting verified bullets into a short email) stay fast and direct without unnecessary reasoning bloat.
+
+---
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="python" filename="tips.py"}
-```python
-# [Idiom] Name each stage by its SINGLE responsibility. If you can't name it
-# in one clause, it's two stages. "extract-and-summarize" → split into "extract"
-# and "summarize" — even if you merge them for latency, the naming surfaces
-# hidden multi-tasking before it becomes a debugging problem.
+- **Single-Clause Naming**: Name every prompt stage with one verb and one object (*"Extract Line Items"*, *"Score Clause Risk"*, *"Draft Pushback Email"*). If you need the word *"and"* to describe a prompt's job (*"Extract Risks and Draft Email"*), test splitting it at the *"and."*
+- **Traceability**: Save every intermediate stage's output alongside the final answer during testing. When an end-to-end test case fails, inspecting intermediate handoffs tells you in ten seconds whether Stage 1 missed a fact or Stage 3 ignored it.
+- **Model Right-Sizing**: Match model capability to each stage's difficulty. A lightweight, ultra-fast model often hits 99% accuracy on Stage 1 routing or verbatim field extraction, saving your slowest frontier reasoning model strictly for Stage 2 risk synthesis.
+- **Source Forwarding**: Whenever Stage 2 or Stage 3 must write nuanced prose or verify subtle qualifiers, pass **both** Stage 1's structured checklist *and* the short relevant excerpt from the original text so downstream prompts aren't flying blind on edge details.
+- **Parallel Independence**: Before chaining Step A into Step B, ask: *"Does Prompt B actually read any field produced by Prompt A?"* If both prompts only read the original user document, run them in parallel to cut latency in half and eliminate cross-task anchoring.
+- **Branch Coverage**: In conditional routing workflows, maintain at least 3 dedicated evaluation cases for **every** downstream branch—especially rare branches like `REGULATORY_ESCALATION` that might otherwise go untested for months until an emergency hits.
 
-# [Debug] Log EVERY intermediate step's input and output, not just the final
-# result. When a multi-step pipeline produces a bad answer, having the full
-# trace of intermediates is what makes it possible to localize the failure in
-# minutes instead of hours.
-
-# [Idiom] Put validation BETWEEN stages, not just at the end. A cheap structural
-# check (does the JSON have required fields? is severity a valid enum value?)
-# run after each stage catches a broken intermediate before it propagates
-# downstream and corrupts an otherwise-fine final output.
-
-# [Performance] Use a cheaper/faster model for simple well-defined stages and
-# reserve your strongest model for the stage that actually needs deep reasoning.
-# A pipeline's total cost/latency is the sum of its stages — not every stage
-# needs your most expensive model.
-
-# [Idiom] Parallelize aggressively wherever dependencies genuinely allow it.
-# Before finalizing a design, explicitly draw the dependency graph between steps
-# (which steps need which prior outputs). Independent branches should run
-# concurrently — don't default to a sequential chain.
-```
-::
+---
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="python" filename="edge_cases.py"}
-```python
-# [Gotcha] Errors compound across stages if not handled explicitly. Four 95%
-# stages → 81.5% combined. Validate and retry/fall back at each stage, don't
-# assume "each step usually works" → "the pipeline usually works."
+- **Single-Point-of-Failure Router Gates**:
+  - *The Trap:* Stage 1 classifies user posts as `SAFE` or `REVIEW_NEEDED`, and Stage 2 (deep policy check) **only runs** when Stage 1 outputs `REVIEW_NEEDED`. If veiled hate speech or sarcastic self-harm slips past Stage 1 as `SAFE`, Stage 2 never executes—turning Stage 1's false negatives into unrecoverable blind spots.
+  - *The Fix:* Bias early safety/screening routers toward **high recall** (route ambiguous or sarcastic cases to `REVIEW_NEEDED` rather than `SAFE`), or run an independent secondary signal on high-risk traffic.
 
-# [Gotcha] A later stage can't recover context that an earlier stage DISCARDED.
-# If extraction pulls only 3 fields and a later drafting stage needs a 4th piece
-# that was in the original document but never extracted, the pipeline has no way
-# to go back. Either pass original source material forward alongside extracted
-# summaries, or ensure the extraction schema anticipates everything downstream needs.
+- **Telephone-Game Hallucination Hardening**:
+  - *The Trap:* Stage 1 writes a tentative inference (*"Customer appears to be using the legacy macOS app, though OS isn't explicitly stated"*). Stage 2 summarizes Stage 1 into *"OS: macOS Legacy."* Stage 3 instructs the customer to run macOS Terminal commands—on their Windows PC!
+  - *The Fix:* Require Stage 1 to tag every field strictly as `STATED` vs `INFERRED` (or forbid inference entirely via `NOT_STATED`), so downstream stages never mistake upstream guesswork for ground truth.
 
-# [Gotcha] Sequential latency is invisible until it's in production at real user
-# think-time. A 4-stage pipeline that took acceptable seconds in dev against a
-# fast, lightly-loaded API can feel unacceptably slow under production latency
-# and rate-limiting. Measure end-to-end under realistic conditions.
+- **Context Re-Bloat ("Forward Everything Just in Case")**:
+  - *The Trap:* After splitting a mega-prompt into 4 stages, an anxious team pastes the entire original document plus Stage 1's full output plus Stage 2's full output into Stage 4—creating a *bigger, noisier* context window than the monolithic prompt they started with!
+  - *The Fix:* Treat each stage boundary as a strict information firewall. Pass forward only the validated structured fields and specific quoted spans that the next stage is authorized to use.
 
-# [Gotcha] Conditional branches rarely exercised in testing can harbor silent
-# bugs for months. A branch handling an uncommon category might go months without
-# a real example, and when one arrives, the branch's prompt was written against a
-# stale assumption about the schema flowing into it. Include at least one test
-# case per branch, even for rare branches (Chapter 9).
+- **Over-Decomposition Micro-Steps**:
+  - *The Trap:* Splitting a simple 200-word customer email reply into 7 sequential calls (Detect Language → Extract Name → Classify Tone → Pick Greeting → Draft Body → Check Politeness → Add Sign-off). Latency balloons to 14 seconds, token costs jump 6x, and tone feels stitched together by committee.
+  - *The Fix:* Start with the simplest single prompt, measure against your evaluation suite ([Chapter 09](/prompt-engineering/09-iterative-refinement-and-prompt-testing)), and decompose **only** where multi-task interference or verification gates demonstrably improve scores.
 
-# [Gotcha] Passing an entire prior step's raw output forward "just in case"
-# reintroduces the context-bloat problem decomposition was meant to solve. If
-# every stage defensively forwards everything, the final stages end up with as
-# much irrelevant context as the monolithic prompt you were trying to avoid.
-```
-::
+- **Schema Drift Across Prompt Edits**:
+  - *The Trap:* Someone renames a field in Stage 1's prompt from `Severity: HIGH` to `Priority: P1`, runs Stage 1's isolated evals (which pass!), and forgets that Stage 2's prompt explicitly looks for `Severity: HIGH`—causing Stage 2 to silently report zero urgent issues in production.
+  - *The Fix:* Maintain an end-to-end integration test set (5–10 full pipeline runs) alongside per-stage unit evals whenever any handoff label changes.
 
-## 🧠 Spot the Bug
+---
 
-A three-stage moderation pipeline: Stage 1 classifies as SAFE/BORDERLINE/UNSAFE. Stage 2 (only runs if BORDERLINE/UNSAFE) extracts the violation category. Stage 3 (only runs if Stage 2 ran) drafts the user-facing explanation. A genuinely UNSAFE post written in heavily sarcastic, indirect style gets classified as SAFE at Stage 1. Because Stages 2 and 3 only run conditionally, the post sails through with no further checks. What's the structural flaw?
+## 🧠 Spot the Prompt Flaw
+
+An e-commerce company builds a two-stage refund-automation workflow:
+
+> **Stage 1 Prompt (Fact Extractor):**
+> Read the customer's email in `<email>` and extract the following three fields so our refund decision agent can process the claim:
+> Order Number:
+> Item Name:
+> Days Since Delivery:
+>
+> *(Note: If Days Since Delivery is not explicitly written as a number, estimate it as best you can from context clues so the field is never blank.)*
+>
+> <email>
+> {customer_email}
+> </email>
+>
+> ---
+>
+> **Stage 2 Prompt (Refund Decision Maker — receives ONLY Stage 1's three lines):**
+> Our return policy grants automatic refunds for any item within 30 days of delivery, except personalized/engraved items and final-sale clearance items, which are non-refundable unless damaged on arrival.
+>
+> Based on `<extracted_claim>`, output `APPROVE_REFUND` or `DENY_REFUND` and write a 2-sentence confirmation to the customer.
+>
+> <extracted_claim>
+> {stage_1_output}
+> </extracted_claim>
+
+A customer sends this email: *"Hi, I ordered the custom-engraved silver locket (#ORD-9042) a few weeks back for my mom's birthday and she decided she prefers gold instead. Can I return it for a full refund?"*
+
+Trace step by step what Stage 1 outputs, what Stage 2 decides, and identify **two critical decomposition flaws** that caused the wrong financial outcome. Then write the corrected Stage 1 and handoff design.
 
 <details>
 <summary>Answer</summary>
 
-The pipeline's conditional branching means every downstream stage's *entire existence* depends on Stage 1 being correct — there's no independent check that could catch a Stage 1 error, because Stages 2 and 3 are architecturally incapable of running once Stage 1 says SAFE. This is the "errors compound across stages" risk taken to its extreme: instead of degrading a later stage's input, a single early misclassification *terminates the entire pipeline* with no downstream opportunity to catch it.
+### 1. Why the Pipeline Approves a Non-Refundable Order
+1. **Flaw #1 — Forced Upstream Guessing (Telephone-Game Hardening):** Stage 1 explicitly forbids blank values (*"estimate it as best you can from context clues so the field is never blank"*). Seeing *"a few weeks back,"* Stage 1 outputs `Days Since Delivery: 21` (a pure guess presented as an exact integer with zero uncertainty marker). Stage 2 sees `21`, which is `<= 30`, and treats the 30-day window as verified fact—even if the package actually arrived 38 days ago!
+2. **Flaw #2 — Lossy Handoff Starving Downstream Policy Rules:** Stage 2's decision rule depends critically on **Item Category / Customization** (*personalized/engraved* vs *final-sale clearance*) and **Return Reason** (*damaged on arrival* vs *changed preference*). Yet Stage 1's 3-field contract only extracts `Order Number`, `Item Name` (which Stage 1 may normalize to `"Silver Locket"`), and `Days Since Delivery`, completely discarding the facts that it was **custom-engraved** and returned solely for **color preference ("prefers gold")**, not arrival damage! Blinded by context starvation, Stage 2 outputs `APPROVE_REFUND` on a non-refundable custom item.
 
-A more robust design would decouple "should this get flagged for closer review" from a single classification call — for example, running a cheap independent secondary signal in parallel (a keyword/pattern check, or a second differently-prompted classification pass) that can force escalation to Stage 2 even when Stage 1 says SAFE, or routing a random sample of SAFE-classified posts to human review as an ongoing audit on Stage 1's accuracy.
+### 2. Upgraded Handoff Contract & Prompts
 
-The lesson: when later stages only run conditionally on an early stage's output, that early stage becomes a **single point of failure** for the entire pipeline. High-stakes conditional gating needs an independent corroborating signal or a sampling-based audit, not sole reliance on one classification call.
+Align Stage 1's extraction fields directly with every variable Stage 2's policy requires, and replace forced guessing with explicit `UNKNOWN` markers:
+
+> **Corrected Stage 1 Prompt (Policy-Aligned Fact Extractor):**
+> Extract claim details from `<email>` using the exact six fields below. Use only facts explicitly stated in `<email>`. Never estimate or guess numbers—if a detail is vague (such as "a few weeks ago") or omitted, write `UNKNOWN` followed by the verbatim phrase in parentheses.
+>
+> Order Number:
+> Verbatim Item Description:
+> Customization or Clearance Mentioned (`YES - <detail>`, `NO`, or `UNKNOWN`):
+> Exact Days Since Delivery (exact integer or `UNKNOWN (<verbatim phrase>)`):
+> Return Reason (`DAMAGED_ON_ARRIVAL`, `PREFERENCE_CHANGE`, `OTHER - <detail>`, or `UNKNOWN`):
+>
+> <email>
+> {customer_email}
+> </email>
+
+And update **Stage 2** with an explicit missing-data outcome (`REQUEST_ORDER_LOOKUP_OR_INFO`) alongside `APPROVE_REFUND` and `DENY_REFUND`:
+- On the locket email, Stage 1 cleanly passes `Customization or Clearance Mentioned: YES - custom-engraved silver locket` and `Return Reason: PREFERENCE_CHANGE (prefers gold instead)`, allowing Stage 2 to immediately and accurately output `DENY_REFUND` under the personalized-item rule without guessing delivery dates.
+- On a standard item where `Exact Days Since Delivery` is `UNKNOWN ("a few weeks back")`, Stage 2 halts automatic payout and routes to order-date lookup rather than approving refunds on fabricated timestamps.
 
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="python" filename="key_takeaways.py"}
-```python
-"""
-Decomposition & task breakdown — pipelines of focused prompts.
-"""
-
-# 1. One giant prompt dividing attention across N tasks → quality degrades on
-#    each. Decompose into focused single-purpose stages → each gets full attention.
-
-# 2. Decompose along GENUINE dependencies. Only serialize steps that need prior
-#    outputs. Independent steps → parallel (asyncio.gather). Dependency graph
-#    first, chain second.
-
-# 3. Structured handoffs between stages (JSON schema) let application code
-#    validate, filter, and branch reliably — far more robust than passing prose.
-
-# 4. Errors compound MULTIPLICATIVELY: 0.95^4 = 0.815, not 0.95. Validate at
-#    each stage, retry/fall back individually, measure end-to-end reliability.
-
-# 5. CoT (one call, internal reasoning) and decomposition (multiple calls,
-#    inspectable stages) solve different problems and COMBINE well: decompose
-#    across major stages, use CoT within any stage that benefits from it.
-```
-::

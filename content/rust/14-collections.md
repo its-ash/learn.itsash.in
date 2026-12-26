@@ -7,6 +7,8 @@ tags: ["collections"]
 
 # 14 — Collections
 
+Rust's standard **collections** manage growable heap allocations with deterministic, RAII-driven cleanup and cache-friendly layouts. Unlike pointer-heavy languages where every list element is a separate heap object, `Vec<T>` stores `T` values **contiguously inline**, and `HashMap<K, V>` uses SIMD-accelerated SwissTable probing (`hashbrown`) under the hood. Knowing how capacity, reallocation invalidation, and the `entry` API work lets you write high-throughput code without unnecessary allocations or double lookups.
+
 **Practice goal** · Reserve room for ten records without creating any.
 
 ## Quick prediction
@@ -22,280 +24,138 @@ let mut v = Vec::<u8>::with_capacity(8); v.push(1); println!("{}", v.len());
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 1. Reservation does not initialize elements.
+Prints `1`. `Vec::with_capacity(8)` pre-allocates an 8-byte heap buffer (`v.capacity() == 8`) so the first 8 pushes won't reallocate, while `v.len()` tracks only initialized elements (`1`).
 
 </details>
 
-The standard library's growable containers live on the heap:
+## Choosing the Right Standard Collection
 
-| Type | Use it for |
-|---|---|
-| `Vec<T>` | an ordered list (the default choice) |
-| `String` | growable UTF-8 text |
-| `HashMap<K, V>` | key → value lookup, no order |
-| `BTreeMap<K, V>` | key → value lookup, **sorted** by key |
-| `HashSet<T>` / `BTreeSet<T>` | unique values |
-| `VecDeque<T>` | a queue: fast push/pop at **both** ends |
+Reach for `Vec<T>` 90% of the time — modern CPU caches make contiguous scans faster than hash or tree lookups for surprisingly small `N`:
 
-## `Vec<T>`
+| Collection | Heap Layout | Best For | Key Lookup / Push Cost |
+|---|---|---|---|
+| `Vec<T>` | Contiguous `[T]` (`ptr`, `len`, `cap`) | Default sequence, stack | Index $O(1)$, tail push amortized $O(1)$ |
+| `String` | `Vec<u8>` guaranteed valid UTF-8 | Owned, growable text | Append `&str`/`char` amortized $O(1)$ |
+| `VecDeque<T>` | Contiguous ring buffer | FIFO queues, sliding buffers | `push_front` & `push_back` both $O(1)$ |
+| `HashMap<K, V>` | SIMD SwissTable flat buckets | Fast unordered key → value | Average $O(1)$ (SipHash DoS-resistant) |
+| `BTreeMap<K, V>` | Cache-friendly B-Tree nodes | Sorted keys, range queries (`range(a..b)`) | $O(\log n)$, deterministic order |
+| `HashSet<T>` | `HashMap<T, ()>` wrapper | Membership & deduplication | Average $O(1)$ |
 
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let mut v = vec![1, 2, 3];      // macro
-    let zeros = vec![0; 4];         // [0, 0, 0, 0]
-    v.push(4);
-    let last = v.pop();             // Some(4)
-    println!("{v:?} {zeros:?} {last:?} len={}", v.len());
+## `Vec<T>`: Removal, Capacity, & Deduplication
 
-    println!("{}", v[0]);           // 1 — panics if out of range
-    println!("{:?}", v.get(10));    // None — never panics
-    println!("{}", v.contains(&2)); // true — O(n) scan
-}
-```
-::
-
-### Removing items
+Removing from the middle of a `Vec` shifts every trailing item ($O(n)$). When element order doesn't matter, `swap_remove(i)` plugs the hole with the last element in $O(1)$:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let mut a = vec![10, 20, 30, 40];
-    let r = a.remove(1);            // shifts everything after it left — O(n)
-    println!("{r} {a:?}");          // 20 [10, 30, 40]
-
-    let mut b = vec![10, 20, 30, 40];
-    let s = b.swap_remove(0);       // moves the LAST item into the hole — O(1)
-    println!("{s} {b:?}");          // 10 [40, 20, 30]  ← order changed!
-
-    let mut c = vec![1, 2, 3, 4, 5, 6];
-    c.retain(|x| x % 2 == 0);       // keep only matching items
-    println!("{c:?}");              // [2, 4, 6]
-}
+let mut a = vec![10, 20, 30, 40];
+let x = a.swap_remove(0);          // O(1): swaps 40 into index 0!
+a.retain(|&n| n >= 30);            // in-place filter: keeps [40, 30]
+println!("{x} {a:?}");             // 10 [40, 30]
 ```
 ::
 
-**Tricky**: `dedup` only removes **adjacent** duplicates:
+Watch two classic `Vec` surprises — `dedup()` only collapses **adjacent** equals, and `clear()` resets `len` to `0` while keeping the allocated heap capacity for reuse:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let mut d = vec![1, 1, 2, 1, 2, 2];
-    d.dedup();
-    println!("{d:?}");              // [1, 2, 1, 2]  ← not [1, 2]
-
-    let mut d2 = vec![1, 1, 2, 1, 2, 2];
-    d2.sort();
-    d2.dedup();
-    println!("{d2:?}");             // [1, 2]
-}
+let mut v = vec![3, 1, 3, 1];
+v.dedup();                         // still [3, 1, 3, 1] — no adjacent duplicates!
+v.sort_unstable();
+v.dedup();                         // now [1, 3]
+v.clear();
+println!("len={} cap={}", v.len(), v.capacity()); // len=0 cap=4 (use shrink_to_fit to free)
 ```
 ::
 
-**Tricky**: `clear()` keeps the memory:
+## `String`: UTF-8 Bytes, Ownership of `+`, & `format!`
+
+A `String` is a UTF-8 wrapper over `Vec<u8>`. Because UTF-8 characters take 1 to 4 bytes, `s[i]` indexing is forbidden at compile time (`s.len()` returns **bytes**, not chars):
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let mut v: Vec<i32> = Vec::with_capacity(10);
-    println!("{} {}", v.len(), v.capacity());   // 0 10
-    v.push(1);
-    v.clear();
-    println!("{} {}", v.len(), v.capacity());   // 0 10 — use shrink_to_fit() to release it
-}
+let mut s = String::from("hé");
+s.push('!');
+println!("bytes={} chars={}", s.len(), s.chars().count()); // bytes=4 chars=3
 ```
 ::
 
-**Tricky**: you can't hold a reference into a `Vec` while pushing (chapter 08):
+Note how the `+` operator **consumes** its left operand (`fn add(self, rhs: &str) -> String`) to reuse its heap buffer, whereas `format!` borrows everything cleanly:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let mut v = vec![1, 2, 3];
-    let first = &v[0];
-    // v.push(4);              // error[E0502] — push may move the data to a new allocation
-    println!("{first}");
-}
+let (a, b) = (String::from("hi"), String::from("rust"));
+let msg = format!("{a} {b}"); // `a` and `b` are only borrowed — still usable!
+let moved = a + " " + &b;     // `a` is MOVED into `moved`; `b` is borrowed
+println!("{msg} | {moved}");
 ```
 ::
 
-## `String`
+## `HashMap<K, V>` & the Single-Lookup `entry` API
 
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let mut s = String::new();
-    s.push_str("ab");          // append &str
-    s.push('c');               // append char
-    s += "d";                  // also append
-    println!("{s}");           // abcd
-
-    let name = "Ada";
-    let msg = format!("hi {name}, you have {} messages", 3);   // never moves anything
-    println!("{msg}");
-}
-```
-::
-
-**Tricky**: `+` takes ownership of the **left** side:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let s1 = String::from("a");
-    let s2 = String::from("b");
-    let s3 = s1 + &s2;          // s1 is MOVED into s3; s2 is only borrowed
-    // println!("{s1}");        // error[E0382]: borrow of moved value: `s1`
-    println!("{s2} {s3}");      // b ab
-}
-```
-::
-
-**Tricky**: `len()` is in bytes, and there is no `s[i]`:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let s = String::from("héllo");
-    println!("{}", s.len());                              // 6 bytes
-    println!("{}", s.chars().count());                    // 5 chars
-    println!("{}", s.chars().rev().collect::<String>());  // olléh
-    println!("{:?}", s.chars().nth(1));                   // Some('é')
-}
-```
-::
-
-## `HashMap<K, V>`
+**❌ Naive** — Checking `contains_key`, inserting, and calling `get_mut().unwrap()` hashes the key up to **three times** and forces an unnecessary `.clone()`:
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::collections::HashMap;
-
-fn main() {
-    let mut ages = HashMap::new();
-    println!("{:?}", ages.insert("ada", 36));   // None     — new key
-    println!("{:?}", ages.insert("ada", 37));   // Some(36) — overwrote, returns old value
-    println!("{:?}", ages.get("ada"));          // Some(37)
-    println!("{:?}", ages.get("bob"));          // None
-    // ages["bob"];                             // panic: no entry found for key
-
-    if let Some(age) = ages.get_mut("ada") {
-        *age += 1;
-    }
-    ages.remove("ada");
-    println!("{}", ages.is_empty());            // true
-}
+let mut counts: HashMap<String, u32> = HashMap::new();
+let k = String::from("hit");
+if !counts.contains_key(&k) { counts.insert(k.clone(), 0); }
+*counts.get_mut(&k).unwrap() += 1;
 ```
 ::
 
-### Counting with the entry API
+**✅ Pro** — Use `.entry(key)` to hash once and mutate or initialize in place:
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::collections::HashMap;
-
-fn main() {
-    let text = "the cat the dog the end";
-    let mut counts: HashMap<&str, i32> = HashMap::new();
-    for word in text.split_whitespace() {
-        *counts.entry(word).or_insert(0) += 1;     // one lookup, inserts 0 if missing
-    }
-    println!("{}", counts["the"]);                 // 3
+let mut counts: HashMap<&str, u32> = HashMap::new();
+for word in "go rust go zig go".split_whitespace() {
+    *counts.entry(word).or_insert(0) += 1; // 1 hash lookup total per word!
 }
+println!("{:?} {:?}", counts.get("go"), counts.get("java")); // Some(3) None
 ```
 ::
 
-**Tricky**: `HashMap` iteration order is **random** and changes between runs. Sort, or use `BTreeMap`:
+### Ordering & Key Constraints
+
+`HashMap` randomizes its per-process hash seed to defeat HashDoS attacks, so iteration order changes on every run! When tests, UI output, or range queries need sorted keys, collect into a `BTreeMap`:
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::collections::{BTreeMap, HashMap};
-
-fn main() {
-    let h: HashMap<&str, i32> = [("b", 2), ("a", 1), ("c", 3)].into();
-    println!("{h:?}");          // any order — don't depend on it in tests or output
-
-    let b: BTreeMap<&str, i32> = h.into_iter().collect();
-    println!("{b:?}");          // {"a": 1, "b": 2, "c": 3} — always sorted
-}
-```
-::
-
-**Tricky**: floats can't be keys (they are not `Eq`/`Hash` because `NaN != NaN`):
-
-::code-wrapper{language="rust"}
-```rust
-use std::collections::HashMap;
-
-fn main() {
-    let mut m: HashMap<f64, i32> = HashMap::new();
-    // m.insert(1.0, 1);    // error[E0599]: the method `insert` exists ... but its trait bounds were not satisfied
-}
-```
-::
-
-Use an integer key (e.g. cents instead of dollars) or `f64::to_bits()`.
-
-## `HashSet` and `VecDeque`
-
-::code-wrapper{language="rust"}
-```rust
-use std::collections::{HashSet, VecDeque};
-
-fn main() {
-    let mut seen = HashSet::new();
-    println!("{}", seen.insert(5));   // true  — newly added
-    println!("{}", seen.insert(5));   // false — already there
-
-    let a: HashSet<i32> = [1, 2, 3].into();
-    let b: HashSet<i32> = [2, 3, 4].into();
-    let mut common: Vec<_> = a.intersection(&b).collect();
-    common.sort();
-    println!("{common:?}");           // [2, 3]
-
-    let mut q = VecDeque::new();
-    q.push_back(1);
-    q.push_front(0);                  // O(1) — Vec::insert(0, x) would be O(n)
-    let front = q.pop_front();
-    println!("{front:?} {q:?}");      // Some(0) [1]
-}
+use std::collections::BTreeMap;
+let sorted: BTreeMap<&str, i32> = [("z", 1), ("a", 2), ("m", 3)].into();
+println!("{:?}", sorted.keys().collect::<Vec<_>>()); // ["a", "m", "z"] — deterministic!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Performance** — `Vec::with_capacity(n)` when you know the size avoids repeated re-allocation.
-- **Idiom** — `entry(k).or_insert(v)` / `or_default()` instead of "check, then insert" (one lookup instead of two).
-- **Idiom** — `format!` instead of chains of `+`; it never moves its inputs.
-- **Idiom** — use `BTreeMap` (or sort the keys) whenever output order matters.
-- **Performance** — `swap_remove` is O(1) if you don't care about order.
+- **Performance**: Call `Vec::with_capacity(n)` or `HashMap::with_capacity(n)` before hot loops when size is known or estimable to eliminate geometric reallocation copies.
+- **Idiom**: Use `map.entry(k).or_default()` when values implement `Default` (`0`, `""`, `Vec::new()`) — grouping items into `HashMap<K, Vec<V>>` becomes a one-liner: `groups.entry(k).or_default().push(v);`.
+- **Performance**: Use `VecDeque` instead of `Vec::insert(0, x)` / `Vec::remove(0)` for queues; front insertion on a `Vec` shifts every element ($O(n)$), turning loops quadratic.
+- **Performance**: `sort_unstable()` on `Vec` is noticeably faster and allocates zero auxiliary RAM compared to `sort()` whenever equal elements don't need relative order preserved.
+- **Safety**: Prefer `v.get(i)` and `map.get(&k)` over `v[i]` and `map[&k]`, which panic immediately on missing entries.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Indexing** — `v[i]` and `map[k]` panic on missing items; `get` returns `Option`.
-- **Order** — `HashMap`/`HashSet` iteration order is random per run.
-- **Dedup** — only removes adjacent duplicates; sort first.
-- **swap_remove** — changes the order of the remaining elements.
-- **String `+`** — moves the left operand.
-- **Keys** — `f64` is not a valid `HashMap`/`HashSet` key.
-- **Memory** — `clear()` and `truncate()` keep capacity.
+- **Reallocation invalidates borrows**: Holding `let first = &v[0];` and calling `v.push(x);` is rejected (`E0502`) because `push` may reallocate `v`'s buffer to a new heap address, leaving `first` dangling!
+- **Floats cannot be `HashMap` keys**: `f32` and `f64` do not implement `Eq` or `Hash` because IEEE-754 says `NaN != NaN`. Store integer minor units (cents/basis points) or wrap `OrderedFloat` / `f64::to_bits()`.
+- **Non-deterministic `HashMap` tests**: Asserting `format!("{hashmap:?}")` in unit tests will flake randomly across runs. Compare `HashMap` equality directly (`assert_eq!(map1, map2)`) or use `BTreeMap`.
+- **`clear()` retains peak RAM**: Calling `.clear()` inside a worker loop after a temporary 100 MB spike holds that 100 MB allocation forever unless you call `.shrink_to(cap)` or `.shrink_to_fit()`.
+- **`String::len()` vs characters**: `"🦀".len()` is `4` (UTF-8 bytes), while `"🦀".chars().count()` is `1`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does this sliding log buffer grind the CPU to a halt at 100,000 events, and what two-word type switch makes it $O(1)$?
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::collections::HashMap;
-
-fn main() {
-    let mut stock: HashMap<String, u32> = HashMap::new();
-    stock.insert("apple".into(), 3);
-
-    let item = "pear".to_string();
-    if !stock.contains_key(&item) {
-        stock.insert(item.clone(), 0);
+fn push_log(buf: &mut Vec<String>, line: String, cap: usize) {
+    if buf.len() == cap {
+        buf.remove(0); // evict oldest
     }
-    *stock.get_mut(&item).unwrap() += 5;
-    println!("{}", stock["pear"]);
+    buf.push(line);
 }
 ```
 ::
@@ -303,42 +163,19 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-It works (prints `5`), but it hashes the key **three** times and clones it, and the `.unwrap()` would panic if someone later edits the `if`. The entry API does it in one step:
+`buf.remove(0)` on a `Vec` shifts all `cap - 1` `String` headers (24 bytes each!) left by one slot on **every single log line** once full — turning `N` appends into $O(N \times \text{cap})$ memory traffic.
+
+Use `std::collections::VecDeque<String>`, a contiguous ring buffer where both `pop_front()` and `push_back()` run in $O(1)$ time without shifting memory:
 
 ::code-wrapper{language="rust"}
 ```rust
-*stock.entry(item).or_insert(0) += 5;
-```
-::
+use std::collections::VecDeque;
 
-**The lesson**: "check, insert, then get" on a map is almost always `entry(...)`.
-
-</details>
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let mut v = vec![5, 3, 5, 1, 3];
-    v.dedup();
-    let n = v.len();
-    v.sort();
-    v.dedup();
-    println!("{n} {v:?}");
+fn push_log(buf: &mut VecDeque<String>, line: String, cap: usize) {
+    if buf.len() == cap { buf.pop_front(); }
+    buf.push_back(line);
 }
 ```
 ::
 
-<details>
-<summary>Answer</summary>
-
-`5 [1, 3, 5]` — the first `dedup` removes nothing (no neighbours are equal). After sorting, duplicates sit together and `dedup` removes them.
-
 </details>
-
-## Summary
-
-`Vec` is the default; `HashMap` for lookup, `BTreeMap` when order matters, `HashSet` for uniqueness, `VecDeque` for queues. Prefer `get`/`entry` over indexing, and never rely on `HashMap` order.
-
-Next: Iterators.

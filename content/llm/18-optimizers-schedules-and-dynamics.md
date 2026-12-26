@@ -1,384 +1,233 @@
 ---
-title: "18 — Optimizers, Schedules, and Dynamics"
-description: "AdamW vs Adam, weight-decay exclusions, warmup, cosine and linear decay, batch size vs learning rate, gradient accumulation, loss spikes, and gradient-norm telemetry."
+title: "18 — Optimizers, Schedules, and Training Dynamics"
+description: "How AdamW actually updates billions of weights, why decoupled weight decay excludes norms and biases, warmup and cosine vs WSD schedules, critical token batch size, and diagnosing loss spikes."
 section: "Building a GPT"
-tags: ["adamw", "warmup", "cosine-decay", "weight-decay", "gradient-norm", "batch-size"]
+tags: ["adamw", "warmup", "cosine-decay", "wsd-schedule", "weight-decay", "gradient-norm", "batch-size"]
 ---
 
-# 18 — Optimizers, Schedules, and Dynamics
+# 18 — Optimizers, Schedules, and Training Dynamics
 
-You train the tiny GPT from [16 — GPT from Scratch](/llm/16-gpt-from-scratch) with Adam, learning rate `3e-3`, no warmup, and weight decay on every parameter. Loss falls for a few dozen steps, then spikes. The global gradient norm jumped on the previous step. The data pipeline is unchanged. The update rule, the schedule, and the decay groups decide whether those gradients become a stable run or a NaN.
+Your model architecture from [16 — GPT from Scratch](/llm/16-gpt-from-scratch) is wired cleanly, and its initial weights are scaled properly from [17 — Initialization and Residual Scaling](/llm/17-initialization-and-residual-scaling). Now comes the moment where billions of parameters actually learn: **optimization**. If your architecture is the engine block, the optimizer and learning-rate schedule are the fuel injection and governor.
 
-**Practice goal** · Split parameters into decay and no-decay groups, then compute the learning rate at each step of warmup plus cosine decay.
+In large-scale pretraining, bad optimization rarely fails quietly. Without a warmup schedule, your run explodes into `NaN` within 50 steps because early variance estimates are empty. Apply weight decay blindly to your RMSNorm scales, and your residual stream fights itself. Misalign your token batch size with your peak learning rate, and you either burn millions of GPU-hours crawling through gradient noise or trigger violent mid-run loss spikes that ruin weeks of progress.
 
-::request-flow{steps="Gradient/Moment estimates/Learning rate/Parameter step" actions="Accumulate,Schedule,Apply" notes="Measure the gradient after aggregating a complete update. A spike can reflect one unusual batch.|Adam tracks running first and second moments. Bias correction matters most near initialization.|Warm up by optimizer steps. Changing gradient accumulation changes how many tokens each step represents.|Apply the adaptive step and decoupled weight decay with AdamW. Restore moments and scheduler position when resuming."}
+What a Staff LLM Researcher knows by heart is that **optimization is a stateful memory and stability budget**. An optimizer does not just nudge weights downhill — it maintains 8 bytes of FP32 historical statistics for every single parameter in your network, shapes how fast old data regimes are forgotten via beta coefficients, and governs whether a sudden outlier document causes a harmless ripple or an unrecoverable divergence.
+
+::request-flow{steps="Token Batch Gradients/Adam Moments (m, v)/LR Schedule & Clipping/Decoupled Weight Step" actions="Aggregate,Normalize,Update" notes="Sum and average gradients across millions of tokens per step, then compute the global L2 gradient norm before clipping.|Track running FP32 exponential averages of gradient direction (first moment m) and squared magnitude (second moment v).|Scale step size up linearly during warmup, then hold or decay along a Cosine or Warmup-Stable-Decay (WSD) trajectory.|Step each weight by m / sqrt(v) scaled by LR, while shrinking 2D projection matrices directly via decoupled weight decay."}
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-AdamW uses `lr = 1e-3` and `weight_decay = 0.1`. A bias parameter has gradient `0` on this step. Does AdamW still change that bias? Does Adam with L2 regularization change it?
+Suppose a single weight currently equals `2.0000`. You are training with a learning rate of `0.001` and a weight decay of `0.10`. On the current step, this weight happens to receive an exact task gradient of `0.0`, while its historical second-moment estimate `sqrt(v)` is large (`10.0`) from earlier turbulent steps.
 
-::code-wrapper{language="python"}
-```python
-# bias.grad is 0
-# AdamW:  p = p - lr * (adam_update + weight_decay * p)   ? 
-# Adam+L2: gradient := gradient + weight_decay * p, then Adam
-```
-::
+How much does this weight shrink under **classic Adam with L2 regularization** versus **AdamW (decoupled weight decay)**? And what if that parameter is a 1D RMSNorm gain vector instead of a 2D attention projection matrix?
 
 <details>
 <summary>Check your reasoning</summary>
 
-AdamW still shrinks the bias toward zero because decay is applied to the parameter, not mixed into the gradient. Classic Adam with L2 adds `weight_decay * p` to the gradient, so a zero task gradient still produces a nonzero Adam update, and Adam's second-moment scaling changes how that decay behaves. For GPT training, use AdamW and usually **exclude** biases from decay entirely.
+1. **Under AdamW (decoupled decay)**: Weight decay bypasses the gradient and moment buffers entirely. The parameter shrinks directly by `lr × weight_decay × w` = `0.001 × 0.10 × 2.0` = **`0.0002`**, landing at `1.9998`, regardless of how large `sqrt(v)` was in the past.
+2. **Under classic Adam + L2**: The L2 penalty (`0.10 × 2.0 = 0.20`) is added into the gradient first, then divided by `sqrt(v) = 10.0` inside the adaptive update. Because this parameter had large historical gradients, its regularization gets divided down by 10×! Parameters with noisy histories barely decay, while quiet parameters decay aggressively.
+3. **If it is a 1D RMSNorm scale**: In a professional LLM setup, it shrinks by **`0.0`**, because 1D normalization gains and biases are **strictly excluded** from weight decay. Shrinking a norm gain toward zero makes no sense — the norm layer exists specifically to hold activation variance near `1.0`.
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
+---
 
-::code-wrapper{language="python"}
-```python
-import torch
+## 1. Why AdamW Beat SGD and Classic Adam — Plus the 84 GB Memory Surprise
 
-p = torch.nn.Parameter(torch.tensor([2.0]))
-opt = torch.optim.AdamW([p], lr=1e-3, weight_decay=0.1)
-p.grad = torch.zeros_like(p)
-opt.step()
-print(p.item())    # slightly below 2.0 — decay moved it
+Why don't we train Transformers with plain Stochastic Gradient Descent (SGD) like classic computer vision models?
 
-p = torch.nn.Parameter(torch.tensor([2.0]))
-opt = torch.optim.Adam([p], lr=1e-3, weight_decay=0.1)  # L2-style in Adam
-p.grad = torch.zeros_like(p)
-opt.step()
-print(p.item())    # also moves, but through Adam's moments
-```
-::
+In a Transformer, different parameter families live on wildly different gradient scales. Token embeddings only get touched when their specific vocabulary ID appears in a batch; rare tokens get sparse bursts, while common punctuation gets hammered every step. Deep attention query-key projections see tiny, delicate gradients through softmax bottlenecks, while output projection layers near the cross-entropy loss see massive gradients. Plain SGD uses one global step size for all of them: set it high enough for deep attention layers to learn, and the output head explodes; set it low enough to keep the output head stable, and attention barely moves.
 
-The two updates are not the same. Do not treat `Adam(..., weight_decay=0.1)` as AdamW.
+**AdamW** solves this by giving every individual parameter its own adaptive step size using two running exponential moving averages:
 
-</details>
+- **First moment (`m`, momentum)**: Running average of the gradient (`beta1`, typically `0.90`), smoothing out step-to-step direction noise.
+- **Second moment (`v`, variance/curvature)**: Running average of the *squared* gradient (`beta2`, typically `0.95` in modern LLMs rather than the old `0.999` vision default). Dividing `m` by `sqrt(v)` normalizes every coordinate so steep, noisy weights take cautious steps and flat, quiet weights take confident steps.
 
-## AdamW vs Adam
+### Why `beta2 = 0.95` Instead of `0.999`?
 
-Adam keeps a first moment (mean of gradients) and a second moment (mean of squared gradients) per parameter. The update divides by the square root of the second moment, so rarely used coordinates can still move.
+With `beta2 = 0.999`, the second moment averages roughly the last `1 / (1 - 0.999) = 1,000` steps. During pretraining, if an outlier batch causes a brief gradient surge, `v` stays inflated for a thousand steps, artificially paralyzing learning. Even worse, when gradient scale shifts rapidly during warmup, a slow memory lags behind reality. Lowering `beta2` to **`0.95`** gives a ~20-step half-life window: fast enough to adapt to shifting curvature and recover quickly after a micro-spike, while still stabilizing per-parameter variance.
 
-**Adam + L2** adds `wd * p` to the gradient. That term then enters the moments. Parameters with large historical gradients get a smaller effective decay.
+### Concrete Worked Math: One Parameter Through Step 1 of AdamW
 
-**AdamW** applies decay as a separate shrink of the weights after (or alongside) the Adam step. Decay strength is not rewritten by the second moment.
+Let's trace a single matrix weight `w_0 = 0.5000` at **Step 1** with gradient `g_1 = 0.4000`, `lr = 0.001`, `beta1 = 0.90`, `beta2 = 0.95`, `eps = 1e-8`, and `weight_decay = 0.10`:
 
-::code-wrapper{language="python"}
-```python
-import torch
+| Stage | Formula | Numerical Substitution | Result |
+| :--- | :--- | :--- | :--- |
+| **Raw first moment** | `m_1 = beta1 × 0 + (1 - beta1) × g_1` | `0.90 × 0 + 0.10 × 0.4000` | `0.0400` |
+| **Raw second moment** | `v_1 = beta2 × 0 + (1 - beta2) × g_1²` | `0.95 × 0 + 0.05 × 0.1600` | `0.0080` |
+| **Bias-corrected `m̂_1`** | `m_1 / (1 - beta1¹)` | `0.0400 / 0.10` | `0.4000` |
+| **Bias-corrected `v̂_1`** | `v_1 / (1 - beta2¹)` | `0.0080 / 0.05` | `0.1600` |
+| **Adaptive direction** | `m̂_1 / (sqrt(v̂_1) + eps)` | `0.4000 / 0.4000` | `1.0000` |
+| **Decoupled decay** | `w_0 × (1 - lr × weight_decay)` | `0.5000 × (1 - 0.0001)` | `0.49995` |
+| **Final weight `w_1`** | `decayed_w - lr × adaptive_dir` | `0.49995 - 0.001 × 1.0000` | **`0.49895`** |
 
-model = torch.nn.Linear(8, 8)
-opt = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), weight_decay=0.1)
-# betas: GPT-style runs often use 0.9 and 0.95 rather than 0.999
-```
-::
+Notice what bias correction did on Step 1: without dividing by `(1 - beta^t)`, `m_1` and `v_1` are biased heavily toward zero because their buffers initialized at `0`. And notice that on Step 1, `m̂_1 / sqrt(v̂_1)` simplifies to `+1` or `-1` (pure sign descent!), meaning every active weight moves by almost exactly `±lr` on the very first step regardless of gradient magnitude — one major reason why starting at full `lr` without warmup is lethal!
 
-`betas[1] = 0.95` makes the second moment forget faster than the default `0.999`. That can help when gradient scale changes during warmup. Copy the betas from the recipe you claim to follow.
+### The 84 GB VRAM Reality Check for a 7B Model
 
-AdamW does not replace gradient clipping, a correct loss, or sane init from [17 — Initialization and Residual Scaling](/llm/17-initialization-and-residual-scaling). It is the default optimizer for dense GPT pretraining because it handles heterogeneous gradient scales better than plain SGD on these models.
-
-SGD with momentum can train transformers with careful schedules. If your GPT loss does not move under SGD, switch to AdamW before you rewrite the model.
+Beginners look at a 7-billion-parameter model in BF16 (2 bytes per parameter) and think: *"14 GB of weights — I can train this easily on a 24 GB GPU!"* Look at what AdamW actually requires in memory before a single token activation enters the GPU:
 
-## Weight Decay Exclusions
-
-Weight decay is a prior that large weights are costly. It is usually applied to **matrices**: attention projections, FFN weights, and sometimes embeddings. It is usually **not** applied to:
+| Tensor State in VRAM | Precision Used | Bytes per Parameter | Size for a 7B Model | Why This Precision Is Required |
+| :--- | :--- | :--- | :--- | :--- |
+| **Forward/Backward Weights** | BF16 | 2 B | **14 GB** | Fast Tensor Core matrix multiplications |
+| **Gradients** | BF16 (or FP32) | 2 B | **14 GB** | Accumulated across micro-batches |
+| **Master Weights Copy** | FP32 | 4 B | **28 GB** | Prevents tiny `lr × step` updates from rounding to zero in BF16 |
+| **Adam First Moment (`m`)** | FP32 | 4 B | **28 GB** | Preserves subtle momentum direction across thousands of steps |
+| **Adam Second Moment (`v`)** | FP32 | 4 B | **28 GB** | Squared tiny gradients (`1e-5² = 1e-10`) underflow 16-bit formats |
+| **Total Static State** | Mixed BF16/FP32 | **12–16 B** | **84–112 GB** | *(84 GB if master weights replace live BF16 copy on-the-fly; 112 GB if both stay resident)* |
 
-- biases
-- LayerNorm / RMSNorm weights and biases
-- sometimes embeddings, depending on the recipe
+Optimizer state alone (`m` + `v` + master weights = **84 GB**) is **6× larger than the 14 GB BF16 model weights**. This arithmetic explains why single-GPU full pretraining of a 7B model is physically impossible on an 80 GB H100 without optimizer state sharding (ZeRO/FSDP) or parameter-efficient fine-tuning ([25 — LoRA, QLoRA, and PEFT](/llm/25-lora-qlora-and-peft)).
 
-::code-wrapper{language="python"}
-```python
-def adamw_groups(model, weight_decay):
-    decay, no_decay = [], []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        if p.ndim < 2 or name.endswith(".bias") or "ln" in name or "norm" in name:
-            no_decay.append(p)
-        else:
-            decay.append(p)
-    return [
-        {"params": decay, "weight_decay": weight_decay},
-        {"params": no_decay, "weight_decay": 0.0},
-    ]
+---
 
-# opt = torch.optim.AdamW(adamw_groups(model, 0.1), lr=3e-4, betas=(0.9, 0.95))
-```
-::
+## 2. How Today's Optimizers Differ
 
-The `ndim < 2` rule catches biases and 1-D norm weights. Name checks catch modules whose names do not contain `ln`. Print the two groups and their parameter counts before the first step. A bug that puts every parameter in `no_decay` silently disables decay. A bug that decays LayerNorm scales can fight the norm.
+While AdamW remains the battle-tested standard, frontier labs actively research optimizers that either slash memory or exploit matrix geometry instead of treating weights as flat bags of independent scalars.
 
-::code-wrapper{language="python"}
-```python
-groups = adamw_groups(model, 0.1)
-n_decay = sum(p.numel() for p in groups[0]["params"])
-n_nodecay = sum(p.numel() for p in groups[1]["params"])
-print(n_decay, n_nodecay)
-```
-::
+| Optimizer | How It Works Conceptually | Optimizer Memory per Param | When Pros Use It Today | Failure Mode if Misused |
+| :--- | :--- | :--- | :--- | :--- |
+| **SGD + Momentum** | Tracks only first moment `m`; uniform global step scaling across all layers | 4 B (FP32 `m`) | Almost never for LLM pretraining | Attention vs embedding gradient scale mismatch stalls convergence |
+| **Classic Adam (+ L2)** | Mixes L2 penalty into gradient *before* dividing by `sqrt(v)` | 8 B (`m` + `v`) | Legacy codebase holdovers only | Noisy parameters get under-regularized; inferior generalization vs AdamW |
+| **AdamW (FP32 State)** | Adaptive per-parameter `m / sqrt(v)` step + decoupled weight shrinkage | 8 B (`m` + `v`) + 4 B master | **Default gold standard** for dense & MoE pretraining and SFT | Exceeds single-GPU VRAM quickly without FSDP/ZeRO sharding |
+| **8-bit AdamW** | Block-wise dynamic quantization of `m` and `v` states into 8-bit buckets | ~2 B (`m` + `v`) + master | Single-node SFT and memory-constrained fine-tuning | Slight degradation if block size is too coarse during volatile pretraining |
+| **Lion / Adafactor** | Lion uses only sign of interpolated momentum; Adafactor factors 2D `v` into row/col sums | ~4 B (Lion) or <1 B (`v` factored) | Extreme memory-constrained large-matrix runs | Lion requires ~3–10× smaller LR and larger weight decay; narrow stability sweet spot |
+| **Muon (Orthogonalized Momentum)** | Applies Newton-Schulz iterations to orthogonalize 2D matrix updates so all singular directions learn evenly | 4 B momentum for 2D matrices (+ AdamW on 1D/embeddings) | Cutting-edge high-efficiency pretraining speedruns | **Must not** be applied to embeddings, output head, or 1D norms (those still need AdamW) |
 
-Tied embedding/LM-head weights must appear **once**. If both modules list the same tensor, `named_parameters()` by default yields it once. If you built groups from `modules()` carelessly, you can insert the tied weight twice and decay it twice.
+---
 
-Weight decay is not a substitute for dropout. Large pretrained GPTs often use decay and little or no dropout. Tiny overfit demos may use dropout and small decay. Do not copy both from different recipes without measuring.
+## 3. Weight Decay Partitioning: What Decays and What Never Should
 
-## Warmup
+Weight decay (`lambda`, typically **`0.10`** in pretraining) continuously pulls weights gently toward zero. Why do we want smaller weights in a massive neural network? Because bounded matrix norms keep internal activations smooth, prevent logits from exploding into extreme saturation, and force the network to distribute representations cleanly rather than memorizing brittle high-amplitude spikes.
 
-At step 0, Adam's second-moment estimates are empty. A large learning rate on the first updates can throw the model into a bad region. **Warmup** starts the LR near zero and raises it to the peak over a fixed number of steps.
+However, applying weight decay uniformly to every tensor in the network is a classic rookie mistake:
 
-::code-wrapper{language="python"}
-```python
-def lr_warmup(step, warmup_steps, peak_lr):
-    if warmup_steps <= 0:
-        return peak_lr
-    if step < warmup_steps:
-        return peak_lr * (step + 1) / warmup_steps
-    return peak_lr
+- **Decay (`weight_decay = 0.10`)**: All **2D weight matrices** — Query, Key, Value, and Output projections; SwiGLU Gate, Up, and Down FFN matrices. (Whether token embeddings and the LM head get decayed varies by lab recipe, though many modern recipes decay them or tie them carefully.)
+- **Do NOT Decay (`weight_decay = 0.0`)**:
+  - **RMSNorm / LayerNorm 1D gain vectors (`gamma`)**: A norm layer normalizes a vector to unit RMS and multiplies by `gamma` (initialized to `1.0`). Decaying `gamma` toward `0.0` crushes the signal coming out of every norm, forcing the immediately following linear matrix to inflate its weights just to undo the shrinkage!
+  - **All 1D bias vectors** (if your architecture uses biases at all; most modern Llama/Qwen-style architectures omit biases entirely).
+- **The Tied-Embedding Trap**: When input token embeddings share the exact same physical weight matrix as the final language-modeling head (common in models under ~8B parameters), that tensor must be registered in your optimizer **exactly once**. Registering both references causes double weight decay and corrupts Adam moment buffers.
 
-print([round(lr_warmup(s, 4, 1e-3), 6) for s in range(6)])
-# rises across 4 steps, then stays at peak until decay begins
-```
-::
-
-Linear warmup is the usual choice. The first step uses a small fraction of peak LR, not zero, unless you intend a no-op first step.
-
-Warmup length is counted in **optimizer steps**, not micro-batches. If you accumulate gradients, one optimizer step is several forward passes. Mixing those units makes warmup 8× too short or too long.
-
-::code-wrapper{language="python"}
-```python
-# BAD: warmup_steps = 2000 microbatches while accum = 8
-# GOOD: decide optimizer-step count, then convert if you log microbatches
-```
-::
+---
 
-Deep models and large peak LRs need warmup more than a 2-layer CPU demo. A tiny overfit test can run without warmup. A real pretraining run that NaNs in the first hundred steps should add warmup before you change the architecture.
-
-## Cosine and Linear Decay
-
-After warmup, the LR usually **decays** toward a floor (often 10% of peak, or a small constant). Two common shapes:
-
-- **linear decay** — straight line from peak to floor
-- **cosine decay** — half-cosine from peak to floor, slower at the start and end
-
-::code-wrapper{language="python"}
-```python
-import math
+## 4. Learning Rate Schedules: Warmup, Cosine, and Modern WSD
 
-def lr_schedule(step, warmup, total, peak, floor_ratio=0.1, kind="cosine"):
-    if step < warmup:
-        return peak * (step + 1) / max(warmup, 1)
-    if step >= total:
-        return peak * floor_ratio
-    progress = (step - warmup) / max(total - warmup, 1)
-    floor = peak * floor_ratio
-    if kind == "linear":
-        return peak + (floor - peak) * progress
-    # cosine
-    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-    return floor + (peak - floor) * cosine
+Even with AdamW, keeping a constant high learning rate from step zero to the end of training fails at both ends: it explodes at the beginning and bounces around the minimum at the end without settling.
 
-for s in (0, 10, 50, 90, 100):
-    print(s, lr_schedule(s, warmup=10, total=100, peak=3e-4))
-```
-::
+### Why Warmup Is Mandatory
 
-`total` is the planned number of optimizer steps. If you stop early, you never reach the floor. If you train past `total` without extending the schedule, a naive implementation may jump or stick. Define the behavior after `total` explicitly.
-
-::code-wrapper{language="python"}
-```python
-def set_lr(opt, lr):
-    for group in opt.param_groups:
-        group["lr"] = lr
+At Step 0, `m = 0` and `v = 0`. Even with bias correction, your first few batches give a noisy, low-sample estimate of gradient variance `v`, and as we proved in the table above, Step 1 moves weights by nearly `±1.0 × lr`. Furthermore, early random attention heads haven't stabilized their entropy yet. **Linear warmup** ramps the learning rate smoothly from `0` up to `peak_lr` over the first **0.5% to 2% of total optimizer steps** (typically 1,000–2,000 optimizer steps), giving `v` time to map the true gradient scale of every layer before taking full strides.
 
-# each optimizer step:
-# set_lr(opt, lr_schedule(step, warmup, total, peak))
-# opt.step()
-```
-::
+### Concrete Schedule Math: Tracing 10,000 Optimizer Steps
 
-Cosine is popular for GPT pretraining because the LR stays relatively high through the middle of the run and eases down at the end. Linear decay is simpler to reason about. Neither repairs a peak LR that is already too high.
+Suppose `peak_lr = 3.0 × 10⁻⁴` (`0.0003`), `min_lr = 3.0 × 10⁻⁵` (10% floor), `warmup = 1,000` steps, and `total = 10,000` steps. Let's compare **Cosine Decay** against the modern **WSD (Warmup-Stable-Decay)** schedule (assuming WSD holds peak LR steady until step 8,500, then rapidly decays over the final 1,500 steps):
 
-Log the LR every step or every few steps. A schedule bug is invisible in the loss until it is expensive.
+| Optimizer Step | Phase of Training | Cosine Schedule LR | WSD Schedule LR | What Is Happening Inside the Weights |
+| :--- | :--- | :--- | :--- | :--- |
+| **Step 100** | Early Warmup (10%) | `3.0 × 10⁻⁵` | `3.0 × 10⁻⁵` | Second moment `v` calibrates across layers without violent jumps |
+| **Step 1,000** | Peak Reached | `3.00 × 10⁻⁴` | `3.00 × 10⁻⁴` | Full stride begins; coarse syntax and high-frequency statistics lock in |
+| **Step 5,500** | Mid-Run (50% post-warmup) | `1.65 × 10⁻⁴` | `3.00 × 10⁻⁴` | Cosine is already halfway down; WSD keeps exploring fast at full peak LR |
+| **Step 8,500** | Late Run | `4.81 × 10⁻⁵` | `3.00 × 10⁻⁴` | WSD branches off a checkpoint here right before starting cooldown! |
+| **Step 9,250** | Cooldown / Annealing | `3.46 × 10⁻⁵` | `1.65 × 10⁻⁴` | WSD drops rapidly (often mixing in ultra-high-quality math/code data) |
+| **Step 10,000** | Final Floor | `3.00 × 10⁻⁵` | `3.00 × 10⁻⁵` | Gradient noise settles into a sharp, low-perplexity basin; both hit similar loss |
 
-## Batch Size vs Learning Rate
+### How Today's LR Schedules Differ
 
-The batch size is the number of tokens (or sequences) that contribute to one optimizer step. Larger batches average more gradient noise. The peak LR that works at one batch size often fails at another.
+| Schedule | Shape After Warmup | Operational Advantage | Why Frontier Labs Choose or Avoid It Today |
+| :--- | :--- | :--- | :--- |
+| **Cosine Decay** | Smooth half-cosine curve down to ~10% of peak LR | Very forgiving; strong final perplexity when token budget `D` is known upfront | **Hard to extend**: you must commit to `total_steps` on Day 1. Training past `total_steps` at floor LR wastes compute. |
+| **Linear Decay** | Straight diagonal line from peak LR to floor | Simple, predictable loss drop per billion tokens | Requires pre-committing `total_steps` just like Cosine. |
+| **WSD (Warmup-Stable-Decay)** | Constant plateau at peak LR for 80–90% of run, then steep 10–20% cooldown ("annealing") | **Continual pretraining superpower**: keep training the stable trunk forever, and branch off short cooldowns whenever you want a release! | Preferred by many modern open-weight families (e.g., MiniCPM, DeepSeek/Llama-style continual stages); enables mixing pristine data during the final decay phase. |
 
-A common heuristic is to scale LR with batch size: linear scaling or square-root scaling. Treat that as a starting guess, not a law. Transformer pretraining also depends on warmup, Adam moments, and token packing.
+---
 
-::code-wrapper{language="python"}
-```python
-def tokens_per_step(batch_seqs, seq_len, accum, world_size=1):
-    return batch_seqs * seq_len * accum * world_size
+## 5. Critical Batch Size, Token Counting, and Gradient Norm Telemetry
 
-print(tokens_per_step(8, 1024, accum=4, world_size=2))
-```
-::
+In LLM training, **batch size is always measured in tokens, never sequences**. If you train with 4 sequences per GPU × 4,096 context length × 8 gradient-accumulation micro-steps × 32 GPUs, your **Global Token Batch Size** is `4 × 4,096 × 8 × 32 = 4,194,304` (~4.2M tokens per optimizer step).
 
-Count **tokens**, not sequences, when sequence length changes. Doubling `block_size` at fixed sequence batch doubles tokens per step and changes the gradient estimate.
+Why does token batch size dictate learning rate?
+- At tiny batch sizes (e.g., 32K tokens), each step's gradient has high random variance from whatever handful of documents appeared. Increasing batch size averages out noise, making the true descent direction clearer — up to the **critical batch size** (often 2M–16M tokens depending on model scale and loss level).
+- Below the critical batch size, doubling your token batch size lets you roughly increase `peak_lr` (by square-root scaling `sqrt(2) ≈ 1.41×`, or mild linear scaling at very small sizes) and cut step count in half.
+- **Above the critical batch size**, gradients are already noise-free! Doubling a 16M-token batch to 32M tokens no longer gives you twice the progress per step — you just burn twice as many tokens to make almost the exact same parameter update. Modern pretraining runs often **ramp batch size up** mid-training (e.g., starting at 2M tokens when gradients are coherent early on, then stepping to 4M or 8M tokens later when finer signal requires averaging more documents).
 
-If you increase batch size and keep LR fixed, training can become more stable and sometimes slower in wall-clock progress per token. If you increase LR with batch size and skip warmup, the first steps can spike. Change one of {batch, LR, warmup} at a time.
+### Gradient Norm Telemetry and Loss Spikes
 
-This course does not quote published optimal LRs for named models. Sweep a small grid on your width and batch, and keep the run that stays finite with a falling loss.
+Before every optimizer step, you compute the **Global Gradient L2 Norm** — the square root of the sum of squared gradients across every single parameter in the entire model — and **clip** it (typically at `max_norm = 1.0`). If the global norm is `4.0`, every gradient tensor in the network is multiplied by `1.0 / 4.0 = 0.25` so direction is preserved while step magnitude is capped.
 
-## Gradient Accumulation Interaction
+A pro watches `grad_norm_pre_clip` on the training dashboard more closely than loss itself:
+1. **Early Warmup**: Norm starts elevated (`2.0`–`5.0`), clipping fires frequently, then settles smoothly into a calm band (`0.15`–`0.50`).
+2. **Pre-Spike Warning**: One or two steps *before* a catastrophic loss spike, `grad_norm_pre_clip` suddenly jumps 10×–50×. Clipping saves single-step anomalies, but if three consecutive batches trigger violent norm jumps (from a corrupted HTML dump, repeated 50,000-token garbage strings, or an overly aggressive LR), the Adam moments absorb bad directions, attention logits blow past numerical stability, and loss spikes upward.
+3. **Recovery Protocol**: Never keep training once loss turns `NaN` or plateaus high above its pre-spike trajectory — Adam's `m` and `v` buffers are poisoned. Roll back to a checkpoint saved *before* the turbulence, inspect or deterministic-skip the offending data shard batch, and verify whether `beta2 = 0.95` and QK-Norm ([13 — Transformer Blocks, Norms, Residuals, and FFNs](/llm/13-transformer-blocks-norms-residuals-ffns)) are enabled if attention logit growth is the culprit.
 
-Gradient accumulation runs several micro-batches, sums or averages their gradients, then calls `opt.step()`. It simulates a larger batch when memory cannot hold that batch.
+---
 
-::code-wrapper{language="python"}
-```python
-def train_accum(model, opt, microbatches, accum):
-    model.train()
-    opt.zero_grad(set_to_none=True)
-    total = 0.0
-    for i, (x, y) in enumerate(microbatches):
-        _, loss = model(x, y)
-        (loss / accum).backward()          # average, not sum
-        total += loss.item()
-        if (i + 1) % accum == 0:
-            opt.step()
-            opt.zero_grad(set_to_none=True)
-    return total / len(microbatches)
-```
-::
+## 6. Distributed Optimizer State Sharding (ZeRO / FSDP) — How 84 GB Fits Across GPUs
 
-Divide the loss by `accum` before `backward`. If you forget, the accumulated gradient is `accum` times too large, which is the same as multiplying the LR by `accum`.
+Earlier we saw that a 7B model needs **84 GB** of static BF16/FP32 training state — and a 70B dense model needs **`70B × 12 B = 840 GB`** of static state before activations! No single 80 GB H100 or 141 GB H200 GPU on Earth can hold 840 GB. How do we train 70B+ dense models without changing a single mathematical update of AdamW?
 
-The schedule must advance on optimizer steps. Warmup of 1000 means 1000 `opt.step()` calls, which is `1000 * accum` micro-batches.
+In classic naive **Distributed Data Parallelism (DDP)** across `W = 8` GPUs, every single GPU redundantly stores its own identical 84 GB copy of the FP32 master weights, FP32 AdamW `m` and `v` moments, BF16 weights, and BF16 gradients! You buy `8 × 80 GB = 640 GB` of cluster HBM, yet you still cannot fit a model larger than 80 GB.
 
-::code-wrapper{language="python"}
-```python
-# micro_step counts forward/backward
-# if (micro_step + 1) % accum == 0:
-#     opt_step += 1
-#     set_lr(opt, lr_schedule(opt_step, ...))
-#     opt.step()
-```
-::
+**ZeRO (Zero Redundancy Optimizer)** and **FSDP (Fully Sharded Data Parallel)** eliminate that 8× duplication in three progressive stages without altering the exact math of AdamW:
 
-Do not clip on every micro-batch unless you intend a different algorithm. Clip the accumulated gradient once, before `opt.step()`. Clipping is in the earlier training-loop chapter; the interaction here is that accumulation changes the tensor you clip.
+| Sharding Stage | What Is Sharded Across `W = 8` GPUs? | Per-GPU Static Memory (7B Model on 8 GPUs) | Per-GPU Static Memory (70B Model on 64 GPUs) | Communication Cost Over Naive DDP |
+| :--- | :--- | :--- | :--- | :--- |
+| **Naive DDP** | Nothing (100% duplicated on every GPU) | **84.0 GB** (OOMs on 80 GB GPU!) | **840.0 GB** (Impossible) | Baseline `1×` gradient All-Reduce |
+| **ZeRO-1 (Optimizer State)** | FP32 Master Weights + AdamW `m` & `v` (`12 B/param ÷ W`) *(keeping live BF16 weights + grads replicated)* | `14 + 14 + (84 / 8)` = **38.5 GB** *(or `24.5 GB` reusing live weights)* | `140 + 140 + (840 / 64)` = **293.1 GB** (Still OOMs) | **0% extra** (same total bytes moved as DDP!) |
+| **ZeRO-2 (+ Gradients)** | Optimizer State **+ BF16 Gradients** (`(12 + 2) B ÷ W`) | `14 + (70 / 8)` = **22.75 GB** | `140 + (700 / 64)` = **150.9 GB** (Still OOMs on 80 GB) | **0% extra** (Reduce-Scatter + All-Gather equals All-Reduce!) |
+| **ZeRO-3 / Full FSDP (+ Weights)** | **Everything**: Optimizer + Gradients + Live BF16 Weights (`12–16 B ÷ W`) | `84 / 8` = **`10.5 GB`!** | `840 / 64` = **`13.1 GB`!** (Fits comfortably on 80 GB!) | **+50% communication** (All-Gathers BF16 layer weights just-in-time before forward & backward, then frees them!) |
 
-Uneven last accumulation (leftover micro-batches) needs the same averaging policy. Dropping the remainder is simpler than a partial step with a different scale.
+Look at why **FSDP / ZeRO-3** is one of the cleanest systems ideas in modern AI:
+1. Before Layer 5 runs its forward pass, all 64 GPUs perform a fast background **All-Gather** of Layer 5's BF16 weights (overlapping the network transfer while Layer 4's Tensor Cores are busy multiplying!).
+2. Every GPU runs Layer 5 on its own local slice of tokens, then **immediately deletes the other 63/64ths of Layer 5's weights from VRAM**.
+3. During backward, Layer 5's weights are All-Gathered one more time, local gradients are computed and **Reduce-Scattered** so each GPU receives only the summed global gradient for its `1/64th` shard, and each GPU runs FP32 AdamW locally on its tiny `13.1 GB` shard!
 
-More detail on accumulation with mixed precision is in [19 — Mixed Precision, Accumulation, and Checkpointing](/llm/19-mixed-precision-accumulation-checkpointing).
+### Step-by-Step Diagnostic Playbook When Training Diverges
 
-## Loss Spikes
+When a large run suffers a loss spike or mysterious plateau, pros follow a strict diagnostic checklist before touching architecture hyper-knobs:
 
-A **loss spike** is a sudden rise after a period of healthy decline. Causes include:
+| Observed Symptom on Dashboard | Mechanical Diagnosis | Immediate Pro Action |
+| :--- | :--- | :--- |
+| **`NaN` within Steps 1–50** | Missing LR warmup, `peak_lr` 10× too high, or unscaled FP16 overflow | Verify BF16 precision, check `warmup ≥ 1%` of optimizer steps, and confirm step 0 starts near `0.0` LR |
+| **Steady climb in `grad_norm` starting mid-run, then sudden spike** | Attention Q·K dot-product logits growing unboundedly across deep layers (`max_attention_logit > 80`) | Enable **QK-Norm** (RMSNorm on Q and K before dot product), verify `weight_decay = 0.1` is active on 2D matrices, or lower `peak_lr` slightly |
+| **Single vertical 1-step spike at Step 41,208 that recovers slowly** | Corrupted document shard (e.g., minified 100KB base64 string or broken UTF-8 token repeat) + slow `beta2 = 0.999` | Use `beta2 = 0.95` so variance recovers in ~20 steps; hash and inspect the exact step's batch token IDs |
+| **Training loss drops rapidly while validation loss rises at Epoch 2** | Token batch repeated from non-shuffled shard or narrow domain overfitting | Verify data loader shard cursor distribution, global deduplication ([15 — Pretraining Data Pipelines](/llm/15-pretraining-data-pipelines)), and weight decay |
+| **Loss stops dropping completely halfway through run, `grad_norm` tiny** | Scheduler `total_steps` miscounted in micro-batches, hitting `min_lr` 8× early! | Plot logged `actual_lr` vs `opt_step` — confirm scheduler only advances on actual `optimizer.step()` calls |
 
-- a bad batch (corrupt tokens, extreme lengths, wrong labels)
-- LR too high for the current curvature
-- skipped warmup
-- gradient explosion after a long stable stretch
-- data-mixture shift when a new shard starts
-- non-finite activations from overflow
+---
 
-::code-wrapper{language="python"}
-```python
-def is_spike(loss, ema, factor=1.5):
-    return loss > factor * ema
+## 💡 Tips & Tricks
 
-ema = None
-# after each step:
-# ema = loss if ema is None else 0.98 * ema + 0.02 * loss
-# if is_spike(loss, ema): log batch ids, lr, grad_norm
-```
-::
+- **VRAM Math**: Budget **12 to 16 bytes per trainable parameter** for static BF16 + FP32 AdamW training state (`2B weights + 2B grads + 4B master + 4B m + 4B v`), *before* adding token activations.
+- **Schedule Units**: Always define warmup and decay lengths in **total tokens** or **optimizer steps**, never micro-batches. Changing gradient accumulation from `4` to `8` silently doubles your warmup duration if your scheduler ticks on micro-batches!
+- **Hyperparameter Scaling with Model Width**: Larger models require **smaller** peak learning rates. While a 125M model thrives at `6e-4` to `1e-3`, a 7B model typically peaks around `3e-4`, and a 70B model drops closer to `1.5e-4` so wide matrix updates don't overshoot activation scales.
+- **Beta Tuning**: Use `beta1 = 0.9, beta2 = 0.95` (and `eps = 1e-8`) for pretraining rather than framework defaults (`beta2 = 0.999`). Faster second-moment forgetting dramatically improves recovery from transient bad batches.
+- **Telemetry**: Always log the **pre-clip** global gradient norm alongside `clip_fraction` (percentage of steps where norm > `1.0`). If `clip_fraction` stays above 80% after warmup finishes, your peak LR or initialization scale is too high.
+- **WSD Cooldown Data**: When using a Warmup-Stable-Decay schedule, swap your data mixture during the final 10–15% decay phase toward curated math, code, textbooks, and clean factual text — the model locks high-quality distributions into its final sharp minimum.
 
-When a spike hits, log the learning rate, global grad norm, whether clipping fired, and a hash of the batch. Reload the last good checkpoint if the spike becomes NaN. Skipping a single bad batch is reasonable if you can prove the batch is corrupt. Silently skipping every hard batch biases the data.
+---
 
-Do not immediately raise warmup and lower LR and change the tokenizer in one edit. Restore the last finite checkpoint, reproduce the spike, then change one control.
+## ⚠️ Edge Cases & Gotchas
 
-Init problems often spike at the **start**. Data or LR problems often spike **later**, sometimes at a shard boundary. The step index is evidence.
+- **Using `Adam(..., weight_decay=0.1)` Instead of `AdamW`**: Framework `Adam` implementations inject `weight_decay × w` into the gradient *before* dividing by `sqrt(v)`, coupling regularization to historical gradient noise and degrading validation perplexity by full tenths of a point. Always use decoupled **AdamW**.
+- **Decaying RMSNorm Scales**: Forgetting to filter 1D parameters out of the decay group continually pulls normalization gains toward zero, destabilizing residual variance and fighting downstream projection matrices.
+- **Clipping Per Micro-Batch**: When accumulating gradients across `K` micro-batches ([19 — Mixed Precision, Accumulation, and Checkpointing](/llm/19-mixed-precision-accumulation-checkpointing)), clipping after each individual micro-batch changes the mathematical direction of the summed gradient and biases updates away from hard examples. Accumulate all `K` micro-batches first, unscale if needed, clip **once** globally, then step.
+- **Forgetting `/ K` on Accumulated Gradients**: Summing `K = 8` micro-batch mean losses without dividing by `8` inflates raw gradients 8×. Even though AdamW normalizes `m / sqrt(v)`, the sudden scale mismatch wrecks gradient clipping thresholds (your `max_norm = 1.0` effectively becomes `0.125`!) and distorts `eps` stability.
+- **Training Past Cosine `total_steps`**: Many naive cosine formulas mirror back *upward* once `step > total_steps` because `cos(pi × 1.2)` starts rising again! Always clamp the schedule strictly to `min_lr` for any steps beyond `total_steps`.
+- **Double-Registering Tied Embeddings**: If input embeddings and the output LM head point to the same matrix, passing poorly deduplicated parameter lists applies weight decay twice per step on vocabulary vectors.
 
-## Gradient Norms as Telemetry
+---
 
-The global gradient norm is a single number per optimizer step: the L2 norm of all parameter gradients concatenated. It is the cheapest health signal after the loss.
+## 🧠 Quick Quiz
 
-::code-wrapper{language="python"}
-```python
-import torch
+You are pretraining an 8B dense Transformer with `peak_lr = 3e-4`, global batch size of 4M tokens (achieved via gradient accumulation `K = 8`), and cosine decay over 100,000 planned steps. At step 14,200, your validation loss looks healthy, when suddenly training loss jumps from `2.15` to `6.80` over four steps. Looking at your logs, you notice two strange things: (1) your logged `grad_norm` never exceeded `1.0000` even during the explosion, and (2) your warmup finished at optimizer step `250` even though you configured `warmup = 2000`.
 
-def grad_global_norm(model):
-    total = 0.0
-    for p in model.parameters():
-        if p.grad is not None:
-            total += p.grad.detach().float().pow(2).sum().item()
-    return total ** 0.5
-
-# after backward, before clip:
-# gn = grad_global_norm(model)
-# torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-```
-::
-
-Healthy runs show a grad norm that may be high at the start, then settles into a band. Watch for:
-
-- **sudden 10× jumps** — often precede a loss spike
-- **clipping every step** — peak LR or init scale is too high, or `max_norm` is too low
-- **norm near zero** — frozen parameters, detached graph, or LR schedule stuck at 0
-- **NaN norm** — already non-finite gradients; stop and inspect the last finite step
-
-::code-wrapper{language="python"}
-```python
-def clip_and_log(model, max_norm=1.0):
-    gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-    return float(gn)    # pre-clip norm
-```
-::
-
-`clip_grad_norm_` returns the norm **before** clipping. Log that value. If you log after clipping, every large step looks like `max_norm` and you lose the spike magnitude.
-
-Per-layer norms help when the global norm jumps. A single block with a huge norm points to that block's residual write or a bad batch that only some positions use. Global telemetry tells you **when**. Per-layer telemetry tells you **where**.
-
-## Tips & Tricks
-
-- Build AdamW param groups once, print counts, and assert the tied weight appears in exactly one group.
-- Advance the LR schedule on optimizer steps. Write `opt_step` in the log line next to `micro_step`.
-- Divide accumulated loss by `accum` before backward. Assert gradient scale by comparing one full batch to `accum` micro-batches on a tiny model.
-- Log `loss`, `lr`, `grad_norm_preclip`, and `clip_fired` together. One of those four usually explains a spike.
-- After a NaN, do not resume from the NaN checkpoint. Load the last finite weights and optimizer state.
-- Sweep peak LR on a short run before a long run. A schedule cannot save a peak that explodes at step 20.
-
-## Edge Cases & Gotchas
-
-- **`Adam` vs `AdamW`** — `weight_decay` on `torch.optim.Adam` is L2 in the gradient. Use `AdamW` for decoupled decay.
-- **Decay on norms** — shrinking LayerNorm scales changes the residual stream. Exclude 1-D norm parameters unless the recipe says otherwise.
-- **Tied weights in two groups** — double decay and double Adam state. Use `named_parameters()`.
-- **Warmup in micro-batches** — accumulation makes warmup finish too early.
-- **Schedule `total` shorter than the run** — LR hits the floor early or the code indexes past the plan.
-- **Forgetting `/ accum`** — effective LR multiplies by the accumulation count.
-- **Clipping every micro-batch** — not the same as clipping the accumulated gradient.
-- **`betas=(0.9, 0.999)` copied from vision** — many GPT recipes use `0.95` for the second moment. Mismatch changes dynamics.
-- **Zero LR from a finished schedule** — resuming with `step >= total` can freeze training if the schedule returns the floor or zero without a resume policy.
-- **Grad norm after `zero_grad`** — you will log zeros and miss the spike. Measure after backward, before the next clear.
-
-## Quick Quiz
-
-You accumulate 8 micro-batches, forget to divide the loss by 8, warmup for 100 **micro-batches**, and apply Adam with `weight_decay=0.1` to all parameters including LayerNorm. Loss spikes at optimizer step 20. What should you fix first?
+What two bugs are hiding in your setup, and how should you recover the run?
 
 <details>
 <summary>Answer</summary>
 
-Fix the update contract before retuning the architecture.
-
-1. Switch to AdamW and exclude LayerNorm and biases from decay.
-2. Divide each micro-batch loss by 8 so the accumulated gradient matches a mean, not a sum. The forgotten divide made the effective step 8× larger.
-3. Count warmup in optimizer steps. 100 micro-batches is only 12.5 optimizer steps, so warmup ended before step 20. Set warmup in optimizer steps and lengthen it if the peak LR is high.
-
-Then log pre-clip grad norms. If the spike remains after these three fixes, inspect the batch at that step and the peak LR.
+1. **Bug 1 — Logging post-clip gradient norm**: Your logged `grad_norm` capped cleanly at `1.0000` because you measured the norm *after* clipping rather than capturing the pre-clip norm returned by the clipper. You blinded yourself to a massive `50×` pre-clip gradient spike warning on step 14,199.
+2. **Bug 2 — Stepping the scheduler on micro-batches instead of optimizer steps**: With `K = 8` gradient accumulation, ticking the scheduler every micro-batch burned through `warmup = 2000` in `2000 / 8 = 250` actual optimizer steps — and worse, your 100,000-step cosine curve will bottom out at step `12,500` (meaning by step 14,200, an unclamped cosine formula has already started **climbing back up** past the minimum!).
+3. **Recovery**: Do not continue from step 14,204 — AdamW's `m` and `v` buffers are corrupted. Fix the scheduler to tick once per optimizer step, clamp steps `> total_steps` to `min_lr`, log pre-clip norms, reload the last clean checkpoint (e.g., step 14,000) *with its saved optimizer state*, and inspect the data shard around step 14,200 for malformed outlier sequences.
 
 </details>
-
-## Key Takeaways
-
-- AdamW decouples weight decay from Adam's second-moment scaling. `Adam(weight_decay=...)` does not.
-- Decay matrices. Usually exclude biases and norm parameters. Keep tied weights in one group.
-- Warm up the learning rate, then decay with cosine or linear schedules counted in optimizer steps.
-- Batch size, token count, and LR interact. Change one at a time and measure.
-- Gradient accumulation must average the loss and step the schedule once per optimizer update.
-- Loss spikes need logs of LR, batch identity, and pre-clip grad norms. Resume from the last finite checkpoint.
-- Next systems constraints — mixed precision, accumulation, and checkpointing — are in [19 — Mixed Precision, Accumulation, and Checkpointing](/llm/19-mixed-precision-accumulation-checkpointing).

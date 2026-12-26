@@ -7,11 +7,13 @@ tags: ["variables", "data", "types"]
 
 # 02 — Variables & Data Types
 
-**Practice goal** · Change one list without affecting another.
+In C or Rust, a variable is a fixed-size box in memory that holds a value. In Python, **variables are just sticky-note labels attached to heap-allocated objects**. Assignment (`=`) never copies data—it simply attaches a label to an existing object. Mastering this single mental model eliminates entire classes of aliasing bugs, float-rounding surprises, and accidental truthiness traps in production code.
+
+**Practice goal** · Mutate one collection without accidentally corrupting another variable pointing to the same object.
 
 ## Quick prediction
 
-What happens here, and why?
+What does this print, and why?
 
 ::code-wrapper{language="python"}
 ```python
@@ -22,369 +24,236 @@ a = b = []; a.append(1); print(b)
 <details>
 <summary>Check your reasoning</summary>
 
-Prints [1]. Both names point to one list. Create separate lists for independent state.
+It prints `[1]`. `[]` creates **one** list object in memory, and chained assignment (`a = b = ...`) attaches both labels `a` and `b` to that exact same list. Use `a, b = [], []` when you want two independent lists.
 
 </details>
 
 ## Names Are Labels, Not Boxes
 
-In Python, a variable is a **name that points to an object**. Assignment never copies — it adds another label to the same object.
+Attaching a second name to a mutable object (`list`, `dict`, `set`) creates an **alias**—mutating through either name affects both:
 
 ::code-wrapper{language="python"}
 ```python
 a = [1, 2, 3]
-b = a            # b points to the SAME list
+b = a            # b points to the SAME list object (no copy!)
 b.append(4)
-print(a)         # [1, 2, 3, 4]  ← a "changed" too
-print(a is b)    # True — one object, two names
+print(a, a is b) # [1, 2, 3, 4] True
 ```
 ::
 
-With immutable types (int, str, tuple) you never notice, because you cannot change the object — you can only point the name somewhere else:
+With **immutable** types (`int`, `float`, `str`, `tuple`, `bool`), objects cannot be altered in place. Operations like `y += 1` allocate a brand-new `int` object and move the `y` label to it, leaving `x` untouched:
 
 ::code-wrapper{language="python"}
 ```python
 x = 10
 y = x
-y += 1           # creates a NEW int 11, and points y at it
-print(x, y)      # 10 11  ← x is untouched
+y += 1           # rebinds y to a new int(11); int(10) never changed
+print(x, y)      # 10 11
 ```
 ::
 
-**Tricky**: `+=` on a list changes the object in place, but `+=` on an int makes a new object. Same operator, different result:
+Compare `+=` on a mutable `list` versus an immutable `tuple`—identical syntax, completely different aliasing behavior:
 
 ::code-wrapper{language="python"}
 ```python
-a = [1]; b = a
-b += [2]
-print(a)         # [1, 2]  — list += mutates in place
-
-a = (1,); b = a
-b += (2,)
-print(a)         # (1,)    — tuple += creates a new tuple
+lst = [1]; alias_l = lst; alias_l += [2]
+tup = (1,); alias_t = tup; alias_t += (2,)
+print(lst, tup)  # [1, 2] (mutated in place) vs (1,) (rebound to new tuple)
 ```
 ::
 
-## Dynamic but Strong Typing
+## Dynamic Yet Strong Typing
 
-Types belong to **objects**, not names. A name can point to any type at any time:
+Types live on **objects**, not on variable names, so any name can be rebound to an object of a different type. At the same time, Python is **strongly typed**—unlike JavaScript, it refuses to silently coerce mismatched types on `+`:
 
 ::code-wrapper{language="python"}
 ```python
-x = 42
-x = "forty-two"   # legal
-x = [42]          # legal
+print(int("3") + 3, "3" + str(3))  # 6 '33' — explicit conversion works
+print("3" * 3)                     # '333'  — sequence repetition is explicit
+print("3" + 3)                     # TypeError: can only concatenate str to str
 ```
 ::
 
-But Python is **strongly** typed — it does not silently mix types:
+## Built-in Scalar Types & Their Quirks
+
+### `int` — Arbitrary Precision (Zero Overflow)
+
+CPython automatically expands integers from machine words into multi-word byte arrays, so integer math never silently wraps around or overflows:
 
 ::code-wrapper{language="python"}
 ```python
-"3" + 3          # TypeError: can only concatenate str (not "int") to str
-"3" * 3          # '333'  ← this one IS allowed (str repetition)
-int("3") + 3     # 6
-"3" + str(3)     # '33'
+print(2 ** 100)       # 1267650600228229401496703205376 (exact!)
+print(1_000_000 + 1)  # 1000001 (underscores improve readability)
 ```
 ::
 
-Compare JavaScript, where `"3" + 3` silently gives `"33"`.
+### `float` — IEEE-754 Binary Approximation
 
-## The Built-in Scalar Types
-
-### `int` — no overflow, ever
+Standard floats are 64-bit binary fractions (~15–17 significant decimal digits). Because `0.1` has no finite base-2 representation, naive `==` comparisons fail:
 
 ::code-wrapper{language="python"}
 ```python
-print(2 ** 100)        # 1267650600228229401496703205376 — exact, no overflow
-print(10 ** 20 + 1)    # 100000000000000000001
-print(1_000_000)       # 1000000 — underscores are just for reading
-```
-::
-
-### `float` — binary, so decimals are approximate
-
-::code-wrapper{language="python"}
-```python
-print(0.1 + 0.2)            # 0.30000000000000004
-print(0.1 + 0.2 == 0.3)     # False
-print(1e16 + 1 == 1e16)     # True  ← the +1 is lost, floats have ~16 digits
-
 import math
-print(math.isclose(0.1 + 0.2, 0.3))   # True — the correct way to compare floats
-
 from decimal import Decimal
-print(Decimal("0.1") + Decimal("0.2"))  # 0.3 — exact, use for money
-print(Decimal(0.1))   # 0.1000000000000000055511151231257827021181583404541015625
-                      # ↑ passing a float copies its error — always pass a STRING
+
+print(0.1 + 0.2, 0.1 + 0.2 == 0.3)          # 0.30000000000000004 False
+print(math.isclose(0.1 + 0.2, 0.3))         # True — pro float comparison
+print(Decimal("0.1") + Decimal("0.2"))      # 0.3  — exact base-10 math for money
 ```
 ::
 
-**Why**: `0.1` has no exact base-2 form, the same way `1/3` has no exact base-10 form (`0.333...`).
+Always pass a **string** (`Decimal("0.1")`), never a float (`Decimal(0.1)`), or you copy the float's binary rounding error straight into `Decimal`.
 
-`round()` also surprises people — it uses **banker's rounding** (ties go to the even number):
-
-::code-wrapper{language="python"}
-```python
-print(round(0.5))      # 0   ← not 1
-print(round(1.5))      # 2
-print(round(2.5))      # 2   ← not 3
-print(round(2.675, 2)) # 2.67 ← not 2.68, because 2.675 is really 2.67499999...
-```
-::
-
-Special float values:
+Two more float traps every pro memorizes—**banker's rounding** (halfway ties round to the nearest *even* digit) and **`NaN` reflexivity**:
 
 ::code-wrapper{language="python"}
 ```python
+import math
+print(round(0.5), round(1.5), round(2.5))  # 0 2 2 (ties round to even!)
+
 nan = float("nan")
-print(nan == nan)      # False — NaN is never equal to anything, even itself
-print(nan in [nan])    # True  — `in` checks `is` first, then ==
-print(math.isnan(nan)) # True  — the correct check
-
-inf = float("inf")
-print(inf + 1 == inf)  # True
-print(inf > 10**400)   # True
-print(-0.0 == 0.0)     # True
+print(nan == nan, math.isnan(nan))         # False True (never test NaN with ==)
 ```
 ::
 
-### `bool` — a subclass of `int`
+### `bool` — A Subclass of `int`
+
+For historical reasons, `bool` inherits directly from `int` where `True == 1` and `False == 0`. That makes `sum(flags)` convenient for counting `True` items, but causes surprising dict collisions and validation leaks:
 
 ::code-wrapper{language="python"}
 ```python
-print(True + True)           # 2
-print(sum([True, False, True]))  # 2 — handy for counting
-print(isinstance(True, int)) # True
-print(True == 1)             # True
-
-d = {1: "one", True: "true"}
-print(d)                     # {1: 'true'}  ← True and 1 are the SAME key!
+print(isinstance(True, int), True + True)  # True 2
+print({1: "one", True: "true"})            # {1: 'true'} — same hash & equality!
 ```
 ::
 
-**Tricky**: because `True == 1` and `hash(True) == hash(1)`, a dict treats them as one key. The key keeps the first form (`1`) but the value is overwritten.
-
-Validating "must be an int" lets bools in by mistake:
+❌ **Naive** (`isinstance(n, int)` accidentally accepts `True` and `False`):
 
 ::code-wrapper{language="python"}
 ```python
 def set_retries(n):
-    if not isinstance(n, int):
-        raise TypeError("int expected")
-    return n
+    if not isinstance(n, int): raise TypeError("int expected")
+    return n  # set_retries(True) silently returns True!
+```
+::
 
-print(set_retries(True))     # 1 — accepted! probably a bug
+✅ **Pro** (explicitly reject `bool` when validating integers):
 
-# Correct: exclude bool
+::code-wrapper{language="python"}
+```python
 def set_retries(n):
-    if not isinstance(n, int) or isinstance(n, bool):
+    if isinstance(n, bool) or not isinstance(n, int):
         raise TypeError(f"int expected, got {type(n).__name__}")
     return n
 ```
 ::
 
-### `None` — the "no value" singleton
+### `None` — The Explicit Absence Singleton
+
+There is exactly one `None` object per Python process. Always test for it with `is None` / `is not None`—never truthiness (`if not val:`), which falsely rejects valid `0`, `""`, or `False` configs:
 
 ::code-wrapper{language="python"}
 ```python
-config = {"debug": False, "timeout": 0}
-
-print(config.get("missing"))        # None
-print(config.get("timeout") == None) # False — 0 is not None
-print(config.get("missing") is None) # True  — always use `is None`
-
-# WRONG: `if not value` treats 0 and False like "missing"
+config = {"timeout": 0}
 timeout = config.get("timeout")
-if not timeout:
-    print("no timeout set")   # prints! but timeout IS set — to 0
 
-# RIGHT
-if timeout is None:
-    print("no timeout set")   # does not print
+print(not timeout)        # True  <- BUG: treats 0s timeout as missing!
+print(timeout is None)    # False <- PRO: distinguishes 0 from missing None
 ```
 ::
 
-## `is` vs `==`
+## `is` vs `==` and `isinstance()` vs `type()`
 
-- `==` asks "same **value**?"
-- `is` asks "same **object**?"
+- **`==`** compares **values** (calls `__eq__`).
+- **`is`** compares **object memory identity** (`id(a) == id(b)`).
+
+CPython interns small integers (`-5` through `256`) and some short identifier strings as a memory optimization, making `is` appear to work by sheer luck before breaking on `257`:
 
 ::code-wrapper{language="python"}
 ```python
-a = [1, 2]
-b = [1, 2]
-print(a == b)    # True  — same contents
-print(a is b)    # False — two different lists
+a, b = int("256"), int("256")
+c, d = int("257"), int("257")
+print(a is b, c is d, c == d)  # True False True — ALWAYS use == for values!
 ```
 ::
 
-**Tricky**: CPython caches small ints (`-5` to `256`), so `is` sometimes "works" by accident:
-
-::code-wrapper{language="python"}
-```python
-x = int("256"); y = int("256")
-print(x is y)    # True  — both use the cached 256
-
-x = int("257"); y = int("257")
-print(x is y)    # False — two separate objects
-```
-::
-
-And it gets stranger — in one script file, the compiler may reuse equal constants, so `a = 257; b = 257; a is b` is `True` in a file but `False` when typed on two REPL lines. **Never** use `is` to compare numbers or strings. Use `is` only for `None`, `True`/`False` singletons and sentinels.
-
-## `type()` vs `isinstance()`
+For type checks, prefer `isinstance(x, A | B)` (which respects inheritance) over `type(x) is A`:
 
 ::code-wrapper{language="python"}
 ```python
 class Animal: pass
 class Dog(Animal): pass
 
-d = Dog()
-print(type(d) == Animal)       # False — exact type only
-print(isinstance(d, Animal))   # True  — respects inheritance
-
-print(type(True) == int)       # False — it is bool
-print(isinstance(True, int))   # True
-
-print(isinstance(3.0, int | float))   # True — union syntax (3.10+)
+print(type(Dog()) is Animal, isinstance(Dog(), Animal))  # False True
 ```
 ::
 
-**Best practice**: use `isinstance()`. Use `type(x) is Y` only when you want to reject subclasses on purpose.
+## Duck Typing & EAFP
 
-## Duck Typing and EAFP
-
-Python cares what an object **can do**, not what it **is**:
+Idiomatic Python cares about **what an object can do** (duck typing) rather than its class tree, and prefers **EAFP** (*Easier to Ask Forgiveness than Permission*) over race-prone pre-checks (*LBYL*):
 
 ::code-wrapper{language="python"}
 ```python
-def total_length(items):
-    return sum(len(x) for x in items)
+raw = {"port": "8080"}
 
-print(total_length(["ab", [1, 2, 3], {"k": 1}]))   # 6 — str, list, dict all have len()
-print(total_length([42]))   # TypeError: object of type 'int' has no len()
-```
-::
-
-Idiomatic Python **tries first and handles failure** (EAFP) instead of checking first (LBYL):
-
-::code-wrapper{language="python"}
-```python
-data = {"port": "8080"}
-
-# LBYL — check, then act
-if "port" in data and data["port"].isdigit():
-    port = int(data["port"])
-
-# EAFP — try, handle the failure
 try:
-    port = int(data["port"])
+    port = int(raw["port"])
 except (KeyError, ValueError):
     port = 80
 ```
 ::
 
-## Converting Types
+## Truthiness & Type Conversion Rules
+
+In boolean contexts (`if x:`, `while x:`), only **zeros, empty containers, `None`, and `False`** are falsy: `False`, `None`, `0`, `0.0`, `0j`, `""`, `()`, `[]`, `{}`, `set()`, `range(0)`. **Everything else is truthy**—including non-empty strings that *say* false or zero:
 
 ::code-wrapper{language="python"}
 ```python
-print(int("42"))        # 42
-print(int("  42\n"))    # 42    — whitespace is stripped
-print(int("1_000"))     # 1000  — underscores allowed
-print(int("3.14"))      # ValueError — int() won't parse a float string
-print(int(float("3.14")))   # 3
-print(int(-3.7))        # -3    — truncates toward zero (NOT floor)
-print(int("ff", 16))    # 255
-print(float("1e3"))     # 1000.0
-print(str(None))        # 'None'
-print(bool("False"))    # True  ← any NON-EMPTY string is truthy
+print(bool("False"), bool("0"), bool(" "), bool([0]))  # True True True True
+print(int("  42\n"), int(-3.9), int("ff", 16))         # 42 -3 255
 ```
 ::
 
-## Truthiness
+## Naming Conventions & Built-in Shadowing
 
-**Falsy**: `False`, `None`, `0`, `0.0`, `0j`, `""`, `()`, `[]`, `{}`, `set()`, `range(0)`.
+| Style | Used For | Notes |
+|---|---|---|
+| `snake_case` | Variables, functions, modules | Standard PEP 8 style (`user_count`). |
+| `PascalCase` | Classes & type aliases | `HttpClient`, `UserId`. |
+| `UPPER_SNAKE_CASE` | Module-level constants | Convention only—Python does not freeze reassignment. |
+| `_single_leading` | Internal helper / private hint | Skipped by `from mod import *`. |
+| `__double_leading` | Class attribute name-mangling | Rewritten to `_ClassName__attr` (Chapter 12). |
 
-**Everything else is truthy**, including some surprises:
-
-::code-wrapper{language="python"}
-```python
-print(bool("0"))       # True  — non-empty string
-print(bool(" "))       # True  — a space is a character
-print(bool([0]))       # True  — non-empty list
-print(bool([[]]))      # True  — a list holding an empty list is not empty
-print(bool(-1))        # True  — only 0 is falsy
-print(bool(0.0))       # False
-print(bool(-0.0))      # False
-```
-::
-
-## Naming Rules and Conventions
+Never use built-in names (`list`, `dict`, `str`, `id`, `type`, `sum`) as variable names, or you shadow the built-in in that scope:
 
 ::code-wrapper{language="python"}
 ```python
-user_name = "ada"        # snake_case for variables/functions
-MAX_RETRIES = 3          # UPPER_CASE for constants (convention only)
-_internal = 1            # leading underscore = "private" hint
-
-# 1st = 1               # SyntaxError — can't start with a digit
-# my-var = 1            # SyntaxError — that's "my minus var"
-
-list = [1, 2, 3]         # legal, but now the built-in list() is hidden!
-# list("abc")            # TypeError: 'list' object is not callable
-del list                 # removes your name, built-in comes back
-print(list("abc"))       # ['a', 'b', 'c']
-```
-::
-
-| Convention | Meaning |
-|---|---|
-| `snake_case` | Variables and functions (PEP 8). |
-| `PascalCase` | Class names. |
-| `UPPER_SNAKE_CASE` | Constants — still reassignable. |
-| `_leading_underscore` | "Internal" hint, not enforced. |
-| `__double_leading` | Name mangling inside classes (chapter 12). |
-| `__dunder__` | Reserved for Python (`__init__`, `__len__`). |
-
-## Multiple Assignment
-
-::code-wrapper{language="python"}
-```python
-a, b = 1, 2
-a, b = b, a           # swap — right side is built first
-print(a, b)           # 2 1
-
-x = y = []            # ONE list, two names
-x.append(1)
-print(y)              # [1]  ← surprise!
-
-x, y = [], []         # two separate lists
+list = [1, 2]       # shadows built-in list()!
+# list("ab")        # TypeError: 'list' object is not callable
+del list            # restores access to built-in list()
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Debug** — `type(x).__name__` gives a clean `"int"` for error messages instead of `<class 'int'>`.
-- **Readability** — use `1_000_000` for big numbers.
-- **Idiom** — `sum(flags)` counts `True` values in a list of bools.
-- **Idiom** — `x if x is not None else default` keeps valid falsy values like `0` and `""`; `x or default` does not.
-- **Precision** — use `Decimal("0.1")` (a string!) for money, never `Decimal(0.1)`.
-- **Safety** — don't name variables `list`, `dict`, `str`, `id`, `type`, `input` — you hide the built-in.
+- **Debug**: Format clean type errors with `type(x).__name__` (yields `"str"`) instead of `str(type(x))` (`"<class 'str'>"`).
+- **Idiom**: Swap variables in one line without a temporary variable: `a, b = b, a` (Python evaluates the right-hand tuple completely before rebinding).
+- **Idiom**: Default nullable arguments safely with `val = default if x is None else x` instead of `x or default` whenever `0`, `""`, or `False` are valid inputs.
+- **Precision**: Use `decimal.Decimal("19.99")` or integer minor units (cents: `1999`) for currency—never `float`.
+- **Counting**: Because `True == 1` and `False == 0`, `sum(x > 0 for x in nums)` cleanly counts matching items in one pass.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Identity** — `is` on ints/strings works "sometimes" because of caching. It is an implementation detail. Use `==`.
-- **Bool** — `True` is an `int`. `{1: "a", True: "b"}` has only one key. `isinstance(True, int)` is `True`.
-- **Float** — `0.1 + 0.2 != 0.3`. Use `math.isclose()` or `Decimal`.
-- **Rounding** — `round(2.5) == 2`. Python uses banker's rounding.
-- **Truncation** — `int(-3.7) == -3` (toward zero), but `-7 // 2 == -4` (floor). See chapter 03.
-- **NaN** — `nan != nan`, so `nan in [nan]` is `True` only because `in` checks identity first.
-- **Chained assignment** — `a = b = []` shares one list.
+- **Chained mutable assignment**: `grid = row = []` binds both names to the same list. Always write `grid, row = [], []`.
+- **Value identity checks**: Never write `if status is "ok":` or `if count is 0:`. String/int interning is a CPython implementation detail that triggers `SyntaxWarning` on literals and fails unpredictably on dynamic values.
+- **Dict key collision on `1`, `1.0`, `True`**: `{True: "a", 1: "b", 1.0: "c"}` collapses to `{True: "c"}` because all three compare equal (`==`) and share hash `1`.
+- **Banker's rounding**: `round(2.5)` is `2` and `round(3.5)` is `4`. If business rules require classic round-half-up, use `Decimal.quantize(..., rounding=ROUND_HALF_UP)`.
+- **`int()` truncation vs. `//` floor**: `int(-3.7)` truncates toward zero (`-3`), whereas `-7 // 2` floors toward $-\infty$ (`-4`).
+- **`NaN` in containers**: `nan == nan` is `False`, yet `nan in [nan]` evaluates to `True` because list containment tests `item is target or item == target`!
 
 ## 🧠 Quick Quiz
 
-What does each line print?
+Predict the four lines printed by this snippet:
 
 ::code-wrapper{language="python"}
 ```python
@@ -398,8 +267,8 @@ print(int("08"))
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="bash"}
-```bash
+::code-wrapper{language="shell"}
+```shell
 True
 {True: 'maybe'}
 8
@@ -407,18 +276,9 @@ True
 ```
 ::
 
-1. `"False"` is a non-empty string → truthy.
-2. `True`, `1` and `1.0` are equal and have the same hash → one key. The first key form (`True`) stays, the last value (`'maybe'`) wins.
-3. Banker's rounding: `round(3.5) == 4`, `round(4.5) == 4` → `8`.
-4. `int()` on a string accepts leading zeros. (The **literal** `08` in code is a `SyntaxError`, though!)
+1. `"False"` has length 5—every non-empty `str` is truthy.
+2. `True == 1 == 1.0` with identical hashes, so all three hit the same dictionary slot: the first key object (`True`) is kept and the latest value (`'maybe'`) overwrites previous values.
+3. Banker's rounding rounds ties to even: `round(3.5)` is `4` and `round(4.5)` is also `4`, summing to `8`.
+4. `int("08")` parses base-10 strings with leading zeros cleanly (even though writing a bare literal `08` in Python source is a `SyntaxError` because leading-zero literals require `0o` octal syntax).
 
 </details>
-
-## Key Takeaways
-
-- Names point to objects. Assignment never copies.
-- Python is dynamically but strongly typed — no silent `"3" + 3`.
-- `int` never overflows; `float` is approximate; `bool` is an `int`.
-- Use `==` for values, `is` only for `None` and sentinels.
-- Prefer `isinstance()` over `type() ==`.
-- Use `is None`, not truthiness, when `0`, `""` or `False` are valid values.

@@ -7,6 +7,8 @@ tags: ["testing"]
 
 # 18 — Testing
 
+In Vue, a click triggers two separate asynchronous queues: JavaScript's microtask queue (where API Promises resolve) and Vue's scheduler flush queue (where reactive state patches the DOM). When tests flake or mysteriously fail, it is almost always because an assertion ran between those two queues. A pro tests Vue by controlling isolation boundaries—mounting components with explicit stubs, wrapping stateful composables in `effectScope`, and flushing both Promises and DOM ticks deterministically.
+
 **Practice goal** · Wait for both an API response and a DOM update.
 
 ## Quick prediction
@@ -22,306 +24,173 @@ await wrapper.find('button').trigger('click')
 <details>
 <summary>Check your reasoning</summary>
 
-Waits for Vue updates. A pending network promise may still need flushPromises.
+`await trigger('click')` flushes Vue's synchronous event handler and one `nextTick()` DOM patch, **not** pending network Promises. If the click handler calls `fetch()`, you must also `await flushPromises()` before asserting on the rendered response.
 
 </details>
 
-## Component Mount — Vue Test Utils
+## Component Mount — `mount` vs `shallowMount`
+
+| Strategy | Child Components | Best For | Hidden Risk |
+|---|---|---|---|
+| `mount(Comp)` | Rendered normally | Integration-style UI & slot verification | Slow or brittle if children hit network/WebGL |
+| `shallowMount(Comp)` | Auto-stubbed (`<child-stub>`) | Strict unit isolation of complex parents | Masks broken child props or slot contracts |
+| `mount` + selective `stubs` | Only named heavy children stubbed | Production sweet spot | None — real children run, heavy widgets stub out |
+
+Mount with props, slots, and selective `global` stubs so tests verify real rendering without booting routers or heavy charts:
 
 ::code-wrapper{language="typescript" filename="UserCard.spec.ts"}
 ```typescript
-import { mount, type VueWrapper } from '@vue/test-utils'
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { createTestingPinia } from '@pinia/testing'
 import UserCard from './UserCard.vue'
 
-// ── mount: full render (includes child components) ──
-// shallowMount: stubs all child components (faster, tests in isolation)
-describe('UserCard', () => {
-  let wrapper: VueWrapper
-
-  beforeEach(() => {
-    // ── mount with props, slots, and global config ──
-    wrapper = mount(UserCard, {
-      props: {
-        user: { id: 1, name: 'Ada', role: 'admin' },
-        editable: true,
-      },
-      // ── slots: test slot content ──
-      slots: {
-        default: '<p>Custom content</p>',
-        header: '<h2>Header</h2>',
-      },
-      // ── global: plugins, stubs, mocks ──
-      global: {
-        // ── stubs: replace specific components with simple versions ──
-        stubs: {
-          RouterLink: true,        // auto-stub (renders a <stub>)
-          HeavyChart: '<div />',    // custom stub (renders a div)
-        },
-        // ── mocks: inject mock provide values ──
-        provide: {
-          apiClient: { get: vi.fn().mockResolvedValue({ data: 'mocked' }) },
-        },
-        // ── plugins: register Pinia, Router, etc. ──
-        plugins: [createTestingPinia()],
-      },
-    })
-  })
-
-  it('renders user name', () => {
-    expect(wrapper.text()).toContain('Ada')
-  })
-
-  it('emits delete with user id on click', async () => {
-    // ── find by component, text, selector, or test id ──
-    const button = wrapper.find('[data-testid="delete-btn"]')
-    await button.trigger('click')  // trigger DOM event
-
-    // ── Assert emitted event ──
-    expect(wrapper.emitted('delete')).toBeTruthy()
-    expect(wrapper.emitted('delete')![0]).toEqual([1])  // first emit, first arg = 1
-  })
-
-  it('updates input value on v-model', async () => {
-    const input = wrapper.find('input')
-    await input.setValue('Grace')
-    // setValue: sets value + triggers 'input' event (v-model compatible)
-    expect(wrapper.emitted('update:modelValue')![0]).toEqual(['Grace'])
-  })
+const wrapper = mount(UserCard, {
+  props: { user: { id: 1, name: 'Ada' } },
+  slots: { header: '<h2>Profile</h2>' },
+  global: {
+    plugins: [createTestingPinia()],
+    stubs: { RouterLink: true, HeavyChart: '<div />' },
+    provide: { apiBase: 'https://test.local' },
+  },
 })
 ```
 ::
 
-## Testing Composables — effectScope
+Assert emitted events and `v-model` updates by awaiting every DOM interaction:
+
+::code-wrapper{language="typescript" filename="UserCardEvents.spec.ts"}
+```typescript
+await wrapper.find('[data-testid="delete-btn"]').trigger('click')
+expect(wrapper.emitted('delete')?.[0]).toEqual([1])
+
+await wrapper.find('input').setValue('Grace')
+expect(wrapper.emitted('update:modelValue')?.[0]).toEqual(['Grace'])
+```
+::
+
+## Testing Composables — `effectScope` Cleanup
+
+If a composable creates `watch` or `watchEffect` timers and you call it bare inside `it()`, those reactive effects stay alive in memory after the test finishes, polluting later tests.
+
+❌ **Naive composable call (leaks active watchers across tests)**:
+
+::code-wrapper{language="typescript"}
+```typescript
+it('increments', () => {
+  const { count, increment } = useCounter() // ❌ internal watch() never stops!
+  increment()
+  expect(count.value).toBe(1)
+})
+```
+::
+
+✅ **Pro fix — isolate every test inside an `effectScope()`**:
 
 ::code-wrapper{language="typescript" filename="useCounter.spec.ts"}
 ```typescript
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { effectScope, nextTick } from 'vue'
-import { useCounter } from './useCounter'
+let scope = effectScope()
+beforeEach(() => { scope = effectScope() })
+afterEach(() => { scope.stop() }) // disposes all watchers/timers created inside
 
-// ── Composables with effects/watchers need effectScope for cleanup ──
-// Without scope: effects created in the composable persist after the test,
-// potentially affecting other tests (cross-test contamination).
-describe('useCounter', () => {
-  let scope: ReturnType<typeof effectScope>
-
-  beforeEach(() => {
-    scope = effectScope()  // fresh scope per test — auto-disposes effects
-  })
-
-  afterEach(() => {
-    scope.stop()  // disposes all effects created in the scope
-  })
-
-  it('starts at 0', () => {
-    const { count } = scope.run(() => useCounter())!
-    expect(count.value).toBe(0)
-  })
-
-  it('increments', () => {
-    const { count, increment } = scope.run(() => useCounter())!
-    increment()
-    expect(count.value).toBe(1)
-  })
-
-  it('watches count and calls callback on change', async () => {
-    const { count, increment } = scope.run(() => useCounter())!
-    const cb = vi.fn()
-    scope.run(() => {
-      watch(count, cb)  // watcher registered inside the scope
-    })
-    increment()
-    await nextTick()  // wait for watcher to fire (async)
-    expect(cb).toHaveBeenCalledWith(1, 0)
-  })
+it('notifies watchers inside scope', async () => {
+  const spy = vi.fn()
+  const { count, increment } = scope.run(() => {
+    const api = useCounter()
+    watch(api.count, spy)
+    return api
+  })!
+  increment()
+  await nextTick()
+  expect(spy).toHaveBeenCalledWith(1, 0)
 })
 ```
 ::
+
+`scope.stop()` triggers `onScopeDispose` hooks and tears down every `watch` registered inside `scope.run()`, matching what Vue does when a real component unmounts.
 
 ## Testing Pinia Stores
 
+Use a fresh `createPinia()` per test when testing real store logic with mocked API modules, or `createTestingPinia()` when mounting components that only need stubbed store actions.
+
 ::code-wrapper{language="typescript" filename="userStore.spec.ts"}
 ```typescript
-import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { createPinia, setActivePinia } from 'pinia'
-import { useUserStore } from './userStore'
-import { api } from './api'
+beforeEach(() => {
+  setActivePinia(createPinia()) // fresh singleton per test — zero state bleed
+})
 
-// ── createTestingPinia: auto-mocks all actions (no side effects) ──
-// Or: setActivePinia(createPinia()) for real store logic with mocked deps.
-describe('UserStore', () => {
-  beforeEach(() => {
-    setActivePinia(createPinia())  // fresh Pinia per test — no state leakage
-  })
+it('authenticates and stores token', async () => {
+  vi.spyOn(api, 'login').mockResolvedValue({ user: { id: 1, name: 'Ada' }, token: 't1' })
+  const store = useUserStore()
 
-  it('login sets user and token', async () => {
-    const store = useUserStore()
-    vi.spyOn(api, 'login').mockResolvedValue({
-      user: { id: 1, name: 'Ada' },
-      token: 'tok123',
-    })
-
-    await store.login({ email: 'ada@example.com', password: 'secret' })
-
-    expect(store.user).toEqual({ id: 1, name: 'Ada' })
-    expect(store.token).toBe('tok123')
-    expect(api.login).toHaveBeenCalledWith({ email: 'ada@example.com', password: 'secret' })
-  })
-
-  it('isAuthenticated returns true when token exists', () => {
-    const store = useUserStore()
-    expect(store.isAuthenticated).toBe(false)
-    store.token = 'tok'
-    expect(store.isAuthenticated).toBe(true)
-  })
-
-  it('$reset restores initial state', () => {
-    const store = useUserStore()
-    store.user = { id: 1, name: 'Ada' }
-    store.$reset()  // only works on Options API stores
-    expect(store.user).toBe(null)
-  })
+  await store.login({ email: 'ada@dev.io', password: 'secret' })
+  expect(store.isAuthenticated).toBe(true)
+  expect(store.token).toBe('t1')
 })
 ```
 ::
 
-## Async Testing — waitFor and Flush
+## Async Testing — `flushPromises` vs `nextTick`
 
-::code-wrapper{language="typescript" filename="async-spec.ts"}
+- **`nextTick()`** waits one cycle of Vue's internal reactivity scheduler so synchronous state mutations reach the DOM.
+- **`flushPromises()`** drains resolved Promise chains (mocked `fetch`, Axios, dynamic imports) AND triggers the resulting Vue DOM update.
+
+❌ **Naive async test (asserts while `fetch` microtask is still pending)**:
+
+::code-wrapper{language="typescript"}
 ```typescript
-import { mount } from '@vue/test-utils'
-import { describe, it, expect, vi } from 'vitest'
-import { flushPromises, nextTick } from '@vue/test-utils'
-import AsyncComponent from './AsyncComponent.vue'
+const wrapper = mount(AsyncProfile) // calls fetch('/api/me') in onMounted
+await nextTick()
+expect(wrapper.text()).toContain('Ada') // ❌ Fails: still renders "Loading..."
+```
+::
 
-describe('AsyncComponent', () => {
-  it('renders data after fetch resolves', async () => {
-    // ── Mock the global fetch ──
-    const mockData = { name: 'Ada' }
-    vi.spyOn(global, 'fetch').mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve(mockData),
-    } as Response)
+✅ **Pro fix — drain pending Promises with `flushPromises()`**:
 
-    const wrapper = mount(AsyncComponent)
+::code-wrapper{language="typescript" filename="AsyncProfile.spec.ts"}
+```typescript
+vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+  ok: true,
+  json: () => Promise.resolve({ name: 'Ada' }),
+} as Response)
 
-    // ── Loading state should show immediately ──
-    expect(wrapper.text()).toContain('Loading')
+const wrapper = mount(AsyncProfile, { props: { userId: 1 } })
+expect(wrapper.text()).toContain('Loading')
 
-    // ── flushPromises: resolves all pending microtasks (promises) ──
-    await flushPromises()
+await flushPromises() // drains fetch() + res.json() + Vue DOM patch
+expect(wrapper.text()).toContain('Ada')
 
-    // ── After resolution: data should be rendered ──
-    expect(wrapper.text()).toContain('Ada')
-    expect(fetch).toHaveBeenCalledWith('/api/data')
-  })
-
-  it('shows error on fetch failure', async () => {
-    vi.spyOn(global, 'fetch').mockRejectedValue(new Error('Network error'))
-    const wrapper = mount(AsyncComponent)
-    await flushPromises()
-    expect(wrapper.text()).toContain('Network error')
-  })
-
-  it('watches and re-fetches on prop change', async () => {
-    const wrapper = mount(AsyncComponent, { props: { userId: 1 } })
-    await flushPromises()
-
-    // Clear previous calls
-    vi.mocked(fetch).mockClear()
-
-    // Change prop → triggers watcher → new fetch
-    await wrapper.setProps({ userId: 2 })
-    await flushPromises()
-
-    expect(fetch).toHaveBeenCalledWith('/api/users/2')
-  })
-
-  it('handles nextTick for DOM updates', async () => {
-    const wrapper = mount(AsyncComponent)
-    await wrapper.find('button').trigger('click')
-    // DOM not yet updated — need nextTick
-    await nextTick()
-    expect(wrapper.find('.result').exists()).toBe(true)
-  })
-})
+await wrapper.setProps({ userId: 2 })
+await flushPromises()
+expect(fetch).toHaveBeenLastCalledWith('/api/users/2')
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-// ── 1. Use data-testid for test selectors (not CSS classes) ──
-// <button data-testid="submit">Submit</button>
-// wrapper.find('[data-testid="submit"]')
-// CSS classes change for styling reasons; test ids are stable.
-
-// ── 2. Mock modules at the top of the file ──
-vi.mock('@/api/client', () => ({
-  fetchUser: vi.fn().mockResolvedValue({ id: 1, name: 'Ada' }),
-  updateUser: vi.fn(),
-}))
-
-// ── 3. Test emitted events with wrapper.emitted() ──
-// wrapper.emitted('event-name') → array of arg arrays: [[arg1, arg2], [arg1]]
-// wrapper.emitted() → all events as object: { 'event-name': [...] }
-
-// ── 4. Snapshot testing for component output ──
-expect(wrapper.html()).toMatchSnapshot()
-// Use only for stable components — snapshots break easily and are noisy.
-
-// ── 5. Testing transitions: disable them ──
-mount(Comp, { global: { stubs: ['Transition', 'TransitionGroup'] } })
-// Transitions are async — stubbing them makes tests deterministic.
-```
-::
+- **Resilience**: Query elements via `data-testid` (`wrapper.find('[data-testid="submit"]')`) instead of CSS classes—Tailwind utilities and design refactors change constantly, while test IDs express stable intent.
+- **Determinism**: Stub `<Transition>` and `<TransitionGroup>` globally (`stubs: { Transition: true }`) in unit tests so leave animations finish synchronously instead of hanging DOM removal.
+- **Mocking**: Hoist API module mocks at the top of the file with `vi.mock('@/api/client')` and call `vi.clearAllMocks()` in `beforeEach` so call counts never leak across tests.
+- **Idiom**: Inspect `wrapper.emitted('save')` carefully—it returns an array of payload tuples (`[[firstCallArg1], [secondCallArg1]]`), not the raw payload directly.
+- **Debug**: When a test fails unexpectedly, log `wrapper.html()` to inspect stub tags and conditional `v-if` branches right at the failure moment.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
+- **Gotcha (`v-model.lazy`)**: `input.setValue('x')` dispatches an `input` event, which leaves `v-model.lazy` untouched because `.lazy` listens for `change`. Set `input.element.value = 'x'` and `await input.trigger('change')` instead.
+- **Gotcha (Setup Store `$reset`)**: Calling `store.$reset()` throws an error on Composition API (`setup()`) Pinia stores unless you explicitly define and return a custom `$reset()` action.
+- **Gotcha (Parameterized Getters)**: Pinia getters that return a lookup function (`store.byId(42)`) are plain function calls under the hood—they are not cached by `computed` and run fresh on every invocation.
+- **Gotcha (Teleport Targets)**: Components using `<Teleport to="#modal-root">` throw or render outside `wrapper.html()` unless you create `<div id="modal-root">` in `document.body` during `beforeEach` (or stub `Teleport: true`).
+- **Gotcha (Fake Timers + Promises)**: When testing debounced watchers with `vi.useFakeTimers()`, advance the clock first (`vi.advanceTimersByTime(300)`) and then `await nextTick()` so the scheduled Vue watcher flush actually runs.
+
+## 🔍 Spot the Bug
+
+Why does `expect(wrapper.emitted('increment'))` fail with `undefined` here?
+
+::code-wrapper{language="typescript" filename="Counter.spec.ts"}
 ```typescript
-// ── 1. mount vs shallowMount: child behavior not tested with shallow ──
-// shallowMount stubs ALL children — if a bug is in a child, you miss it.
-// Use mount for integration tests, shallowMount for isolated unit tests.
-
-// ── 2. flushPromises is NOT a real Vue tick — it only flushes microtasks ──
-// For DOM updates, use nextTick() (Vue's reactivity flush queue).
-// flushPromises + nextTick may both be needed in async tests.
-
-// ── 3. vi.fn() mocks persist across tests unless cleared ──
-// vi.clearAllMocks() in beforeEach to reset call counts and implementations.
-// vi.restoreAllMocks() also restores the original implementation.
-
-// ── 4. Testing v-model: setValue triggers 'input', not 'change' ──
-// For .lazy (which uses 'change'), use: input.element.value = 'x'; input.trigger('change')
-
-// ── 5. Timing: watch/watchEffect fire asynchronously (pre/post flush) ──
-// After triggering an event, await nextTick() before asserting watcher side effects.
-
-// ── 6. Testing Pinia getters with parameters ──
-// Getters that return functions (itemPrice(id)) must be called with a mock id.
-// store.itemPrice(1) — the getter is called with the id, not memoized.
-```
-::
-
-## 🧠 Spot the Bug
-
-A test asserts on emitted events but gets `undefined`.
-
-::code-wrapper{language="typescript" filename="TestBug.ts"}
-```typescript
-import { mount } from '@vue/test-utils'
-import { describe, it, expect } from 'vitest'
-import Counter from './Counter.vue'
-
-describe('Counter', () => {
-  it('emits increment', () => {
-    const wrapper = mount(Counter)
-    wrapper.find('button').trigger('click')  // ❌ missing await
-    expect(wrapper.emitted('increment')).toBeTruthy()  // undefined — event hasn't fired yet
-  })
+it('emits increment on click', () => {
+  const wrapper = mount(Counter)
+  wrapper.find('button').trigger('click')
+  expect(wrapper.emitted('increment')).toBeTruthy()
 })
 ```
 ::
@@ -329,20 +198,20 @@ describe('Counter', () => {
 <details>
 <summary>Answer</summary>
 
-`trigger('click')` returns a promise — the click handler (which calls `emit`) runs asynchronously. Without `await`, the assertion executes before the handler completes, so `emitted('increment')` is `undefined`.
+`trigger('click')` is asynchronous and returns a Promise. Without `await`, the `expect(...)` line runs synchronously before Vue Test Utils dispatches and flushes the click event.
 
-**Fix** — await the trigger:
+Make the test `async` and `await` the trigger:
 
-::code-wrapper{language="typescript" filename="TestFixed.ts"}
+::code-wrapper{language="typescript"}
 ```typescript
-it('emits increment', async () => {
+it('emits increment on click', async () => {
   const wrapper = mount(Counter)
-  await wrapper.find('button').trigger('click')  // ✅ await the event
+  await wrapper.find('button').trigger('click')
   expect(wrapper.emitted('increment')).toBeTruthy()
 })
 ```
 ::
 
-**The lesson**: all DOM interactions in Vue Test Utils are async. `trigger()`, `setValue()`, and `setProps()` return promises that must be awaited before asserting on the result.
+Every DOM mutation helper in Vue Test Utils (`trigger`, `setValue`, `setProps`) returns a Promise that must be awaited.
 
 </details>

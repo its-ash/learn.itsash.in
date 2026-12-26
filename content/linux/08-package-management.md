@@ -7,241 +7,208 @@ tags: ["package", "management"]
 
 # 08 — Package Management
 
-**Practice goal** · Identify the candidate package without installing it.
+A Linux package manager is a transactional dependency solver + filesystem manifest database: every binary in `/usr/bin`, shared library in `/usr/lib`, and default config in `/etc` is tracked by cryptographic checksum and version constraint. Understanding the split between low-level archive installers (`dpkg`, `rpm`) and high-level repository solvers (`apt`, `dnf`, `pacman`, `apk`) keeps your servers reproducible, patched, and immune to shared-library breakage.
+
+**Practice goal** · Inspect installed vs candidate repository versions without modifying the system.
 
 ## Quick prediction
 
-What happens here, and why?
+You run this on Ubuntu before running `apt update` on a freshly booted VM. What can happen, and why?
 
 ::code-wrapper{language="bash"}
 ```bash
-apt-cache policy bash
+apt-cache policy nginx
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Can list different installed and candidate versions. Local metadata may be stale.
+`apt-cache policy` reads **only the local cached index** in `/var/lib/apt/lists/`. On a fresh VM or container image where `apt update` hasn't run (or lists were cleaned to shrink image size), `Candidate:` may show `(none)` or an outdated security-vulnerable version even though upstream mirrors have newer builds.
 
 </details>
 
-Linux distributions install, update, and remove software via **package managers**. A package is an archive (files + metadata) that the manager installs into the system's standard directories. This chapter covers the major families (`apt`/`dpkg`, `dnf`/`rpm`, `pacman`, `zypper`, `apk`), universal formats, and the pitfalls that break production systems.
+## Low-Level Installers vs High-Level Solvers
 
-## The Two Layers
+Linux distros separate **local package unpacking/database tracking** from **remote repository fetching and dependency resolution**:
 
-Every family has a **low-level** tool (works with individual packages, no dependency resolution) and a **high-level** tool (resolves dependencies, downloads from repositories):
-
-| Family | Low-Level | High-Level | Package Format |
+| Ecosystem | Low-Level Tool (Local File/DB) | High-Level Solver (Repos + Deps) | Format |
 |---|---|---|---|
-| Debian/Ubuntu | `dpkg` | `apt` | `.deb` |
-| RHEL/Fedora/Rocky | `rpm` | `dnf` | `.rpm` |
-| Arch/Manjaro | `pacman` | `pacman` | `.pkg.tar.zst` |
-| Alpine | `apk` | `apk` | `.apk` |
+| Debian / Ubuntu | `dpkg` | `apt` | `.deb` |
+| RHEL / Fedora / Rocky | `rpm` | `dnf` | `.rpm` |
+| Arch Linux | `pacman` (unified) | `pacman` (unified) | `.pkg.tar.zst` |
+| Alpine (Containers) | `apk` (unified) | `apk` (unified) | `.apk` |
 
-Use the high-level tool for normal operations. Drop to the low-level only for inspecting or repairing.
+Use the high-level solver (`apt`, `dnf`) for installs and upgrades; reach for `dpkg` or `rpm` when auditing file ownership, verifying checksums against disk tampering, or recovering an interrupted transaction.
 
-## Debian/Ubuntu — `apt` and `dpkg`
+## Debian & Ubuntu (`apt` + `dpkg`)
+
+Refresh repository metadata, apply upgrades, and prune orphaned dependencies cleanly:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: full system update + cleanup in production
-sudo apt update                  # refresh package index from repos
-sudo apt full-upgrade             # upgrade + remove/add packages if needed
-sudo apt autoremove --purge       # remove unneeded deps + their config
+sudo apt update
+sudo apt full-upgrade -y
+sudo apt autoremove --purge -y
+```
+::
 
-# Install a specific version:
-sudo apt install nginx=1.24.0-*
+### ❌ Naive vs ✅ Pro: `apt upgrade` vs `apt full-upgrade` & Local `.deb` Files
 
-# Find which package owns a file:
-dpkg -S /usr/bin/curl
+Two subtle `apt`/`dpkg` habits trip up newcomers on Debian and Ubuntu:
 
-# List files installed by a package:
-dpkg -L nginx
+::code-wrapper{language="bash"}
+```bash
+# ❌ NAIVE: dpkg -i does NOT fetch missing dependencies, leaving broken state
+sudo dpkg -i ./agent_2.4_amd64.deb
 
-# Fix interrupted installs:
-sudo dpkg --configure -a
-sudo apt --fix-broken install
+# ✅ PRO: pass ./ path to apt so it resolves remote dependencies + installs local .deb
+sudo apt install ./agent_2.4_amd64.deb
+```
+::
 
-# Hold a package (prevent upgrade):
-sudo apt-mark hold nginx
+Similarly, plain `apt upgrade` refuses to add or remove packages — if a new Linux kernel ABI package (`linux-image-6.8.0-45-generic`) is required, `apt upgrade` holds the kernel back indefinitely, whereas `apt full-upgrade` transitions cleanly.
+
+Audit file ownership, inspect package contents, or repair an interrupted `dpkg` state:
+
+::code-wrapper{language="bash"}
+```bash
+dpkg -S /usr/bin/ss              # which installed package owns this binary? (iproute2)
+dpkg -L iproute2                 # list every file installed by iproute2
+sudo dpkg --configure -a         # finish interrupted unpack/postinst scripts
+```
+::
+
+Pin a critical service version temporarily during a migration window:
+
+::code-wrapper{language="bash"}
+```bash
+sudo apt-mark hold postgresql-16
 apt-mark showhold
-sudo apt-mark unhold nginx
+sudo apt-mark unhold postgresql-16
 ```
 ::
 
-### Caveat & Anti-Pattern: `apt upgrade` vs `full-upgrade`
+## RHEL, Fedora & Rocky (`dnf` + `rpm`)
+
+`dnf` refreshes stale metadata automatically and logs every transaction so you can inspect or undo mistakes:
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: apt upgrade holds back packages with changed dependencies
-# — kernel updates sometimes "don't happen" with plain upgrade
-sudo apt upgrade
-
-# PRODUCTION: full-upgrade can remove/add packages to resolve dependencies
-# — needed for kernel updates and major version bumps
-sudo apt full-upgrade
+sudo dnf upgrade -y
+dnf provides /usr/sbin/ss        # search EVEN uninstalled repo packages for a binary!
+dnf history list | head -5       # transaction audit log (can rollback via dnf history undo)
 ```
 ::
 
-## RHEL/Fedora/Rocky — `dnf` and `rpm`
+Use `rpm` for fast local database queries and cryptographic integrity checks:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo dnf install nginx             # install
-sudo dnf upgrade                   # upgrade all
-dnf provides /usr/bin/curl         # which package provides a file
-dnf repoquery --requires nginx     # dependencies
-dnf repoquery --whatrequires libcurl  # reverse deps
-rpm -qa                           # all installed packages
-rpm -qf /usr/bin/curl             # which package owns this file?
-rpm -V nginx                       # verify (check file changes against manifest)
+rpm -qf /etc/ssh/sshd_config     # owning package (openssh-server)
+rpm -V openssh-server            # verify size (S), mode (M), digest (5) vs manifest!
 ```
 ::
 
-## Arch Linux — `pacman`
+If `rpm -V` prints `S.5....T.  c /etc/ssh/sshd_config`, the `c` denotes a config file whose size (`S`), hash (`5`), and timestamp (`T`) changed since install — expected for `/etc`, alarming if seen on `/usr/sbin/sshd`!
+
+## Arch Linux (`pacman`) & The Partial-Upgrade Trap
+
+Rolling-release distributions build every package in the repository against the **current unified snapshot** of shared libraries (`glibc`, `openssl`, `icu`).
+
+### ❌ Naive vs ✅ Pro: Never Run `pacman -Sy <pkg>`
+
+Syncing the package index (`-Sy`) without upgrading existing libraries (`-u`) creates a **partial upgrade** that breaks shared library symbols across the OS:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo pacman -Syu                  # sync repos + upgrade everything (ALWAYS together!)
-sudo pacman -S nginx              # install
-sudo pacman -Rs nginx             # remove + unneeded deps
-pacman -Qdt                       # orphaned packages (deps no longer needed)
-```
-::
-
-### Edge Case: Partial Upgrades Break Arch
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: sync index without upgrading (partial upgrade)
+# ❌ NAIVE: refreshes index, installs new package built against newer libc/libssl → crash!
 sudo pacman -Sy nginx
-# The new nginx is built against NEWER libraries than you have → broken
 
-# PRODUCTION: always full-upgrade first (or in one command)
-sudo pacman -Syu
-sudo pacman -Syu nginx            # sync + upgrade + install in one
-
-# If already broken (missing .so files):
-sudo pacman -Syu                  # finish the partial upgrade
+# ✅ PRO: always sync, upgrade the whole system, and install atomically (-Syu)
+sudo pacman -Syu nginx
+sudo pacman -Rns nginx           # remove package + unused deps (-s) + backup configs (-n)
 ```
 ::
 
-On rolling-release distros: **never partial-upgrade.** On point-release distros (Debian, Ubuntu, Fedora), this isn't an issue because versions are pinned per release.
+## Alpine Linux (`apk`) — Minimal Containers & `musl`
 
-## Alpine — `apk`
+Alpine powers tiny container images (`~7 MB`) because `apk --no-cache` avoids storing repository indexes on disk, and the OS links against **`musl` libc** instead of GNU `glibc`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: Docker-optimized install (no cache = smaller image)
-sudo apk add --no-cache nginx
-apk info -L nginx                  # files installed
-apk info --who-owns /usr/bin/curl  # who owns this file?
+apk add --no-cache curl ca-certificates
+apk info --who-owns /usr/bin/curl
 ```
 ::
 
-### Edge Case: Alpine Uses musl, Not glibc
+### ❌ Naive vs ✅ Pro: The `glibc` Binary Trap on Alpine
+
+Pre-compiled Linux binaries (many proprietary CLIs, Python wheels, or Node native addons) dynamically link against `ld-linux-x86-64.so.2` (`glibc`). Running them on Alpine fails with a misleading error:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Prebuilt binaries compiled against glibc (most Linux software) won't run on Alpine
-# Error: "Error loading shared library ld-linux-x86-64.so.2: No such file or directory"
-# Fix: install gcompat (glibc compatibility layer) or use a musl build
-sudo apk add gcompat
-# Or use debian-slim/ubuntu as the base image instead of Alpine
+# Misleading error when dynamic linker ld-linux-x86-64.so.2 is missing, NOT ./mytool!
+./mytool
+# sh: ./mytool: not found
+
+# ✅ PRO: inspect interpreter with readelf/ldd; use debian:bookworm-slim or install gcompat
+apk add --no-cache gcompat
 ```
 ::
 
-## Universal Package Formats
+## Sandboxed & Universal Formats
 
-| Format | Sandbox | Auto-update | Store | Desktop | Server |
-|---|---|---|---|---|---|
-| Native (apt/dnf) | No | Via package manager | Distro repos | ✅ | ✅ |
-| Flatpak | Yes | Yes | Flathub | ✅ | No |
-| Snap | Yes | Yes | Snap Store | ✅ | ✅ |
-| AppImage | No | No | Manual | ✅ | No |
-
-### Caveat: Snap Auto-Updates Can Break Things
-
-::code-wrapper{language="bash"}
-```bash
-# Snaps update automatically — you can't easily pin a version
-# If a snap's new version has a bug, it breaks your workflow with no easy rollback
-snap refresh --hold               # hold updates (recent snapd)
-# Or avoid snaps for critical tools — use native packages
-```
-::
-
-## Verifying Packages
-
-::code-wrapper{language="bash"}
-```bash
-# RPM file integrity check
-rpm -V nginx               # check all files against the package manifest
-# Output codes: S=size, M=mode, 5=md5, L=symlink, D=device, U=user, G=group, T=mtime
-# . = ok
-# If a config file was edited, you'll see "5" for it (expected)
-```
-::
+| Format | Sandboxed? | Dependencies | Best Fit | Watch Out For |
+|---|---|---|---|---|
+| Native (`apt`/`dnf`) | No (use systemd hardening) | Shared system libs | Servers, core CLI/daemons | Tied to distro release cadence |
+| Flatpak | Yes (Bubblewrap + Portals) | Bundled runtimes | Desktop GUI apps | Zero server utility |
+| Snap | Yes (AppArmor + SquashFS) | Bundled loop mounts | Desktop / Canonical tooling | Forced background auto-updates, `/dev/loop*` clutter |
+| AppImage | No | Single self-mounted file | Portable single-file GUIs | No auto-updates, requires FUSE |
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `apt full-upgrade` (not `apt upgrade`) on Debian/Ubuntu — `full-upgrade` can remove/add packages to resolve dependencies (needed for kernel updates).
-- **Idiom**: run `sudo apt autoremove --purge` periodically — after removing packages, their dependencies linger. `autoremove --purge` cleans them and their config.
-- **Idiom**: use `dpkg -S` / `rpm -qf` / `pacman -Qo` to find which package owns a file — essential when a file is broken and you want to reinstall its package.
-- **Idiom**: use `apt-mark hold` / `dnf versionlock` to pin a version — if an upgrade would break a critical package, hold it. Just don't forget you held it.
-- **Idiom**: on Arch, always `pacman -Syu` (never `-Sy` alone) — partial upgrades break the system.
-- **Debug**: use `apt depends <pkg>` / `dnf repoquery --requires` to trace dependency chains.
-- **Debug**: use `dpkg --configure -a` to fix a broken apt state — if `apt install` is interrupted, the package manager is left half-configured.
+- **Idiom**: Inside Dockerfiles, always chain `apt-get update && apt-get install -y --no-install-recommends <pkg> && rm -rf /var/lib/apt/lists/*` in a **single `RUN` layer** so Docker layer caching never pairs a stale index with a later `install`.
+- **Safety**: Set `DEBIAN_FRONTEND=noninteractive` and `-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"` in automated scripts so `apt` never hangs waiting on a prompt about modified `/etc` config files.
+- **Debug**: Run `debsums -s` (Debian/Ubuntu) or `rpm -Va` (RHEL) during incident response to immediately spot binaries in `/usr/bin` modified outside the package manager.
+- **Performance**: Use `apt-file search <filename>` (Debian) or `dnf provides */<filename>` (RHEL) to find which package ships a missing header (`.h`) or library (`.so`) without guessing package names.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`dpkg -i package.deb` doesn't resolve dependencies**: it installs only that file. If deps are missing, it fails. Use `sudo apt install ./package.deb` (note the `./`) or `sudo apt-get install -f` after.
-- **`rpm -ivh` vs `-Uvh`**: `-i` installs (fails if already installed). `-U` upgrades (installs if not present, upgrades if present). For updates, use `-U`.
-- **Third-party repos can conflict**: adding Docker's repo and a distro's docker.io package can cause version conflicts. Pick one source and stick with it.
-- **`apt autoremove` can remove things you need**: if you installed a package manually then removed the thing that depended on it, `autoremove` might remove the manual package if it was marked as auto-installed. Review the list before confirming.
-- **PPAs and third-party repos don't get security updates automatically**: if a PPA is abandoned, you get no updates. Remove unused repos.
-- **Holding a package too long causes dependency hell**: `apt-mark hold nginx` keeps nginx at 1.24, but other packages move to 1.26 APIs. Eventually `apt upgrade` fails with broken deps.
-- **Alpine uses musl, not glibc**: prebuilt binaries built against glibc won't run on Alpine. This is the #1 Docker Alpine gotcha.
-- **Removing a package doesn't always stop its service**: `apt remove nginx` may leave the service running until reboot. Stop it first: `sudo systemctl stop nginx && sudo apt remove nginx`.
+- **Upgrading libraries doesn't restart running processes**: After patching OpenSSL or `glibc`, existing daemons still hold the old vulnerable `.so` mapped in RAM (`lsof | grep DEL`). Run `needrestart` (Ubuntu/Debian) or `dnf needs-restarting -r` (RHEL) to see which services or kernel updates require a restart.
+- **`apt remove` vs `apt purge`**: `remove` leaves `/etc` config files and database directories behind; `purge` deletes package config files too (never purge a database package unless you intend to wipe its `/etc` configs!).
+- **Uninstalling a package may not stop or kill unmanaged children**: Stop critical services cleanly (`sudo systemctl stop myapp`) before removing them so orphan workers don't stay alive in memory.
+- **Stale holds cause dependency deadlocks**: Leaving `apt-mark hold` on a shared library for months eventually blocks security upgrades across dependent packages. Document an expiration ticket for every hold.
+- **Mixing third-party PPAs/repos with distro packages**: Adding overlapping repositories (e.g., distro `docker.io` alongside upstream `docker-ce`) triggers file-conflict errors in `dpkg`. Purge the distro package completely before enabling upstream repos.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-On an Arch system, a user installs a package:
+This production `Dockerfile` worked two months ago, but today adding `jq` to the second `RUN` line fails with `404 Not Found` from `security.ubuntu.com`:
 
-::code-wrapper{language="bash"}
-```bash
-sudo pacman -S firefox
+::code-wrapper{language="dockerfile"}
+```dockerfile
+FROM ubuntu:24.04
+RUN apt-get update
+RUN apt-get install -y curl jq
 ```
 ::
 
-Then a few days later, they run `sudo pacman -Syu` and get errors about missing shared libraries (`.so` not found) for several programs. What happened?
+Why did splitting `apt-get update` and `apt-get install` across two `RUN` lines break the build?
 
 <details>
 <summary>Answer</summary>
 
-On Arch (rolling release), the system must be **fully upgraded** before installing new packages. The user ran `pacman -S firefox` **without** `-Syu` first. This installed a `firefox` built against the *latest* libraries, while their installed packages (glibc, etc.) were still at older versions.
+Docker caches `RUN apt-get update` independently because that line's text never changed! Two months later, editing the second line reuses the **two-month-old cached `/var/lib/apt/lists/` layer**, which points to superseded `.deb` versions that Ubuntu's mirrors have already pruned after publishing security updates.
 
-When they later ran `pacman -Syu`, the upgrade tried to update libraries, but the mismatched state caused failures.
+Always combine `update`, `install`, and cache cleanup in **one atomic `RUN` instruction**:
 
-**Fix — always full-upgrade first:**
-
-::code-wrapper{language="bash"}
-```bash
-sudo pacman -Syu          # sync + upgrade ALL packages, always together
-sudo pacman -S firefox    # now safe (system is consistent)
-# Or in one command:
-sudo pacman -Syu firefox
+::code-wrapper{language="dockerfile"}
+```dockerfile
+FROM ubuntu:24.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl jq \
+ && rm -rf /var/lib/apt/lists/*
 ```
 ::
 
-**If already broken** (missing `.so` files), boot to a fallback initramfs or chroot from a live USB and complete the upgrade:
-
-::code-wrapper{language="bash"}
-```bash
-sudo pacman -Syu          # finish the partial upgrade
-```
-::
-
-The rule on rolling-release distros: **never partial-upgrade.**
 </details>

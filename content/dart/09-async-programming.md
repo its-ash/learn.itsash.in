@@ -7,6 +7,8 @@ tags: ["async", "programming"]
 
 # Dart — Async Internals, Futures & Stream Pipelines
 
+Every Dart isolate runs a single-threaded event loop powered by two prioritized queues: a high-priority **microtask queue** and an external **event queue** (timers, I/O, gestures, isolate messages). Mastering how `async`/`await` schedules continuations, how `Future.wait` composes concurrent I/O without exhausting sockets, and how `Stream` subscriptions propagate backpressure keeps Flutter UIs locked at 120fps and backend services leak-free. Under the hood, a pro remembers one golden rule: **`async` is concurrency on one thread, not CPU parallelism**—an `async` function executes synchronously right up to its first `await`, and heavy CPU work still blocks the isolate unless offloaded via `Isolate.run()`.
+
 **Practice goal** · Schedule a timer alongside a microtask and trace the order.
 
 ## Quick prediction
@@ -15,415 +17,204 @@ What happens here, and why?
 
 ::code-wrapper{language="dart"}
 ```dart
-Future.microtask(() => print('saved')); print('queued');
+Future<void> work() async {
+  print('A');
+  await Future.value();
+  print('C');
+}
+
+void main() { work(); print('B'); }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints queued first. Microtasks wait for synchronous work to finish.
+Prints `A`, then `B`, then `C`! In modern Dart, the body of an `async` function executes **synchronously** until it hits the first `await` expression (`print('A')` runs immediately inside `work()`). `await` then suspends `work()`, returns an incomplete `Future` to `main()` (which prints `'B'`), and resumes `'C'` on the microtask queue once the synchronous call stack unwinds.
 
 </details>
 
-## Event Loop — Microtask vs Event Queues
+## The Two-Queue Event Loop — Sync → Microtasks → Events
+
+After synchronous `main()` finishes, the Dart isolate loop repeats a strict cycle:
+1. **Drain ALL microtasks** (`scheduleMicrotask`, `Future.microtask`, resolved `await` continuations)—including new microtasks enqueued while draining!
+2. **Pop ONE event** from the event queue (`Future(...)`, `Timer`, socket/file I/O, UI pointer events), then immediately return to step 1.
 
 ::code-wrapper{language="dart"}
 ```dart
-// Dart's event loop has TWO queues:
-// 1. Microtask queue — runs BEFORE event queue. For internal Dart bookkeeping.
-//    Use Future.microtask() for "run ASAP, but after current sync code."
-// 2. Event queue — I/O, timers, user events. Use Future() / Future.delayed().
-
-void main() async {
-  print('1 — sync');
-
-  Future(() => print('4 — event queue (Future)'));
-  Future.microtask(() => print('3 — microtask queue (runs before events)'));
-
-  print('2 — sync (continues before any async)');
-
-  await Future.delayed(Duration.zero, () => print('5 — delayed event'));
-
-  // Order: 1, 2, 3, 4, 5
-  // Microtasks always drain completely before any event queue item runs.
-}
-
-// ❌ Anti-pattern: using Future() for "run after current frame" in Flutter.
-// Future() puts work on the event queue (next frame). For "after current build,"
-// use WidgetsBinding.instance.addPostFrameCallback in Flutter, or
-// scheduleMicrotask for "after current sync execution."
-```
-::
-
-## Future Composition — Parallel vs Sequential
-
-::code-wrapper{language="dart"}
-```dart
-// ── Sequential: each await blocks until the previous completes. ──
-// Total time = sum of all durations. Use when operations depend on each other.
-Future<void> sequential() async {
-  var a = await fetch('url-a');  // 1s
-  var b = await fetch('url-b');  // 1s — starts after a completes
-  var c = await fetch('url-c');  // 1s — starts after b completes
-  // Total: 3s
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Parallel: all futures start immediately, wait for all. ──
-// Total time = max of all durations. Use for independent operations.
-Future<void> parallel() async {
-  var results = await Future.wait([
-    fetch('url-a'),  // starts immediately
-    fetch('url-b'),  // starts immediately
-    fetch('url-c'),  // starts immediately
-  ]);
-  // Total: ~1s (the slowest one)
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Future.wait preserves input order, regardless of completion order. ──
-Future<List<int>> getAll() async {
-  return Future.wait([
-    Future.delayed(Duration(seconds: 2), () => 1),  // completes last
-    Future.delayed(Duration(seconds: 1), () => 2),  // completes first
-  ]);
-  // Returns [1, 2] — input order, NOT completion order.
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Future.wait with eagerError (default: true) ──
-// If any future fails, Future.wait completes with that error immediately
-// (doesn't wait for the rest). Set eagerError: false to wait for all.
-Future<void> tolerant() async {
-  try {
-    await Future.wait(
-      [fetch('a'), fetch('b'), fetch('c')],
-      eagerError: false,  // don't short-circuit on first error
-    );
-  } catch (e) {
-    // Catches the first error; other futures may still be running.
-  }
-}
-```
-::
-
-### Concurrency with Bounded Parallelism
-
-::code-wrapper{language="dart"}
-```dart
-// ❌ Anti-pattern: Future.wait on 10,000 items — opens 10,000 connections.
-await Future.wait(urls.map(fetch));  // may exhaust connections/memory
-
-// ✓ Correct: bounded concurrency with a pool (package:pool).
-import 'package:pool/pool.dart';
-
-final pool = Pool(10);  // max 10 concurrent
-Future<List<String>> fetchAll(List<String> urls) {
-  return Future.wait(urls.map((url) => pool.withResource(() => fetch(url))));
-}
-// Only 10 fetches run concurrently; the rest queue.
-
-// Without a package — manual batching:
-Future<List<String>> fetchBatched(List<String> urls, {int batchSize = 10}) async {
-  final results = <String>[];
-  for (var i = 0; i < urls.length; i += batchSize) {
-    final batch = urls.skip(i).take(batchSize);
-    results.addAll(await Future.wait(batch.map(fetch)));
-  }
-  return results;
-}
-```
-::
-
-## Stream Pipelines — Transformation & Backpressure
-
-::code-wrapper{language="dart"}
-```dart
-// Streams are async sequences. Single-subscription (default) or broadcast.
-// Transformations are lazy — they run only when listened to.
-
-// ── Transform: map, where, take, skip, debounce ──
-Stream<String> searchStream = searchTextController.stream
-    .where((text) => text.length > 2)      // filter
-    .debounceTime(Duration(milliseconds: 300))  // from rxdart
-    .distinct()                            // skip consecutive duplicates
-    .map((text) => text.trim())
-    .asyncMap((text) => api.search(text));  // async transform (returns Future)
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── asyncMap vs map ──
-// map: sync transform — 1:1, immediate.
-// asyncMap: async transform — awaits each Future, emits the result.
-//           The stream pauses until the Future completes (backpressure).
-Stream<int> asyncTransform(Stream<int> input) =>
-    input.asyncMap((n) async {
-      await Future.delayed(Duration(milliseconds: 100));
-      return n * 2;
-    });
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Handling errors in a stream ──
-Stream<int> numbers = Stream.fromIterable([1, 2, 0, 4])
-    .map((n) => 10 ~/ n)  // throws on n=0 (division by zero)
-    .handleError((error) {
-      // handleError catches errors mid-stream — the stream continues.
-      print('Error: $error');
-    });
-// Emits: 10, 5, (error: IntegerDivisionByZeroException), 2
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Single-subscription vs broadcast ──
-// Single-subscription (default): one listener. Listening twice throws.
-// Broadcast: multiple listeners. No buffering (late listeners miss events).
-var singleSub = Stream.fromIterable([1, 2, 3]);
-singleSub.listen(print);
-// singleSub.listen(print);  // ✗ StateError: stream has already been listened to
-
-var broadcast = singleSub.asBroadcastStream();
-broadcast.listen(print);
-broadcast.listen(print);  // ✓ both listeners receive events
-```
-::
-
-## StreamController — Building Custom Streams
-
-::code-wrapper{language="dart"}
-```dart
-import 'dart:async';
-
-// StreamController: manually add events to a stream.
-// Use for bridging callback-based APIs to streams, or building event sources.
-
-class EventBus {
-  final _controller = StreamController<Event>.broadcast();  // multi-listener
-  Stream<Event> get stream => _controller.stream;
-
-  void emit(Event event) => _controller.add(event);
-  void emitError(Object error) => _controller.addError(error);
-  void close() => _controller.close();
-}
-
-// ❌ Anti-pattern: forgetting to close the controller → resource leak.
-// Always close in dispose()/close() methods.
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── Bridge: callback API to Stream ──
-class MouseTracker {
-  final _controller = StreamController<Offset>();
-  Stream<Offset> get positions => _controller.stream;
-
-  void onMouseMove(Offset pos) => _controller.add(pos);
-
-  void dispose() {
-    _controller.close();  // ← MUST close — listeners stop, resources freed
-  }
-}
-```
-::
-
-::code-wrapper{language="dart"}
-```dart
-// ── StreamController with pause/resume support ──
-// Single-subscription controllers support pause/resume (broadcast don't buffer).
-var controller = StreamController<int>(
-  onPause: () => print('Paused'),   // called when listener pauses
-  onResume: () => print('Resumed'), // called when listener resumes
-  onCancel: () => print('Cancelled'), // called when listener cancels
-  sync: true,  // synchronous delivery (no async scheduling — use carefully)
-);
-```
-::
-
-## `async*` Generators — Lazy Stream Production
-
-::code-wrapper{language="dart"}
-```dart
-// async* returns a Stream. yield emits a value, yield* delegates to another stream.
-// The generator suspends at each yield and resumes when the listener pulls.
-
-Stream<int> intervalCounter(Duration interval, {int? max}) async* {
-  var i = 0;
-  while (max == null || i < max) {
-    await Future.delayed(interval);
-    yield i++;
-  }
-}
-
-// Consuming with await for (sequential, blocks until stream closes):
-void main() async {
-  await for (final n in intervalCounter(Duration(seconds: 1), max: 3)) {
-    print(n);  // 0 (after 1s), 1 (after 2s), 2 (after 3s)
-  }
-  print('Done');  // after 3s, when the stream closes
-}
-
-// Consuming with listen (non-blocking, can cancel):
-void listenExample() {
-  final sub = intervalCounter(Duration(seconds: 1)).listen(
-    (n) => print(n),
-    onError: (e) => print('Error: $e'),
-    onDone: () => print('Done'),
-  );
-
-  // Cancel after 5 seconds:
-  Future.delayed(Duration(seconds: 5), sub.cancel);
-}
-
-// yield* delegates to another stream (flattens):
-Stream<int> merged() async* {
-  yield* intervalCounter(Duration(seconds: 1), max: 3);  // 0, 1, 2
-  yield* intervalCounter(Duration(seconds: 2), max: 2);  // 0, 1 (slower)
-}
-```
-::
-
-## Zones — Error Isolation & Context
-
-::code-wrapper{language="dart"}
-```dart
-import 'dart:async';
-
-// Zones provide an execution context that intercepts uncaught async errors,
-// timers, and scheduleMicrotask calls. Use for top-level error boundaries.
-
 void main() {
-  // runZonedGuarded catches ALL uncaught async errors in the zone.
-  runZonedGuarded(() async {
-    // Any unawaited Future error here is caught by the zone handler.
-    Future.error('async error');  // ← caught below, not crashed
-    throw 'sync error';           // ← also caught
-  }, (error, stack) {
-    print('Uncaught: $error');
-    print('Stack: $stack');
-    // Log to Sentry, Crashlytics, etc.
-  });
+  Future(() => print('4: event queue'));
+  Future.microtask(() => print('3: microtask queue'));
+  print('1: sync start');
+  print('2: sync end');
+} // Output: 1 -> 2 -> 3 -> 4
+```
+::
 
-  // Without runZonedGuarded, unawaited Future errors crash the process
-  // (or are silently swallowed in some configurations).
-}
+Starving the microtask queue (for example, recursive `scheduleMicrotask` loops) freezes timers, I/O, and Flutter frame rendering completely because the event queue is never visited until the microtask queue hits empty.
 
-// ❌ Anti-pattern: unawaited futures with errors — "uncaught in the zone."
-void bad() {
-  Future.error('boom');  // starts, no one awaits → uncaught async error
-  // In Flutter: crashes the app (red screen in debug).
-  // In CLI: may crash or be silently swallowed.
-}
+## Future Composition — Sequential vs Parallel & Record `.wait`
 
-// ✓ Correct: await, or explicitly mark as unawaited, and handle errors.
-void good() {
-  unawaited(
-    Future.error('boom').catchError((e) => print('Handled: $e')),
-  );
+Awaiting independent network calls inside a loop serializes latency (`N × RTT`), whereas firing `10,000` unbounded requests in `Future.wait` can exhaust OS file descriptors.
+
+**❌ Naive Beginner Snippet — Accidental Sequential Waterfall**
+
+::code-wrapper{language="dart"}
+```dart
+Future<(User, List<Order>)> loadDashboard(String id) async {
+  final user = await fetchUser(id); // 200ms
+  final orders = await fetchOrders(id); // +200ms (waited needlessly!)
+  return (user, orders); // total: 400ms
 }
 ```
 ::
+
+**✅ Pro Fix — Heterogeneous Record `.wait` (Dart 3) & `Future.wait`**
+
+::code-wrapper{language="dart"}
+```dart
+Future<(User, List<Order>)> loadDashboard(String id) =>
+    // Dart 3 tuple/record .wait: type-safe heterogeneous parallel await!
+    (fetchUser(id), fetchOrders(id)).wait; // total: ~200ms
+```
+::
+
+**Why**: Dart 3 adds `.wait` extensions directly on Records of `Future`s (`(Future<A>, Future<B>).wait` returns `Future<(A, B)>`), preserving exact static types without fragile `List<Object?>` casts! For homogeneous lists (`Iterable<Future<T>>`), use `Future.wait(tasks)`—and when `tasks` can reach hundreds or thousands of items, bound concurrency in chunks or with `Pool(10).withResource(...)` (`package:pool`).
+
+## Stream Pipelines — Single-Subscription vs Broadcast & Backpressure
+
+Dart streams come in two flavors with fundamentally different delivery guarantees:
+
+| Property | Single-Subscription (Default, `async*`, file I/O) | Broadcast (`StreamController.broadcast()`) |
+|---|---|---|
+| Max active listeners | **1** (2nd `.listen()` throws `StateError`) | **Many** |
+| Pause / Backpressure | **Yes** — producer suspends while consumer awaits | **No** — drops events for paused/late listeners |
+| Best used for | HTTP bodies, DB cursors, chunked file pipelines | UI event buses, auth/theme state notifications |
+
+Notice how `asyncMap` enforces **natural sequential backpressure** on a single-subscription stream—it pauses upstream delivery until each `Future` completes:
+
+::code-wrapper{language="dart"}
+```dart
+Stream<Report> processIds(Stream<String> ids) => ids
+    .distinct() // drop consecutive duplicates
+    .asyncMap(fetchReport) // pauses upstream until fetchReport completes!
+    .handleError((Object e) => logError(e)); // intercept errors mid-stream
+```
+::
+
+## `StreamController` Lifecycle & Cancellation Leaks
+
+Whenever you own a `StreamController` or hold a `StreamSubscription`, failing to `.close()` or `.cancel()` leaks closures, timers, and surrounding widget/state graphs in memory.
+
+**❌ Naive Beginner Snippet — Dangling Listener & Unclosed Controller**
+
+::code-wrapper{language="dart"}
+```dart
+class TickerView {
+  void start(Stream<int> ticks) {
+    ticks.listen((n) => render(n)); // leaked subscription! Runs after view dies
+  }
+}
+```
+::
+
+**✅ Pro Fix — Capture `StreamSubscription` and Cancel on `dispose()`**
+
+::code-wrapper{language="dart"}
+```dart
+class TickerView {
+  StreamSubscription<int>? _sub;
+
+  void start(Stream<int> ticks) {
+    _sub?.cancel(); // guard against duplicate start() calls!
+    _sub = ticks.listen(render);
+  }
+
+  Future<void> dispose() async => _sub?.cancel();
+}
+```
+::
+
+**Why**: A stream retains strong references to every active `StreamSubscription` callback; cancelling detaches the closure from the producer and triggers the upstream `StreamController.onCancel` hook to release sockets or timers.
+
+## Unawaited Futures, Zones & CPU Offloading (`Isolate.run`)
+
+An unawaited `Future` that rejects escapes any surrounding `try / catch` block! Always `await` inside `try / catch`, attach `.ignore()` / `.catchError(...)` with `unawaited(...)` (`dart:async`) for fire-and-forget tasks, and use `PlatformDispatcher.instance.onError` / `runZonedGuarded` at process entrypoints for telemetry.
+
+**❌ Naive Beginner Snippet — `try/catch` Around an Unreturned `Future`**
+
+::code-wrapper{language="dart"}
+```dart
+Future<void> save() async {
+  try {
+    return uploadData(); // MISSING `await`! Rejection bypasses catch block!
+  } catch (e) {
+    log(e); // never reached on async failure!
+  }
+}
+```
+::
+
+**✅ Pro Fix — `await` Inside `try`, and Offload Heavy CPU via `Isolate.run`**
+
+::code-wrapper{language="dart"}
+```dart
+import 'dart:isolate';
+
+Future<Map<String, Object?>> loadAndParse(File file) async {
+  final raw = await file.readAsString(); // non-blocking async I/O on main isolate
+  return Isolate.run(() => parseHugeJson(raw)); // parallel CPU thread, 1 line!
+}
+```
+::
+
+**Why**: Returning a `Future` without `await` unwinds the `try` frame immediately before the `Future` settles, so rejections propagate to the caller unhandled. And because `async` runs on a single thread, parsing multi-megabyte JSON on the main isolate drops Flutter frames—`Isolate.run` spawns a worker isolate, runs the closure on another CPU core, transfers the result back, and tears down cleanly.
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: `Future.wait` for independent parallel operations — `await Future.wait([fetchA(), fetchB(), fetchC()])` runs all concurrently, total time = slowest. Result order matches input order, not completion order. Use `eagerError: false` to wait for all even on error.
-- **Idiom**: use `asyncMap` (not `map`) for async stream transforms — `stream.asyncMap((x) => fetch(x))` awaits each Future, applying backpressure (the stream pauses until the Future completes). `map` is sync only.
-- **Idiom**: `runZonedGuarded` for top-level error boundaries — catches all uncaught async errors in the zone. Use in `main` to prevent unawaited Future errors from crashing silently. Log to error tracking (Sentry, Crashlytics).
-- **Idiom**: `StreamController.broadcast()` for multi-listener streams — event buses, shared state. Use single-subscription (default) for 1:1 pipelines with backpressure. Broadcast streams don't buffer for late listeners.
-- **Performance**: bounded concurrency with `package:pool` for large-scale parallel operations — `Pool(10).withResource(() => fetch(url))` limits to 10 concurrent, preventing connection exhaustion. Don't `Future.wait` thousands of items directly.
+- **Idiom**: Use Dart 3's `(futureA, futureB).wait` for fixed heterogeneous concurrent calls; inspect `ParallelWaitError` when partial successes and per-slot errors need structured recovery.
+- **Safety**: Enable the `unawaited_futures` and `discarded_futures` analyzer lints in `analysis_options.yaml`, and wrap deliberate fire-and-forget calls in `unawaited(task.catchError(...))`.
+- **Performance**: Always bound network requests with `.timeout(const Duration(seconds: 10))` so hung TCP sockets fail fast with `TimeoutException` rather than leaking suspended frames indefinitely.
+- **Performance**: Reach for `Isolate.run(() => heavyWork())` whenever synchronous computation exceeds ~4–8ms in a Flutter app (half a 120Hz frame budget of 8.33ms).
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`await` in a loop is sequential**: `for (var x in items) await fetch(x)` runs one at a time. Use `Future.wait(items.map(fetch))` for parallel.
-- **`async` functions return `Future`**: `int f() async { return 5; }` returns `Future<int>`, not `int`. The `async` keyword wraps the return.
-- **Unawaited Future errors are uncaught**: `Future.error('x');` (no await) — the error is "uncaught in the zone." Use `runZonedGuarded` or `.catchError`. Use `unawaited(future)` to suppress the lint if intentional.
-- **Single-subscription streams allow one listener**: `stream.listen()` twice throws `StateError`. Use `.asBroadcastStream()` for multiple listeners — but broadcast streams can't be paused/buffered.
-- **`Stream.toList()` waits for close**: `stream.toList()` returns `Future<List>` that completes when the stream closes. For an infinite stream, it never completes.
-- **`await for` blocks until stream closes**: `await for (var x in stream) { ... }` doesn't exit until the stream closes (or `break`). For infinite streams, use `.listen()`.
-- **`Future.wait` preserves input order**: `[slow, fast]` → `[slowResult, fastResult]` in input order, NOT completion order.
-- **`Future.wait` short-circuits on error by default**: if one future fails, `Future.wait` completes with that error immediately (other futures still run). Set `eagerError: false` to wait for all.
-- **Microtask queue runs before event queue**: `Future.microtask()` runs before `Future()` (which goes to the event queue). In Flutter, `Future()` runs on the next frame; `scheduleMicrotask` runs before that.
-- **`async*` generators are single-subscription**: the stream from `async*` can only have one listener. For multiple listeners, use `.asBroadcastStream()` or a `StreamController.broadcast()`.
+- **Gotcha — `return future;` Inside `try` Skips `catch`**: Inside an `async` function, `try { return fetch(); } catch (e) { ... }` does **not** catch async errors from `fetch()`—you must write `return await fetch();` so suspension happens inside the `try` scope!
+- **Gotcha — `Future.wait` Default `eagerError` & Non-Cancellable Siblings**: By default, `Future.wait(..., eagerError: false)` waits for **all** futures to settle before throwing the first error (pass `eagerError: true` to fail immediately)—and either way, sibling `Future`s keep running in the background because Dart `Future`s have no built-in cancellation!
+- **Gotcha — `await for` Hangs Forever on Unclosed Broadcast Streams**: `await for (final e in bus.stream)` suspends until `bus.close()` is called. Never use `await for` on an app-wide event bus unless you explicitly `break` out of the loop.
+- **Gotcha — `.forEach(async (x) { ... })` Does NOT Await!**: Passing an `async` callback to `Iterable.forEach` fires every iteration concurrently and returns `void` immediately without waiting! Always use `for (final x in items) { await step(x); }` for sequential async loops or `await Future.wait(items.map(step))` for concurrent ones.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A developer processes a stream with `asyncMap` that makes HTTP calls, but the stream seems to "freeze" after a few elements:
+A developer writes a sequential database migration runner, yet migrations execute out of order and `runMigrations` finishes before a single table is created. Why?
 
 ::code-wrapper{language="dart"}
 ```dart
-Stream<int> ids = Stream.fromIterable([1, 2, 3, 4, 5]);
-
-Stream<Data> dataStream = ids.asyncMap((id) async {
-  return await fetchFromApi(id);  // each takes 2s
-});
-
-void main() async {
-  await for (var data in dataStream) {
-    print(data);
-  }
+Future<void> runMigrations(List<String> sqlScripts) async {
+  sqlScripts.forEach((sql) async {
+    await db.execute(sql);
+  });
+  print('All migrations complete!');
 }
 ```
 ::
-
-What's happening and is it a bug?
 
 <details>
 <summary>Answer</summary>
 
-It's **not a bug** — it's **backpressure**. `asyncMap` awaits each Future before pulling the next element. The stream processes one element at a time: fetch(1) → 2s → emit → fetch(2) → 2s → emit → ... Total time: 10s for 5 elements.
+`Iterable.forEach` expects a synchronous `void Function(T)` callback and ignores the `Future<void>` returned by the `async` lambda! Every `db.execute(sql)` starts concurrently without waiting for the previous migration, `runMigrations` prints `'All migrations complete!'` immediately before any SQL finishes, and any database error becomes an uncaught async exception.
 
-This is `asyncMap`'s design: it applies backpressure, preventing the upstream from flooding a slow consumer. If the API call takes 2s, only one call is in-flight at a time.
-
-If you want **parallel** processing (all fetches at once), you need a different approach:
+Use a standard `for-in` loop so `await` suspends `runMigrations` itself on every step:
 
 ::code-wrapper{language="dart"}
 ```dart
-// Option 1: collect all, then Future.wait (loses streaming):
-Future<List<Data>> fetchAll(Stream<int> ids) async {
-  final idList = await ids.toList();
-  return Future.wait(idList.map(fetchFromApi));
-}
-
-// Option 2: use a bounded pool with a broadcast controller:
-Stream<Data> fetchParallel(Stream<int> ids, {int concurrency = 3}) {
-  final controller = StreamController<Data>();
-  final pool = Pool(concurrency);
-  var pending = 0;
-  var done = false;
-
-  ids.listen((id) {
-    pending++;
-    pool.withResource(() => fetchFromApi(id)).then((data) {
-      controller.add(data);
-      pending--;
-      if (done && pending == 0) controller.close();
-    });
-  }, onDone: () {
-    done = true;
-    if (pending == 0) controller.close();
-  });
-
-  return controller.stream;
+Future<void> runMigrations(List<String> sqlScripts) async {
+  for (final sql in sqlScripts) {
+    await db.execute(sql);
+  }
+  print('All migrations complete!');
 }
 ```
 ::
-
-The "freeze" is actually correct behavior — `asyncMap` serializes operations. For parallel streaming, use a pool + controller pattern. Know which semantics you need.
 
 </details>

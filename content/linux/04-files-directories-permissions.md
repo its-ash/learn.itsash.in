@@ -7,290 +7,167 @@ tags: ["files", "directories", "permissions"]
 
 # 04 — Files, Directories & Permissions
 
-**Practice goal** · Explain why a directory can be listed but a file cannot be opened.
+Every "Permission denied" error in Linux boils down to a deterministic kernel check comparing your process's effective UID, GIDs, and capabilities against the mode bits on **every directory in the path** down to the target inode. Beginners panic and slap `chmod -R 777` onto broken folders — opening massive security holes while often *still* failing to fix team collaboration or parent-directory traversal. A pro treats permissions with surgical precision: traversal (`x`) vs listing (`r`) on directories, `setgid` + default ACLs for shared folders, and targeted Linux capabilities instead of `setuid root`.
+
+**Practice goal** · Diagnose path-level permission denials and configure least-privilege shared directories and service binaries.
 
 ## Quick prediction
 
-What happens here, and why?
+A folder `secret_dir` has mode `0444` (`dr--r--r--`), and inside it sits `notes.txt` with mode `0644` (`-rw-r--r--`). As a non-root user, what happens when you run `ls secret_dir` vs `cat secret_dir/notes.txt`?
 
 ::code-wrapper{language="bash"}
 ```bash
-stat -c '%a %A' .
+mkdir secret_dir && echo "hello" > secret_dir/notes.txt
+chmod 0444 secret_dir
+ls secret_dir/
+cat secret_dir/notes.txt
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Shows directory permissions. Read lists names while execute permits traversal.
+`ls secret_dir/` prints the filename `notes.txt` (often alongside `ls: cannot access 'secret_dir/notes.txt': Permission denied` if `ls` tries to `stat` it), and `cat secret_dir/notes.txt` fails with **`Permission denied`**! On a **directory**, `r` only lets you read the list of filenames; **`x` (execute/traverse)** is required to enter the directory or access *any* inode inside it.
 
 </details>
 
-Linux permissions control who can read, write, and execute files, and who owns them. This is the foundation of filesystem-level security. This chapter covers ownership, permission bits, special bits, ACLs, capabilities, and the traps that cause "permission denied" mysteries.
+## File vs Directory Permission Bits
 
-## Ownership: Users and Groups
+Every inode stores permissions for three classes — **User/Owner (`u`)**, **Group (`g`)**, and **Others (`o`)** — each formed by summing octal bits **`r=4`**, **`w=2`**, and **`x=1`**. Crucially, those three bits mean completely different things on a regular file vs a directory:
 
-Every file has an owner (user, by UID), a group (by GID), and permissions for three classes: **owner** (user), **group**, and **others**.
+| Bit | Octal | On a Regular File | On a Directory |
+|---|---|---|---|
+| **`r`** | `4` | Read file byte contents (`cat`, `cp`) | List entry names inside (`ls`) |
+| **`w`** | `2` | Modify or truncate file contents | **Create, delete, or rename** files inside (requires `x` too!) |
+| **`x`** | `1` | Execute as a program / script | **Traverse / search**: `cd` into it or open known paths through it |
 
-::code-wrapper{language="bash"}
-```bash
-$ ls -l /etc/passwd
--rw-r--r-- 1 root root 3218 Jun 15 10:23 /etc/passwd
-└──┘└─┘└─┘ └──┘ └──┘
-  │   │   │    │     └ group (root)
-  │   │   │    └ owner (root)
-  │   │   └ permissions for others (r--)
-  │   └ permissions for group (r--)
-  └ permissions for owner (rw-)
-```
-::
+Notice a critical security rule from that table: **deleting a file checks `w` + `x` on the parent directory, NOT `w` on the file itself!** Even a `0400` root-owned file inside a user-writable directory can be deleted by that user unless the sticky bit (`+t`) is set.
 
-## Permission Bits — Meaning by File Type
-
-| Bit | Regular File | Directory |
-|---|---|---|
-| `r` | Read contents (`cat`) | List entries (`ls`) |
-| `w` | Modify contents (`echo >`) | Create/delete/rename entries inside |
-| `x` | Execute (run as program) | Enter (`cd`) / traverse (use in a path) |
-
-Key difference: **directory `x` is "traverse/search" permission**, not "execute." Without `x` on a directory, you can't `cd` into it or access files inside it by path — even if you know their names. `r` lets you list; `x` lets you actually access.
+Standard production modes to know by heart:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: demonstrate r vs x on directories
-# r but no x: can list names, can't access content
-chmod 444 somedir/
-ls somedir/               # works (lists names)
-cat somedir/file          # Permission denied (no x to traverse)
-
-# x but no r: can access by name, can't list
-chmod 111 somedir/
-cat somedir/knownfile     # works (if you know the exact name)
-ls somedir/               # Permission denied (can't list)
+chmod 0644 config.yaml      # rw-r--r-- : world-readable config / static asset
+chmod 0600 ~/.ssh/id_ed25519 # rw------- : private key or secret (.env)
+chmod 0755 deploy.sh        # rwxr-xr-x : executable script or public directory
+chmod 0700 ~/.ssh           # rwx------ : private directory (SSH refuses looser modes!)
 ```
 ::
 
-## Numeric (Octal) Mode
+### ❌ Naive vs ✅ Pro: Recursive `chmod` Without Breaking Directories
 
-Each triplet sums to 0–7:
+❌ **Naive**: Running octal `chmod -R 644 /var/www/html` strips the `x` traversal bit from every subdirectory, immediately breaking web servers and `cd`!
 
-| Octal | Symbolic | Meaning |
-|---|---|---|
-| 0 | `---` | No access |
-| 1 | `--x` | Execute/traverse |
-| 2 | `-w-` | Write |
-| 3 | `-wx` | Write + execute |
-| 4 | `r--` | Read |
-| 5 | `r-x` | Read + execute |
-| 6 | `rw-` | Read + write |
-| 7 | `rwx` | All |
+✅ **Pro**: Use **capital `X`** in symbolic mode (`u=rwX,go=rX`), which applies `x` **only to directories** (and files already executable) while keeping plain files `644`:
 
 ::code-wrapper{language="bash"}
 ```bash
-chmod 644 file     # rw-r--r-- (typical file)
-chmod 755 file     # rwxr-xr-x (typical executable/dir)
-chmod 600 file     # rw------- (private file, e.g., SSH key)
-chmod 700 dir      # rwx------ (private directory)
+chmod -R u=rwX,go=rX /var/www/html
 ```
 ::
 
-## Special Permission Bits
+## The Three Special Bits (`4000`, `2000`, `1000`)
 
-### Setuid (`4000`) — Run as Owner
+A fourth leading octal digit controls three specialized kernel behaviors:
 
-When set on an executable, it runs **as the file's owner** regardless of who invokes it:
+| Bit | Octal | Symbolic | `ls -l` Indicator | Primary Production Use |
+|---|---|---|---|---|
+| **Setuid** | `4000` | `u+s` | `rwsr-xr-x` (`S` if no `x`) | Binary executes with file **owner's UID** (e.g., `/usr/bin/sudo`). Ignored on shell scripts! |
+| **Setgid** | `2000` | `g+s` | `rwxrwsr-x` (`S` if no `x`) | On directories: new files/subdirs **inherit the directory's group** automatically |
+| **Sticky** | `1000` | `+t` | `rwxrwxrwt` (`T` if no `x`) | On shared dirs (`/tmp` = `1777`): users can only **delete/rename files they own** |
+
+Audit any server for potentially dangerous `setuid` or `setgid` binaries in one sweep:
 
 ::code-wrapper{language="bash"}
 ```bash
-ls -l /usr/bin/sudo
-# -rwsr-xr-x 1 root root ... /usr/bin/sudo
-   ↑
-   setuid (s in owner execute position)
-
-chmod 4755 program      # setuid + 755
-chmod u+s program       # symbolic
-
-# Security audit — find all setuid root binaries:
-find / -perm -4000 -type f 2>/dev/null
+find / -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null
 ```
 ::
 
-### Setgid (`2000`) — Inherit Group on Directories
+## `umask` — How New Files Get Their Default Mode
 
-On a **directory**: new files/dirs inside **inherit the directory's group** (instead of the creator's primary group). Essential for shared directories:
+When a program creates a new file, it passes base permissions `0666` for regular files (never `0777`!) and `0777` for directories, and the kernel masks off bits defined in the process's **`umask`** (`effective_mode = base & ~umask`):
+
+| `umask` | New Regular File (`0666 & ~umask`) | New Directory (`0777 & ~umask`) | When to Use |
+|---|---|---|---|
+| `0022` | `0644` (`rw-r--r--`) | `0755` (`rwxr-xr-x`) | Standard distro default |
+| `0027` | `0640` (`rw-r-----`) | `0750` (`rwxr-x---`) | Hardened servers (zero access for "others") |
+| `0077` | `0600` (`rw-------`) | `0700` (`rwx------`) | Secret generation scripts, key material |
+
+Wrap sensitive file creation in a subshell `umask 077` so the secret file is born `0600` atomically — eliminating the race-condition window between `touch` and `chmod 600`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: collaborative directory with setgid + default ACL
-sudo mkdir /shared
-sudo chown :developers /shared
-sudo chmod 2775 /shared              # setgid + rwxrwsr-x
-# Now all new files in /shared inherit the "developers" group
-# Add default ACL so new files also get group write (regardless of umask):
-sudo setfacl -d -m g:developers:rw /shared
+(umask 077 && printf 'DB_PASS=%s\n' "$SECRET" > /etc/myapp.env)
 ```
 ::
 
-### Sticky Bit (`1000`) — Restricted Deletion
+## POSIX ACLs & Collaborative Team Directories
 
-On a directory, the sticky bit means **only the file's owner (or the directory's owner, or root) can delete/rename files inside** — even if others have write permission. The canonical use is `/tmp`:
+Standard Unix permissions only support **one** owner and **one** group. POSIX Access Control Lists (`setfacl` / `getfacl`) attach fine-grained per-user and per-group rules — plus **default ACLs (`-d`)** that override a user's restrictive `022` `umask` inside shared team folders:
 
 ::code-wrapper{language="bash"}
 ```bash
-ls -ld /tmp
-# drwxrwxrwt 20 root root 4096 ... /tmp
-            ↑
-            sticky bit (t in others execute position)
-chmod 1777 /tmp         # sticky + 777
+sudo mkdir -p /srv/releases
+sudo chown root:devs /srv/releases
+sudo chmod 2770 /srv/releases                  # 2 = setgid (inherit 'devs' group)
+sudo setfacl -d -m g:devs:rwX /srv/releases    # New files auto-get group rw regardless of umask!
+sudo setfacl -m u:ci-bot:r-X /srv/releases     # Grant read-only access to ci-bot specifically
+getfacl /srv/releases                          # Inspect active & default ACLs (+ in ls -l)
 ```
 ::
 
-Without the sticky bit, since `/tmp` is world-writable (`777`), any user could delete any other user's temp files.
+## Linux File Capabilities — Modern Least Privilege
 
-## `umask` — Default Permissions
-
-`umask` is a **mask** (bits to *remove*) from the default mode:
-- Files default to `666` (rw-rw-rw-).
-- Directories default to `777` (rwxrwxrwx).
+Historically, if a web server binary needed to bind port `80` or `443` (privileged ports `< 1024`), admins ran it as `root` or made it `setuid root` — handing an attacker total machine takeover on any vulnerability. **File capabilities** grant *one* surgically scoped privilege (`cap_net_bind_service`, `cap_net_raw` for `ping`) to an unprivileged binary:
 
 ::code-wrapper{language="bash"}
 ```bash
-umask 077        # files: 600, dirs: 700 (private)
-umask 022        # files: 644, dirs: 755 (default on most systems)
-umask 002        # files: 664, dirs: 775 (shared group, e.g., team dirs)
+sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/myserver
+getcap /usr/local/bin/myserver        # Verify capability xattr
+sudo setcap -r /usr/local/bin/myserver # Strip all capabilities
 ```
 ::
-
-Calculation: `mode = default & ~umask`. `umask 022` → files `666 & ~022 = 644`, dirs `777 & ~022 = 755`.
-
-### Edge Case: `umask` Doesn't Add Execute
-
-Files are created `666 & ~umask` — never `777`. So `umask 022` gives files `644` (not executable), dirs `755`. You must `chmod +x` scripts after creating them.
-
-## ACLs (Access Control Lists)
-
-Traditional permissions have only three classes. ACLs allow per-user or per-group permissions:
-
-::code-wrapper{language="bash"bash"}
-```bash
-# Grant alice read-write, developers group read
-setfacl -m u:alice:rw file
-setfacl -m g:developers:r file
-
-# Set default ACL on a directory (inherited by new files)
-setfacl -d -m g:developers:rw /shared
-
-# View
-getfacl file
-
-# Remove all ACLs
-setfacl -b file
-```
-::
-
-In `ls -l`, a `+` after the mode indicates an ACL is present: `-rw-rw-r--+`.
-
-### Edge Case: ACLs Lost on Copy
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: cp strips ACLs and capabilities
-cp file /backup/file              # ACLs gone, capabilities gone
-# PRODUCTION: preserve everything
-cp -a file /backup/file           # preserves mode, owner, timestamps, ACLs
-rsync -A -X file /backup/         # -A ACLs, -X xattrs (full preservation)
-```
-::
-
-## File Capabilities
-
-Instead of setuid root, grant a binary **specific** capabilities (fine-grained privileges):
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: allow a binary to bind to port 80 without root
-# — safer than setuid (grants only one capability, not all root powers)
-sudo setcap 'cap_net_bind_service+ep' /usr/bin/myapp
-getcap /usr/bin/myapp                    # verify
-sudo setcap -r /usr/bin/myapp            # remove
-
-# Anti-Pattern: setuid root for the same purpose
-# sudo chmod u+s /usr/bin/myapp  → grants ALL root privileges (dangerous)
-```
-::
-
-Capabilities are stored in the `security.capability` extended attribute.
-
-## `chown` — Change Owner
-
-::code-wrapper{language="bash"}
-```bash
-sudo chown alice file          # change owner
-sudo chown alice:staff file    # change owner and group
-sudo chown :staff file         # change group only (or use chgrp)
-sudo chown -R alice:alice dir/ # recursive
-```
-::
-
-Only **root** can change the owner (`chown`). A regular user can `chgrp` to a group they belong to.
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `install -m 755 script /usr/local/bin/` to copy + set permissions in one step — `install` sets the mode explicitly (ignores `umask`), so the result is predictable. Better than `cp` + `chmod`.
-- **Idiom**: use `chmod -R` with symbolic modes, not octal — `chmod -R g+rw dir` adds group read/write without touching other bits. `chmod -R 644 dir` would remove execute from *everything* (including subdirs, breaking `cd`).
-- **Idiom**: set `umask 077` for private systems and `umask 027` for shared — `077` makes all new files `600`/`700` (only owner). `027` allows group read.
-- **Idiom**: prefer file capabilities over setuid root — `setcap cap_net_bind_service+ep ./server` lets a binary bind to port 80 without running as root.
-- **Debug**: use `namei -l /path/to/file` to see permissions on each component of a path — reveals when a "Permission denied" is due to a parent directory lacking `x`, not the file itself.
+- **Debug**: Run `namei -l /var/www/app/public/index.html` whenever a service hits a mysterious `Permission denied`. `namei -l` prints the owner, group, and `rwx` bits of **every parent directory from `/` downward**, instantly exposing when `/home/deploy` (`0700`) is blocking `nginx` from reaching `/home/deploy/app` (`0755`).
+- **Idiom**: Deploy scripts and binaries with `install -o root -g root -m 0755 ./mytool /usr/local/bin/mytool` instead of `cp` + `chown` + `chmod` — `install` sets ownership and exact permissions atomically while ignoring `umask`.
+- **Safety**: Copy backups with `cp -a` (archive) or `rsync -aAX` (`-A` preserves ACLs, `-X` preserves extended attributes including file capabilities!). Plain `cp` silently strips both ACLs and `setcap` capabilities.
+- **Idiom**: Use `chown alice: file` (trailing colon with empty group) as shorthand to set both owner *and* Alice's primary login group in one step.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Directory `x` ≠ execute**: on directories, `x` is "search/traverse" — you need it to `cd` in or access files by path. `r` alone lets you list names but not access content. `x` alone lets you access known files but not list.
-- **`rm` doesn't use the trash**: deletion is permanent. There's no undo. `rm -rf $UNSET_VAR/` with `set +u` can delete `/`. Always `set -u` in scripts.
-- **`cp` silently overwrites**: `cp important.conf old.conf.bak` — if `old.conf.bak` exists, it's replaced with no warning. Use `cp -n` (no-clobber) or `cp -i` (interactive).
-- **Symlink permissions are meaningless**: `chmod` on a symlink changes the *target's* permissions (on Linux). Symlinks always show `lrwxrwxrwx` in `ls -l`.
-- **setuid on scripts is ignored (on Linux)**: `chmod u+s script.sh` has no effect on shell scripts — the kernel ignores setuid on interpreted scripts (a security measure). Use `sudo` or a setuid C wrapper instead.
-- **Deleting a file requires write on the directory, not the file**: a file with `r--r--r--` (no write for anyone) can be deleted if its directory is writable by the user. The sticky bit (`+t`) prevents deleting others' files in a shared dir.
-- **Hard links to directories are forbidden (on most filesystems)**: `ln dir/ link` fails — ext4 disallows it to avoid filesystem loops. Use `ln -s` (symlink) for directories.
+- **Safety**: Never fix team access with `chmod 777` — any local user or compromised low-privilege container/daemon on the host can overwrite scripts or delete files there. Use `chmod 2770` + `setfacl -d`.
+- **Security**: Linux intentionally ignores the `setuid` bit (`chmod u+s`) on interpreted scripts (`#!/bin/bash`, `#!/usr/bin/env python3`) to prevent kernel race-condition exploits. Use a tightly scoped `/etc/sudoers.d/` rule instead.
+- **Debug**: An uppercase `S` or `T` in `ls -l` (like `rwSr--r--` or `rwxrwxrwT`) means the special bit (`setuid`/`setgid`/`sticky`) is set **without** the underlying `x` execute/traverse bit — almost always a misconfiguration!
+- **Debug**: When a file has POSIX ACLs (`+` at the end of `-rw-rw-r--+`), the middle group bits shown by `ls -l` actually display the **ACL mask** (maximum effective rights for named users/groups), not just the owning group! And running `chmod 640 file` modifies that ACL mask, potentially revoking your `setfacl` rules. Check `getfacl file` whenever you see `+`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A team sets up a shared directory. They run:
+An engineer runs `nginx` (as user `www-data`) to serve static assets stored inside `/home/deploy/site/index.html`. To give `nginx` access, they run:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo mkdir /shared
-sudo chown :developers /shared
-sudo chmod 777 /shared
+chmod -R 0755 /home/deploy/site
 ```
 ::
 
-Alice creates `/shared/report.txt`. Bob can read it but can't edit it. The team wanted all developers to edit each other's files. What's wrong, and what are two fixes?
+Yet `nginx` still logs `13: Permission denied` when opening `/home/deploy/site/index.html`. Why did `chmod -R 0755` fail, and how do you confirm and fix it cleanly?
 
 <details>
 <summary>Answer</summary>
 
-The problem: files created in `/shared` are owned by the **creator's primary group** (e.g., `alice`, `bob`), not `developers`. So Alice's file is `alice:alice`, and Bob (not in the `alice` group) only has **others** permissions — typically `r` (from `umask 022` → `644`). No group write for Bob.
+On modern Ubuntu/Debian/RHEL distros, user home directories (`/home/deploy`) are created with mode `0700` or `0750` (`drwx------`). Even though `/home/deploy/site` and `index.html` are `0755`, the kernel walks `/` → `/home` → **`/home/deploy`** → `site` → `index.html` and rejects `www-data` at `/home/deploy` for lacking the **`x` traversal bit**!
 
-**Fix 1 — setgid directory** (classic Unix way):
-
-::code-wrapper{language="bash"}
-```bash
-sudo chmod 2770 /shared    # setgid + rwxrws---
-```
-::
-
-Now new files inherit the `developers` group. Combined with `umask 002` (gives group write: `664`), Bob can edit Alice's files.
-
-**Fix 2 — default ACL** (more robust, doesn't depend on `umask`):
+Confirm instantly with `namei -l`:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo setfacl -d -m g:developers:rw /shared
-sudo setfacl -m g:developers:rwx /shared
+sudo -u www-data namei -l /home/deploy/site/index.html
 ```
 ::
 
-New files automatically get `group:developers:rw`, regardless of the creator's `umask`. This is the modern approach and works even if users keep `umask 022`.
+**Best Production Fix**: Move served web assets out of a private user home directory into `/srv/site` or `/var/www/site` with `0755` hierarchy. (If it *must* stay under `/home/deploy`, grant `www-data` traverse-only ACL access on `/home/deploy` without exposing directory listings: `setfacl -m u:www-data:--x /home/deploy`.)
 
-The key insight: **directory write permission lets you create/delete files, but it doesn't grant write on files created by others** — that depends on each file's own group and permissions.
 </details>

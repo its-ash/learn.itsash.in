@@ -7,148 +7,202 @@ tags: ["exercises", "projects"]
 
 # 35 — Exercises & Projects
 
-**Practice goal** · Report the first invalid input together with its row number.
+Reading Rust chapters teaches you why the borrow checker and type system exist; writing small, unforgiving exercises under `cargo test` and `cargo clippy` rewires your instincts until idiomatic Rust flows on the first try. Every drill and project below targets real engineering boundaries—ownership handoffs, fallible parsing without silent data loss, zero-cost state machines, and deadlock-free concurrency. Approach each challenge like a pro: write the edge-case tests first (empty input, non-ASCII UTF-8, `u64::MAX` boundaries), make them compile without `.unwrap()`, and compare your solution against the idiomatic reference.
+
+**Practice goal** · Lock in beginner-to-pro fluency through output-prediction drills, progressive coding exercises, and portfolio-grade systems projects.
 
 ## Quick prediction
 
-What happens here, and why?
+Suppose row `"x"` arrives in a batch of numeric strings. Compare what `collect::<Result<Vec<u8>, _>>()` returns here versus `.filter_map(|s| s.parse::<u8>().ok()).collect::<Vec<_>>()`:
 
 ::code-wrapper{language="rust"}
 ```rust
-println!("{:?}", ["1","x","3"].iter().map(|s| s.parse::<u8>()).collect::<Result<Vec<_>,_>>());
+let res: Result<Vec<u8>, _> = ["10", "x", "30"].iter().map(|s| s.parse()).collect();
+println!("{res:?}");
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Returns the first error. Filtering successful values would silently drop the invalid row.
+It short-circuits on `"x"` and prints **`Err(ParseIntError { kind: InvalidDigit })`** without even parsing `"30"`. `Result` implements `FromIterator`, turning an iterator of `Result<T, E>` into a single `Result<Vec<T>, E>`—giving you fail-fast validation instead of `filter_map`'s silent data drop.
 
 </details>
 
-Reading builds understanding; writing code builds skill. Try each exercise before opening the answer.
+## Warm-Up: Predict the Exact Output (or Compiler Error)
 
-## Warm-Up: Predict the Output
+Write down your prediction for each snippet before expanding the answers.
 
-Every line comes from a gotcha earlier in the course. Write down your answers, then check.
+### Drill A — Numbers, UTF-8 & Iterators
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let a: u8 = 200;
-    println!("{}", a.wrapping_add(100));                         // 1
+    println!("{}", 200u8.wrapping_add(100));                     // 1
+    println!("{} {}", "naïve".len(), "naïve".chars().count());   // 2
+    println!("{} {}", -17i32 % 5, (-17i32).rem_euclid(5));       // 3
+    println!("{:?}", "a,b,".split(',').collect::<Vec<_>>());     // 4
+}
+```
+::
 
-    println!("{}", "naïve".len());                               // 2
+<details>
+<summary>Answers for Drill A</summary>
 
-    let v = vec![1, 2, 3];
-    let s: i32 = v.iter().map(|x| x * x).filter(|x| x % 2 == 1).sum();
-    println!("{s}");                                             // 3
+1. **`44`** — `300 mod 256 == 44`.
+2. **`6 5`** — `'ï'` takes 2 UTF-8 bytes, so byte length is `6` while Unicode scalar count is `5`.
+3. **`-2 3`** — `%` keeps the dividend's negative sign (`-2`); `rem_euclid` produces a non-negative cyclic index (`3`).
+4. **`["a", "b", ""]`** — a trailing delimiter produces a trailing empty slice `""` (use `split_terminator(',')` if trailing delimiters shouldn't!).
 
+</details>
+
+### Drill B — Shadowing, Options & Two-Phase Evaluation
+
+::code-wrapper{language="rust"}
+```rust
+fn main() {
     let mut x = 5;
-    { let x = x + 1; let _ = x; }
+    { let x = x + 10; assert_eq!(x, 15); } // inner shadow
     x += 1;
-    println!("{x}");                                             // 4
-
-    let o: Option<i32> = None;
-    println!("{}", o.map(|n| n + 1).unwrap_or(-1));              // 5
-
-    println!("{:?}", (1..=3).rev().collect::<Vec<_>>());         // 6
-    println!("{}", -17 % 5);                                     // 7
-    println!("{:?}", "a,b,".split(',').collect::<Vec<_>>());     // 8
+    let opt: Option<i32> = None;
+    println!("{x} {}", opt.map(|n| n + 1).unwrap_or(-1));
 }
 ```
 ::
 
 <details>
-<summary>Answers</summary>
+<summary>Answer for Drill B</summary>
 
-::code-wrapper{language="bash"}
-```bash
-44            # 1  300 wraps around 256
-6             # 2  ï is 2 bytes in UTF-8
-10            # 3  squares 1, 4, 9 → odd ones 1 + 9
-6             # 4  the inner x is a shadow; the outer x goes 5 → 6
--1            # 5  map on None stays None
-[3, 2, 1]     # 6
--2            # 7  remainder takes the sign of the left side
-["a", "b", ""] # 8 a trailing separator gives an empty last piece
-```
-::
+Prints **`6 -1`**. `let x = x + 10;` inside `{ ... }` shadows `x` with a distinct local binding rather than mutating the outer `x`, so outer `x` goes `5 -> 6`. `.map(...)` on `None` is a no-op returning `None`, which `.unwrap_or(-1)` resolves to `-1`.
 
 </details>
 
-And one that doesn't compile — why?
+## Core Coding Exercises
 
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let mut stack = vec![1, 2];
-    println!("{:?} {:?}", stack.last(), stack.pop());
-}
-```
-::
+Implement each function cleanly with zero `.unwrap()` calls before opening the pro solution.
 
-<details>
-<summary>Answer</summary>
+### 1. Tuple-Match FizzBuzz
 
-`error[E0502]: cannot borrow stack as mutable because it is also borrowed as immutable`. All `println!` arguments are evaluated before printing, so the `&` from `last()` is still alive when `pop()` needs `&mut`. Print them in two statements.
-
-</details>
-
-## Beginner Exercises
-
-### 1. FizzBuzz with `match`
-
-Return `"Fizz"`, `"Buzz"`, `"FizzBuzz"` or the number as a `String` — using one `match` on a tuple.
+Write `fn fizzbuzz(n: u32) -> String` using a single exhaustive `match` on `(n % 3, n % 5)`.
 
 <details>
 <summary>Solution</summary>
 
 ::code-wrapper{language="rust"}
 ```rust
-fn fizzbuzz(n: u32) -> String {
+pub fn fizzbuzz(n: u32) -> String {
     match (n % 3, n % 5) {
-        (0, 0) => "FizzBuzz".into(),
-        (0, _) => "Fizz".into(),
-        (_, 0) => "Buzz".into(),
+        (0, 0) => String::from("FizzBuzz"),
+        (0, _) => String::from("Fizz"),
+        (_, 0) => String::from("Buzz"),
         _ => n.to_string(),
     }
 }
-
-fn main() {
-    let line: Vec<String> = (1..=15).map(fizzbuzz).collect();
-    println!("{}", line.join(" "));
-    // 1 2 Fizz 4 Buzz Fizz 7 8 Fizz Buzz 11 Fizz 13 14 FizzBuzz
-}
 ```
 ::
 
 </details>
 
-### 2. Palindrome
+### 2. Zero-Allocation Unicode Palindrome
 
-`is_palindrome("A man, a plan, a canal: Panama")` → `true`. Ignore case and punctuation. Edge cases: `""` → `true`, `"ab"` → `false`.
+Write `fn is_palindrome(s: &str) -> bool` ignoring punctuation and ASCII case (`"A man, a plan, a canal: Panama"` → `true`) **without** allocating a `Vec<char>` or `String`! *(Hint: `DoubleEndedIterator` works from both ends simultaneously.)*
 
 <details>
 <summary>Solution</summary>
 
 ::code-wrapper{language="rust"}
 ```rust
-fn is_palindrome(s: &str) -> bool {
-    let c: Vec<char> = s.chars()
-        .filter(|c| c.is_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    c.iter().eq(c.iter().rev())
+pub fn is_palindrome(s: &str) -> bool {
+    let clean = || s.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_ascii_lowercase());
+    clean().eq(clean().rev()) // compares from both ends lazily with 0 heap allocations!
 }
 ```
 ::
 
 </details>
 
-### 3. Word Frequency
+### 3. Deterministic Word Frequency
 
-Count words in a text, case-insensitive, ignoring punctuation. Return them sorted by count (highest first), then alphabetically.
+Count case-insensitive alphanumeric words in `text` and return `Vec<(String, usize)>` sorted by **descending count**, breaking ties **alphabetically**.
+
+<details>
+<summary>Solution</summary>
+
+::code-wrapper{language="rust"}
+```rust
+use std::{cmp::Reverse, collections::HashMap};
+
+pub fn word_freq(text: &str) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for raw in text.split_whitespace() {
+        let w = raw.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        if !w.is_empty() { *counts.entry(w).or_default() += 1; }
+    }
+    let mut out: Vec<_> = counts.into_iter().collect();
+    out.sort_unstable_by(|a, b| (Reverse(a.1), &a.0).cmp(&(Reverse(b.1), &b.0)));
+    out
+}
+```
+::
+
+</details>
+
+### 4. Overflow-Safe Fibonacci Iterator
+
+Implement `Iterator<Item = u64>` for `struct Fib(u64, u64)` so it yields `0, 1, 1, 2, 3, ...` and cleanly stops (`None`) right after the largest `u64` Fibonacci number instead of panicking or wrapping!
+
+<details>
+<summary>Solution</summary>
+
+::code-wrapper{language="rust"}
+```rust
+pub struct Fib(Option<(u64, u64)>);
+
+impl Fib { pub const fn new() -> Self { Self(Some((0, 1))) } }
+
+impl Iterator for Fib {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        let (curr, next) = self.0?;
+        self.0 = curr.checked_add(next).map(|sum| (next, sum));
+        Some(curr)
+    }
+}
+```
+::
+
+</details>
+
+### 5. Balanced Delimiters (`()`, `[]`, `{}`)
+
+Write `fn is_balanced(s: &str) -> bool` handling nested brackets, mismatched closers (`"(]"` → `false`), and unclosed openers (`"(("` → `false`).
+
+<details>
+<summary>Solution</summary>
+
+::code-wrapper{language="rust"}
+```rust
+pub fn is_balanced(s: &str) -> bool {
+    let mut expected = Vec::new();
+    for ch in s.chars() {
+        match ch {
+            '(' => expected.push(')'),
+            '[' => expected.push(']'),
+            '{' => expected.push('}'),
+            ')' | ']' | '}' if expected.pop() != Some(ch) => return false,
+            _ => {}
+        }
+    }
+    expected.is_empty()
+}
+```
+::
+
+</details>
+
+### 6. Line-Aware Key-Value Parser
+
+Parse `"host=db;port=5432"` into `HashMap<String, i32>`, returning `Err((row_idx, reason))` on the **first** malformed pair, bad integer, or duplicate key.
 
 <details>
 <summary>Solution</summary>
@@ -157,125 +211,87 @@ Count words in a text, case-insensitive, ignoring punctuation. Return them sorte
 ```rust
 use std::collections::HashMap;
 
-fn word_freq(text: &str) -> Vec<(String, usize)> {
-    let mut m: HashMap<String, usize> = HashMap::new();
-    for w in text.split_whitespace() {
-        let w = w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-        if w.is_empty() { continue; }
-        *m.entry(w).or_default() += 1;
-    }
-    let mut v: Vec<_> = m.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));   // HashMap order is random → sort!
-    v
-}
-
-fn main() {
-    println!("{:?}", word_freq("The cat. the DOG, the end!"));
-    // [("the", 3), ("cat", 1), ("dog", 1), ("end", 1)]
-}
-```
-::
-
-</details>
-
-### 4. Generic Stack
-
-Build `Stack<T>` with `push`, `pop -> Option<T>`, `peek -> Option<&T>`, `len`, `is_empty`.
-
-<details>
-<summary>Solution</summary>
-
-::code-wrapper{language="rust"}
-```rust
-struct Stack<T> { items: Vec<T> }
-
-impl<T> Stack<T> {
-    fn new() -> Self { Stack { items: Vec::new() } }
-    fn push(&mut self, t: T) { self.items.push(t); }
-    fn pop(&mut self) -> Option<T> { self.items.pop() }
-    fn peek(&self) -> Option<&T> { self.items.last() }
-    fn len(&self) -> usize { self.items.len() }
-    fn is_empty(&self) -> bool { self.items.is_empty() }
-}
-```
-::
-
-</details>
-
-### 5. Balanced Brackets
-
-`balanced("([]{})")` → `true`; `"(]"` → `false`; `"(("` → `false`; `""` → `true`.
-
-<details>
-<summary>Solution</summary>
-
-::code-wrapper{language="rust"}
-```rust
-fn balanced(s: &str) -> bool {
-    let mut st = Vec::new();
-    for c in s.chars() {
-        match c {
-            '(' | '[' | '{' => st.push(c),
-            ')' => if st.pop() != Some('(') { return false },
-            ']' => if st.pop() != Some('[') { return false },
-            '}' => if st.pop() != Some('{') { return false },
-            _ => {}
+pub fn parse_kv(raw: &str) -> Result<HashMap<String, i32>, (usize, &'static str)> {
+    let mut map = HashMap::new();
+    for (idx, pair) in raw.split(';').filter(|s| !s.trim().is_empty()).enumerate() {
+        let (k, v) = pair.split_once('=').ok_or((idx, "missing '='"))?;
+        let num: i32 = v.trim().parse().map_err(|_| (idx, "invalid i32"))?;
+        if map.insert(k.trim().to_string(), num).is_some() {
+            return Err((idx, "duplicate key"));
         }
     }
-    st.is_empty()   // leftover openers → unbalanced
+    Ok(map)
 }
 ```
 ::
 
 </details>
 
-## Intermediate Exercises
+## Intermediate & Systems Challenges
 
-6. **Safe parser** — `parse_kv("a=1;b=2")` → `HashMap<String, i32>`. Return a custom error enum for missing `=`, bad numbers and duplicate keys (chapter 18). Test every error case.
-7. **Iterator** — implement `Fibonacci` as an `Iterator<Item = u64>` that **stops** (returns `None`) instead of overflowing. Use `checked_add`.
-8. **Matrix** — `Matrix<const R: usize, const C: usize>` with `transpose()` and `Add` (chapter 29). Adding different sizes must not compile.
-9. **Typestate** — a `Connection<Disconnected>` → `Connection<Connected>` → `Connection<Authenticated>` where `send()` only exists on `Authenticated` (chapter 30).
-10. **Thread pool** — sum `1..=10_000_000` across 4 threads using `thread::scope` and `chunks`; compare with `rayon`'s `par_iter().sum()`.
-11. **Channels** — a producer sends 100 jobs, 3 workers process them, results come back on a second channel. Make sure the program exits (drop your senders!).
+| # | Challenge | Key Rust Concepts Practiced |
+|---|---|---|
+| **7** | **Const-Generic Matrix** (`Matrix<const R: usize, const C: usize>`) | Implement `transpose(self) -> Matrix<C, R>` and `std::ops::Add` so mismatched dimensions fail to compile (Chapter 29). |
+| **8** | **Typestate TCP Session** (`Session<Closed>` → `Connected` → `TlsReady`) | Consume `self` on transitions so `.send_bytes()` does not even exist on unencrypted sessions (Chapter 30). |
+| **9** | **Scoped Parallel Map-Reduce** | Split a 10M-element slice across `std::thread::scope` chunks without `Arc` or `.clone()`, then benchmark against `rayon` (Chapters 22 & 31). |
+| **10** | **Bounded Worker Pool with Graceful Drain** | Fan out 1,000 jobs over `std::sync::mpsc::sync_channel(32)` to 4 workers and guarantee clean termination by dropping every `Sender` (Chapter 22). |
 
-## Projects
+## Portfolio Projects (Beginner → Systems Pro)
 
-### Beginner
-
-1. **CLI to-do list** — `add`, `list`, `done`, `remove` with `clap`; save to a JSON file with `serde`. Handle a missing or corrupt file without panicking.
-2. **Guessing game** — read input in a loop, `trim()` + `parse()`, give "too high/low" hints, handle non-numbers.
-3. **Unit converter** — newtypes `Celsius`, `Fahrenheit`, `Kelvin` with `From` impls between them.
-
-### Intermediate
-
-4. **Log analyzer** — stream a large log file line by line (`BufReader::lines`), count status codes, print the top 10 IPs. Don't load the whole file.
-5. **Key-value store** — `get`/`set`/`delete` commands over TCP with `tokio`; persist to disk; handle many clients.
-6. **Markdown to HTML** — headings, bold, links, lists; snapshot-test the output.
-
-### Advanced
-
-7. **Mini interpreter** — tokenizer → parser → evaluator for arithmetic with variables. Use enums for tokens and AST nodes.
-8. **Web API** — `axum` + `sqlx` CRUD service with input validation, typed errors mapped to HTTP status codes, and integration tests.
-9. **FFI library** — expose a Rust function to C (`cdylib`, `#[unsafe(no_mangle)]`), call it from a C program, and free memory correctly (chapter 26).
+1. **Crash-Safe CLI Task Manager (Beginner)** — Build `todo add/list/done` with `clap` + `serde_json`. Write atomically via temp-file + `std::fs::rename` so power loss mid-save never corrupts the JSON store.
+2. **Streaming Multi-GB Log Profiler (Intermediate)** — Stream access logs with `BufRead::read_line` buffer reuse (zero per-line heap allocs), compute top-K endpoints via `BinaryHeap<Reverse<_>>`, and output latencies.
+3. **Async Redis-Lite TCP Server (Intermediate)** — Build a `tokio` TCP server supporting `GET`, `SET px <ms>`, and `DEL` with `Arc<RwLock<HashMap<...>>>` sharded across 16 buckets, `CancellationToken` graceful shutdown, and per-client timeouts.
+4. **Expression Compiler & Bytecode VM (Advanced)** — Lex and parse arithmetic + `let` bindings into an enum AST, compile to a compact stack-VM bytecode array, and fuzz the parser with `proptest` to prove zero panics on arbitrary byte inputs.
+5. **C-ABI Plugin Library (Advanced)** — Export a safe Rust parser over a `cdylib` C header (`#[repr(C)]`, `#[unsafe(no_mangle)]`), catch unwinding panics at the boundary with `std::panic::catch_unwind`, and verify pointer safety under `cargo +nightly miri test`.
 
 ## 💡 Tips & Tricks
 
-- **Workflow** — `cargo check` while writing, `cargo clippy` before committing, `cargo test` always.
-- **Edge cases** — for every function, test: empty input, one item, very large values, negative numbers, non-ASCII text.
-- **Learning** — after solving an exercise, read how a standard-library function does the same thing (`Vec::dedup`, `str::split`).
+- **Workflow**: Keep `cargo clippy --all-targets` and `cargo test` wired to save/pre-commit; treat every Clippy suggestion on an exercise as a mini code review from a compiler engineer.
+- **Testing**: Test five boundary inputs on every exercise: `""` (empty), `"a"` (1 item), multi-byte UTF-8 (`"🦀é"`), duplicate values, and `MIN`/`MAX` integer limits.
+- **Performance**: After passing tests, check whether you allocated an intermediate `Vec` just to iterate over it once—if so, replace `.collect::<Vec<_>>().into_iter()` with a direct iterator adapter chain.
+- **Reading Source**: Jump to standard library definitions in `rust-analyzer` (`Go to Definition` on `Vec::retain`, `Option::and_then`, or `str::split_once`)—`std` is remarkably readable Rust.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Sorting** — `HashMap` results must be sorted before you compare them in tests.
-- **Overflow** — Fibonacci, factorial and sums overflow sooner than you think; use `checked_*` or `u128`.
-- **Input** — always `trim()` text from stdin or files before `parse()`.
-- **Threads/channels** — a program that "hangs at the end" usually has an un-dropped `Sender` or an un-joined thread.
+- **Test Flakiness**: Never assert `assert_eq!(format!("{hashmap:?}"), ...)` in exercise tests—`HashMap` randomizes key order on every run. Assert against `HashMap` equality directly or sort into a `Vec` first.
+- **Windows Line Endings**: When testing CLI tools interactively on Windows, `read_line` appends `"\r\n"`, not `"\n"`. `.trim_end_matches(['\r', '\n'])` or `.trim()` handles both cleanly.
+- **Channel Deadlocks**: If Challenge 10 hangs forever after processing all 1,000 jobs, you kept the original `tx` alive in `main` after cloning `tx.clone()` for workers—`rx.recv()` waits until **zero** senders exist!
 
-## Where to Go From Here
+## 🔍 Spot the Bug
 
-- [The Rust Book](https://doc.rust-lang.org/book/) — the official guide.
-- [Rust by Example](https://doc.rust-lang.org/rust-by-example/) — short runnable examples.
-- [Rustlings](https://github.com/rust-lang/rustlings) — small exercises that fix compiler errors.
-- [Exercism Rust track](https://exercism.org/tracks/rust) — mentored practice.
-- [The Rustonomicon](https://doc.rust-lang.org/nomicon/) — for `unsafe` in depth.
-- [Asynchronous Programming in Rust](https://rust-lang.github.io/async-book/) — for async in depth.
+Why does this single-line debug print refuse to compile (`error[E0502]`), even though `stack.last()` only reads and doesn't hold a variable across statements?
+
+::code-wrapper{language="rust"}
+```rust
+fn main() {
+    let mut stack = vec![10, 20, 30];
+    println!("top={:?} popped={:?}", stack.last(), stack.pop());
+}
+```
+::
+
+<details>
+<summary>Answer</summary>
+
+`println!` expands to a macro expression that evaluates **all** format arguments left-to-right into temporaries (`match (&stack.last(), &stack.pop()) { ... }`) *before* formatting! While evaluating argument 1, `stack.last()` creates an `Option<&i32>` holding an **immutable borrow** of `stack` that stays alive until the end of `println!`—so argument 2 (`stack.pop()`, requiring `&mut stack`) collides with it (`cannot borrow stack as mutable because it is also borrowed as immutable`).
+
+Copy the `i32` (`stack.last().copied()`) or bind `pop()` on the previous line first:
+
+::code-wrapper{language="rust"}
+```rust
+fn main() {
+    let mut stack = vec![10, 20, 30];
+    let top = stack.last().copied(); // `Option<i32>` owns a copy—borrow of `stack` ends immediately!
+    println!("top={top:?} popped={:?}", stack.pop());
+}
+```
+::
+
+</details>
+
+## Where to Go Next
+
+- [The Rust Standard Library Docs](https://doc.rust-lang.org/std/) — search every method on `Option`, `Result`, `Iterator`, and `slice`.
+- [The Rust Reference](https://doc.rust-lang.org/reference/) & [The Rustonomicon](https://doc.rust-lang.org/nomicon/) — deep memory-model and `unsafe` soundness rules.
+- [Tokio Tutorial](https://tokio.rs/tokio/tutorial) — production async networking patterns, framing, and backpressure.
+- [Rustlings](https://github.com/rust-lang/rustlings) & [Exercism Rust Track](https://exercism.org/tracks/rust) — extra compiler-guided drills.

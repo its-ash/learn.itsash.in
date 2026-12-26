@@ -7,7 +7,9 @@ tags: ["functions", "scope"]
 
 # 05 — Function Internals: Hoisting, Arrow Lexical `this` & Arguments Object
 
-**Practice goal** · Distinguish an omitted flag from explicit null.
+Functions in JavaScript are first-class heap objects—you can pass them as values, return them from other functions, and attach closures to them—yet *how* you declare a function radically alters its runtime capabilities. A `function` declaration hoists completely and rebinds `this` on every call, whereas an arrow function (`=>`) strips away its own `this`, `arguments`, and `prototype` so it never hijacks context inside callbacks. Pros picture regular functions as **dynamic methods/constructors** whose receiver depends on the call site, and arrow functions as **lightweight lexical lambdas** locked permanently to their surrounding scope.
+
+**Practice goal** · Distinguish an omitted argument (`undefined`) from an explicit `null` when applying parameter defaults.
 
 ## Quick prediction
 
@@ -15,14 +17,14 @@ What happens here, and why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const fee = (rate = 5) => rate; console.log(fee(null))
+const fee = (rate = 5) => rate; console.log(fee(), fee(undefined), fee(null))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints null. Parameter defaults apply to undefined alone. Use a nullish fallback inside if needed.
+Logs `5 5 null`. Default parameter initializers trigger **only** when the passed argument is strictly `undefined` (including omitted arguments). Passing `null` counts as an explicit value and bypasses the default!
 
 </details>
 
@@ -31,510 +33,214 @@ Prints null. Parameter defaults apply to undefined alone. Use a nullish fallback
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const classify = (...args) => args.length ? args[0] === null ? 'clear' : 'set' : 'omit'
+const feeWithNullFallback = (rate) => rate ?? 5;
+console.log(feeWithNullFallback(null), feeWithNullFallback(0)); // 5 0
 ```
 ::
 
-An explicit undefined still occupies a position. Test it separately if the API treats it as omission.
+When callers might pass `null` (common with database rows or JSON payloads) and you still want the fallback while preserving `0`, apply `??` inside the body instead of relying solely on `(rate = 5)`.
 
 </details>
 
-## Function Declarations vs Expressions: Hoisting Internals
+## Declarations vs Expressions: Hoisting & Named Recursion
+
+JavaScript offers three primary ways to define callable functions, each with distinct hoisting and naming rules:
+
+| Syntax | Hoisted Before Line 1? | Own `this` & `prototype`? | Best Use Case |
+|--------|------------------------|---------------------------|---------------|
+| `function fn() {}` | **Yes** (name + body) | Yes | Top-level module helpers & hoisted mutually recursive functions. |
+| `const fn = function named() {}` | **No** (`const` sits in TDZ) | Yes | Conditional assignment or self-referencing recursion (`named` is scoped inside). |
+| `const fn = () => {}` | **No** (`const` sits in TDZ) | **No** (lexical `this`) | Callbacks, functional pipelines (`.map`, `.filter`), closures preserving outer `this`. |
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Function declaration: fully hoisted (declaration + body) ──
-// Available throughout the entire scope, even before the declaration line.
-console.log(typeof greet);  // "function" — already defined
-greet();                     // "hello" — can call before declaration
+console.log(double(4)); // 8 — declaration is ready before line 1
+// console.log(triple(4)); // ReferenceError: Cannot access 'triple' before initialization
 
-function greet() { console.log("hello"); }  // declaration: hoisted entirely
+function double(n) { return n * 2; }
+const triple = (n) => n * 3;
 ```
 ::
 
+Avoid placing `function f() {}` declarations directly inside `if / else` blocks—non-strict legacy engines hoisted block-level function declarations inconsistently ("Annex B" semantics). Assign to a `const` via ternary or a `let` variable instead:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Function expression: NOT hoisted (only the variable, in TDZ or undefined) ──
-console.log(typeof greet2);  // "undefined" (var) or ReferenceError (let/const TDZ)
-// greet2();  // TypeError: greet2 is not a function (var) or ReferenceError (let/const)
-
-var greet2 = function() { console.log("hello"); };  // expression: only the var is hoisted
-// const greet2 = () => console.log("hello");  // let/const: TDZ until this line
+const normalize = isStrict ? (s) => s.trim() : (s) => s;
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Why declarations are hoisted but expressions aren't ──
-// Function declarations are processed in the "creation phase" of the execution context:
-//   1. Variable Environment: var declarations → initialized to undefined
-//   2. Function declarations: fully created and assigned (name → function object)
-//   3. let/const: created but in TDZ (uninitialized)
-// Function expressions: the function object is created at runtime when the line executes,
-// and assigned to the variable (which was hoisted as undefined or TDZ).
-```
-::
+## Arrow Functions vs Regular Functions: `this` Binding
+
+A regular function determines `this` **dynamically at call time** (`obj.fn()` sets `this = obj`, while bare `fn()` sets `this = undefined` in strict mode). An arrow function has **no `this` slot of its own**—it resolves `this` lexically from the enclosing scope, just like any ordinary variable.
+
+That difference causes two mirror-image beginner bugs: losing `this` inside a regular callback, and losing `this` by writing an object method as an arrow function!
+
+**❌ Naive Beginner Snippet — Arrow as Object Method & Regular Function as Callback**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Named function expression (the name is only visible inside the function) ──
-const factorial = function fib(n) {
-    // `fib` is only visible inside this function (for recursion)
-    // `factorial` is visible outside (the variable it's assigned to)
-    return n <= 1 ? n : fib(n - 1) + fib(n - 2);  // recursion via the internal name
+const team = {
+  lead: 'Alice',
+  members: ['Bob'],
+  summary: () => `Lead: ${this?.lead}`, // BUG: lexical this is module/global, NOT team!
+  printAll() {
+    this.members.forEach(function (m) {
+      console.log(this?.lead, m); // BUG: bare callback call sets this = undefined!
+    });
+  },
 };
-// console.log(typeof fib);  // ReferenceError: fib is not defined (only inside)
-factorial(10);  // works — uses `factorial` from outside or `fib` from inside
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Anti-pattern: conditional function declaration (not reliable) ──
-// ❌ Function declarations inside if-blocks are hoisted in non-strict mode (inconsistent)
-if (true) {
-    function f() { return "yes"; }
-}
-// f();  // Works in some engines, not others — undefined behavior
-// ✅ Use function expressions for conditional assignment:
-let f2;
-if (true) {
-    f2 = function() { return "yes"; };
-}
-```
-::
-
-## Arrow Functions: Lexical `this` and No `arguments`
+**✅ Pro Fix — Shorthand Method Outside, Arrow Callback Inside**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Arrow function syntax variants ──
-const fn1 = (x) => x * 2;           // single param: parens optional
-const fn2 = x => x * 2;             // no parens needed for single param
-const fn3 = (a, b) => a + b;        // multiple params: parens required
-const fn4 = () => 42;               // no params: empty parens required
-const fn5 = (a, b) => {             // block body: needs return
-    const sum = a + b;
-    return sum;
+const team = {
+  lead: 'Alice',
+  members: ['Bob'],
+  summary() { return `Lead: ${this.lead}`; }, // dynamic method binds this = team
+  printAll() {
+    this.members.forEach((m) => console.log(this.lead, m)); // arrow inherits printAll's this
+  },
 };
-const fn6 = (a, b) => ({ x: a, y: b });  // returning object literal: wrap in parens
+console.log(team.summary()); // "Lead: Alice"
 ```
 ::
 
+**Why it works**: `team.printAll()` binds `this` to `team` inside `printAll`'s Execution Context, and the inner arrow callback closes directly over that lexical `this` without creating a competing binding.
+
+Because arrows lack `[[Construct]]` and `.prototype`, calling `new (() => {})()` throws `TypeError: ... is not a constructor`.
+
+## Rest Parameters (`...args`) vs Legacy `arguments`
+
+Regular functions expose an array-like `arguments` object, whereas arrow functions do not bind `arguments` at all. Modern JavaScript replaces `arguments` everywhere with **rest parameters (`...args`)**:
+
+**❌ Naive Beginner Snippet — Array-Like `arguments` Without Array Methods**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Arrow functions have LEXICAL `this` (inherited from enclosing scope) ──
-// Regular functions: `this` is determined by HOW the function is called
-// Arrow functions: `this` is determined by WHERE the function is defined (lexical)
-
-function Counter() {
-    this.count = 0;
-
-    // ── Regular function: `this` is lost when used as a callback ──
-    setInterval(function() {
-        this.count++;           // ✗ `this` is NOT the Counter instance here
-        // In a regular function called by setInterval, `this` is the global object
-        // (or undefined in strict mode) — NOT the Counter instance
-    }, 1000);
-
-    // ── Arrow function: `this` is lexically inherited from Counter ──
-    setInterval(() => {
-        this.count++;           // ✓ `this` IS the Counter instance (lexical)
-    }, 1000);
+function sumAll() {
+  // return arguments.reduce((a, b) => a + b, 0); // TypeError: arguments.reduce is not a function
+  return Array.from(arguments).reduce((a, b) => a + b, 0);
 }
 ```
 ::
 
+**✅ Pro Fix — Rest Parameters Yield a Real `Array` Immediately**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Arrow functions have NO `arguments` object ──
-function regular() {
-    console.log(arguments);  // [Arguments] { '0': 1, '1': 2 } — array-like
+const sumAll = (...nums) => nums.reduce((a, b) => a + b, 0);
+console.log(sumAll(10, 20, 30)); // 60
+```
+::
+
+**Why it works**: `...nums` allocates a genuine `Array` instance directly from the call stack arguments, works identically in arrow and regular functions, and avoids V8's sloppy-mode `arguments` aliasing overhead (where mutating `arguments[0]` silently mutated named parameters!).
+
+## Default Parameters: Call-Time Evaluation & Parameter TDZ
+
+Default parameter expressions are evaluated **fresh on every call** (never shared across invocations like Python's mutable default lists!), and they execute left-to-right inside their own intermediate scope:
+
+::code-wrapper{language="javascript"}
+```javascript
+const append = (item, list = []) => (list.push(item), list);
+console.log(append('a'), append('b')); // ['a'] ['b'] — fresh [] created per call!
+```
+::
+
+Because parameter defaults evaluate left-to-right, an earlier parameter cannot reference a later parameter before it is initialized—doing so hits the **Parameter TDZ**:
+
+::code-wrapper{language="javascript"}
+```javascript
+const range = (start, end = start + 5) => [start, end]; // OK: start already initialized
+const broken = (a = b, b = 1) => [a, b];
+// broken(undefined, 2); // ReferenceError: Cannot access 'b' before initialization
+```
+::
+
+When accepting an options object with destructured defaults, always add `= {}` at the end so calling the function with zero arguments does not crash trying to destructure `undefined`:
+
+::code-wrapper{language="javascript"}
+```javascript
+function connect({ host = 'localhost', port = 5432 } = {}) {
+  return `${host}:${port}`;
 }
-regular(1, 2);
-
-const arrow = () => {
-    // console.log(arguments);  // ReferenceError: arguments is not defined
-    // Arrow functions don't have their own `arguments` — they use the enclosing scope's
-};
-// ✅ Use rest params instead (...args):
-const arrow2 = (...args) => console.log(args);  // [1, 2] — a real Array
-arrow2(1, 2);
+console.log(connect()); // "localhost:5432"
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Arrow functions have NO `new.target`, NO `prototype`, can't be constructors ──
-const Arrow = () => {};
-// new Arrow();  // TypeError: Arrow is not a constructor
-console.log(Arrow.prototype);  // undefined (arrows have no prototype)
-```
-::
+## IIFEs (Immediately Invoked Function Expressions) Today
 
-## Anti-Pattern: Arrow Functions as Object Methods
+Before ES6 `let`/`const` and ES Modules, wrapping code in `(function () { ... })()` was the only way to keep `var` bindings from leaking onto `window`. Today, ES modules isolate top-level scope automatically, and `{ ... }` blocks isolate `const`/`let`—yet IIFEs remain handy when computing a complex multi-branch `const` expression inline:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ❌ NAIVE — arrow function as method loses `this` (lexical, not dynamic)
-const obj = {
-    name: "Alice",
-    greet: () => console.log(`Hi, ${this.name}`),  // this is NOT obj (lexical → outer)
-    // this.name is undefined or window.name (the enclosing scope's this)
-};
-obj.greet();  // "Hi, undefined" (arrow's `this` is the module/global scope, not obj)
-
-// ✅ CORRECT — regular function or shorthand method syntax for methods
-const obj2 = {
-    name: "Alice",
-    greet() { console.log(`Hi, ${this.name}`); },  // method shorthand: dynamic `this`
-};
-obj2.greet();  // "Hi, Alice" (this is obj2 when called as obj2.greet())
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Arrow functions ARE correct for callbacks INSIDE methods ──
-const obj3 = {
-    name: "Alice",
-    friends: ["Bob", "Charlie"],
-    greetFriends() {
-        // `this` here is obj3 (regular method call)
-        this.friends.forEach(friend => {
-            // Arrow inside method: `this` is lexically inherited from greetFriends
-            console.log(`${this.name} greets ${friend}`);  // ✓ this.name = "Alice"
-        });
-    },
-};
-obj3.greetFriends();  // "Alice greets Bob" / "Alice greets Charlie"
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Rules for arrow vs regular function ──
-// Use ARROW when:
-//   - You need lexical `this` (callbacks, closures, array methods inside a class/method)
-//   - You don't need `arguments`, `this`, or `new`
-//   - Concise one-liners (map, filter, reduce callbacks)
-// Use REGULAR when:
-//   - Object methods (need dynamic `this`)
-//   - Constructors (need `new`)
-//   - You need `arguments` (or use rest params instead)
-//   - Event handlers that use `this` (e.g., this.value, this.dataset)
-```
-::
-
-## `arguments` Object vs Rest Parameters
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── arguments: array-LIKE (not a real Array) — available in regular functions ──
-function sum() {
-    console.log(arguments.length);     // 3
-    console.log(arguments[0]);         // 1
-    // arguments.map(x => x * 2);  // ✗ TypeError: arguments.map is not a function
-    // arguments is NOT an Array — no .map, .filter, .reduce, etc.
-
-    // Convert to real array (pre-ES6):
-    const args = Array.prototype.slice.call(arguments);
-    // or: Array.from(arguments);
-    return args.reduce((a, b) => a + b, 0);
-}
-sum(1, 2, 3);  // 6
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Rest parameters (...args): a REAL Array — always prefer this ──
-function sumRest(...args) {
-    console.log(args.length);           // 3
-    console.log(args.map(x => x * 2));  // [2, 4, 6] — real Array, all methods available
-    return args.reduce((a, b) => a + b, 0);
-}
-sumRest(1, 2, 3);  // 6
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Rest params must be LAST; can coexist with named params ──
-function log(first, second, ...rest) {
-    console.log(first, second, rest);
-}
-log(1, 2, 3, 4, 5);  // 1 2 [3, 4, 5]
-
-// ── arguments is dynamic (tracks the caller's arguments); rest params are static ──
-function dynamic() {
-    console.log(arguments[0]);  // 1
-    arguments[0] = 99;           // mutating arguments mutates the caller's argument!
-    // (Only in non-strict mode. In strict mode, arguments is a copy.)
-}
-let x = 1;
-dynamic(x);
-console.log(x);  // 99 (non-strict) or 1 (strict — arguments is a copy)
-```
-::
-
-## Default Parameters and the TDZ
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Default parameters: evaluated at CALL TIME (not definition time) ──
-function greet(name = "World", greeting = "Hello") {
-    console.log(`${greeting}, ${name}!`);
-}
-greet();          // "Hello, World!" (both defaults)
-greet("Alice");   // "Hello, Alice!" (greeting uses default)
-greet("Alice", "Hi");  // "Hi, Alice!"
-greet(undefined, "Hi");  // "Hi, World!" (undefined triggers default, not null)
-
-// ⚠️ null does NOT trigger default (only undefined does)
-greet(null, "Hi");  // "Hi, null!" (null is kept, not replaced with "World")
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Default params can reference earlier params (left-to-right) ──
-function createRange(start, end = start + 10) {
-    return [start, end];
-}
-createRange(5);  // [5, 15] — end defaults to start + 10
-
-// ── ⚠️ Later params can't be referenced by earlier defaults (TDZ) ──
-function bad(a = b, b = 10) {  // b is in TDZ when a's default is evaluated
-    return a + b;
-}
-// bad();  // ReferenceError: Cannot access 'b' before initialization (TDZ)
-bad(undefined, 20);  // works: a=undefined→b's default? No, a=undefined → a's default=b→TDZ!
-// Actually: bad(undefined, 20) → a's default is `b`, but b=20 is passed, so a=b=20? No:
-// When a=undefined triggers a's default (b), b is not yet initialized (TDZ) → ReferenceError
-bad(1);  // a=1, b=10 (b's default, no TDZ issue since a has a value)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Default param with function (evaluated at call time, not definition) ──
-function withDate(data, timestamp = Date.now()) {
-    return { data, timestamp };
-}
-// Each call gets a fresh Date.now() (default evaluated at call time, not definition)
-
-// ── Default param with destructuring ──
-function process({ port = 3000, host = "localhost" } = {}) {
-    // The = {} default is for the WHOLE parameter (if no arg is passed)
-    console.log(`${host}:${port}`);
-}
-process();          // "localhost:3000" (entire param defaults to {})
-process({});        // "localhost:3000" (empty object → inner defaults)
-process({ port: 8080 });  // "localhost:8080"
-```
-::
-
-## IIFE: Immediately Invoked Function Expression
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── IIFE: creates a private scope, runs immediately (pre-ES6 module pattern) ──
-// Pre-ES6, there were no block-scoped variables (only var, which is function-scoped).
-// IIFEs were used to create private scopes and avoid polluting the global namespace.
-
-// ── Standard IIFE ──
-(function() {
-    var privateVar = "secret";  // not accessible outside the IIFE
-    console.log("runs immediately");
+const envTier = (() => {
+  if (port === 443) return 'prod';
+  if (port === 8443) return 'staging';
+  return 'local';
 })();
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Arrow IIFE ──
-(() => {
-    const privateVar = "secret";
-    console.log("runs immediately");
-})();
-
-// ── IIFE with parameters ──
-(function(name, greeting) {
-    console.log(`${greeting}, ${name}!`);
-})("Alice", "Hello");
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Module pattern: IIFE returning an object (revealing module pattern) ──
-const Counter = (function() {
-    let count = 0;  // private (closure over the IIFE's scope)
-
-    return {
-        increment: () => ++count,
-        decrement: () => --count,
-        getCount: () => count,  // public API exposing private state
-        // count is only accessible through these methods (encapsulation)
-    };
-})();
-Counter.increment();
-Counter.getCount();  // 1
-// Counter.count;  // undefined — not accessible (private)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Modern: ES modules replace IIFEs for scope isolation ──
-// Each ES module has its own scope — no need for IIFEs for privacy.
-// IIFEs are still useful for:
-//   - One-off scope isolation in non-module scripts
-//   - Avoiding global pollution in bookmarklets/inline scripts
-//   - Creating async scopes: (async () => { await ... })();
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Named function expression for better stack traces ──
-const handler = function handleClick(event) {
-    // "handleClick" appears in stack traces (instead of "anonymous")
-    // Also accessible inside for recursion
-    console.log("clicked");
-};
-// Unnamed arrow functions show as "(anonymous)" in stack traces — harder to debug.
-```
-::
+- **Debug**: Assign functions to descriptive `const` variables (`const parseToken = (raw) => ...`)—modern engines infer `parseToken.name === 'parseToken'`, giving you clear stack traces instead of `(anonymous)`.
+- **Idiom**: Enforce required parameters cleanly without boilerplate `if` checks by throwing from a default parameter helper:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Currying with arrow functions ──
-const add = a => b => a + b;  // add(1)(2) = 3 (curried)
-const add5 = add(5);          // partial application: add5(10) = 15
-
-// ── Callback to promise (promisify a callback-style function) ──
-function promisify(fn) {
-    return (...args) => new Promise((resolve, reject) => {
-        fn(...args, (err, result) => err ? reject(err) : resolve(result));
-    });
-}
-// const readFile = promisify(fs.readFile);
-// const content = await readFile("file.txt", "utf8");
+const req = (name) => { throw new TypeError(`Missing required argument: ${name}`); };
+const fetchUser = (id = req('id')) => `/users/${id}`;
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── `call` and `apply` for explicit `this` binding ──
-function greet(greeting) { return `${greeting}, ${this.name}`; }
-const user = { name: "Alice" };
-greet.call(user, "Hi");     // "Hi, Alice" — call: args one by one
-greet.apply(user, ["Hi"]);  // "Hi, Alice" — apply: args as array
-const bound = greet.bind(user);  // bind: creates new function with fixed `this`
-bound("Hello");  // "Hello, Alice"
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── `bind` for partial application ──
-const add = (a, b) => a + b;
-const add10 = add.bind(null, 10);  // first arg fixed to 10
-add10(5);  // 15
-```
-::
+- **Clarity**: `fn.length` reports the number of parameters *before* the first default or rest parameter (`((a, b = 1, c) => {}).length === 1`). Keep that in mind when passing functions to arity-inspecting currying utilities!
+- **Performance**: Avoid `.bind(this)` inside hot render loops when a class field or outer method already holds a stable function reference—each `.bind()` allocates a brand-new exotic bound function object on the heap.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Arrow function returning object literal needs parentheses ──
-const makeObj = () => { x: 1 };  // ⚠️ returns undefined! {x:1} is a block, not object
-const makeObj2 = () => ({ x: 1 });  // ✓ parentheses force object literal return
-console.log(makeObj());   // undefined
-console.log(makeObj2());  // { x: 1 }
-
-// ── Function declarations are hoisted; expressions are not ──
-hoisted();  // works (declaration hoisted)
-function hoisted() {}
-
-// notHoisted();  // TypeError: notHoisted is not a function
-var notHoisted = function() {};
-```
-::
+- **Arrow Returning an Object Literal Needs Parentheses**: After `=>`, a bare `{` starts a **function body block**, not an object literal! `{ id: 1 }` parses `id:` as a statement label and returns `undefined` silently:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `this` in a regular function depends on the call site ──
-function showThis() { console.log(this); }
-showThis();          // global object (or undefined in strict mode)
-const obj = { showThis };
-obj.showThis();     // obj (method call — `this` is the receiver)
-showThis.call({});  // {} (explicit binding via .call)
+const brokenUser = (id) => { id: id };   // returns undefined! (label + expression)
+const validUser  = (id) => ({ id: id }); // returns { id }
 ```
 ::
+
+- **`.call` / `.apply` / `.bind` Cannot Override an Arrow's `this`**: Because an arrow function has no internal `this` binding, `arrowFn.call({ x: 1 }, arg)` silently ignores `{ x: 1 }` and only forwards `arg`.
+- **Passing Callback Directly to `.map(parseInt)`**: `[ '10', '10', '10' ].map(parseInt)` returns `[10, NaN, 2]` because `.map` passes `(value, index, array)` and `parseInt(str, radix)` interprets the array index (`0`, `1`, `2`) as the numeric base! Wrap unary callbacks explicitly: `.map((s) => Number.parseInt(s, 10))`.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Arrow function `this` is locked at definition, not call time ──
-const obj = {
-    name: "Alice",
-    arrow: () => console.log(this),  // `this` is the module/global scope
-    regular() { console.log(this); },  // `this` is obj when called as obj.regular()
-};
-obj.arrow();   // global object (or undefined in strict mode) — NOT obj
-obj.regular();  // obj — dynamic `this`
+console.log(['10', '10', '10'].map(parseInt));                  // [10, NaN, 2]
+console.log(['10', '10', '10'].map((s) => Number.parseInt(s, 10))); // [10, 10, 10]
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Default param TDZ: later params can't be referenced by earlier defaults ──
-function f(a = b, b = 2) { return [a, b]; }
-// f();  // ReferenceError: Cannot access 'b' before initialization
-f(1);  // [1, 2] (a has a value, b uses default — no TDZ)
-f(undefined, 3);  // ReferenceError (a=undefined → tries b's default → TDZ)
-
-// ── `arguments` is NOT available in arrow functions ──
-const arrow = () => arguments;  // ReferenceError (or uses enclosing function's arguments)
-// Use ...args (rest params) in arrow functions instead.
-```
-::
+- **Parameter Scope Shadowing Trap**: When a function uses default parameters, its parameter list gets an intermediate scope between the outer scope and body. A default expression like `(x, fn = () => x)` closes over the *parameter* `x`, unaffected by any `var x` inside the body.
 
 ## 🧠 Quick Quiz
 
-What does this output?
+What do these three lines output?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const obj = {
-    name: "Alice",
-    greet: () => `Hello, ${this.name}`,
-    greet2() { return `Hello, ${this.name}`; },
-};
-console.log(obj.greet());
-console.log(obj.greet2());
+const makeItem = (name) => { label: name };
+const countArgs = (a, b = 2, ...rest) => [countArgs.length, rest.length];
+
+console.log(makeItem('book'));
+console.log(countArgs(10, undefined, 30, 40));
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="javascript"}
-```javascript
-"Hello, undefined"    // greet: arrow function — `this` is lexical (module scope), not obj
-"Hello, Alice"        // greet2: regular method — `this` is obj (method call)
-```
-::
-
-Arrow functions don't have their own `this` — they inherit it from the enclosing scope (the module/global scope, where `this` is `undefined` in strict mode or the global object in sloppy mode). `this.name` is therefore `undefined.name` → `undefined`.
-
-Regular methods (shorthand syntax) have dynamic `this` — when called as `obj.greet2()`, `this` is `obj`, so `this.name` is `"Alice"`.
-
-**The lesson**: never use arrow functions for object methods that need `this`. Use shorthand method syntax (`method() { ... }`) or regular function expressions.
+1. `undefined` — `{ label: name }` has no wrapping parentheses, so JavaScript parses `{ ... }` as a block body containing a labeled statement `label: name` with no `return`. Wrap it as `({ label: name })`.
+2. `[1, 2]` — `Function.prototype.length` counts only declared parameters **before** the first parameter with a default value (`a` -> `1`), while `...rest` collects the two extra trailing arguments (`[30, 40]` -> `2`).
 
 </details>

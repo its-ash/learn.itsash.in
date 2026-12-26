@@ -7,183 +7,175 @@ tags: ["colors", "units"]
 
 # 04 — Color Spaces, Units & the Fluid Math of CSS
 
-**Practice goal** · Double the text size without doubling its outer gap.
+Every pixel on screen comes down to two calculations: **what color value it paints** and **what length unit sizes it**. Beginners reach for `px`, `100vh`, and `hsl()` everywhere, then wonder why zooming breaks accessibility, mobile address bars chop off hero buttons, and a "50% lightness" yellow looks blinding compared to a "50% lightness" blue. A pro knows **what every CSS unit resolves against** and models design tokens in **perceptually uniform `oklch()`** paired with bounded fluid math (`clamp()`, `min()`, `max()`).
+
+**Practice goal** · Build accessible fluid scales with `rem` + `clamp()`, fix mobile viewport clipping with `dvh`, and derive consistent tints in `oklch()`.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+If the parent element has `font-size: 16px`, how many pixels of `padding` does `.badge` receive?
 
 ::code-wrapper{language="css"}
 ```css
-.title { font-size: 2em; padding: 1em; }
+.badge { font-size: 2em; padding: 1em; }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Gives 32px of padding with a 16px parent. Padding uses the resulting font size.
+**`32px` of padding** (not `16px`!). On the `font-size` property itself, `em` resolves against the **parent's** `font-size` (`2 × 16px = 32px`). On **every other property** (`padding`, `margin`, `border-radius`, `width`), `em` resolves against the **element's own computed `font-size`** (`1 × 32px = 32px`). Use `1rem` if you want `16px` regardless of `.badge`'s text size.
 
 </details>
 
-CSS has a unit system and a color system. Most bugs in both come from not knowing *what the unit is relative to* (rem→root, em→parent, %→parent's same-axis dimension, vw→viewport including scrollbar) and not knowing *that HSL lightness is a lie* (50% lightness varies in perceived brightness across hues). This chapter engineers both.
+## Perceptually Uniform Color: Why `oklch()` Replaces `hsl()`
 
-## Color — the perceptually uniform truth
+In `hsl()`, "50% Lightness" is purely mathematical sRGB math, not human vision: `hsl(60 100% 50%)` (yellow) has ~0.93 perceived luminance while `hsl(240 100% 50%)` (blue) has ~0.32 — unreadable contrast swings if you swap brand hues!
 
-::code-wrapper{language="css"}
-```css
-:root {
-  --c-primary: oklch(0.62 0.18 245);       /* L=0-1, C=chroma 0-0.37, H=0-360. Perceptually uniform. */
-  --c-primary-hover: color-mix(in oklch, var(--c-primary) 85%, white 15%);  /* derive tint at runtime */
-  --c-danger: oklch(0.62 0.22 25);         /* same L as primary → SAME perceived brightness. HSL can't do this. */
-  --c-on-primary: oklch(0.98 0 0);         /* near-white, zero chroma → grayscale */
-}
-/* Why OKLCH: hsl(60,100%,50%) yellow looks WAY brighter than hsl(240,100%,50%) blue
-   at the "same" 50% lightness. OKLCH's L axis is perceptually uniform — 0.62 looks
-   equally bright whether the hue is blue, red, or green. Deriving palettes by
-   tweaking L is now mathematically sound. */
-```
-::
+`oklch(L C H)` separates **Perceptual Lightness (`0` to `1`)**, **Chroma (`0` to ~`0.37`)**, and **Hue (`0` to `360`)** so two colors with `L = 0.62` appear equally bright to the human eye across every hue.
 
-### Anti-pattern: HSL for derived palettes
-
-::code-wrapper{language="css"}
-```css
-/* ❌ HSL lightness is NOT perceptual. These two "50% lightness" colors look wildly different: */
---yellow: hsl(60, 100%, 50%);   /* appears near-white-bright */
---blue:   hsl(240, 100%, 50%);  /* appears mid-dark */
-/* Deriving a "lighter" shade by bumping lightness 10% gives inconsistent results per hue. */
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ OKLCH: same L = same perceived brightness. Tint/shade derivation is uniform. */
---base:  oklch(0.62 0.18 245);
---tint:  oklch(0.72 0.14 245);   /* +0.10 L → consistent perceptual lightening */
---shade: oklch(0.52 0.16 245);   /* -0.10 L → consistent perceptual darkening */
-```
-::
-
-## `opacity` vs `rgba` — what gets transparent
-
-::code-wrapper{language="css"}
-```css
-.card { opacity: 0.5; }               /* ENTIRE element + ALL children → 50% transparent. Text too. */
-.card { background: rgb(0 0 0 / 0.5); } /* only the background color is 50% transparent. Children opaque. */
-/* Use rgb()/oklch() with alpha for semi-transparent surfaces. Use opacity only when you
-   mean the whole subtree (including text) should fade. opacity < 1 also creates a stacking context. */
-```
-::
-
-## Units — what each is relative to
-
-::code-wrapper{language="text"}
-```text
-px    → CSS pixels (1/96 inch). Absolute. Ignores user font-size setting (a11y issue for text).
-em    → parent's font-size. COMPOUNDS: 1.2em inside 1.2em = 1.44× root. Trap for nested components.
-rem   → root (html) font-size. Does NOT compound. Consistent. Use for font-size and spacing.
-%     → parent's SAME-AXIS dimension. width:% → parent width. height:% → parent height (needs defined parent height).
-vw/vh → 1% of viewport. ⚠️ 100vw INCLUDES scrollbar on desktop → horizontal overflow.
-dvh/dvw → dynamic viewport (adjusts when mobile address bar shows/hides). Use instead of vh/vw.
-svh   → smallest viewport (all browser chrome visible). Stable, no jump.
-lvh   → largest viewport (all chrome hidden). = old vh behavior.
-ch    → width of "0" glyph in current font. Use for max-width:60ch (reading measure).
-cqw/cqi → 1% of query container's inline size. Container-relative fluid type.
-```
-::
-
-### Anti-pattern: em for font-size in nested components
-
-::code-wrapper{language="css"}
-```css
-/* ❌ em compounds through nesting → 1.2 × 1.2 × 1.2 = 1.728× in a deeply nested structure */
-.card { font-size: 1.2em; }       /* 1.2× parent */
-.card .body { font-size: 1.2em; } /* 1.2× .card → 1.44× root */
-.card .body p { font-size: 1.2em; } /* 1.728× root — unintended escalation */
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ rem is root-relative → never compounds regardless of nesting depth */
-.card { font-size: 1.125rem; }       /* 18px (at 16px root) */
-.card .body { font-size: 1rem; }     /* 16px — stays at root regardless of nesting */
-/* Use em ONLY for component-internal spacing that should scale with the element's own font-size. */
-```
-::
-
-## `calc()`, `min()`, `max()`, `clamp()` — the responsive math engine
+### ❌ Naive: `hsl()` palette shifts contrast wildly across hues
 
 ::code-wrapper{language="css"}
 ```css
 :root {
-  /* Fluid type: clamp(min, preferred, max). The preferred formula scales with viewport.
-     No media queries. Bounds ensure a11y (never below 1rem = respects user setting). */
-  --font-body: clamp(1rem, 0.9rem + 0.5vw, 1.25rem);
-  --fluid-space: clamp(1rem, 2vw + 1rem, 3rem);
-
-  /* calc mixes units. ⚠️ spaces required around + and - or it's invalid. */
-  --sidebar-offset: calc(100% - var(--sidebar-w) - var(--gap));
-  --neg-calc: calc(var(--n) * 1px);  /* multiply unitless var by 1px to add a unit */
-}
-.layout {
-  /* min(): picks the smaller → caps at 600px but shrinks on narrow screens */
-  width: min(100%, 600px);
-  /* max(): picks the larger → floor at 1rem, grows with viewport */
-  font-size: max(1rem, 2vw);
+  --warn-bg: hsl(55 95% 50%);   /* blindingly bright: white text fails WCAG contrast! */
+  --info-bg: hsl(240 95% 50%);  /* dark royal blue: white text passes easily */
 }
 ```
 ::
 
-### The fluid container pattern (no breakpoints)
+### ✅ Pro: `oklch()` + `color-mix()` for predictable contrast & runtime tints
 
 ::code-wrapper{language="css"}
 ```css
-.container {
-  /* fill viewport, cap at 1200px, center. The only responsive container you need. */
-  width: min(100% - 2rem, 1200px);
+:root {
+  --brand: oklch(0.58 0.19 255);
+  --danger: oklch(0.58 0.21 25); /* identical 0.58 perceptual lightness as --brand! */
+  --brand-hover: color-mix(in oklch, var(--brand) 85%, black);
+  --brand-soft: color-mix(in oklch, var(--brand) 14%, transparent);
+}
+```
+::
+
+## Subtree `opacity` vs Alpha Channel Transparency
+
+Setting `opacity` fades the **entire element subtree** (text, icons, children) and creates a new stacking context; an alpha channel (`oklch(L C H / alpha)` or `rgb(r g b / alpha)`) makes **only that single paint property** translucent.
+
+::code-wrapper{language="css"}
+```css
+.card--faded   { opacity: 0.5; }                         /* ❌ dims child text too! */
+.card--glass   { background: oklch(0.2 0.02 250 / 0.6); } /* ✅ crisp opaque child text */
+.icon-matching { fill: currentColor; }                    /* inherits text `color` automatically */
+```
+::
+
+## CSS Units Reference: What Each Unit Resolves Against
+
+| Unit | Relative To | Pro Rule of Thumb |
+|---|---|---|
+| `rem` | Root (`<html>`) `font-size` (default `16px`) | **Default choice** for `font-size`, spacing tokens, and media queries (respects user zoom/font prefs) |
+| `em` | Parent `font-size` (for `font-size`), or **own** `font-size` (all other properties) | Great for pill badge padding (`0.25em 0.6em`) or inline SVG icons (`1em`); **avoid** on nested font sizes |
+| `px` | 1 CSS reference pixel (`1/96th` inch) | Borders (`1px`), hairlines, shadow offsets — **never** lock body `font-size` in `px` |
+| `%` | Parent's **same-axis** dimension *(except vertical margin/padding → parent width!)* | `width: 100%` works anywhere; `height: 100%` fails if parent is `height: auto` |
+| `vw` / `vh` | Legacy viewport width / large viewport height | ⚠️ `100vw` includes desktop scrollbar width; `100vh` clips behind mobile URL bars |
+| `dvh` / `svh` | **Dynamic** (`dvh`) or **Small** (`svh`) viewport height | Use `min-block-size: 100dvh` for full-screen mobile heroes and modals |
+| `ch` | Width of the `"0"` glyph in the element's font | Use `max-inline-size: 65ch` on articles for ideal 60–70 character reading lines |
+| `cqi` | `1%` of a `@container`'s inline size | Component-level fluid typography inside cards and sidebars |
+
+### ❌ Naive: Nested `em` typography compounds exponentially
+
+::code-wrapper{language="css"}
+```css
+.panel { font-size: 1.2em; }      /* 19.2px */
+.panel .list { font-size: 1.2em; } /* 1.2 × 1.2 = 23.04px — accidental escalation! */
+```
+::
+
+### ✅ Pro: `rem` for font sizes, `em` only for local proportional padding
+
+::code-wrapper{language="css"}
+```css
+.panel { font-size: 1.125rem; }            /* always 18px at 16px root */
+.panel .chip { font-size: 0.875rem; padding: 0.25em 0.75em; } /* never compounds */
+```
+::
+
+## Fluid Math: `calc()`, `min()`, `max()`, and `clamp()`
+
+`clamp(MIN, PREFERRED, MAX)` smoothly scales values between a minimum floor and maximum ceiling without breakpoint jumps.
+
+::code-wrapper{language="css"}
+```css
+:root {
+  /* Always include `rem` inside the preferred term so browser text-only zoom still scales! */
+  --text-h1: clamp(1.75rem, 1.2rem + 2.5vw, 3.25rem);
+  --space-section: clamp(2rem, 1rem + 4vw, 5rem);
+}
+
+.content-shell {
+  inline-size: min(100% - 2rem, 72rem); /* fluid 1rem side gutters below 72rem, capped above */
   margin-inline: auto;
 }
 ```
 ::
 
-## `currentColor` — the inheritance bridge
+To convert a unitless CSS custom property (`--cols: 3`) into pixels or percentages inside `calc()`, multiply by `1` of the target unit:
 
 ::code-wrapper{language="css"}
 ```css
-.icon { fill: currentColor; }  /* SVG fill tracks the element's computed `color` → recolor via color */
-.link { color: var(--c-primary); }
-.link .icon { fill: currentColor; }  /* icon matches link color automatically. No separate --icon-color. */
+.bar { inline-size: calc(var(--score) * 1%); }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: `oklch()` + `color-mix()` replaces every preprocessor color function — `color-mix(in oklch, var(--c) 80%, white)` derives a tint at runtime, cascades, and is JS-accessible. No `lighten()` mixin needed.
-- **Idiom**: `clamp(1rem, 0.5rem + 2vw, 3rem)` for fluid type — the `0.5rem + 2vw` preferred value gives a linear ramp; the rem-based bounds respect the user's browser font-size setting (px bounds don't).
-- **Idiom**: `dvh` for mobile full-height sections — `100vh` on mobile includes the address bar's potential space → content hidden behind chrome. `100dvh` adjusts dynamically. `100svh` for the stable smallest case.
-- **Idiom**: `ch` for text measure — `max-width: 65ch` gives ~65 characters per line, the optimal reading width, regardless of font size. Better than a fixed px max-width.
+- **Accessibility**: Never write `clamp(1.5rem, 4vw, 3rem)` with a pure `vw` middle argument — if `4vw` has no `+ 1rem` base term, a user zooming their default browser font size to 200% sees **zero text growth** at midrange widths! Always combine `rem + vw` (e.g., `1rem + 2.5vw`).
+- **Theming**: Use modern relative color syntax `oklch(from var(--brand) calc(l + 0.12) c h)` or `color-mix(in oklch, ...)` to compute hover, active, and subtle badge fills from a single brand token.
+- **Layout**: Replace `width: 100vw` on full-bleed sections with `width: 100%` — on Windows/Linux (or macOS with "Always show scrollbars"), `100vw` includes the `15px` vertical scrollbar track and forces a horizontal scrollbar on the entire site!
+- **Viewport**: Prefer `100svh` when you want zero height reflow as a mobile browser's URL bar collapses during scroll, and `100dvh` for fixed app shells (chat UIs, drawers) that must match the exact visible screen.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`100vw` includes the desktop scrollbar** → horizontal overflow. Use `100%` of a full-width parent or `dvw`.
-- **`calc()` requires spaces around `+`/`-`**: `calc(100%-20px)` is invalid (parsed as a negative percentage). `calc(100% - 20px)` works. `*`/`/` don't need spaces.
-- **Hex alpha is the last 2 digits**: `#ff000080` is 50% red (`80` hex = 128/255 ≈ 50%). `#ff0000ff` is opaque.
-- **`currentColor` is the *computed* `color`**: it changes with the element's `color` property — it's not a frozen reference. It also creates no stacking context (unlike `opacity`).
-- **`%` height needs a parent with a concrete height**: `height: 100%` of a `height: auto` parent resolves to 0. Use `100dvh`, flex `align-items: stretch`, or set the parent's height.
+- **Syntax**: `calc()` **requires spaces around `+` and `-`**! Writing `calc(100%-2rem)` is tokenized as `100%` followed by a negative dimension `-2rem` with no operator, making the entire property invalid and dropped. Always write `calc(100% - 2rem)`.
+- **Root Override Trap**: Setting `html { font-size: 10px; }` (or `62.5%` for "easy base-10 math") overrides the user's browser default font size if written in `px`, and shrinks third-party widgets expecting `1rem === 16px`. Keep `html` at `100%` and let `rem` math (`12px = 0.75rem`, `20px = 1.25rem`) stay standard.
+- **Gradient Muddy Midpoints**: Interpolating gradients in default sRGB (`linear-gradient(to right, blue, yellow)`) passes through a dull muddy gray center. Specify perceptual interpolation explicitly: `linear-gradient(in oklch, oklch(0.6 0.2 250), oklch(0.85 0.18 95))`.
+- **Gamut Clipping**: High-chroma `oklch(0.7 0.32 150)` displays vividly on Display-P3 screens (modern Macs/phones) and automatically gamut-maps on older sRGB monitors. Keep chroma `C ≤ 0.22` for core UI tokens if you need identical saturation across sRGB and P3 displays.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Two bugs hide in this full-screen mobile hero header — one cuts off the CTA button on iOS/Android, and one silently drops the inner card width calculation:
 
 ::code-wrapper{language="css"}
 ```css
-.hero { height: 100vh; }
+.hero {
+  width: 100vw;
+  height: 100vh;
+}
+.hero-card {
+  width: calc(100%-32px);
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`100vh` on mobile browsers is the *large* viewport — it includes space the address bar *could* occupy. When the address bar is visible (the common case), the hero is taller than the visible area → the bottom is behind the address bar / cut off. Fix: `100dvh` (dynamic — resizes when chrome shows/hides) or `100svh` (smallest — stable, always fits).
+1. **`calc(100%-32px)` has no spaces around `-`**: The CSS tokenizer parses `-32px` as a signed number token instead of subtraction, invalidating `width` completely!
+2. **`width: 100vw` + `height: 100vh`**: `100vw` causes a horizontal scrollbar on desktop OSes with visible scrollbars, and `100vh` measures the *expanded* mobile viewport, hiding the bottom of `.hero` behind the mobile browser's visible address bar.
+
+**Fix**:
+
+::code-wrapper{language="css"}
+```css
+.hero {
+  inline-size: 100%;
+  min-block-size: 100dvh;
+}
+.hero-card {
+  inline-size: calc(100% - 2rem);
+}
+```
+::
 
 </details>

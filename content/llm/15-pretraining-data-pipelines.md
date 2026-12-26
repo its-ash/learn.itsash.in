@@ -1,366 +1,234 @@
 ---
 title: "15 — Pretraining Data Pipelines"
-description: "Crawl cleaning, exact and near dedup, quality filters, packing, document separators, EOS loss, eval contamination, and mixture weights."
+description: "How trillions of raw web tokens become clean LLM training windows: HTML extraction, MinHash near-dedup, classifier filtering, document packing, EOS loss, decontamination, and mixture annealing."
 section: "Data"
 tags: ["pretraining", "data", "dedup", "packing", "contamination", "mixture"]
 ---
 
 # 15 — Pretraining Data Pipelines
 
-You download a Common Crawl snapshot, tokenize it, and start a GPT run. Training loss falls. Eval loss on a held-out news set also falls, then a benchmark score looks unusually high. Later you find the same benchmark questions copied onto dozens of scraped pages, and the same blog footer repeated thousands of times. The optimizer did its job. The pipeline fed it duplicated and leaked text. Pretraining quality is decided before the first forward pass.
+Ask any novice how to build a frontier LLM and they will talk for an hour about attention heads and activation functions. Ask a Staff Pretraining Lead what actually separated Llama-3, DeepSeek-V3, or Qwen-2.5 from mediocre models of the exact same parameter count, and they will give you a one-word answer: **data**.
 
-**Practice goal** · Pack two tokenized documents into a fixed window with EOS separators, and mark which positions receive next-token loss.
+Two identical 8-billion-parameter transformers trained with the exact same optimizer and GPU budget will diverge by **20 to 30 percentage points** on coding, math, and reasoning benchmarks depending purely on what happened inside the pretraining data pipeline *before* step 0. Raw internet crawls like Common Crawl are 85–90% garbage: navigation menus, cookie banners, SEO keyword farms, duplicated syndicate news, boilerplate footers repeated 50,000 times, and leaked benchmark test answers. Feed raw crawl bytes into a transformer and your expensive H100 cluster will dutifully memorize cookie consent popups while faking artificially high benchmark scores on leaked test questions.
 
-::request-flow{steps="Documents/Filtered set/Split manifest/Packed batches" actions="Clean,Assign,Pack" notes="Record source, permitted use and document identity so a bad source can later be removed.|Remove malformed text and group near-duplicates. Track which languages disappear under the filters.|Keep related versions on one side of the train and evaluation boundary. Save document assignments for reproducibility.|Tokenize, mark document ends and pack windows. Define whether attention may cross document boundaries."}
+In the "Build an LLM" pipeline, Chapter 15 bridges raw internet text and the integer batches consumed by our model in [16 — GPT from Scratch](/llm/16-gpt-from-scratch). Here you will learn how pros turn 100+ terabytes of noisy HTML into a deduplicated, quality-graded, decontaminated, and tightly packed multi-trillion-token training stream.
+
+::request-flow{steps="Raw Crawl Archive/Extracted & Deduped Text/Quality-Graded Domains/Packed Token Windows" actions="Extract & Dedup,Filter & Decontaminate,Mix & Pack" notes="Strip HTML chrome, fix encodings, identify language, and collapse exact plus MinHash near-duplicate clusters across billions of pages.|Score documents with fast classifiers, purge leaked evaluation benchmarks via n-gram scans, and split train vs validation by document.|Upsample high-value domains (code, math, books) by token share rather than document count, and schedule late-stage high-quality annealing.|Tokenize, append explicit EOS boundary tokens, pack into fixed context windows, and enforce intra-document causal masking."}
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-Documents `A = [10, 11]` and `B = [20]` are packed with EOS id `0` into a window of length 6, padding with `-1` if needed. The model predicts the next token. Which target positions should contribute to the loss if pad is ignored and EOS **is** a real target?
+You are packing short tokenized documents into fixed training windows of length `T = 8` tokens. Your tokenizer uses ID `99` for `<|endoftext|>` (EOS) and ID `0` for `<|pad|>`. You have two tiny documents:
+- Document A: `[12, 45, 78]` (a 3-token weather report)
+- Document B: `[33, 61]` (a 2-token recipe title)
 
-::code-wrapper{language="python"}
-```python
-# packed input ids, length 6
-ids = [10, 11, 0, 20, 0, -1]
-```
-::
+You pack them into a single row of length 8: `[12, 45, 78, 99, 33, 61, 99, 0]`.
+1. Since an LLM predicts the *next* token at every slot, what are the 7 target labels inside this window?
+2. Which slots **must** contribute to the cross-entropy loss, which slots **must** be masked out (ignored), and what happens at inference time if you accidentally mask out ID `99` along with ID `0`?
 
 <details>
 <summary>Check your reasoning</summary>
 
-Next-token targets are the sequence shifted by one: `[11, 0, 20, 0, -1, ?]`. Positions whose target is `-1` are pad and must be masked. Targets `11`, `0`, `20`, and `0` are real. The model should learn to emit EOS after each document, so those `0` targets stay in the loss.
+1. **Next-token targets**: Shift the sequence left by one position:
+   - Input slot 0 (`12`) predicts target **`45`**
+   - Input slot 1 (`45`) predicts target **`78`**
+   - Input slot 2 (`78`) predicts target **`99` (EOS — Document A ended!)**
+   - Input slot 3 (`99`) predicts target **`33` (Start of Document B)** *(Note: with intra-document masking, Document B won't attend back to A; without it, slot 3 predicts a fresh document start after EOS)*
+   - Input slot 4 (`33`) predicts target **`61`**
+   - Input slot 5 (`61`) predicts target **`99` (EOS — Document B ended!)**
+   - Input slot 6 (`99`) predicts target **`0` (PAD — empty filler!)**
+
+2. **Loss masking rules**:
+   - Targets `45, 78, 99, 33, 61, 99` (the first 6 predictions, **including both `99` EOS targets**) **must stay active in the loss**!
+   - Target `0` (slot 6 predicting `<|pad|>`, plus slot 7 which has no next token in this window) **must be masked out (`ignore_index`)**.
+   - **What breaks if you mask `99` (EOS)?** If `<|endoftext|>` is excluded from the loss (a classic bug when engineers lazily set `pad_id = eos_id`), the model **never receives a single gradient telling it to predict EOS**! At inference time, your LLM will answer a question and then hallucinate endless unrelated articles forever until hitting `max_tokens`.
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
+---
 
-::code-wrapper{language="python"}
-```python
-ids = [10, 11, 0, 20, 0, -1]
-targets = ids[1:] + [-1]
-loss_mask = [t != -1 for t in targets]
-print(targets)     # [11, 0, 20, 0, -1, -1]
-print(loss_mask)   # [True, True, True, True, False, False]
-```
-::
+## 1. The Funnel: How 100 TB of Crawl Becomes 1 Trillion Clean Tokens
 
-If you also masked EOS targets, the model would never be trained to stop a document. If you left pad in the loss, the model would be trained to predict `-1` or whatever pad ID you used.
+Beginners drastically underestimate the attrition ratio of web data. Let us trace realistic storage and token math through a production pretraining funnel starting from **100 TB of raw compressed WARC web archives** (~25 billion web pages):
 
-</details>
+| Pipeline Stage | Surviving Data Volume | Drop Rate at Stage | What Gets Removed & Why |
+| :--- | :--- | :--- | :--- |
+| **0. Raw WARC Crawl** | ~25.0B pages (~40T raw tokens equiv.) | — | Raw HTTP responses, HTML tags, inline CSS/JS, broken encodings, spam traps. |
+| **1. Text Extraction & LangID** | ~12.5B docs (~14T tokens) | ~50% of pages (~65% of bytes!) | HTML boilerplate (`<nav>`, footers, ads), pages with no main body text, corrupted Mojibake, unscheduled languages. |
+| **2. URL & Exact Deduplication** | ~7.5B docs (~8.4T tokens) | ~40% of remaining docs | Mirror domains, HTTP/HTTPS clones, pagination duplicates, verbatim scraped copies. |
+| **3. Fuzzy Near-Deduplication** | ~3.2B docs (~3.8T tokens) | ~55% of remaining docs | Syndicated wire news, e-commerce product templates ("Buy Blue Shoes in {City}"), scraped boilerplate wrappers. |
+| **4. Heuristic & Classifier Filtering** | ~1.0B docs (~1.2T tokens) | ~68% of remaining docs | SEO word-salad, adult/malware domains, repetitive machine spam, broken OCR tables, low-educational-value fluff. |
+| **5. Decontamination & PII Scrub** | **~0.98B docs (~1.18T clean tokens)** | ~1–2% targeted surgical cuts | Benchmark overlap (MMLU, GSM8K, HumanEval), exposed API keys, SSNs, email/phone dumps. |
 
-## Crawl Cleaning
+Notice the sobering math: **nearly 97% of raw web bytes vanish before training begins!** To assemble a modern **15-trillion-token** pretraining corpus (like Llama-3 or Qwen-2.5), frontier labs must ingest and filter over **80 to 100+ snapshots of Common Crawl** supplemented by curated code repositories, scientific papers, books, and synthetic textbooks.
 
-A web crawl is HTML, boilerplate, language mix, malware pages, and machine-generated spam. Cleaning turns documents into plain text with a source ID and a language tag.
+### Extraction Trap: Not All Parsers Respect Math and Code
+How you strip HTML determines whether your model can ever learn calculus or Python. Generic readability extractors tuned for news blogs routinely strip `<pre>` code blocks, collapse significant whitespace indentation, and delete LaTeX `<script type="math/tex">` formulas (`\int_0^\infty e^{-x^2} dx` vanishes into blank space!). Modern pipelines run specialized math-and-code-preserving HTML parsers (such as Resiliparse or custom DOM extractors tailored to StackOverflow, arXiv HTML, and documentation sites) so formulas and indentation survive intact.
 
-Typical stages:
+---
 
-1. Extract main text from HTML. Drop nav, cookie banners, and script.
-2. Detect language. Route or drop documents outside the mixture plan.
-3. Normalize Unicode with the **same** policy as the tokenizer in [14 — Tokenization](/llm/14-tokenization).
-4. Remove documents that are too short, too long, or mostly punctuation.
-5. Strip or hash personal data if your policy requires it. Do not pretend a regex catches every secret.
-
-::code-wrapper{language="python"}
-```python
-import re
-import unicodedata
+## 2. Exact vs Fuzzy Near-Deduplication (MinHash LSH Math)
 
-def clean_text(html_text):
-    text = unicodedata.normalize("NFC", html_text)
-    text = text.replace("\u00a0", " ")          # nbsp -> space
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+Why is duplicated text toxic to an LLM?
+1. **Wasted FLOPs**: Training 500 times on the same WordPress footer burns millions of GPU dollars learning zero new world knowledge.
+2. **Verbatim Memorization & Regurgitation**: Empirical scaling studies show that a sequence repeated 100× in pretraining is orders of magnitude more likely to be regurgitated verbatim at inference time — causing severe copyright leaks and repetitive generation loops.
+3. **Double-Dipping Validation Loss**: If near-duplicates span your train and validation shards, validation loss plummets artificially while real generalization stagnates.
 
-print(clean_text("Hello\u00a0\u00a0world\n\n\n"))
-```
-::
+### Why Exact Hashing Isn't Enough — And How MinHash Works
+Hashing entire documents with SHA-256 only catches 100% byte-identical twins. Change a single timestamp (`"Updated Tuesday 10:01 AM"` → `"Updated Tuesday 10:02 AM"`) and SHA-256 produces a completely unrelated hash! Yet comparing all $7.5 \text{ billion}$ documents pairwise ($O(N^2)$) would require $\sim 2.8 \times 10^{19}$ comparisons — impossible on any supercomputer.
 
-Over-cleaning is also a failure. If you collapse all whitespace, code and tables become unreadable. If you drop every page with a high symbol ratio, you may drop useful math and source code. Keep a raw sample and a cleaned sample for the same URL and read them.
+Pros solve this in $O(N)$ linear time using **MinHash + Locality-Sensitive Hashing (LSH)**:
+1. **Shingling**: Slice each document into overlapping 5-word (or 13-character for CJK) shingles. Consider two short snippets:
+   - Doc 1 shingles (5 total): `{"rate limit exceeded try", "limit exceeded try again", "exceeded try again in", "try again in 5", "again in 5 seconds"}`
+   - Doc 2 shingles (5 total): `{"rate limit exceeded try", "limit exceeded try again", "exceeded try again in", "try again in 10", "again in 10 seconds"}`
+   - Their **Jaccard Similarity** is $\frac{|\text{Intersection}|}{|\text{Union}|} = \frac{3}{7} \approx 0.43$. On real 500-word syndicated news stories where only 1 sentence changed, Jaccard overlap exceeds **$0.85+$**!
+2. **MinHash Signature**: Apply $K = 128$ independent hash functions to every shingle in a document and keep only the **minimum hash value** for each function. A massive 10,000-word article shrinks to a fixed **128-integer fingerprint** (512 bytes), and mathematically, the probability that two documents share the exact same minimum hash equals their Jaccard similarity!
+3. **LSH Banding**: Chop the 128 hashes into $b = 16$ bands of $r = 8$ rows each. Two documents become candidate duplicates if *any single band* of 8 integers matches identically (probability of collision at Jaccard $s$ is $1 - (1 - s^8)^{16}$: near **0.1%** for unrelated docs at $s=0.3$, jumping sharply to **99.8%** for near-copies at $s=0.85$!). Connected clusters collapse down to a single clean copy.
+4. **Substring Dedup (Suffix Arrays)**: Even MinHash misses a 3-sentence boilerplate legal disclaimer pasted inside otherwise different 2,000-word articles. Frontier pipelines additionally run **exact substring deduplication** to excise repeated 50-token spans directly out of documents without throwing away the unique surrounding prose.
 
-Store provenance: URL, crawl date, cleaner version. When a later eval looks wrong, you need to find the document, not only the token IDs.
+---
 
-## Exact and Near Dedup
-
-**Exact dedup** hashes normalized text and keeps one copy. It removes identical mirrors and repeated license blocks if you hash the full document.
+## 3. Quality Filtering: How Today's Pipelines Differ from Legacy Rules
 
-::code-wrapper{language="python"}
-```python
-import hashlib
+Early pipelines relied purely on brittle hand-written heuristics. Today, data filtering itself uses small fast classifiers and synthetic rewriting. Compare the evolution:
 
-def exact_key(text):
-    norm = " ".join(text.split()).lower()
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+| Technique | How It Works | Compute Cost | When Pros Use It Today | Failure Mode if Misused |
+| :--- | :--- | :--- | :--- | :--- |
+| **Rule-Based Heuristics** *(C4 / Gopher rules)* | Drops docs failing stopword counts, punctuation ratios, line lengths, or n-gram repetition (>20% duplicate 3-grams). | Ultra-cheap CPU pass (~minutes per TB). | **Stage-1 coarse sieve** on raw crawls before running heavier filters. | Ruthlessly deletes valid Python/C++ source code ("too many `{};` symbols!"), CSV tables, poetry, and non-English text! |
+| **KenLM Reference Perplexity** *(CCNet / LLaMA-1)* | Trains a fast 5-gram statistical language model on Wikipedia; drops web pages with abnormally high perplexity. | Fast CPU pass. | Filtering gibberish OCR scans and broken encodings per language. | **Kills domain diversity!** Tough quantum physics papers and specialized Rust code have high Wikipedia perplexity; flat poetry spam has low perplexity. |
+| **Model-Based Quality Classifiers** *(FineWeb-Edu / Llama-3 / DeepSeek)* | Prompts an LLM to grade 500k docs (`0–5` educational/reasoning quality), then distills a tiny fast classifier (fastText / BGE-small) to score billions of docs. | Moderate GPU/CPU pass (~1% of pretraining FLOPs). | **Gold-standard Stage-2 filter today**; unlocks massive MMLU & STEM jumps at 10× fewer tokens. | Over-filtering exclusively for "textbook tone" starves the model of casual dialogue, humor, fiction, and messy real-world log troubleshooting. |
+| **Synthetic Rephrasing & Augmentation** *(Phi / Cosmopedia / Nemotron)* | Uses a strong LLM to rewrite high-fact but ugly web pages into clear step-by-step explanations, Q&A, and code tutorials. | High inference FLOPs, amortized across future model generations. | Boosting reasoning density and rescuing token-starved niche STEM/coding domains. | Model collapse / style homogenization if synthetic data lacks diverse seed documents from real human web sources. |
 
-docs = ["Hello world", "hello   world", "Different"]
-seen, kept = set(), []
-for d in docs:
-    k = exact_key(d)
-    if k not in seen:
-        seen.add(k)
-        kept.append(d)
-print(kept)   # first two collapse if you lowercased and squeezed space
-```
-::
-
-Normalization before hashing is a policy choice. Lowercasing merges documents that differ only by case. That may be right for dedup and wrong for the training text you keep.
-
-**Near dedup** catches documents that are almost the same: syndicated articles, template pages, and quote-heavy copies. Exact hashes miss them because one word changed.
+---
 
-A practical sketch:
+## 4. Document Packing, Attention Masking & Loss Accounting
 
-- shingle the document into overlapping n-grams
-- MinHash or SimHash the shingle set
-- cluster documents whose signatures are close
-- keep one representative per cluster
+Once documents pass filtering and tokenization, documents vary wildly in length — from a 40-token StackOverflow comment to a 90,000-token book chapter. GPU matrix multiplications demand dense rectangular batches of shape `(Batch_Size, Context_Length)`, such as `(B, 8192)`.
 
-::code-wrapper{language="python"}
-```python
-def shingles(text, n=5):
-    toks = text.split()
-    return {" ".join(toks[i:i + n]) for i in range(max(len(toks) - n + 1, 0))}
+### Why Naive Padding Wastes Half Your Supercomputer
+Suppose your average web page is 900 tokens long, and you place one document per 8,192-token row, filling the remaining 7,292 slots with `<|pad|>`. **Nearly 89% of your GPU matrix-multiply FLOPs are wasted computing zeros on empty padding!**
 
-a = shingles("the quick brown fox jumps over the lazy dog")
-b = shingles("the quick brown fox jumps over a lazy dog")
-jaccard = len(a & b) / len(a | b)
-print(round(jaccard, 3))   # high overlap, not exact match
-```
-::
-
-Near-dedup thresholds are domain-specific. Aggressive clustering can delete legitimate revisions of a page. Weak clustering leaves near-copies that the model memorizes. After clustering, sample pairs from the same cluster and read them.
-
-Dedup **across** train and eval is a separate pass. Train-set internal dedup does not remove benchmark leakage.
-
-## Quality Filters
-
-Quality filters drop documents that are unlikely to teach useful next-token prediction. They are heuristics, not a proof of quality.
-
-Useful signals:
-
-- language ID confidence
-- length in tokens after tokenization
-- fraction of alphabetic characters vs symbols
-- repetition: unique n-grams / total n-grams
-- stopword or function-word rate for the claimed language
-- perplexity under a small reference LM (high perplexity can mean junk **or** a rare domain)
-
-::code-wrapper{language="python"}
-```python
-def repetition_ratio(text, n=3):
-    toks = text.split()
-    if len(toks) < n:
-        return 1.0
-    grams = [tuple(toks[i:i + n]) for i in range(len(toks) - n + 1)]
-    return 1.0 - (len(set(grams)) / len(grams))
-
-spam = "buy now " * 40
-prose = "The committee published the minutes after the vote."
-print(round(repetition_ratio(spam), 3))
-print(round(repetition_ratio(prose), 3))
-```
-::
-
-A high repetition ratio flags generated spam and also flags some tables and lyrics. Read false positives before you raise the threshold.
-
-Filters interact with mixture weights. If you drop most of a code crawl as "too many symbols", your code mixture weight is fiction. Measure token counts **after** filtering.
-
-Keep a reject log with the filter name. When the model cannot write a for-loop, check whether the code filter removed the training data.
-
-## Packing and Document Separators
-
-Training windows have fixed length `T`. Documents do not. **Packing** concatenates tokenized documents into a stream and cuts windows of length `T`.
-
-::code-wrapper{language="python"}
-```python
-def pack(docs, eos_id, seq_len):
-    stream = []
-    for doc in docs:
-        stream.extend(doc)
-        stream.append(eos_id)
-    windows = []
-    for i in range(0, len(stream) - seq_len + 1, seq_len):
-        windows.append(stream[i:i + seq_len])
-    return windows
+### Stream Packing vs Intra-Document Masking
+Instead, pros **pack** documents end-to-end into a continuous token stream separated by `<|endoftext|>` (`EOS`) and slice solid 8,192-token bricks with **~0% wasted slots**:
+`[Doc_1 tokens ...] [EOS] [Doc_2 tokens ...] [EOS] [Doc_3 start ...]`
 
-docs = [[10, 11, 12], [20, 21], [30]]
-print(pack(docs, eos_id=0, seq_len=4))
-```
-::
+### Concrete Packed-Window Walkthrough: Standard vs Intra-Document Masking
 
-A window can contain the end of one document and the start of the next. The EOS token is the separator. Without it, the model treats unrelated documents as one sequence and learns false transitions.
-
-Some trainers also reset attention at document boundaries so tokens cannot attend across EOS. That is a modeling choice. If you pack without a block-diagonal mask, the model **can** attend across documents. EOS still marks the boundary in the token stream. Be consistent between train and the story you tell yourself about context.
+To visualize why modern pretraining pipelines reset both **attention masks** and **RoPE position indices** at document boundaries, compare how an 8-token packed window containing two short documents (`Doc A`: 3 tokens + `EOS`, `Doc B`: 3 tokens + `EOS`) looks to the transformer:
 
-Padding is the alternative for short batches: one document per row, pad to `T`. Padding wastes compute on empty positions. Packing fills the window. Packing needs correct loss masks at EOS and at any leftover tail.
-
-::code-wrapper{language="python"}
-```python
-# leftover tail shorter than seq_len: drop it, or pad and mask
-stream = [10, 11, 0, 20, 21, 0, 30]
-seq_len = 4
-full = len(stream) // seq_len
-print(stream[: full * seq_len])   # drop the tail [30] or carry to next shard
-```
-::
+| Window Slot | Token Content | Legacy Stream Packing (`pos_id` & Sees What?) | Modern Intra-Doc Packing (`pos_id` & Sees What?) | Next-Token Target (`Y`) | Active in Loss? |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Slot 0** | `DocA_0` (`" Rust"`) | `pos=0` · Sees `[0]` | `pos=0` · Sees `[0]` | `DocA_1` (`" owns"`) | **Yes** |
+| **Slot 1** | `DocA_1` (`" owns"`) | `pos=1` · Sees `[0..1]` | `pos=1` · Sees `[0..1]` | `DocA_2` (`" memory"`) | **Yes** |
+| **Slot 2** | `DocA_2` (`" memory"`) | `pos=2` · Sees `[0..2]` | `pos=2` · Sees `[0..2]` | `<EOS>` (`ID 99`) | **Yes (Teaches Stop!)** |
+| **Slot 3** | `<EOS>` (`ID 99`) | `pos=3` · Sees `[0..3]` | `pos=3` · Sees `[0..3]` | `DocB_0` (`" Bake"`) | **Masked / Ignored!** *(Unrelated doc start!)* |
+| **Slot 4** | `DocB_0` (`" Bake"`) | `pos=4` · Sees `[0..4]` *(Leaks Rust into Baking!)* | **`pos=0` · Sees `[4]` ONLY!** | `DocB_1` (`" at"`) | **Yes** |
+| **Slot 5** | `DocB_1` (`" at"`) | `pos=5` · Sees `[0..5]` *(Leaks Rust!)* | **`pos=1` · Sees `[4..5]` ONLY!** | `DocB_2` (`" 350F"`) | **Yes** |
+| **Slot 6** | `DocB_2` (`" 350F"`) | `pos=6` · Sees `[0..6]` *(Leaks Rust!)* | **`pos=2` · Sees `[4..6]` ONLY!** | `<EOS>` (`ID 99`) | **Yes (Teaches Stop!)** |
+| **Slot 7** | `<EOS>` (`ID 99`) | `pos=7` · Sees `[0..7]` | `pos=3` · Sees `[4..7]` | *(Next window / Pad)* | **Masked / Ignored** |
 
-Carry leftover tokens across shard boundaries if you want every token trained. Dropping every tail silently downweights the ends of files.
-
-## Loss on EOS
+Look at **Slot 3 → Slot 4** in the modern column:
+1. Why mask the loss when `<EOS>` predicts `DocB_0` (`" Bake"`)? Because in a randomly shuffled web corpus, predicting that a Rust programming tutorial is immediately followed by the word `" Bake"` is **pure incompressible uniform entropy**! Keeping that cross-document transition in the loss injects noisy random gradients into `<EOS>` representations; masking out the `EOS → NextDoc_0` transition while **keeping `DocLast → EOS` active** teaches clean document termination without noisy cross-topic guesses.
+2. Notice how resetting `pos=0` at Slot 4 guarantees `Doc B` experiences the exact same RoPE positional angles (`0, 1, 2`) during packed pretraining as it will when a user prompts the model starting at `pos=0` in production!
 
-The training target at position `t` is the token at `t+1`. If EOS is in the stream, some targets **are** EOS. Those positions teach the model that a document ended.
-
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
-
-# logits: (B, T, V), targets: (B, T), ignore_index for pad
-def lm_loss(logits, targets, pad_id=-100):
-    B, T, V = logits.shape
-    return F.cross_entropy(
-        logits.reshape(B * T, V),
-        targets.reshape(B * T),
-        ignore_index=pad_id,
-    )
-```
-::
-
-Use `ignore_index` for pad, not for EOS. If EOS and pad share an ID, you cannot ignore pad without also ignoring EOS. Give them distinct IDs.
+| Packing Strategy | How Attention Behaves | Throughput / Utilization | Quality & Long-Context Impact |
+| :--- | :--- | :--- | :--- |
+| **Naive Padding** | 1 doc per row, padded to `T=8192`. | Terrible (~15–40% real tokens); massive wasted compute. | Clean boundaries, but prohibitively expensive at scale. |
+| **Concatenated Stream Packing (Standard Causal Mask)** | Full lower-triangular causal mask across the whole `8192` window; `Doc_2` *can* see `Doc_1` tokens before `[EOS]`. | **100% token density**; standard dense FlashAttention kernel. | Classic GPT-2/3 default. Works well at 2k–4k context, but teaches mild cross-document attention noise and pollutes RoPE relative distances when extending to 128k context! |
+| **Packed + Intra-Document Block-Diagonal Masking** *(Modern Default)* | Tokens packed to 100% density, **plus** variable-length FlashAttention (`cu_seqlens`) resets both attention and RoPE position IDs (`0, 1, 2...`) at every `[EOS]`! | **~99–100% token density** *and* faster attention (smaller sub-triangles!). | **Modern frontier standard (Llama-3, Qwen, DeepSeek).** Zero cross-document contamination; clean RoPE position starts (`pos=0`) on every document! |
 
-::code-wrapper{language="python"}
-```python
-# input:  [tok, tok, EOS, tok]
-# target: [tok, EOS, tok, ...]
-# loss on the EOS target: keep it
-# loss on pad targets: ignore
-```
-::
-
-If you mask EOS because "it is not content", generation never learns a stop token from pretraining. Later SFT may add stop behavior, but the base model will ramble. Chapter [24 — Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates) adds chat stops; it does not repair a tokenizer that never emitted EOS during pretraining.
-
-Also mask the last position of a window if you did not include its next-token target. Off-by-one target shifts are a common packing bug: training to predict the current token instead of the next.
-
-## Contamination vs Eval Sets
-
-**Contamination** means eval items, or close paraphrases, appear in pretraining data. Scores then mix generalization with memorization. Chapter [32 — Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination) covers measurement. The pipeline's job is to reduce leakage before training.
-
-Checks:
-
-- exact match of eval questions or answers against the train corpus
-- n-gram overlap (for example 13-gram) between eval and train
-- URL or dataset-name search in crawl metadata
-- near-dup of eval items against train documents
-
-::code-wrapper{language="python"}
-```python
-def ngrams(text, n=13):
-    toks = text.split()
-    return {" ".join(toks[i:i + n]) for i in range(max(len(toks) - n + 1, 0))}
-
-def overlap_frac(eval_text, train_ngrams, n=13):
-    g = ngrams(eval_text, n)
-    if not g:
-        return 0.0
-    return len(g & train_ngrams) / len(g)
-
-# Build train_ngrams from the packed corpus, not from a 1% sample only.
-```
-::
-
-A 1% sample can miss a leaked benchmark that lives in a small high-quality subset. Scan the data you actually train on.
-
-Decontamination is imperfect. Paraphrases and translated items survive n-gram filters. Report the method and the remaining overlap. Do not claim a clean eval because you dropped exact string matches only.
-
-Hold out a validation slice from the **same** pipeline as training, with the same tokenizer and packing. A validation set cleaned differently from train measures the cleaner, not the model.
-
-## Data Mixture Weights
-
-Pretraining corpora are mixtures: web, books, code, papers, encyclopedias. **Mixture weights** set how often each source is sampled. Weights can be defined over documents or over tokens. Token weights are what the optimizer sees.
-
-::code-wrapper{language="python"}
-```python
-import random
-
-# token counts after filtering — illustrative, not a published mix
-sources = {
-    "web": 800_000,
-    "code": 150_000,
-    "books": 50_000,
-}
-# upsample code relative to its natural token share
-weights = {"web": 0.70, "code": 0.25, "books": 0.05}
-
-def sample_source(weights, rng):
-    names = list(weights)
-    probs = [weights[n] for n in names]
-    return rng.choices(names, weights=probs, k=1)[0]
-
-rng = random.Random(0)
-print([sample_source(weights, rng) for _ in range(8)])
-```
-::
-
-If you sample documents uniformly, long documents contribute more tokens. If you sample sources by document count, a source of short pages is under-weighted in tokens. Log **tokens consumed per source** during training, not only the configured weights.
-
-::code-wrapper{language="python"}
-```python
-from collections import Counter
-
-consumed = Counter()
-# after each packed window:
-# consumed[source_of_window] += seq_len
-# print({k: v / sum(consumed.values()) for k, v in consumed.items()})
-```
-::
-
-Upsampling a small source repeats its documents. Combine upsampling with dedup, or the model memorizes the small set. Downsampling web reduces junk and also reduces coverage.
-
-Change one mixture weight at a time when you debug a skill. If code quality drops, check code token share after filters, then the tokenizer fertility of code, then the mixture.
-
-## Tips & Tricks
-
-- Freeze cleaner, dedup, tokenizer, and packer versions in the run config. A silent cleaner change is a new dataset.
-- Keep a few hundred raw documents and follow them through every stage. Read them.
-- Hash eval sets before the crawl is packed. Scan train shards for those hashes and for n-gram overlap.
-- Log tokens per source, EOS rate, pad rate, and mean document length every shard.
-- Use distinct pad and EOS IDs. Mask pad. Train on EOS.
-- After near-dedup, measure remaining duplicate rate on a sample. Do not trust the job success flag alone.
-
-## Edge Cases & Gotchas
-
-- **HTML extraction drift** — a library upgrade changes boilerplate removal and therefore the corpus. Pin versions.
-- **Exact hash without normalize** — `"Hello"` and `"Hello "` survive as two documents.
-- **Near-dedup across languages** — shingles on whitespace fail for scripts that do not use spaces. Use character shingles or a language-aware splitter.
-- **Packing without EOS** — windows stitch unrelated pages. The model predicts the first token of page B from the last tokens of page A as if they were one article.
-- **Cross-document attention** — packing plus full causal attention lets tokens see the previous document. Know whether you intended that.
-- **EOS masked as pad** — shared ID or a broad ignore list removes stop training.
-- **Validation leakage** — shuffling documents after packing can put adjacent windows from the same document into train and val.
-- **Mixture by documents** — configured 10% code by document count can be 2% or 30% by tokens.
-- **Filter then tokenize** — length filters in characters disagree with length in tokens when fertility differs by language.
-
-## Quick Quiz
-
-You pack documents with EOS, set `pad_id = eos_id = 0`, and pass `ignore_index=0` to cross-entropy. You also skip decontamination because train-set exact dedup already ran. Validation is a random 0.1% of packed windows. What is wrong?
+---
+
+## 5. Mixture Weights, Upsampling Limits & Late-Stage Annealing
+
+A natural internet crawl is roughly ~80% general web prose, <3% clean source code, and <1% rigorous math. If you train on those natural proportions, your LLM will chat fluently and fail miserably at coding and logic. Modern pretraining deliberately **re-weights the domain mixture** — and crucially, **mixture weights are defined in tokens, never document counts**! (Because 1 book document = 120,000 tokens while 1 web Q&A = 350 tokens, a "5% books by document count" config secretly hijacks 65% of your training tokens!)
+
+Consider a balanced modern **10-trillion-token** pretraining mixture:
+
+| Domain Source | Clean Available Pool | Target Mixture Share | Tokens Consumed | Effective Epochs Seen | Why This Weight Is Chosen |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Filtered General Web** | 9.0T tokens | **50%** | 5.0T tokens | ~0.56 epochs | Broad world knowledge, entities, idioms, multilingual breadth. |
+| **Source Code & PRs** | 1.1T tokens | **22%** | 2.2T tokens | **2.0 epochs** | Massive transfer boost to formal logic, structured output, and agentic tool use — even on non-coding prompts! |
+| **STEM, Math & arXiv** | 0.45T tokens | **13%** | 1.3T tokens | **~2.9 epochs** | Multi-step symbolic reasoning, equations, scientific precision. |
+| **Books & Long-Form** | 0.5T tokens | **8%** | 0.8T tokens | ~1.6 epochs | Narrative coherence and long-range 32k–128k dependency tracking. |
+| **Encyclopedic & Synthetic** | 0.25T tokens | **7%** | 0.7T tokens | **2.8 epochs** | High-fact density and clean pedagogical explanations. |
+
+**The 4-Epoch Repetition Cliff**: Notice we upsampled Math ~2.9× (2.9 epochs). Can we just repeat a tiny 10B-token golden math dataset 100 times (100 epochs)? **No!** Scaling-law experiments demonstrate that repeating the exact same tokens beyond **~4 epochs** yields rapidly diminishing returns and soon degrades validation loss through overfitting and memorization.
+
+**Two-Stage Curriculum & Data Annealing**: Instead of repeating golden data 20 times from step 0, modern runs use **curriculum annealing** during the final 5–10% of pretraining (while learning rate decays toward zero, as detailed in [18 — Optimizers, Schedules, and Dynamics](/llm/18-optimizers-schedules-and-dynamics)). During the last ~500B tokens, the pipeline dials noisy web down to ~15% and shifts 85% of tokens into unseen high-grade encyclopedias, textbook math, audited code, and long-context 64k–128k documents. This sharpens factual accuracy and reasoning right as weights settle into their final basin.
+
+---
+
+## 6. Evaluation Contamination: Why High Scores Can Be Fake
+
+Suppose you release a 7B model claiming 82% on GSM8K math — beating a 70B rival! Two days later, external auditors prove your model fails completely when the numbers in GSM8K word problems are changed from `"12 apples"` to `"17 apples"`. What happened? GitHub repositories, Medium blogs, and HuggingFace dataset viewers in your web crawl contained verbatim copies of the GSM8K test set!
+
+As explored further in [32 — Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination), pretraining pipelines must enforce strict **pre-training decontamination**:
+- Build an index of **all target benchmark test sets** *before* packing training shards.
+- Strip any training span sharing a **13-gram word overlap** (or 50-character overlap for code/CJK) with any benchmark question or reference answer (ignoring ultra-common phrases that appear >100 times across general web).
+- **Split your internal validation set at the URL / domain / repository cluster level *before* MinHash and *before* packing** — never by randomly sampling 0.1% of already-packed token windows!
+
+### Worked 13-Gram Decontamination Walkthrough
+
+How does n-gram decontamination catch leaked benchmarks without deleting ordinary English phrases? Trace three candidate web spans against a GSM8K test item (`"Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May."` — 20 words, yielding eight overlapping 13-word windows):
+
+| Web Crawl Document Span | Longest Match Against Benchmark Index | Corpus Frequency of Matched 13-Gram | Pipeline Action & Consequence |
+| :--- | :--- | :--- | :--- |
+| **Blog post**: *"Question 1: Natalia sold clips to 48 of her friends in April, and then she..."* | **Full 13-gram match** (`8/8` windows hit) | Rare (`< 10` web hits) | **Excise span (±200 tokens) or drop page** — direct test-set leak neutralized! |
+| **Math forum**: *"...in April, and then she sold half as many clips in May. How many..."* | **13-gram match** (`3/8` windows hit) | Rare (`< 10` web hits) | **Excise span** — catches partial quote & answer key discussion! |
+| **News article**: *"...according to the committee report published on Tuesday morning in New York City..."* | Matches boilerplate prompt wrapper 13-gram | Ultra-common (`> 5,000` web hits) | **Exempted via high-frequency allowlist** — preserves general English fluency without deleting valid news! |
+
+Note what 13-gram overlap **cannot** catch: if a user translates GSM8K into Spanish or asks an LLM to paraphrase `"Natalia sold clips to 48 friends"` into `"Marcus gave stickers to 48 classmates"`, zero 13-grams match! Frontier teams add **dense embedding similarity scans** (e.g., cosine similarity `> 0.88` against benchmark items) as a second decontamination shield.
+
+---
+
+## 💡 Tips & Tricks
+
+- **Audit Reject Logs by Hand**: Every time you add a filter, inspect **100 randomly accepted** and **100 randomly rejected** documents across English, code, math, and non-Latin languages. Overzealous symbol filters have silently deleted 80% of C++ and LaTeX corpora in real corporate runs!
+- **Global Shuffling Across Shards**: Web crawls store pages grouped by domain or crawl timestamp. If you pack and stream shards without a **global document shuffle**, your optimizer spends Tuesday training exclusively on legal PDFs and Wednesday exclusively on Reddit comments — causing violent loss spikes and catastrophic forgetting!
+- **Deterministic Resumable Data Loaders**: On a 60-day pretraining run, hardware crashes are guaranteed. Your data pipeline must map every `(global_step, microbatch_rank)` deterministically to exact token offsets so resuming from checkpoint `step=142,000` never double-trains on steps `0..142,000` or skips unvisited shards.
+- **Carry Remainder Tails Across Shards**: When slicing a packed stream into `8192`-token windows, carry leftover document tails smoothly into the next window rather than truncating the end of every document — otherwise your LLM disproportionately misses conclusions, closing braces `}`, and bibliographies!
+- **Track Token Consumption Telemetry Live**: Log actual **tokens consumed per domain**, **EOS frequency per window**, and **bits-per-byte validation loss per domain** (Web-Val, Code-Val, Math-Val) separately every 500 steps so a subtle regression in math doesn't hide inside flat aggregate web loss.
+
+---
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Window-Level Train/Val Split Leakage**: If you concatenate a 40,000-token book into five 8,192-token windows `[W1, W2, W3, W4, W5]` and *then* randomly assign 1% of windows to validation, `W1, W2, W4, W5` land in train while `W3` lands in validation! Your model memorizes the author's exact character names and prose style from surrounding chapters, faking low validation perplexity. **Always split before packing.**
+- **Off-By-One Target Alignment Bug**: If your dataloader accidentally feeds `inputs = window[0:8192]` and `targets = window[0:8192]` (forgetting the `+1` shift so slot $t$ predicts slot $t$ instead of $t+1$), cross-entropy loss plummets to `0.0001` in 50 steps! Beginners celebrate a miracle; pros immediately recognize label identity leakage.
+- **Shared `PAD == EOS` Token Amnesia**: Setting `pad_token_id = eos_token_id` and passing `ignore_index = pad_token_id` to cross-entropy silently zeros out gradients on every single real `<|endoftext|>` boundary in the dataset. The resulting base model becomes physically incapable of stopping generation.
+- **Whitespace Shingling Failure on CJK Languages**: Running 5-word whitespace shingling on Chinese, Japanese, or Thai text (which do not separate words with spaces!) treats an entire 300-character sentence as a single "word", causing MinHash near-dedup to miss 95% of duplicated CJK pages. Use character-level or tokenizer-subword shingles for space-free scripts.
+- **HTML Parser Version Drift Mid-Project**: Upgrading an HTML extraction library between Dataset v1 and Dataset v2 subtly changes newline spacing around headings and lists. If you evaluate Dataset v2 checkpoints on a Dataset v1 validation shard, validation loss jumps upward even on a *better* model because you are measuring whitespace formatting drift! Pin and version-lock your cleaner alongside your tokenizer.
+- **RoPE Position Pollution in Unreset Packed Streams**: If you pack 20 short 400-token documents into an 8,192-token window *without* resetting RoPE position indices (`0..399`, then `0..410`...) and *without* intra-document masking, 95% of document beginnings are trained starting at random high RoPE indices like `pos=6412`, while at inference time every user prompt starts at `pos=0`! Resetting position IDs per packed document eliminates this train/serve mismatch.
+
+---
+
+## 🧠 Quick Quiz
+
+Your team finishes pretraining a 7B model on 2 trillion tokens. Looking at the metrics, three puzzling anomalies appear:
+1. Aggregate validation perplexity looks phenomenal, yet on real coding tests the model writes Python functions that abruptly cut off right before the `return` statement, and in chat tests it never emits `<|endoftext|>`.
+2. Although your config file explicitly specified `mixture = {"web": 0.70, "code": 0.25, "books": 0.05}`, your model knows obscure 19th-century novels by heart while failing basic JavaScript syntax.
+3. Checking your telemetry logs reveals:
+   - Your mixture sampler picked **documents** with probabilities `0.70 / 0.25 / 0.05`.
+   - Your filter pipeline dropped any page where `non_alphabetic_char_ratio > 0.22`.
+   - Your document packer truncated any document longer than `4,096` tokens *Wait — actually*, for short docs it padded windows with `ID 2` (`<|endoftext|>`) and set `loss_ignore_index = 2`, while for code files over 80 lines it dropped the leftover tail shard chunks!
+
+Break down the exact pipeline failures behind all of these symptoms!
 
 <details>
 <summary>Answer</summary>
 
-Three pipeline bugs:
+Four classic data-pipeline bugs compounded here:
 
-1. Pad and EOS share ID `0`, and `ignore_index=0` removes every EOS target from the loss. The model is not trained to end documents. Use distinct IDs and ignore only pad.
-2. Train-set exact dedup does not remove eval items that appear once in the crawl. Contamination needs a train-vs-eval scan, including near matches.
-3. Random windows from the packed stream can place neighboring windows of the same document in train and validation. Split by document or by shard before packing, then pack each split separately.
+1. **Code Wiped Out by Alphabetic Heuristic Filter**: Source code — especially JavaScript/C++/JSON full of `{}();=>[]` — easily exceeds a 22% non-alphabetic character ratio! Your coarse prose heuristic silently purged most real code files *before* mixture sampling even ran, leaving mostly plain-text READMEs in the `"code"` bucket.
+2. **Sampling Mixture by Document Count Instead of Token Count**: A single book document averages ~80,000–120,000 tokens, whereas a surviving web page or short code snippet averages ~500–800 tokens (a **150× length gap**!). Sampling 5% books *by document count* meant books actually hijacked **over 85% of all training tokens**, repeating the small book pool for dozens of epochs (hence verbatim 19th-century novel memorization!) while starving code and web.
+3. **Shared `PAD == EOS` (`ID 2`) Masked Out Stop Training**: Using `<|endoftext|>` (`ID 2`) as your padding filler and setting `loss_ignore_index = 2` masked out every genuine end-of-document target across all 2 trillion tokens. The model never learned when to emit EOS.
+4. **Dropping Remainder Tails Biasing Against Endings**: Consistently discarding leftover tail chunks at window/shard boundaries starved the model of file endings (`return` statements, closing blocks) relative to file headers and imports.
 
-Loss can still fall while all three problems remain.
+**Pro Fix**: Exempt code shards from prose punctuation filters (use syntax/AST or code-trained classifiers instead), sample mixtures strictly by **post-filter token counts**, separate `pad_id` from `eos_id` so EOS stays in the loss, and carry remainder tokens across packed windows with intra-document causal masking.
 
 </details>
 
-## Key Takeaways
+---
 
-- Cleaning, language ID, and Unicode policy decide what text exists before tokenization.
-- Exact dedup removes copies. Near dedup removes templates and syndicated pages. Neither replaces eval decontamination.
-- Quality filters need reject logs and false-positive review. Measure mixture tokens after filters.
-- Pack documents with EOS separators. Mask pad. Keep EOS in the loss.
-- Contamination is train/eval overlap. Scan the data you train on, and split validation by document.
-- Mixture weights must be tracked in tokens consumed. Next, those windows train the decoder in [16 — GPT from Scratch](/llm/16-gpt-from-scratch).
+Now that we have clean, tokenized, tightly packed `(Batch, Sequence_Length)` integer windows ready to stream onto GPUs, it is time to trace every tensor shape, matrix dimension, residual stream, and parameter count of the transformer itself in [16 — GPT from Scratch](/llm/16-gpt-from-scratch).

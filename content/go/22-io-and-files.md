@@ -7,7 +7,9 @@ tags: ["io", "files"]
 
 # 22 — I/O, Files & the io Package
 
-**Practice goal** · Preserve the final bytes from a short read.
+Nearly every byte moving through a Go program — TCP sockets, HTTP bodies, TLS records, gzip archives, SHA-256 hashers, and disk files — speaks two tiny one-method interfaces: `io.Reader` and `io.Writer`. Because everything implements those exact signatures, you can snap decompression, hashing, rate-limiting, and disk persistence together like Unix pipes without ever loading a multi-gigabyte payload into RAM. Under the hood, callers allocate the byte slice buffer (`p []byte`) and pass it *into* `Read(p)`, keeping buffer memory on the stack or reused across loop iterations instead of heap-allocating per read.
+
+**Practice goal** · Stream arbitrary byte sources safely while honoring partial reads, write durability, and path confinement.
 
 ## Quick prediction
 
@@ -22,388 +24,207 @@ n, err := r.Read(buf)
 <details>
 <summary>Check your reasoning</summary>
 
-Can return positive n alongside EOF. Consume the bytes before checking the error.
+`r.Read(buf)` is explicitly allowed to return **`n > 0` AND `err == io.EOF` in the exact same call** (on the final chunk). Always process `buf[:n]` *before* checking `if err != nil`!
 
 </details>
 
-Go's I/O is built around two small interfaces — `io.Reader` and `io.Writer` — that compose into pipelines for files, networks, compression, and encoding.
+## The `io.Reader` & `io.Writer` Contracts
 
-## The Two Core Interfaces
+Understanding the exact invariants of `Read` and `Write` separates rock-solid streaming services from flaky network code that corrupts payloads under packet fragmentation:
+
+| Method | Signature | Caller / Implementer Contract |
+|---|---|---|
+| `io.Reader` | `Read(p []byte) (n int, err error)` | May return `0 <= n <= len(p)`. `n < len(p)` with `err == nil` is normal (network packet arrived partially). **Process `p[:n]` before `err`**. |
+| `io.Writer` | `Write(p []byte) (n int, err error)` | Must write all `len(p)` bytes; if `n < len(p)`, it **must** return a non-nil `err` (`io.ErrShortWrite` if broken). Must not mutate `p`. |
+
+**❌ Naive Beginner Read (Drops Final Chunk & Assumes Full Buffer)**
 
 ::code-wrapper{language="go"}
 ```go
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ io.Reader                                                             │
-// │   Read(p []byte) (n int, err error)                                   │
-// │   Fills p up to len(p) bytes. Returns n=bytes read, err=io.EOF at end│
-// │   ⚠️ May return n < len(p) and err=nil — that's OK, call Read again  │
-// │   ⚠️ Never assume Read fills the buffer — always use the returned n   │
-// └──────────────────────────────────────────────────────────────────────┘
-
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ io.Writer                                                             │
-// │   Write(p []byte) (n int, err error)                                 │
-// │   Writes p. Returns n=bytes written, err if not all written.         │
-// │   ⚠️ If n < len(p) and err=nil, it's a short write — caller retries  │
-// └──────────────────────────────────────────────────────────────────────┘
-
-// Implementations: *os.File, *bytes.Buffer, *strings.Builder, net.Conn,
-//   *gzip.Reader/Writer, *http.Response.Body, *json.Encoder, etc.
+buf := make([]byte, 1024)
+n, err := r.Read(buf)
+if err != nil { return err } // ❌ drops buf[:n] if Read returned (50, io.EOF)!
+use(buf)                     // ❌ reads 974 trailing zero/garbage bytes if n == 50!
 ```
 ::
 
-::code-wrapper{language="go"}
-```go
-// ─── Custom Reader (a rate-limited reader) ───
-type rateLimitReader struct {
-	r       io.Reader
-	limit   int  // bytes per second
-	tokens  int
-	ticker  *time.Ticker
-}
-
-func (r *rateLimitReader) Read(p []byte) (int, error) {
-	// Wait for tokens, then read up to the available amount
-	<-r.ticker.C  // one token per tick
-	max := min(len(p), r.limit)
-	return r.r.Read(p[:max])
-}
-```
-::
-
-## `io.Copy` — The Zero-Copy Transfer
+**✅ Pro Fix (`io.ReadFull` for Fixed Headers, or `p[:n]` First)**
 
 ::code-wrapper{language="go"}
 ```go
-// io.Copy reads from src and writes to dst until EOF, using a 32KB buffer.
-// It's the standard way to transfer data without manual buffering.
-
-func copyFile(src, dst string) (int64, error) {
-	in, err := os.Open(src)
-	if err != nil {
-		return 0, fmt.Errorf("open src: %w", err)
-	}
-	defer in.Close()
-
-	out, err := os.Create(dst)
-	if err != nil {
-		return 0, fmt.Errorf("create dst: %w", err)
-	}
-	defer out.Close()
-
-	n, err := io.Copy(out, in)  // returns bytes copied
-	if err != nil {
-		return 0, fmt.Errorf("copy: %w", err)
-	}
-
-	// ⚠️ defer out.Close() error is lost — call Sync explicitly:
-	if err := out.Sync(); err != nil {  // flush to disk
-		return 0, fmt.Errorf("sync: %w", err)
-	}
-	return n, nil
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── io.CopyN — copy exactly N bytes ───
-n, err := io.CopyN(dst, src, 1024)  // copies exactly 1024 bytes (or fewer if EOF)
-
-// ─── io.LimitReader — wrap to limit reads ───
-limited := io.LimitReader(src, 1024)  // reads at most 1024 bytes from src
-io.Copy(dst, limited)  // copies at most 1024 bytes
-```
-::
-
-## `bufio` — Buffered Scanning
-
-::code-wrapper{language="go"}
-```go
-// bufio.Scanner — line-by-line reading (most common pattern):
-func readLines(path string) error {
-	f, err := os.Open(path)
-	if err != nil { return err }
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {  // reads one line at a time
-		line := scanner.Text()
-		fmt.Println(line)
-	}
-
-	// ⚠️ Always check scanner.Err() after the loop:
-	return scanner.Err()  // returns io.EOF normally, or an error
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── Scanner buffer size — the 64KB limit trap ───
-func readLongLines(path string) error {
-	f, _ := os.Open(path)
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)  // 1MB max line
-	// Default max line is 64KB — lines longer than that cause scanner.Err()
-	// to return bufio.ErrTooLong. Increase the buffer for long lines.
-
-	for scanner.Scan() {
-		// process line
-	}
-	return scanner.Err()
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── bufio.Reader — lower-level, more control ───
-func readWithReader(path string) error {
-	f, _ := os.Open(path)
-	defer f.Close()
-
-	r := bufio.NewReader(f)
-	for {
-		line, err := r.ReadString('\n')  // reads up to and including '\n'
-		if err != nil {
-			if err == io.EOF && line != "" {
-				process(line)  // last line without newline
-			}
-			break
-		}
-		process(line)
-	}
-	return nil
-}
-```
-::
-
-## File Operations
-
-::code-wrapper{language="go"}
-```go
-func fileOps() {
-	// Read all (Go 1.16+ — replaces ioutil.ReadFile):
-	data, err := os.ReadFile("config.yaml")
-	if err != nil { /* file doesn't exist, permission denied, etc. */ }
-
-	// Write all (Go 1.16+):
-	err = os.WriteFile("output.txt", []byte("hello"), 0644)
-	// 0644 = user: rw, group: r, other: r
-
-	// Open for reading:
-	f, _ := os.Open("file.txt")
-	defer f.Close()
-
-	// Create/open for writing (truncates if exists):
-	f, _ = os.Create("new.txt")
-	defer f.Close()
-
-	// Open with explicit flags:
-	f, _ = os.OpenFile("log.txt", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	defer f.Close()
-	f.WriteString("appended line\n")
-
-	// ─── File flags ───
-	// os.O_RDONLY   read only
-	// os.O_WRONLY   write only
-	// os.O_RDWR     read/write
-	// os.O_CREATE   create if not exists
-	// os.O_TRUNC    truncate to 0 on open
-	// os.O_APPEND   append to end (no overwrite)
-	// os.O_EXCL     fail if file exists (with O_CREATE)
-	// os.O_SYNC     synchronous I/O (no buffering, for durability)
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── The defer-close error trap ───
-func writeFile(path string, data []byte) error {
-	f, err := os.Create(path)
-	if err != nil { return err }
-	defer f.Close()  // ⚠️ Close() error is DISCARDED by defer
-
-	if _, err := f.Write(data); err != nil {
-		return err  // f.Close() runs in defer, but error is lost
-	}
-
-	// ✅ For write durability, call Sync and Close explicitly:
-	if err := f.Sync(); err != nil {  // flush kernel buffers to disk
-		f.Close()
-		return fmt.Errorf("sync: %w", err)
-	}
-	if err := f.Close(); err != nil {  // close can fail (flush error)
-		return fmt.Errorf("close: %w", err)
-	}
-	return nil
-}
-```
-::
-
-## Streaming Pipeline — Composing Readers and Writers
-
-::code-wrapper{language="go"}
-```go
-// ─── gzip-compressed HTTP response ───
-func decompressResponse(resp *http.Response) ([]byte, error) {
-	// resp.Body is a Reader → gzip.Reader → io.ReadAll → bytes
-	gz, err := gzip.NewReader(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("gzip: %w", err)
-	}
-	defer gz.Close()
-
-	return io.ReadAll(gz)  // decompressed bytes
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── gzip-compressed file writer ───
-func writeGzipped(path string, data []byte) error {
-	f, err := os.Create(path)
-	if err != nil { return err }
-	defer f.Close()
-
-	gz := gzip.NewWriter(f)
-	defer gz.Close()  // ⚠️ must Close to flush compressed data
-
-	_, err = gz.Write(data)
+header := make([]byte, 16)
+if _, err := io.ReadFull(r, header); err != nil { // loops until all 16 bytes arrive
 	return err
 }
 ```
 ::
 
+**Why**: TCP sockets return whatever bytes are currently sitting in the kernel socket buffer (`n < len(p)`), and readers may return `(n, io.EOF)` together; `io.ReadFull` loops `Read` until the slice is filled or returns `io.ErrUnexpectedEOF`.
+
+## Zero-Allocation Streaming with `io.Copy` & `LimitReader`
+
+`io.Copy(dst, src)` transfers an entire stream using a reusable 32 KiB buffer — and automatically upgrades to kernel zero-copy (`sendfile` / `copy_file_range` via `io.WriterTo` / `io.ReaderFrom`) when copying between files and sockets!
+
+Always cap untrusted streams (like HTTP uploads) with `io.LimitReader` or `http.MaxBytesReader` so an attacker cannot exhaust disk or RAM:
+
 ::code-wrapper{language="go"}
 ```go
-// ─── Base64-encoded gzip stream ───
-// Read: file → base64 decoder → gzip decoder → JSON decoder → struct
-func decodeNested(r io.Reader) (*Config, error) {
-	b64 := base64.NewDecoder(base64.StdEncoding, r)
-	gz, err := gzip.NewReader(b64)
-	if err != nil { return nil, err }
-	defer gz.Close()
-
-	var cfg Config
-	if err := json.NewDecoder(gz).Decode(&cfg); err != nil {
-		return nil, err
+func saveUpload(dst io.Writer, body io.Reader) (int64, error) {
+	const maxBytes = 10 << 20 // 10 MiB hard cap
+	n, err := io.Copy(dst, io.LimitReader(body, maxBytes+1))
+	if n > maxBytes {
+		return n, errors.New("payload exceeds 10 MiB limit")
 	}
-	return &cfg, nil
+	return n, err
 }
 ```
 ::
 
-## `io.Pipe` — In-Memory Stream Between Goroutines
+Reading `maxBytes + 1` lets you distinguish an exact 10 MiB payload from a truncated >10 MiB payload.
+
+## `bufio.Scanner` & The 64 KiB Token Trap
+
+**❌ Naive Scanner on Log / NDJSON Files**
 
 ::code-wrapper{language="go"}
 ```go
-// io.Pipe creates a synchronous pipe: a Reader and Writer pair where
-// writes block until reads consume (and vice versa). It's a channel
-// for byte streams.
-
-func pipeDemo() {
-	r, w := io.Pipe()
-
-	// Writer goroutine:
-	go func() {
-		defer w.Close()  // signal EOF to the reader
-		json.NewEncoder(w).Encode(map[string]int{"x": 1, "y": 2})
-	}()
-
-	// Reader (blocks until writer writes, then blocks again for more):
-	var m map[string]int
-	if err := json.NewDecoder(r).Decode(&m); err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println(m)  // map[x:1 y:2]
-}
-
-// Use case: stream a large JSON response to S3 without buffering it all
-// in memory. The HTTP body reader writes to the pipe; S3 upload reads
-// from it concurrently.
+s := bufio.NewScanner(f)
+for s.Scan() {
+	handle(s.Text())
+} // ❌ silently stops mid-file if a line exceeds 64 KiB and s.Err() isn't checked!
 ```
 ::
+
+**✅ Pro Fix (Explicit Max Buffer + `s.Err()`)**
+
+::code-wrapper{language="go"}
+```go
+s := bufio.NewScanner(f)
+s.Buffer(make([]byte, 64<<10), 4<<20) // 64 KiB initial, grow up to 4 MiB max line
+for s.Scan() {
+	handle(s.Bytes()) // zero-string-alloc view of current token buffer
+}
+if err := s.Err(); err != nil {
+	return fmt.Errorf("scan: %w", err) // catches bufio.ErrTooLong & I/O failures
+}
+```
+::
+
+**Why**: `bufio.Scanner` defaults `MaxScanTokenSize` to `65536` bytes (64 KiB) and halts the `for s.Scan()` loop returning `false` on *both* `io.EOF` and errors — only `s.Err()` reveals `bufio.ErrTooLong`.
+
+## File Durability & Path Confinement (`os.Root`)
+
+**❌ Naive File Write (`defer f.Close()` Loses Write Errors)**
+
+::code-wrapper{language="go"}
+```go
+func writeReport(path string, data []byte) error {
+	f, err := os.Create(path)
+	if err != nil { return err }
+	defer f.Close() // ❌ flush/close errors (ENOSPC, NFS write fail) are discarded!
+	_, err = f.Write(data)
+	return err
+}
+```
+::
+
+**✅ Pro Fix (Explicit `Sync` + Checked `Close` + `os.Root`)**
+
+::code-wrapper{language="go"}
+```go
+func writeSafe(baseDir, relPath string, data []byte) (err error) {
+	root, err := os.OpenRoot(baseDir) // Go 1.24+: blocks ../ and symlink escapes!
+	if err != nil { return err }
+	defer root.Close()
+	f, err := root.Create(relPath)
+	if err != nil { return err }
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if _, err := f.Write(data); err != nil { return err }
+	return f.Sync() // flush OS page cache to physical storage
+}
+```
+::
+
+**Why**: `f.Write` only copies bytes into the OS kernel page cache (or NFS client buffer); `f.Sync()` forces `fsync` to disk, checking `f.Close()` catches delayed flush errors, and Go 1.24's `os.Root` confines file syscalls at the OS descriptor level (`openat2` / `O_RESOLVE_BENEATH`) to defeat TOCTOU symlink traversal attacks.
+
+## Composing Pipelines (`TeeReader`, `MultiWriter`, `io.Pipe`)
+
+Hash a stream *while* gzip-decompressing it in a single pass with `io.TeeReader`:
+
+::code-wrapper{language="go"}
+```go
+h := sha256.New()
+tee := io.TeeReader(src, h) // every byte read from tee is also written to h
+gz, err := gzip.NewReader(tee)
+if err != nil { return err }
+defer gz.Close()
+_, err = io.Copy(dst, gz)
+sum := h.Sum(nil) // SHA-256 of the compressed stream, zero extra passes!
+```
+::
+
+When an API demands an `io.Reader` (e.g., `http.NewRequest`) while your producer expects an `io.Writer` (e.g., `json.NewEncoder`), bridge them in memory with `io.Pipe`:
+
+::code-wrapper{language="go"}
+```go
+pr, pw := io.Pipe()
+go func() {
+	pw.CloseWithError(json.NewEncoder(pw).Encode(payload))
+}()
+req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, pr)
+```
+::
+
+`pw.CloseWithError(err)` closes cleanly with `io.EOF` when `err == nil`, or surfaces the encoding error directly to the reader if `Encode` fails!
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `io.Copy(dst, src)` for all data transfer — it handles buffering, EOF, and short reads. Don't manually loop `Read` + `Write` — `io.Copy` is tested and optimized.
-- **Idiom**: use `os.ReadFile`/`os.WriteFile` (Go 1.16+) for whole-file operations — they replace `ioutil.ReadFile`/`WriteFile` (deprecated). For streaming, use `os.Open` + `io.Copy`.
-- **Idiom**: use `bufio.Scanner` for line-by-line reading — increase the buffer with `scanner.Buffer(make([]byte, 0, 64*1024), maxSize)` for long lines (default max is 64KB).
-- **Performance**: `io.Copy` uses a 32KB internal buffer — optimal for most cases. For very large transfers, `io.CopyBuffer` lets you reuse a buffer (zero allocation).
-- **Safety**: for write durability, call `f.Sync()` before `f.Close()` — `Sync` flushes kernel buffers to disk. Without it, a crash after Close may lose data (the OS buffer is lost).
-- **Idiom**: check `scanner.Err()` after the `scanner.Scan()` loop — the loop exits on EOF (normal) or error; `Err()` tells you which.
+- **Performance**: Use `s.Bytes()` instead of `s.Text()` inside `bufio.Scanner` loops when parsing numbers or JSON to avoid allocating a heap `string` per line (copy the bytes if retaining past the next `Scan()`).
+- **Security**: Use `os.OpenRoot(dir)` (Go 1.24+) instead of `filepath.Clean` string checks whenever opening user-supplied filenames — string checks remain vulnerable to symlink swaps on disk.
+- **Safety**: For atomic config/state updates on POSIX filesystems, write + `Sync()` + `Close()` a temporary file in the same directory (`os.CreateTemp(dir, ".tmp-*")`), then `os.Rename(tmp, target)`.
+- **Idiom**: Drain and close `http.Response.Body` (`_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); resp.Body.Close()`) if exiting early so `net/http` can reuse the keep-alive TCP connection.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`Read` may return `n < len(p)` with `err=nil`**: that's normal — don't assume the buffer is full. Always use `p[:n]` for the actual data.
-- **`bufio.Scanner` default max line is 64KB**: lines longer than 64KB cause `scanner.Err()` to return `bufio.ErrTooLong`. Increase with `scanner.Buffer(...)`.
-- **`defer f.Close()` discards the error**: `Close` can fail (flush error, network write). For writes, call `Close` explicitly and check the error. For reads, the discarded error is usually fine.
-- **`os.WriteFile` doesn't sync**: it writes and closes, but doesn't call `Sync`. For durability, open with `O_SYNC` or call `Sync` explicitly.
-- **`io.ReadAll` reads everything into memory**: for large streams, this causes OOM. Use `io.Copy` to stream to a file or `json.NewDecoder` for streaming decode.
-- **`http.Response.Body` must be closed**: `defer resp.Body.Close()` — leaking it leaks the TCP connection. Even on error, close it.
-- **`io.Pipe` is synchronous**: writes block until reads consume. If the reader is slow, the writer blocks. Use a buffered channel or `bytes.Buffer` for async buffering.
-- **Short writes**: `Write` may write fewer bytes than requested (`n < len(p)`). `io.Copy` handles this; manual code must loop until all bytes are written.
+- **Gotcha (`Scanner.Bytes()` aliasing)**: The slice returned by `scanner.Bytes()` points directly into the scanner's internal buffer and is **overwritten** on the next `scanner.Scan()` call! Call `slices.Clone(s.Bytes())` if storing it in a slice or sending it over a channel.
+- **Gotcha (`io.ReadAll` OOM bomb)**: Calling `io.ReadAll(r)` on an unbounded HTTP request or large file buffers everything in contiguous RAM (reallocating and copying slices as it grows). Stream with `io.Copy`, `json.NewDecoder`, or wrap in `io.LimitReader`.
+- **Gotcha (Same-goroutine `io.Pipe` deadlock)**: `io.Pipe` has **zero internal buffer** — every `pw.Write` blocks until `pr.Read` consumes all bytes. Writing and reading on the same goroutine deadlocks instantly.
+- **Gotcha (Unflushed `bufio.Writer` / `gzip.Writer`)**: Wrapping a file in `bw := bufio.NewWriter(f)` or `gz := gzip.NewWriter(f)` buffers trailing bytes (and gzip footers) in Go memory. Forgetting `bw.Flush()` or `gz.Close()` *before* `f.Close()` silently truncates the output file!
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+Why does every element in `lines` end up containing the **last line** of the file (or garbled overlapping bytes)?
 
 ::code-wrapper{language="go"}
 ```go
-func readConfig(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+func collectLines(r io.Reader) ([][]byte, error) {
+	var lines [][]byte
+	s := bufio.NewScanner(r)
+	for s.Scan() {
+		lines = append(lines, s.Bytes())
 	}
-	defer f.Close()
-	return io.ReadAll(f)
+	return lines, s.Err()
 }
 ```
 ::
 
-What's the issue if the file is 10GB?
-::
 <details>
 <summary>Answer</summary>
 
-`io.ReadAll` reads the ENTIRE file into memory. For a 10GB file, this allocates ~10GB of RAM — likely OOM-killed.
+`s.Bytes()` does **not** allocate a new slice — it returns a sub-slice view into `Scanner`'s single reusable internal byte buffer! Every subsequent `s.Scan()` overwrites the exact backing array that previous elements in `lines` point to.
 
-The fix — stream with `io.Copy` or `bufio.Scanner`:
+Clone each line before storing it across iterations:
 
 ::code-wrapper{language="go"}
 ```go
-// Stream to another writer (no full buffering):
-func streamConfig(path string, w io.Writer) error {
-	f, err := os.Open(path)
-	if err != nil { return err }
-	defer f.Close()
-	_, err = io.Copy(w, f)  // streams in 32KB chunks
-	return err
-}
-
-// Or read line by line:
-func readConfigLines(path string) error {
-	f, err := os.Open(path)
-	if err != nil { return err }
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		// process line — only one line in memory at a time
-	}
-	return scanner.Err()
+for s.Scan() {
+	lines = append(lines, slices.Clone(s.Bytes()))
 }
 ```
 ::
-
-`io.ReadAll` is fine for small files (configs, JSON responses). For large files, always stream.
 
 </details>
 
 ## 📚 What's Next
 
-→ [23 — Encoding: JSON, CSV, gob](/go/23-encoding) — struct tags, streaming JSON, `json.Number` precision, and gob for Go-to-Go serialization.
+→ [23 — Encoding: JSON, CSV, gob](/go/23-encoding) — struct tags, `omitempty` vs `omitzero`, float64 precision loss, streaming decoders, CSV flushing, and `gob`.

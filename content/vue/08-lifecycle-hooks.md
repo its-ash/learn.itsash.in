@@ -7,6 +7,8 @@ tags: ["lifecycle", "hooks"]
 
 # 08 — Lifecycle Hooks
 
+Every Vue component moves through a predictable birth, update, cache, and teardown timeline—from running reactive `setup()` logic in memory, to mounting real DOM nodes, patching updates, and disposing listeners. Mastering lifecycle hooks separates components that crash on Server-Side Rendering (SSR) or leak timers in `<KeepAlive>` tabs from components that initialize browser APIs at the exact moment the DOM exists and clean up cleanly. Under the hood, Vue pushes each hook callback onto arrays on the active component instance during synchronous `setup()`, flushing them at exact renderer checkpoints.
+
 **Practice goal** · Read a browser-only value safely in a server-rendered component.
 
 ## Quick prediction
@@ -22,365 +24,157 @@ onMounted(() => console.log(window.innerWidth))
 <details>
 <summary>Check your reasoning</summary>
 
-Runs in the browser after mount. Server rendering has no viewport.
+Safely logs the viewport width **only in the browser** after the component's DOM tree is inserted. During Server-Side Rendering (SSR), Vue executes `setup()` and `onServerPrefetch` to render HTML strings, completely skipping `onMounted` and `onUpdated`—preventing `ReferenceError: window is not defined`.
 
 </details>
 
-## The Complete Lifecycle — Execution Order
+## The Complete Lifecycle Timeline
 
-::code-wrapper{language="typescript" filename="lifecycle-order.ts"}
-```typescript
-import {
-  onBeforeMount, onMounted, onBeforeUpdate, onUpdated,
-  onBeforeUnmount, onUnmounted, onActivated, onDeactivated,
-  onErrorCaptured, onServerPrefetch, ref
-} from 'vue'
+Unlike Options API methods (`mounted()`), Composition API hooks are additive registrations—calling `onMounted()` three times across different composables fires all three callbacks in registration order.
 
-// ── Full lifecycle sequence (Composition API names): ────
-//
-// 1.  setup() runs                    — Composition API entry, before "created"
-// 2.  onBeforeMount                   — DOM not yet mounted
-// 3.  DOM mounted                     — Vue creates the DOM tree
-// 4.  onMounted                       — DOM is accessible, refs are populated
-// 5.  ── Reactive state changes ──
-// 6.  onBeforeUpdate                  — before DOM re-render
-// 7.  DOM patched                     — Vue updates the DOM
-// 8.  onUpdated                       — after DOM patch
-// 9.  ── Component unmounts ──
-// 10. onBeforeUnmount                 — cleanup before teardown
-// 11. Component destroyed             — Vue removes DOM + disposes effects
-// 12. onUnmounted                     — final cleanup, all effects disposed
+| Phase | Hook | Runs on SSR? | DOM & Template Refs State |
+|---|---|---|---|
+| **Init** | `<script setup>` | Yes | Not created yet (`ref` is `null`) |
+| **SSR Fetch** | `onServerPrefetch` | Server only | Awaited before server renders HTML |
+| **Mount** | `onBeforeMount` → `onMounted` | Client only | `onMounted`: child tree & DOM refs ready |
+| **Patch** | `onBeforeUpdate` → `onUpdated` | Client only | `onBeforeUpdate`: old DOM; `onUpdated`: patched DOM |
+| **Cache** | `onActivated` / `onDeactivated` | Client only | `<KeepAlive>` DOM attached / detached |
+| **Teardown** | `onBeforeUnmount` → `onUnmounted` | Client only | `onUnmounted`: DOM removed, effects stopped |
+| **Boundary** | `onErrorCaptured` | Both | Catches errors thrown by any descendant |
 
-// ── KeepAlive adds two hooks: ──────────────────────────
-//    onActivated  — component re-activated (inserted from cache)
-//    onDeactivated — component deactivated (cached, not destroyed)
+Parent and child mounting runs outside-in for `setup`, then inside-out for `onMounted`: `Parent setup` → `Child setup` → `Child onMounted` → `Parent onMounted`. When `Parent onMounted` fires, every synchronous child component is already in the DOM.
 
-// ── Error handling: ────────────────────────────────────
-//    onErrorCaptured — catches errors from descendant components
-//      (render, lifecycle hooks, watchers, setup of descendants)
+## `onMounted` & `onBeforeUnmount` — Third-Party DOM Integration
 
-// ── SSR-only: ──────────────────────────────────────────
-//    onServerPrefetch — runs on server during SSR, resolved before render
+Template refs (`useTemplateRef` in Vue 3.5+) remain `null` during `<script setup>` and populate only when Vue finishes creating DOM nodes right before `onMounted`. Always store heavy third-party class instances (Chart.js, Mapbox, Monaco) in `shallowRef` so Vue never wraps their internal private fields in deep `Proxy` traps.
 
-// ── Every hook is registration-based, not override-based: ──
-// You can call onMounted() multiple times — ALL registered callbacks fire in order.
-// (Unlike Options API's mounted() which is a single method.)
-onMounted(() => console.log('mounted callback 1'))
-onMounted(() => console.log('mounted callback 2'))
-// Both fire, in registration order.
-```
-::
-
-## onMounted — DOM Measurement and Third-Party Init
-
-::code-wrapper{language="vue" filename="ChartInit.vue"}
-```vue
-<script setup>
-import { ref, onMounted, onBeforeUnmount, shallowRef } from 'vue'
+::code-wrapper{language="html" filename="BarChart.vue"}
+```html
+<script setup lang="ts">
+import { useTemplateRef, shallowRef, onMounted, onBeforeUnmount } from 'vue'
 import Chart from 'chart.js/auto'
 
-const canvasRef = ref(null)
-// ── shallowRef: holds the Chart instance without deep reactivity ──
-// Chart.js instances are complex objects — reactive() wrapping breaks them.
-const chart = shallowRef(null)
+const canvas = useTemplateRef<HTMLCanvasElement>('canvas')
+const chart = shallowRef<Chart | null>(null)
 
 onMounted(() => {
-  // ── DOM is ready: canvasRef.value is now the <canvas> element ──
-  // Before onMounted, canvasRef.value is null (DOM not created yet).
-  chart.value = new Chart(canvasRef.value, {
-    type: 'bar',
-    data: { labels: ['A', 'B'], datasets: [{ data: [1, 2] }] },
-  })
+  if (!canvas.value) return
+  chart.value = new Chart(canvas.value, { type: 'bar', data: { labels: ['A'], datasets: [] } })
 })
-
-onBeforeUnmount(() => {
-  // ── Cleanup: destroy chart instance to free canvas memory ──
-  // onBeforeUnmount runs while the component is still fully functional
-  // (refs, state intact). onUnmounted runs after teardown.
-  chart.value?.destroy()
-})
+onBeforeUnmount(() => chart.value?.destroy())
 </script>
-
 <template>
-  <canvas ref="canvasRef" />
+  <canvas ref="canvas" />
 </template>
 ```
 ::
 
-## onBeforeUpdate / onUpdated — Avoiding Infinite Loops
+## `onBeforeUpdate` & `onUpdated` — Avoiding Infinite Render Loops
 
-::code-wrapper{language="vue" filename="UpdateLoopTrap.vue"}
-```vue
-<script setup>
-import { ref, onUpdated, onBeforeUpdate } from 'vue'
+`onBeforeUpdate` lets you measure the DOM *before* Vue applies a reactive patch (such as capturing scroll height before new chat messages arrive). `onUpdated` runs immediately *after* the DOM patch—mutating tracked state inside `onUpdated` schedules another patch and locks the browser tab in an infinite loop.
 
-const items = ref([])
+**❌ Infinite Render Loop — Mutating Tracked State Inside `onUpdated`**
 
-// ── onBeforeUpdate: read DOM BEFORE the patch ──────────
-// Useful for saving scroll position or measuring before changes.
-onBeforeUpdate(() => {
-  // DOM still shows the OLD state — measure before Vue patches it
-  scrollPosition.value = listEl.value?.scrollTop
-})
-
-// ❌ WRONG: mutating state in onUpdated causes infinite loop
-onUpdated(() => {
-  // This fires AFTER every DOM patch. If you mutate reactive state here,
-  // Vue re-renders → fires onUpdated again → infinite loop.
-  items.value.push(Date.now())  // DON'T DO THIS
-})
-
-// ✅ CORRECT: onUpdated is for DOM reads, not state writes
-onUpdated(() => {
-  // Read-only DOM operations are safe:
-  if (listEl.value) {
-    const isScrolledToBottom =
-      listEl.value.scrollTop + listEl.value.clientHeight >= listEl.value.scrollHeight
-    if (isScrolledToBottom) emit('scroll-bottom')
-  }
-})
-</script>
-```
-::
-
-## onUnmounted — Resource Cleanup Checklist
-
-::code-wrapper{language="typescript" filename="cleanup.ts"}
+::code-wrapper{language="typescript" filename="infinite-loop.ts"}
 ```typescript
-import { onUnmounted, onScopeDispose, ref } from 'vue'
-
-// ── Everything registered externally must be cleaned up ──
-// Rule: if you called `add`, you must call `remove` on unmount.
-
-onUnmounted(() => {
-  // ── 1. Event listeners ──
-  window.removeEventListener('resize', resizeHandler)
-  document.removeEventListener('keydown', keyHandler)
-
-  // ── 2. Timers ──
-  clearInterval(pollInterval)
-  clearTimeout(debounceTimer)
-
-  // ── 3. WebSockets / EventSource ──
-  socket.close()
-  eventSource.close()
-
-  // ── 4. Observers ──
-  intersectionObserver.disconnect()
-  resizeObserver.disconnect()
-
-  // ── 5. Third-party instances ──
-  chartInstance.destroy()
-  editorInstance.dispose()
-
-  // ── 6. Animations ──
-  cancelAnimationFrame(rafId)
-
-  // ── 7. AbortController (cancel pending fetches) ──
-  abortController.abort()
+const renderCount = ref(0)
+onUpdated(() => {
+  renderCount.value++ // ❌ Triggers another DOM patch → fires onUpdated forever!
 })
-
-// ── Preferred: use onScopeDispose inside composables ──
-// Composables register their own cleanup, parent doesn't need to know details.
-// If the composable uses onScopeDispose, onUnmounted is redundant for that resource.
 ```
 ::
 
-## KeepAlive — onActivated / onDeactivated
+**✅ Pro Fix — Read-Only DOM Measurements across `onBeforeUpdate` / `onUpdated`**
 
-::code-wrapper{language="vue" filename="KeepAliveTabs.vue"}
-```vue
-<script setup>
-import { ref, onMounted, onActivated, onDeactivated, onUnmounted } from 'vue'
+::code-wrapper{language="typescript" filename="scroll-anchor.ts"}
+```typescript
+let prevHeight = 0
+onBeforeUpdate(() => { prevHeight = listEl.value?.scrollHeight ?? 0 })
+onUpdated(() => {
+  if (listEl.value) listEl.value.scrollTop += listEl.value.scrollHeight - prevHeight
+})
+```
+::
 
-// ── KeepAlive lifecycle: ────────────────────────────────
-// First mount: onMounted → onActivated
-// Tab switch away: onDeactivated (component stays in memory, DOM detached)
-// Tab switch back: onActivated (component re-attached, state preserved)
-// KeepAlive removed entirely: onDeactivated → onUnmounted
+**Why**: Direct DOM property adjustments like `scrollTop` do not touch Vue's reactive `Proxy` graph, updating the scroll anchor smoothly without scheduling a secondary virtual-DOM diff.
 
-// ── onMounted fires ONCE even with KeepAlive ──
-onMounted(() => console.log('mounted — fires once'))
+## `<KeepAlive>` Caching — `onActivated` vs `onMounted`
 
-// ── onActivated fires on EVERY activation (including first mount) ──
+Wrapping dynamic tabs or views in `<KeepAlive :max="5">` caches inactive component instances in memory instead of destroying them. Because a cached tab never unmounts when hidden, `onMounted` and `onUnmounted` fire **only once**—use `onActivated` and `onDeactivated` for live polling, WebSockets, or window listeners that should pause while hidden.
+
+::code-wrapper{language="html" filename="LiveTickerTab.vue"}
+```html
+<script setup lang="ts">
+import { ref, onActivated, onDeactivated } from 'vue'
+defineOptions({ name: 'LiveTickerTab' })
+
+const price = ref(0)
+let timer: ReturnType<typeof setInterval>
+
 onActivated(() => {
-  // ── Re-start polling, re-subscribe to events, resume video ──
-  // This is where you "resume" after being cached.
-  startPolling()
-  window.addEventListener('visibilitychange', onVisible)
+  timer = setInterval(async () => { price.value = await fetchTick() }, 2000)
 })
-
-// ── onDeactivated fires when cached (NOT destroyed) ──
-onDeactivated(() => {
-  // ── Pause polling, unsubscribe, pause video ──
-  // Component is detached from DOM but state is preserved.
-  stopPolling()
-  window.removeEventListener('visibilitychange', onVisible)
-})
-
-// ── onUnmounted fires ONLY when KeepAlive is removed or max exceeded ──
-onUnmounted(() => {
-  // Final cleanup — component is truly destroyed.
-  // Fires after onDeactivated if the component is evicted from cache.
-})
+onDeactivated(() => clearInterval(timer))
 </script>
-```
-::
-
-::code-wrapper{language="vue" filename="KeepAliveConfig.vue"}
-```vue
 <template>
-  <!-- ── KeepAlive props ── -->
-  <KeepAlive
-    :include="['UserList', 'Settings']"  <!-- only cache components matching name -->
-    :exclude="['HeavyChart']"             <!-- never cache these -->
-    :max="5"                              <!-- LRU — keep max 5 instances -->
-  >
-    <component :is="activeComponent" />
-  </KeepAlive>
-  <!-- ── Component name matters: include/exclude match component `name` ── -->
-  <!-- In <script setup>, set name via: defineOptions({ name: 'UserList' }) -->
+  <span>{{ price }}</span>
 </template>
 ```
 ::
 
-## onErrorCaptured — Error Boundary Pattern
+Setting `defineOptions({ name: 'LiveTickerTab' })` gives `<KeepAlive :include="['LiveTickerTab']">` an explicit stable component name to match against even after minification.
 
-::code-wrapper{language="vue" filename="ErrorBoundary.vue"}
-```vue
-<script setup>
-import { ref, onErrorCaptured } from 'vue'
+## Error Boundaries with `onErrorCaptured`
 
-const error = ref(null)
+An uncaught error inside a child's render function or watcher can unmount the entire application tree. `onErrorCaptured` turns a wrapper component into an isolated fault boundary; returning `false` stops the error from propagating up to `app.config.errorHandler`.
 
-// ── onErrorCaptured: catches errors from ALL descendant components ──
-// Fires for errors in: descendant render, lifecycle hooks, watchers, setup
-// (e) error, (instance) component instance, (info) lifecycle hook name
-onErrorCaptured((err, instance, info) => {
-  console.error(`Error in ${instance?.$options?.name}:`, err, 'during', info)
-  error.value = err
+::code-wrapper{language="html" filename="ErrorBoundary.vue"}
+```html
+<script setup lang="ts">
+import { shallowRef, onErrorCaptured } from 'vue'
 
-  // ── Return value controls propagation: ──
-  return false  // stop propagation — error does not reach parent's onErrorCaptured
-  // return true (or undefined) — propagate to parent's error handler
-  // ── This makes it an error boundary: catches and handles, doesn't rethrow ──
+const err = shallowRef<Error | null>(null)
+onErrorCaptured((e) => {
+  err.value = e instanceof Error ? e : new Error(String(e))
+  return false // swallow error so sibling UI subtrees stay interactive
 })
 </script>
-
 <template>
-  <div v-if="error" class="error-boundary">
-    <h2>Something went wrong</h2>
-    <p>{{ error.message }}</p>
-    <button @click="error = null">Retry</button>
+  <div v-if="err" role="alert">
+    <p>Widget failed: {{ err.message }}</p>
+    <button @click="err = null">Retry</button>
   </div>
-  <slot v-else />  <!-- child components render here -->
+  <slot v-else />
 </template>
-```
-::
-
-## onServerPrefetch — SSR Data Preloading
-
-::code-wrapper{language="typescript" filename="server-prefetch.ts"}
-```typescript
-import { ref, onServerPrefetch } from 'vue'
-
-const data = ref(null)
-
-// ── onServerPrefetch: runs ONLY on the server during SSR ──
-// The callback returns a Promise — the server waits for it to resolve
-// before rendering the component's HTML.
-// On the client (hydration), this hook is SKIPPED — client uses the
-// server-provided state instead of re-fetching.
-
-onServerPrefetch(async () => {
-  const res = await fetch('/api/initial-data')
-  data.value = await res.json()
-  // Server renders with data already populated → no client-side loading flash.
-})
-
-// ── When to use: ────────────────────────────────────────
-// Critical above-the-fold data that must be in the initial HTML (SEO, perceived perf).
-// For non-critical data, prefer client-side fetch with useFetch() composable.
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-// ── 1. Multiple onMounted calls — all fire in registration order ──
-onMounted(() => console.log('first'))  // fires first
-onMounted(() => console.log('second')) // fires second
-// Unlike Options API's single mounted() method.
-
-// ── 2. Hooks must be called synchronously in setup() ──
-// ❌ onMounted(() => ...) inside setTimeout — registration too late, won't fire
-// ✅ Always register hooks at the top level of setup() or <script setup>
-
-// ── 3. onBeforeUnmount vs onUnmounted ──
-// onBeforeUnmount: component still fully functional (refs, state intact)
-//   → use for cleanup that needs to READ component state
-// onUnmounted: effects already disposed, refs may be null
-//   → use for final logging, pure side-effects
-
-// ── 4. Template refs are null before onMounted ──
-// ref(null) in setup → populated during mount → accessible in onMounted
-// Guard: if (ref.value) { ... } in case of v-if conditional rendering
-```
-::
+- **SSR Safety**: Guard direct `window`, `document`, or `localStorage` reads by placing them inside `onMounted`. Top-level `<script setup>` code runs on Node/Edge servers where browser globals throw `ReferenceError`.
+- **Performance**: Always configure `:max="10"` on `<KeepAlive>` around `<RouterView>` or dynamic components. Unbounded `<KeepAlive>` caches every visited route forever, turning long sessions into out-of-memory browser crashes.
+- **Precision**: Prefer `watch(specificSource, ..., { flush: 'post' })` over `onUpdated()` when you only care about DOM updates caused by *one* specific ref. `onUpdated` fires after **every** unrelated re-render in the component.
+- **Teardown**: Use `onBeforeUnmount` when cleanup needs to read live DOM metrics or child component refs; by the time `onUnmounted` runs, child components are destroyed and template refs are `null`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
-```typescript
-// ── 1. onUpdated fires after EVERY re-render, including child re-renders ──
-// If a child component updates, the parent's onUpdated fires too.
-// Don't use onUpdated for logic that should only run on specific state changes.
+- **Gotcha — Registering Hooks Asynchronously Fails**: Calling `setTimeout(() => onMounted(fn), 0)` or calling `onUnmounted` after an `await` fails because Vue's current component pointer is only set during synchronous `setup()` execution.
+- **Trap — `v-if` Template Refs Are Still `null` in `onMounted`**: If `<canvas v-if="ready" ref="canvas" />` starts with `ready = false`, `canvas.value` is `null` inside `onMounted`. Watch the template ref directly (`watch(canvas, (el) => { if (el) init(el) })`) for conditional DOM nodes.
+- **Gotcha — `<KeepAlive>` Fires Both `onMounted` AND `onActivated` on Initial Mount**: On first mount inside `<KeepAlive>`, Vue fires `onMounted` followed immediately by `onActivated`. Do not start a timer in *both* hooks or two intervals will run simultaneously!
+- **Edge Case — Async Event Handlers Bypass `onErrorCaptured`?** Synchronous and `async` DOM `@click` errors in Vue 3 ARE routed through `callWithAsyncErrorHandling` to `onErrorCaptured`, *except* raw detached callbacks like `setTimeout(() => { throw new Error() })`, which escape Vue completely to `window.onerror`.
+- **Gotcha — `AsyncComponent` Children Finish Mounting After Parent `onMounted`**: Synchronous children mount before parent `onMounted`, but `defineAsyncComponent` children resolve over the network later—do not assume async child refs exist in parent `onMounted`.
 
-// ── 2. onMounted fires before child components are fully mounted ──
-// Parent's onMounted fires BEFORE child's onMounted (inside-out for mounted).
-// If parent needs child to be mounted, use nextTick() or a child-emitted event.
+## 🔍 Spot the Bug
 
-// ── 3. KeepAlive + onMounted: onMounted fires ONCE, onActivated fires every time ──
-// Common bug: putting event listeners in onMounted with KeepAlive.
-// Component is deactivated (listener stays) → activated (no re-registration) → listener works.
-// But if listener is removed in onUnmounted (not onDeactivated), it's never removed while cached.
+Why does this `<KeepAlive>` tab component leak background CPU and fail to remove its `scroll` listener even when evicted from the cache?
 
-// ── 4. Hooks registered in async callbacks don't work ──
-// ❌ onMounted(() => setTimeout(() => onUpdated(...), 0))  — onUpdated is too late
-// Hooks must be registered during the synchronous setup() execution.
-
-// ── 5. onErrorCaptured doesn't catch errors in event handlers ──
-// Only catches errors in: render, setup, lifecycle hooks, watchers.
-// Event handler errors go to app.config.errorHandler, not onErrorCaptured.
-
-// ── 6. onServerPrefetch is server-only — skipped on client ──
-// Don't put client-side logic in onServerPrefetch — it won't run during hydration.
-```
-::
-
-## 🧠 Spot the Bug
-
-A KeepAlive component's event listener persists even after the user navigates away.
-
-::code-wrapper{language="vue" filename="KeepAliveBug.vue"}
-```vue
-<script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
-
-const position = ref(0)
-
-onMounted(() => {
-  window.addEventListener('scroll', (e) => {
-    position.value = window.scrollY
-  })
-})
-
-onUnmounted(() => {
-  // ⚠️ This only fires when KeepAlive evicts the component (max exceeded or removed)
-  // NOT when the user navigates to another tab (onDeactivated fires instead)
-  window.removeEventListener('scroll', handler)
-})
+::code-wrapper{language="html" filename="ScrollTabBug.vue"}
+```html
+<script setup lang="ts">
+import { ref, onMounted, onUnmounted } from 'vue'
+const y = ref(0)
+onMounted(() => window.addEventListener('scroll', () => { y.value = window.scrollY }))
+onUnmounted(() => window.removeEventListener('scroll', () => { y.value = window.scrollY }))
 </script>
 ```
 ::
@@ -388,30 +182,19 @@ onUnmounted(() => {
 <details>
 <summary>Answer</summary>
 
-With `KeepAlive`, navigating away fires `onDeactivated`, not `onUnmounted`. The listener stays active while the component is cached, continuing to fire scroll handlers in the background — wasted CPU and potential state bugs on reactivation.
+Two classic bugs:
+1. Passing two distinct inline arrow functions `() => ...` to `addEventListener` and `removeEventListener` means `removeEventListener` never matches the original function reference—it removes nothing!
+2. Inside `<KeepAlive>`, switching away from the tab triggers `onDeactivated`, **not** `onUnmounted`, so the listener keeps firing on every scroll while the tab is hidden.
 
-**Fix** — use `onActivated`/`onDeactivated` instead of `onMounted`/`onUnmounted`:
+**Fix** — share a single function reference across `onActivated` and `onDeactivated`:
 
-::code-wrapper{language="vue" filename="KeepAliveFixed.vue"}
-```vue
-<script setup>
-import { onActivated, onDeactivated, ref } from 'vue'
-
-const position = ref(0)
-
-function handler() { position.value = window.scrollY }
-
-onActivated(() => {
-  window.addEventListener('scroll', handler)  // re-register on every activation
-})
-
-onDeactivated(() => {
-  window.removeEventListener('scroll', handler)  // clean up when cached
-})
-</script>
+::code-wrapper{language="typescript"}
+```typescript
+const y = ref(0)
+const onScroll = () => { y.value = window.scrollY }
+onActivated(() => window.addEventListener('scroll', onScroll, { passive: true }))
+onDeactivated(() => window.removeEventListener('scroll', onScroll))
 ```
 ::
-
-**The lesson**: with `KeepAlive`, `onMounted`/`onUnmounted` fire only once (initial mount and final eviction). Use `onActivated`/`onDeactivated` for resources that should be active only while the component is visible.
 
 </details>

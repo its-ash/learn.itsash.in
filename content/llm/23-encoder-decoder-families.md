@@ -1,367 +1,241 @@
 ---
 title: "23 — Encoder, Decoder, and Encoder-Decoder Families"
-description: "BERT masked language modeling, GPT causal LM, T5 span corruption, prefix LM, encoder-decoder versus decoder-only, and bidirectional leakage from a wrong causal mask."
+description: "How attention masks and pretraining objectives define BERT encoders, GPT decoders, T5 encoder-decoders, and Prefix LMs—when pros use each today and how mask leaks ruin runs."
 section: "Scale"
-tags: ["bert", "gpt", "t5", "encoder", "decoder", "prefix-lm", "mlm", "span-corruption"]
+tags: ["bert", "gpt", "t5", "encoder", "decoder", "prefix-lm", "mlm", "attention-masks"]
 ---
 
 # 23 — Encoder, Decoder, and Encoder-Decoder Families
 
-You reuse a GPT block from [chapter 16](/llm/16-gpt-from-scratch) for a classification head. Training accuracy hits 99% in a few hundred steps. The causal mask was left off, so every token saw the label token you appended "for convenience." A second experiment trains a BERT-style encoder with a causal mask "to be safe," and masked-language-model loss stays high because the encoder can no longer see the right-hand context the objective assumes. Architecture family is the mask plus the pretraining objective. Swap one without the other and the loss you log is a different task.
+You take a causal GPT Transformer block from [Chapter 16 — GPT from Scratch](/llm/16-gpt-from-scratch) and adapt it for a sequence-rewriting experiment. Within 400 steps, training loss plummets to `0.03`—ten times faster than any run you have ever seen! You deploy the checkpoint, type a prompt, and the model outputs incoherent repeating fragments. What happened? During a refactor, a boolean mask flag inverted, disabling the causal upper-triangle block. During teacher-forced training, token $t$ simply peered one step into the future at token $t+1$ and copied the answer directly. At serve time, future tokens do not exist yet, so the model collapsed.
 
-**Practice goal** · Build a causal mask and a bidirectional mask for length 6, then show that a leaked future token changes the decoder's prediction.
+Conversely, another engineer takes a ModernBERT bidirectional embedding backbone, leaves a causal mask turned on "just to be consistent with our LLM stack," and wonders why retrieval recall drops by 18 points—because every word was blinded to the entire second half of its sentence!
 
-::request-flow{steps="Source tokens/Encoder states/Cross-attention/Target words" actions="Encode,Read,Decode" notes="For translation the full source is available before generating the first target word.|Bidirectional encoder attention lets each source word use context on both sides.|Target queries read source keys and values. Causal self-attention separately limits access to previous target words.|Generate one word piece at a time. For classification an encoder alone may suffice, while continuation can use a decoder alone."}
+In the "Build an LLM" journey, beginners often assume BERT, GPT, and T5 are radically different neural networks. A Staff LLM Architect knows the truth: **under the hood, they all stack the exact same building blocks—multi-head projections, dot-product attention, residual norms, and MLPs.** What separates the families is **which positions the attention mask allows each token to read** paired with **which corrupted or shifted tokens the loss function scores**.
+
+::request-flow{steps="Input Token Sequence/Attention Visibility Mask/Transformer Block Stack/Objective Loss & Serving Mode" actions="Constrain Visibility,Mix Allowed Context,Score Target Positions" notes="Every family starts from tokenized IDs mapped to dense vectors plus positional encodings.|The mask defines the architecture family: all-pairs bidirectional (Encoder), lower-triangular past-only (Decoder), or bidirectional source + causal target (Encoder-Decoder / Prefix LM).|Identical QKV attention + MLP math runs, routing information strictly along the legal edges permitted by the mask.|Encoders score masked-out holes for embeddings/reranking; Decoders score t+1 next-token shifts for open-ended generation."}
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-What happens here, and why?
+Consider a 5-token sentence `[T0, T1, T2, T3, T4]` passing through a single self-attention head (no padding).
 
-::code-wrapper{language="python"}
-```python
-import torch
-
-seq = 4
-causal = torch.tril(torch.ones(seq, seq, dtype=torch.bool))
-bidir = torch.ones(seq, seq, dtype=torch.bool)
-print(causal.int())
-print(int(bidir.sum()), int(causal.sum()))
-print(bool(causal[0, 3]))
-```
-::
+1. Out of the $5 \times 5 = 25$ possible `(query i → key j)` pairs, exactly how many pairs are allowed to attend in:
+   - **(a)** A **Bidirectional Encoder** (BERT / ModernBERT)?
+   - **(b)** A **Causal Decoder** (GPT / Llama / Qwen)?
+   - **(c)** A **Prefix LM** where `[T0, T1, T2]` is the 3-token prompt prefix and `[T3, T4]` is the 2-token generated answer?
+2. In case **(c)**, why must `T1` **never** be allowed to attend to `T3` even though `T1` is inside the "bidirectional" part of the sequence?
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints the lower-triangular 4×4 mask, then `16 10`, then `False`. Bidirectional attention allows all 16 pairs. Causal attention allows 10 pairs: token `i` sees `0..i`. Position 0 attending to position 3 is forbidden. If that entry is `True` in a decoder, the model can read the future, including the next-token label.
+1. **Exact legal attention pair counts:**
+   - **(a) Bidirectional Encoder = 25 pairs** ($5 \times 5$). Every token `T0..T4` reads every token `T0..T4`, both left and right:
+     - Rows `0..4`: `[1, 1, 1, 1, 1]` each ($5 \times 5 = 25$).
+   - **(b) Causal Decoder = 15 pairs** ($\frac{5 \times 6}{2}$). Token $i$ reads only $0 \dots i$:
+     - `T0` sees 1 (`T0`); `T1` sees 2 (`T0..T1`); `T2` sees 3; `T3` sees 4; `T4` sees 5 ($1+2+3+4+5 = 15$).
+   - **(c) Prefix LM (3-token prefix, 2-token suffix) = 18 pairs**:
+     - Prefix tokens `T0, T1, T2` read all 3 prefix tokens bidirectionally ($3 \times 3 = 9$ pairs: rows `[1, 1, 1, 0, 0]`).
+     - Suffix token `T3` reads the full prefix + itself (`[1, 1, 1, 1, 0]` = 4 pairs).
+     - Suffix token `T4` reads the full prefix + `T3` + itself (`[1, 1, 1, 1, 1]` = 5 pairs).
+     - Total = $9 + 4 + 5 = \mathbf{18\text{ pairs}}$.
+2. **Why `T1 → T3` is fatal leakage:** In Layer 1, if prefix token `T1` attends to answer token `T3`, then `T1`'s hidden vector absorbs the ground-truth token `T3`. In Layer 2, suffix token `T2` (which predicts `T3`!) legally attends to prefix token `T1`—and reads `T3`'s answer indirectly through `T1`! A two-layer relay breaks causality completely unless prefix rows are strictly zeroed out across all suffix columns (`0` in columns `3` and `4`).
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
-
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
-
-torch.manual_seed(0)
-seq, d = 6, 8
-x = torch.randn(1, seq, d)
-# Fake "label" sitting in the last position's values.
-x[0, -1] = 3.0
-
-def attend(x, mask):
-    scores = x @ x.transpose(-1, -2) / (d ** 0.5)
-    scores = scores.masked_fill(~mask, float("-inf"))
-    w = F.softmax(scores, dim=-1)
-    return w @ x
-
-causal = torch.tril(torch.ones(seq, seq, dtype=torch.bool))
-leaked = torch.ones(seq, seq, dtype=torch.bool)
-y_c = attend(x, causal)
-y_l = attend(x, leaked)
-print(torch.allclose(y_c[0, 0], y_l[0, 0]))
-print(float((y_c[0, 0] - y_l[0, 0]).abs().max()))
-```
-::
+---
 
-The first print is `False`. Token 0 under a causal mask sees only itself. Token 0 under a full mask sees the planted last position. The max-abs difference is positive. That is bidirectional leakage: the decoder's first-token state now depends on a future token.
+## 1. The Four Transformer Families Side by Side
 
-</details>
+When Vaswani et al. introduced the Transformer in 2017 (*Attention Is All You Need*), it was an **Encoder-Decoder** machine built to translate one complete sentence (e.g., English) into another (e.g., German). Within two years, the architecture split into specialized branches—and by today's frontier LLM era, **Causal Decoder-Only** models took over general intelligence while **Bidirectional Encoders** still dominate dense vector search, reranking, and low-latency classification.
 
-## Three Families, Three Information Patterns
-
-A transformer block is a stack of attention plus MLP. The **family** is defined by which positions attention may read, and by the pretraining loss.
+| Architecture Family | Canonical & Modern Examples | Attention Visibility Pattern | Pretraining Objective | Inference / KV-Cache Profile | When Pros Choose It Today |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Encoder-Only** | BERT, RoBERTa, DeBERTa-v3, **ModernBERT**, BGE / E5 / Arctic Embed | **100% Bidirectional** ($T \times T$ all-ones mask excluding pads). | **Masked Language Modeling (MLM)** or Replaced Token Detection: corrupt 15–30% of tokens and reconstruct them using left + right context. | **Single forward pass**, no autoregressive loop, no KV cache needed. Processes 1,000+ docs/sec on one GPU. | **Embeddings, RAG vector search, cross-encoder rerankers, PII/NER tagging, moderation filters** (<5 ms latency). |
+| **Decoder-Only** | GPT-2/3/4, **Llama 3/4, Qwen 2.5/3, DeepSeek-V3/R1, Claude, Gemini** | **100% Causal** ($\frac{T(T+1)}{2}$ lower-triangular mask: $j \le i$). | **Causal Next-Token Prediction (CLM)**: every token $t$ predicts token $t+1$ simultaneously in one parallel pass. | **Prefill + Autoregressive Decode** with growing unified KV cache; supports prefix caching across shared system prompts. | **Default for 99% of generative LLMs**, chat, coding, reasoning, agents, and in-context few-shot learning. |
+| **Encoder-Decoder** | Original Transformer, **T5 / Flan-T5, UL2, Whisper (Audio→Text), NLLB** | **3 Masks**: Bidirectional Encoder self-attn + Causal Decoder self-attn + Full Decoder→Encoder **cross-attention**. | **Span Corruption**: drop multi-word spans from source into `<X>`, `<Y>` sentinels; decoder generates `<X> missing words <Y> ...`. | Encoder runs **1 bidirectional pass** over source ($T_{\text{src}}$); Decoder runs $T_{\text{out}}$ steps cross-attending to static encoder outputs. | **Speech-to-text (Whisper)**, **vision/multimodal encoders feeding decoders**, high-throughput neural machine translation where $T_{\text{src}} \gg T_{\text{out}}$. |
+| **Prefix LM** | UniLM, PaLM-2 / UL2 modes, **PaliGemma** (bidirectional image/prefix + causal text) | **Hybrid single-stack**: bidirectional square block on prompt prefix $[0..P-1]$; causal triangle on target $[P..T-1]$. | Next-token loss computed **only** on suffix tokens $[P..T-1]$. | Single weight stack, **cannot trivially reuse causal prefix KV caches** if prefix edits retroactively change earlier prefix keys. | Vision-Language Models (bidirectional over image patch tokens + causal over text reply). |
 
-| Family | Attention | Typical pretraining | Reads future tokens? |
-|---|---|---|---|
-| Encoder (BERT) | Bidirectional | Masked language modeling | Yes, by design |
-| Decoder (GPT) | Causal | Next-token prediction | No |
-| Encoder-decoder (T5) | Encoder bidirectional; decoder causal; cross-attention to encoder | Span corruption | Decoder reads the source, not the future target |
-
-The original Transformer (Vaswani et al., "Attention Is All You Need") is encoder-decoder, built for sequence transduction. BERT (Devlin et al.) kept the encoder. GPT (Radford et al.) kept the decoder. T5 (Raffel et al., "Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer") returned to encoder-decoder and cast every task as text-to-text.
+---
 
-::code-wrapper{language="python"}
-```python
-import torch
+## 2. Inside Bidirectional Encoders (BERT to ModernBERT) & Why They Can't Generate Naturally
 
-def masks(seq):
-    causal = torch.tril(torch.ones(seq, seq, dtype=torch.bool))
-    bidir = torch.ones(seq, seq, dtype=torch.bool)
-    return causal, bidir
-
-c, b = masks(5)
-print("decoder row 2", c[2].int().tolist())
-print("encoder row 2", b[2].int().tolist())
-```
-::
-
-Row 2 of the decoder mask is `[1, 1, 1, 0, 0]`. Row 2 of the encoder mask is all ones. Same hidden size, same heads, different legal information.
-
-## BERT and Masked Language Modeling
-
-BERT pretrains an encoder with **masked language modeling (MLM)**. Some input tokens are replaced with `[MASK]` (or another corruption). The model predicts the original token at those positions. Because attention is bidirectional, the prediction at a masked position may use left and right context.
-
-The BERT paper's recipe masks a subset of tokens; the widely cited figure is **15%** of tokens, with a further split among `[MASK]`, random token, and unchanged. Treat 15% as the BERT paper's published choice.
+Imagine filling in the blank in:
 
-::code-wrapper{language="python"}
-```python
-import torch
+> *"The bank approved her ____ after reviewing her credit history."*
 
-def make_mlm_batch(ids, mask_id, mask_frac=0.15, generator=None):
-    # ids: [T] token ids. Returns corrupted inputs and labels.
-    # labels = -100 means "ignore this position in cross-entropy".
-    labels = torch.full_like(ids, -100)
-    inputs = ids.clone()
-    T = ids.numel()
-    n_mask = max(1, int(round(mask_frac * T)))
-    pick = torch.randperm(T, generator=generator)[:n_mask]
-    for i in pick.tolist():
-        labels[i] = ids[i]
-        inputs[i] = mask_id
-    return inputs, labels
-
-ids = torch.tensor([10, 11, 12, 13, 14, 15, 16, 17])
-g = torch.Generator().manual_seed(0)
-inp, lab = make_mlm_batch(ids, mask_id=99, generator=g)
-print(inp.tolist())
-print(lab.tolist())
-```
-::
+If you only read left-to-right (*"The bank approved her"*), *"bank"* could still refer to a river bank or blood bank, and dozens of nouns fit. Reading **both sides simultaneously** (*"...after reviewing her credit history"*) pins down *"loan"* or *"mortgage"* immediately.
 
-Loss is computed **only** at masked positions (`labels != -100`). Unmasked positions are context.
+### How Masked Language Modeling (MLM) Works Numerically
 
-**Tricky**: MLM with a causal mask is a different, harder task. The right-hand context is gone, and `[MASK]` tokens on the right cannot help. If you fine-tune BERT for classification, you usually keep bidirectional attention and pool `[CLS]` or the mean of token states. Putting a causal mask on that encoder throws away the representation BERT was trained to build.
+In classic BERT pretraining, **15% of input tokens** are selected for prediction (ModernBERT raises this to **30%** with RoPE, FlashAttention, and GeGLU up to 8,192 tokens for stronger sample efficiency). Suppose a 20-token sentence has 3 tokens selected at positions 4, 11, and 17:
 
-BERT is a strong **encoder**: retrieval embeddings, token classification, extractive QA. It is a weak **generator**. Autoregressive decoding wants a causal next-token distribution. You can sample from MLM by iterative unmasking; that is a different algorithm from GPT decode in [chapter 28](/llm/28-decoding-and-sampling).
+1. **The 80 / 10 / 10 Corruption Rule (Classic BERT)**: If every selected token were replaced by `[MASK]` during pretraining, the model would realize it only needs to build crisp representations on `[MASK]` tokens—and then fail at fine-tuning/inference time when real user sentences contain **zero** `[MASK]` tokens! To prevent this train/serve mismatch, of the selected positions:
+   - **80%** become `[MASK]`.
+   - **10%** are replaced with a **random vocabulary word** (forcing the model to verify every visible word against neighbors!).
+   - **10%** are **left unchanged** (forcing clean contextual representations on real words).
+2. **Loss Masking**: The remaining 85% uncorrupted tokens have their target label set to `IGNORE` (`-100`). Cross-entropy loss averages **only** over the 15% selected positions.
 
-## GPT and Causal Language Modeling
+### The Sample-Efficiency & Generation Trade-off
 
-GPT pretrains a decoder with **causal language modeling**: predict token `t+1` from tokens `0..t`. The causal mask enforces that the logits at position `t` depend only on the prefix. Training uses teacher forcing: the true prefix is fed in, and every position contributes a next-token loss.
+Notice the training math difference on a 1-trillion-token corpus:
+- **GPT Causal Decoder** scores **100% of tokens** as next-token prediction targets in every step (1 trillion supervised loss signals), though early tokens only see thin left-hand context.
+- **BERT MLM Encoder** scores only **15%–30% of tokens** per step (150B–300B loss signals for the same forward FLOPs!), though every prediction enjoys full 360-degree bidirectional context.
 
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
+Why can't you just ask BERT to write an essay left-to-right? Because BERT never learned a factorized joint probability distribution $P(x_1, x_2, \dots, x_T) = \prod_{t=1}^T P(x_t \mid x_{<t})$. It only learned conditional fill-in-the-blank probabilities $P(x_i \mid x_{\setminus i})$ given surrounding anchors. (Modern *Masked Diffusion LMs* actually revive bidirectional encoders for generation by starting from 100% `[MASK]` tokens and iteratively unmasking tokens over 16–64 refinement steps—a distinct paradigm from standard autoregressive LLM decoding in [Chapter 28](/llm/28-decoding-and-sampling).)
 
-# Toy logits: [T, vocab]. Targets are the next ids, so we shift.
-vocab = 5
-ids = torch.tensor([1, 2, 3, 4])
-logits = torch.randn(4, vocab)
-# Position t predicts ids[t+1]. Last position has no target inside this window.
-loss = F.cross_entropy(logits[:-1], ids[1:])
-print(float(loss), "targets", ids[1:].tolist())
-```
-::
+### Why Encoders Still Win Embeddings & Reranking
 
-The shift is the whole objective. If you forget to shift, the model is trained to copy the current token. If the causal mask is missing, position `t` can read `ids[t+1]` from the input embeddings and the copy becomes trivial. Training loss collapses. Generation fails, because at serve time the future token is absent.
+Wait—if GPT decoders won generative AI, why doesn't everyone throw away encoders and embed RAG documents with an 8B causal LLM?
 
-Decoder-only models unify many tasks as continuation: classification as "label words after the prompt," translation as "target after the source," chat as "assistant turn after the user turn." [Chapter 24](/llm/24-supervised-fine-tuning-and-chat-templates) is that continuation format. The cost is that the source is read left to right under a causal mask unless you use a prefix LM variant.
+1. **Structural Blindness of Causal Embeddings**: In a causal decoder, token 1 (*"Project"*) cannot see token 200 (*"cancelled due to fraud"*). If you mean-pool all token states of a causal decoder, early tokens hold weak, incomplete summaries! (Teams converting Qwen/Llama decoders into embedding models like `NV-Embed` or `Qwen3-Embedding` explicitly **turn OFF the causal mask** during contrastive fine-tuning, converting the decoder *into* a bidirectional encoder!)
+2. **Parameter-for-Parameter Efficiency**: A **150M–400M ModernBERT encoder** running in BF16/FP8 encodes text in **1–3 milliseconds** with bidirectional precision that routinely matches or beats unadapted multi-billion-parameter causal models on retrieval and classification—at **20×–50× lower serving cost**.
 
-## T5 and Span Corruption
+---
 
-T5 is encoder-decoder. The encoder reads a corrupted source bidirectionally. The decoder generates the missing text, causally, with cross-attention into encoder states.
+## 3. Inside Encoder-Decoders (T5 Span Corruption) vs. Unified Causal Decoders
 
-**Span corruption**: drop contiguous spans from the source, replace each span with a single sentinel token, and train the decoder to emit the dropped spans, each introduced by its sentinel.
+Suppose you feed the 8-token sentence:
 
-::code-wrapper{language="python"}
-```python
-# Source tokens:  a b c d e f g
-# Drop span c d and span f.
-# Encoder input:  a b <X> e <Y> g
-# Decoder target: <X> c d <Y> f </s>
+> `[0: Thank] [1: you] [2: for] [3: inviting] [4: me] [5: to] [6: your] [7: party]`
 
-encoder_in = ["a", "b", "<X>", "e", "<Y>", "g"]
-decoder_tgt = ["<X>", "c", "d", "<Y>", "f", "</s>"]
-print("encoder sees", encoder_in)
-print("decoder must write", decoder_tgt)
-```
-::
+into T5's **Span Corruption** pretraining objective, dropping the contiguous span `[for, inviting]` and `[party]`:
 
-The encoder never sees `c`, `d`, or `f`. The decoder sees previous target tokens and the full encoder memory. Cross-attention is **not** causal over the source: every decoder position may read every encoder position. Self-attention in the decoder stays causal.
+- **Encoder Input (6 tokens, read bidirectionally)**: `[Thank] [you] [<extra_id_0>] [me] [to] [your] [<extra_id_1>]` *(7 tokens)*
+- **Decoder Target (6 tokens, generated causally)**: `[<extra_id_0>] [for] [inviting] [<extra_id_1>] [party] [</s>]`
 
-::code-wrapper{language="python"}
-```python
-import torch
+Inside the Encoder-Decoder stack, **three distinct attention matrices** operate on every forward step (with source length $S = 7$ and target length $U = 6$):
 
-def t5_masks(src_len, tgt_len):
-    enc_self = torch.ones(src_len, src_len, dtype=torch.bool)
-    dec_self = torch.tril(torch.ones(tgt_len, tgt_len, dtype=torch.bool))
-    # Cross-attention: each of tgt_len queries may see all src_len keys.
-    cross = torch.ones(tgt_len, src_len, dtype=torch.bool)
-    return enc_self, dec_self, cross
+| Attention Sublayer | Query Source & Length | Key/Value Source & Length | Matrix Shape | Mask Structure | What Breaks if Misconfigured |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. Encoder Self-Attention** | Source tokens ($S = 7$) | Source tokens ($S = 7$) | $7 \times 7$ | **Bidirectional** (all `1`s except source pads) | Applying a causal mask blinds source words to right-hand context. |
+| **2. Decoder Self-Attention** | Target tokens ($U = 6$) | Target tokens ($U = 6$) | $6 \times 6$ | **Strictly Causal** lower triangle ($j \le i$) | Leaving bidirectional (`1`s above diagonal) leaks future answer words; loss hits `0.0`, generation fails. |
+| **3. Cross-Attention** | Target tokens ($U = 6$) | Final-layer Encoder states ($S = 7$) | $6 \times 7$ | **Full Open Source** (every target query sees all $S$ non-pad source keys) | Applying a square causal mask to $6 \times 7$ blocks target word #1 from reading the end of the source document! |
 
-e, d, c = t5_masks(6, 4)
-print(e.shape, d.shape, c.shape)
-print(d.int())
-```
-::
+### Why Frontier LLMs Consolidated on Causal Decoder-Only
 
-**Tricky**: if decoder self-attention is bidirectional, the decoder reads future target tokens and the span-corruption loss collapses the same way a leaked GPT does. Encoder bidirectionality is required. Decoder bidirectionality is a bug.
+At first glance, Encoder-Decoder looks mathematically superior for summarization or RAG: why shouldn't the prompt get bidirectional encoding? Yet GPT-4, Claude, Llama, Qwen, and DeepSeek all chose **Decoder-Only**. Four practical scaling realities drove that consolidation:
 
-T5's text-to-text format made translation, summarization, and classification look like the same training loop. Decoder-only LLMs later absorbed many of those tasks without a separate encoder. Encoder-decoder remains natural when the input is a long document to read in full and the output is a shorter rewrite: the encoder's bidirectional pass is a good reader, and the decoder only spends causal steps on the output length.
+1. **Zero Parameter Split Dilemma**: With a 70B parameter budget, an Encoder-Decoder forces an awkward static split (35B Encoder + 35B Decoder), plus extra cross-attention projection matrices in every decoder layer. On a short 30-token math prompt requiring a 4,000-token reasoning chain (like DeepSeek-R1), 35B encoder parameters sit idle for 99% of runtime! A 70B Decoder-Only model brings **all 70B parameters** to bear on **every single prompt token and every single generated token**.
+2. **100% Token Pretraining Utilization**: During pretraining on arbitrary web documents, a Causal Decoder learns from every token position $1 \dots T$ uniformly without needing artificial sentinel splits between "encoder half" and "decoder half."
+3. **Multi-Turn KV-Cache Continuity & Prefix Caching**: In a 20-turn coding chat or agent loop (`System → User 1 → Asst 1 → Tool → Asst 2 → User 2...`), every generated assistant token effortlessly becomes cached prompt context for Turn 2 in **one unified KV cache**. In an Encoder-Decoder or Prefix LM, turning yesterday's causal output into today's bidirectional input invalidates cached keys and forces full re-encoding of the conversation history on every turn!
+4. **Unified Distributed Systems Pipeline**: Inference engines (vLLM, SGLang) and 3D-parallel training harnesses optimize one homogeneous block, one KV-cache pager ([Chapter 29](/llm/29-inference-systems-kv-batching-speculation)), and one FlashAttention causal kernel.
 
-## Prefix LM
+> **Where Encoder-Decoder Still Thrives Today:** Whenever the **input modality differs radically in density or geometry from output text**—for example, **Whisper** (3,000 dense mel-spectrogram audio frames in a bidirectional audio encoder → 40 text words in a causal text decoder) or **Vision-Language Models** (a bidirectional ViT vision encoder reading 1,024 image patches once → feeding projected tokens into a causal LLM decoder).
 
-A **prefix LM** sits between BERT and GPT. A prefix of the sequence (the prompt, or the source) uses **bidirectional** attention. The remaining suffix uses **causal** attention and is trained with next-token loss. UniLM and some later models used this pattern. It is also how some "encoder-decoder in one stack" designs behave.
+---
 
-::code-wrapper{language="python"}
-```python
-import torch
+## 4. Worked Latency & FLOP Comparison: Summarizing 4,000 Tokens Into 100 Tokens
 
-def prefix_lm_mask(seq, prefix_len):
-    # Positions [0, prefix_len) attend to the whole prefix, not to the suffix.
-    # Positions [prefix_len, seq) attend to the prefix and to earlier suffix tokens.
-    m = torch.zeros(seq, seq, dtype=torch.bool)
-    m[:prefix_len, :prefix_len] = True
-    for i in range(prefix_len, seq):
-        m[i, :prefix_len] = True
-        m[i, prefix_len:i + 1] = True
-    return m
+To build true architectural intuition, let's compare the **exact compute distribution** of three 8B-total-parameter designs on two contrasting workloads:
+- **Workload A (Read Heavy, Write Short)**: Read a 4,000-token legal clause, output a 100-token summary.
+- **Workload B (Read Short, Write Long Reasoning)**: Read a 100-token math problem, generate a 4,000-token step-by-step chain-of-thought (`<think>...</think>`).
 
-print(prefix_lm_mask(6, prefix_len=3).int())
-```
-::
+Compare a **8B Causal Decoder-Only** model against an **8B Split Encoder-Decoder** (4B Bidirectional Encoder + 4B Causal Decoder):
 
-Read the matrix. Rows 0–2 see columns 0–2 only: the prefix is bidirectional among itself and blind to the suffix. Rows 3–5 see the whole prefix plus the causal suffix. If a prefix row can see a suffix column, the prefix representations leak the answer you wanted the suffix to generate.
+| Metric | 8B Causal Decoder-Only | 8B Split Encoder-Decoder (4B Enc + 4B Dec) | Architectural Winner & Why |
+| :--- | :--- | :--- | :--- |
+| **Workload A Prefill (4,000 input tokens)** | $2 \times 8\text{B} \times 4,000 = \mathbf{64\text{ TFLOPs}}$ (causal visibility) | $2 \times 4\text{B} \times 4,000 = \mathbf{32\text{ TFLOPs}}$ (full bidirectional visibility!) | **Encoder-Decoder** (2× cheaper prefill + richer bidirectional read). |
+| **Workload A Decode (100 output tokens)** | Reads 8B weights × 100 steps = **1.6 TB weight bandwidth** | Reads only 4B decoder weights × 100 steps = **0.8 TB weight bandwidth** | **Encoder-Decoder** (2× faster per-token decode bandwidth). |
+| **Workload B Prefill (100 input tokens)** | $2 \times 8\text{B} \times 100 = 1.6\text{ TFLOPs}$ | $2 \times 4\text{B} \times 100 = 0.8\text{ TFLOPs}$ | Negligible (<5 ms either way). |
+| **Workload B Decode (4,000 reasoning tokens)** | **All 8B parameters** active on every reasoning step! | **Only 4B decoder parameters** active on all 4,000 reasoning steps; 4B encoder sits 100% idle! | **Decoder-Only decisively!** Split model thinks like a 4B model despite paying for 8B VRAM. |
+| **Turn 2 Follow-Up Chat Question (+50 tokens)** | Reuses 100% of cached 4,100-token KV state; processes **only 50 new tokens**! | Must concatenate Turn 1 output into source and **re-run full bidirectional encoder** over 4,150 tokens! | **Decoder-Only decisively** (Prefix KV caching makes multi-turn chat O(new tokens)). |
 
-Prefix LM helps when the prompt should be read in full before generation, without a second stack. Implementation cost is a custom mask. A stock GPT causal mask is the wrong mask for a prefix LM checkpoint, and the reverse is also true.
+Look at those last two rows: in an era dominated by **multi-turn agents, shared 10k-token system/tool prompts, and test-time reasoning chains**, keeping 100% of parameters active during generation and reusing prefix KV caches across turns gave Causal Decoders an insurmountable systems advantage!
 
-## Encoder-Decoder versus Decoder-Only
+---
 
-**Decoder-only** wins on engineering simplicity for open-ended generation: one stack, one causal mask, one KV cache, one next-token loss. Scaling work in [chapter 20](/llm/20-scaling-laws-and-compute-budgets) and most public chat models sit here. In-context learning is continuation.
+## 5. Production RAG Pipeline: How Encoders and Decoders Team Up Together
 
-**Encoder-decoder** wins when you want a bidirectional read of a fixed input and a separate write of the output. Cross-attention KV cache stores encoder states once. Decoder self-attention cache grows with the output. For a 2k-token document and a 100-token summary, the decoder runs 100 causal steps, and the encoder paid one bidirectional pass.
+In modern production AI systems, you almost never pick "Encoder *versus* Decoder" in isolation—**you compose both families in the same request pipeline**, letting each family do the exact job its mask and objective excel at:
 
-**Encoder-only** wins when you do not need to generate: embeddings, rerankers, token labels. Serving is a single forward pass. There is no decode loop.
+1. **Stage 1 — Bi-Encoder Retrieval (150M–400M Bidirectional Encoder, e.g., ModernBERT / BGE)**: Offline, encode 10 million knowledge-base chunks into single 768- or 1024-dim vectors via bidirectional MLM + contrastive pooling. At query time, encode the user's question in **2 ms** and retrieve the Top-100 candidate chunks via approximate nearest-neighbor vector search.
+2. **Stage 2 — Cross-Encoder Reranking (300M–600M Bidirectional Encoder)**: Concatenate `[CLS] Query [SEP] Candidate_Chunk_k [SEP]` for all 100 candidates and run **one single forward batch** through a bidirectional cross-encoder (~15–25 ms total on GPU). Because every query word attends bidirectionally to every document word across all layers, subtle negations and exact identifiers jump cleanly to the Top-5.
+3. **Stage 3 — Grounded Synthesis (8B–70B+ Causal Decoder LLM)**: Feed the Top-5 reranked chunks + user question into your causal LLM decoder to reason and stream a cited natural-language response.
 
-::code-wrapper{language="python"}
-```python
-def choose_family(need_generate, need_bidirectional_read, output_much_shorter):
-    if not need_generate:
-        return "encoder-only"
-    if need_bidirectional_read and output_much_shorter:
-        return "encoder-decoder or prefix LM"
-    return "decoder-only"
-
-print(choose_family(False, True, False))
-print(choose_family(True, True, True))
-print(choose_family(True, False, False))
-```
-::
-
-These are defaults. A decoder-only model can summarize. An encoder-decoder model can chat. The default tells you which mask and which loss match the job with the least fighting.
-
-## When the Causal Mask Is Wrong
-
-Bidirectional leakage in a decoder has a signature:
-
-1. Training loss falls much faster than a correct causal run.
-2. Teacher-forced accuracy is high.
-3. Free generation is poor, repetitive, or unrelated.
-4. Ablating the mask at eval changes logits on early positions.
-
-::code-wrapper{language="python"}
-```python
-import torch
-
-def mask_allows_future(mask):
-    # mask[i, j] True means query i may read key j.
-    seq = mask.size(0)
-    future = torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)
-    return bool((mask & future).any())
-
-good = torch.tril(torch.ones(5, 5, dtype=torch.bool))
-bad = good.clone()
-bad[1, 4] = True
-print(mask_allows_future(good), mask_allows_future(bad))
-```
-::
-
-Check this on the **actual** mask tensor your attention module receives, after broadcast. A mask stored as `0 / -inf` additive bias is easy to invert by accident: adding `0` on the future is a leak; adding `-inf` on the past is a different bug that blinds the model.
-
-Padding masks are a second axis. Pads must be invisible as **keys**. If pad keys stay visible, real tokens attend to pad content. If pad queries still produce loss, the model trains on pad targets. Use `ignore_index` on pad labels and a key padding mask together.
-
-Cross-attention leakage is rarer and still real: if the encoder input accidentally contains the target string (a data-pipeline bug), bidirectional encoder attention reads the answer and the decoder copies it. That is contamination of the source, covered as an eval issue in [chapter 32](/llm/32-evaluation-benchmarks-and-contamination) and as a training bug here.
-
-## Using Each Family After Pretraining
-
-Fine-tuning does not change the family. A causal GPT stays causal during [SFT](/llm/24-supervised-fine-tuning-and-chat-templates). A BERT classifier stays bidirectional. Mixing checkpoints is a frequent failure: loading BERT weights into a GPT class with a causal mask, or loading GPT weights into an encoder with a bidirectional mask, produces a model that runs and represents the wrong function.
-
-::code-wrapper{language="python"}
-```python
-def expected_mask(family):
-    return {
-        "bert": "bidirectional + pad mask",
-        "gpt": "causal + pad mask",
-        "t5-encoder": "bidirectional + pad mask",
-        "t5-decoder-self": "causal + pad mask",
-        "t5-cross": "all source positions visible, pads masked",
-        "prefix-lm": "bidirectional prefix, causal suffix",
-    }[family]
-
-for name in ("bert", "gpt", "t5-decoder-self", "prefix-lm"):
-    print(name, "->", expected_mask(name))
-```
-::
-
-When you add [LoRA](/llm/25-lora-qlora-and-peft), adapters inherit the host mask. LoRA on a leaked decoder still leaks.
-
-## Tips & Tricks
-
-- Print the attention mask for a short sequence before a long run. Read one middle row by eye.
-- For GPT, assert `mask_allows_future(mask) is False` in a unit test.
-- Shift GPT labels by one. Loss on unshifted ids is a copy task.
-- Compute MLM loss only at corrupted positions. BERT's 15% figure is the paper's recipe.
-- In T5, keep encoder self-attention bidirectional, decoder self-attention causal, and cross-attention open over the source.
-- In a prefix LM, assert that prefix queries cannot see suffix keys.
-- Match the serve-time mask to the train-time mask. A checkpoint is half of the model; the mask is the other half.
-- For embeddings and rerankers, start with an encoder. For open-ended generation, start with a decoder. For read-full-input, write-short-output, consider encoder-decoder.
-
-## Edge Cases & Gotchas
-
-- **Additive mask sign** — `masked_fill(~keep, -inf)` and `scores + mask` disagree if `mask` uses `1` for "block." Pick one convention and test it.
-- **`bool` mask inverted** — PyTorch `MultiheadAttention` treats `True` as "ignore" in some APIs and as "keep" in others. Read the docstring for the function you call.
-- **Packed sequences** — two documents in one row need a block-diagonal causal mask. A plain tril lets document B read document A.
-- **Label in the prompt** — appending the class name as a token and forgetting to mask it is leakage even with a correct causal mask, if the loss is computed on earlier positions that can see it. Put the label after the prediction position.
-- **MLM `[MASK]` at serve time** — BERT classifiers at inference usually see unmasked text. Leaving `[MASK]` tokens in a classification input is a train/serve skew.
-- **Decoder start token** — T5 and many seq2seq decoders need a start token. GPT uses the last prompt token as the first prediction context. Mixing those conventions shifts every target.
-- **Bidirectional KV cache** — encoder attention has no causal cache in the GPT sense. Caching "encoder KV" means storing the full source states for cross-attention.
-- **Long bidirectional encoder** — encoder self-attention is still quadratic in source length. [Chapter 22](/llm/22-long-context-and-efficient-attention) applies to BERT-style stacks too.
-
-## Quick Quiz
-
-::code-wrapper{language="python"}
-```python
-import torch
-m = torch.tril(torch.ones(3, 3, dtype=torch.bool))
-print(m[0].tolist())
-
-# Q2: BERT MLM, causal mask left on. What context is missing?
-# Q3: GPT training loss near zero, generation fails. Name one mask bug.
-# Q4: T5 decoder self-attention set to bidirectional. What happens to span-corruption loss?
-```
-::
+Using an 8B causal decoder to score all 100 chunks in Stage 2 would burn **40× more GPU compute** for no accuracy gain; conversely, asking the 300M bidirectional encoder in Stage 2 to write a 500-word synthesis in Stage 3 is structurally impossible. Knowing where each mask belongs saves millions in serving infrastructure.
+
+---
+
+## 6. Diagnosing Mask Leaks & Shift Bugs: The Silent Run Killers
+
+Mask and label-shift bugs are notorious in LLM engineering because **they never throw runtime shape exceptions**—they compile cleanly, maximize GPU utilization, and display gorgeous, rapidly falling loss curves!
+
+Compare the three classic failure signatures on a 4-token sequence `[BOS, "Paris", "is", "warm"]`:
+
+| Pipeline Setup | Input `x` Fed to Model | Attention Mask | Target `y` Scored at Each Position | Training Loss Behavior | Generation Behavior at Serve Time |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **✅ Correct Causal LM** | `[BOS, Paris, is]` | Lower-triangular (`j <= i`) | `[Paris, is, warm]` (shifted left by 1) | Drops smoothly from `ln(V) ≈ 10.8` down to `~1.8–2.5`. | Coherent autoregressive continuation. |
+| **❌ Unshifted Target Bug** | `[BOS, Paris, is, warm]` | Lower-triangular (`j <= i`) | `[BOS, Paris, is, warm]` (**forgot `ids[1:]` shift!**) | Plunges to **`0.0001` in <200 steps** (identity copy!). | Repeats the final prompt token endlessly: `"warm warm warm warm..."` |
+| **❌ Missing Causal Mask Bug** | `[BOS, Paris, is]` | All-ones bidirectional (`1` everywhere) | `[Paris, is, warm]` (correctly shifted!) | Plunges to **`0.01` in <500 steps** (pos 0 reads `"Paris"` at pos 1!). | Complete gibberish or collapse on free generation when future tokens disappear. |
+| **❌ Inverted Additive Mask Sign** | `[BOS, Paris, is]` | Past set to `-inf`, future set to `0.0`! | `[Paris, is, warm]` | Loss **falls fast** (reads future!) while position `T-1` produces `NaN` if strictly upper-triangular. | Total garbage; early tokens dominate future leaks. |
+
+### The Deterministic Canary Test for Causal Integrity
+
+How do Staff LLM Engineers guarantee—before burning $250,000 of H100 hours—that a custom attention kernel, document-packing mask, or Prefix LM mask has **zero future leakage**?
+
+Run the **Future-Perturbation Canary Test** in a 1-second startup check:
+1. Run one forward pass on a sequence of 16 token IDs `[t_0, t_1, ..., t_15]` and record the output logit vector at **position 3** (`logits_A[3]`).
+2. Mutate tokens `t_4` through `t_15` to completely different random token IDs while keeping `t_0, t_1, t_2, t_3` identical, and run a second forward pass (`logits_B[3]`).
+3. Assert that `max_abs_diff(logits_A[3], logits_B[3]) == 0.0` (in FP32 deterministic eval mode).
+
+If changing token 4 alters **even the 6th decimal place** of the logits at position 3, information leaked backward in time—whether through an attention mask bug, a bidirectional BatchNorm/sequence-mean normalization layer, or a misaligned rotary buffer!
+
+### Concrete 6×6 Mask Blueprint Table Across All Four Families
+
+When debugging attention tensors by hand on a 6-token sequence (`0..5`, where `0..2` are source/prefix tokens and `3..5` are target/suffix tokens), keep this exact visibility reference card (`1` = query row $i$ allowed to read key column $j$, `0` = blocked with $-\infty$ before softmax):
+
+| Query Row $i$ | Encoder-Only (`6×6` Bidir) | Causal Decoder (`6×6` GPT) | Prefix LM (`3` Prefix + `3` Causal Suffix) | Encoder-Decoder Cross-Attn (`3` Tgt Queries × `3` Src Keys) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Row 0 (Src/Prefix 0)** | `[1, 1, 1, 1, 1, 1]` | `[1, 0, 0, 0, 0, 0]` | `[1, 1, 1, 0, 0, 0]` | *(Handled in `3×3` Bidir Encoder: `[1, 1, 1]`)* |
+| **Row 1 (Src/Prefix 1)** | `[1, 1, 1, 1, 1, 1]` | `[1, 1, 0, 0, 0, 0]` | `[1, 1, 1, 0, 0, 0]` | *(Handled in `3×3` Bidir Encoder: `[1, 1, 1]`)* |
+| **Row 2 (Src/Prefix 2)** | `[1, 1, 1, 1, 1, 1]` | `[1, 1, 1, 0, 0, 0]` | `[1, 1, 1, 0, 0, 0]` | *(Handled in `3×3` Bidir Encoder: `[1, 1, 1]`)* |
+| **Row 3 (Target/Suffix 0)** | `[1, 1, 1, 1, 1, 1]` | `[1, 1, 1, 1, 0, 0]` | `[1, 1, 1, 1, 0, 0]` | Cross: `[1, 1, 1]` + Dec Self: `[1, 0, 0]` |
+| **Row 4 (Target/Suffix 1)** | `[1, 1, 1, 1, 1, 1]` | `[1, 1, 1, 1, 1, 0]` | `[1, 1, 1, 1, 1, 0]` | Cross: `[1, 1, 1]` + Dec Self: `[1, 1, 0]` |
+| **Row 5 (Target/Suffix 2)** | `[1, 1, 1, 1, 1, 1]` | `[1, 1, 1, 1, 1, 1]` | `[1, 1, 1, 1, 1, 1]` | Cross: `[1, 1, 1]` + Dec Self: `[1, 1, 1]` |
+
+Notice how **Rows 3, 4, and 5** in the Prefix LM and in Encoder-Decoder have the **exact same legal information access**: both read 100% of the 3 source/prefix tokens plus causal past target tokens! The structural difference is strictly in **Rows 0–2** (whether source encodings share the same transformer weights as the decoder or live in a dedicated encoder stack).
+
+---
+
+## 💡 Tips & Tricks
+
+- **Run the Future-Perturbation Canary on Every Custom Mask**: Never rely on eyeballing boolean matrices alone. Perturbing future tokens `t > k` and asserting bitwise invariance on logits `0..k` catches mask broadcasts, inverted signs, and leaky normalization layers automatically.
+- **Use Modern Encoders for High-QPS Retrieval & Classification**: Don't burn an 8B causal LLM to classify sentiment, detect PII, or rerank 100 search chunks per user query. A 150M–400M bidirectional encoder (e.g., ModernBERT / DeBERTa-v3 / BGE-reranker) runs in single-digit milliseconds with bidirectional context and zero decode loop.
+- **Convert Decoders to Bidirectional Embeddings Intentionally**: If you fine-tune a causal LLM backbone into a text-embedding model (because of its rich world knowledge or multilingual pretraining), explicitly unmask attention to bidirectional *during contrastive fine-tuning* and mean-pool across tokens rather than taking the last causal token of an unadapted checkpoint.
+- **Remember Initial Loss Sanity (`ln(V)`)**: At step 0 with random or tiny-norm output heads on vocabulary size $V = 128,000$, cross-entropy loss must start near $\ln(128,000) \approx \mathbf{11.76}$. If loss drops below `0.5` within a few hundred steps on diverse natural text, halt the run immediately—you have a label-shift or causal-mask leak!
+- **Separate Key-Padding Mask from Causal Mask Cleanly**: Padding tokens must be masked out **both** as attention *keys* (so real tokens never read garbage pad vectors) **and** in loss *labels* (`-100` so the model isn't graded on predicting pad tokens).
+
+---
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Boolean Mask Polarity Inversion Across Frameworks**: Some attention APIs define `mask[i, j] = True` as **"allow attention (keep)"**, while others (such as PyTorch `nn.MultiheadAttention` `attn_mask` / `key_padding_mask`) define `True` as **"mask out (ignore / fill with `-inf`)"**! Passing a lower-triangular `True` matrix into an "ignore-where-True" API blocks the *past* and exposes the *future*. Always verify polarity with the Future-Perturbation Canary.
+- **FP16 `-1e4` vs. `-inf` Additive Mask Underflow/Overflow**: Using `-1e9` as an additive mask bias in FP16 overflows (`max FP16 ≈ 65,504`) into `-inf`—which is fine *until* an entire row gets masked (e.g., padding queries), turning `softmax([-inf, -inf, ...])` into `0/0 = NaN` gradients that poison backward passes even on ignored loss rows! Always ensure every query row (even pad tokens!) can attend to at least itself on the diagonal, and zero out pad gradients via `-100` loss labels.
+- **Sequence-Wide Normalization Leaking Future Statistics**: Even if your attention mask is 100% causal, inserting any operation that normalizes *across the sequence dimension $T$* (such as 1D convolution without left-only causal padding, sequence-level BatchNorm, or global token mean subtraction) leaks future token statistics backward into earlier positions! Transformer RMSNorm ([Chapter 13](/llm/13-transformer-blocks-norms-residuals-ffns)) is safe only because it normalizes strictly within each token's $d_{\text{model}}$ channels independently.
+- **Packed Multi-Document Causal Bleed**: Concatenating `[Doc1_tok0, Doc1_tok1, <eos>, Doc2_tok0, Doc2_tok1]` under a plain lower-triangular mask is causally valid (no future leak), yet lets `Doc2` attend back to unrelated `Doc1`. For short-context encoders or domain-mixed batches, cross-document contamination degrades boundary representations unless block-diagonal document masks isolate each example.
+- **Loading Checkpoints Into the Wrong Family Wrapper**: Loading an encoder checkpoint into a causal wrapper (or forgetting T5's `decoder_start_token_id` shift) executes without weight-shape errors if projection dimensions match, yet computes completely scrambled representations because every layer expects the visibility geometry it was pretrained under.
+
+---
+
+## 🧠 Quick Quiz
+
+**Scenario:** An ML engineer builds a custom **Prefix LM** for code completion on 8-token toy examples (`[P0, P1, P2, P3]` = 4-token prompt prefix, `[A0, A1, A2, A3]` = 4-token target answer).
+- They configure **Layer 1 through Layer 12** with a mask where:
+  - Prompt queries `P0..P3` attend bidirectionally to `P0..P3`, **plus** they accidentally forgot to mask out column `A0` (the very first answer token), while correctly masking `A1, A2, A3`.
+  - Answer queries `A0..A3` use a standard causal lower-triangular mask (`A0` sees `P0..P3` and `A0`; `A1` sees `P0..P3, A0, A1`, etc.).
+- Remember: in next-token shifting, the hidden state exiting Layer 12 at position **`P3`** (the last prompt token) is projected to predict the first answer token **`A0`**.
+
+During training, what happens to the cross-entropy loss specifically on predicting **`A0`** from position **`P3`**, and what happens at position **`A0`** predicting **`A1`**?
 
 <details>
 <summary>Answer</summary>
 
-1. `[True, False, False]` — position 0 sees only itself under a causal mask.
-2. Right-hand context. MLM expects bidirectional attention so a masked token can use tokens on both sides.
-3. The causal mask allowed future keys, so position `t` read token `t+1` during training. Teacher forcing looked perfect. Generation has no future tokens to read.
-4. The decoder can read future target tokens. Loss collapses for the same reason as a leaked GPT. T5 decoder self-attention must stay causal.
+1. **Predicting `A0` from final prompt position `P3` collapses to ~0.0 loss (Direct Leak!):** Because prompt query `P3` was accidentally allowed to attend to column `A0`, `P3` directly reads the ground-truth embedding of `A0` in Layer 1, carries it straight up the residual stream to Layer 12, and trivially outputs `A0` with ~100% confidence! At inference time, `A0` has not been generated yet, so `P3` never sees it and fails completely to start the completion.
+2. **Predicting `A1` from `A0` stays causal (No Leak on `A1..A3`):** Columns `A1, A2, A3` were properly masked out of all prompt rows `P0..P3` and upper-triangle suffix rows. Even across 12 layers, neither `P0..P3` nor `A0` ever receives any signal from `A1`. Thus, **only the very first generated token `A0` collapses at serve time**—making the model fail to launch valid completions even though teacher-forced accuracy on tokens `A1..A3` looked completely normal!
 
 </details>
 
-## Key Takeaways
+---
 
-- Encoder, decoder, and encoder-decoder families differ by attention mask and pretraining objective.
-- BERT uses bidirectional attention and masked language modeling. The BERT paper's published mask rate is 15%.
-- GPT uses causal attention and next-token prediction. A missing causal mask leaks future labels.
-- T5 uses a bidirectional encoder, a causal decoder, cross-attention, and span corruption with sentinel tokens.
-- A prefix LM reads the prefix bidirectionally and generates the suffix causally. Prefix rows must not see suffix keys.
-- Decoder-only models simplify generation. Encoder-decoder models separate a full read from a shorter write. Encoder-only models skip generation.
-- Print the mask, test for future leaks, and keep train and serve masks identical.
-- Next: [chapter 24](/llm/24-supervised-fine-tuning-and-chat-templates) turns a causal decoder into a chat model without breaking EOS or the loss mask.
+With pretraining architectures, long-context scaling, and causal masking mastered, you now hold a raw pretrained base model—an internet document completer that knows vast world facts yet has no idea it is an assistant, when to follow instructions, or when to stop talking. Next, we enter **Post-Training** in [Chapter 24 — Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates).

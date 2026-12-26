@@ -1,421 +1,248 @@
 ---
 title: "24 — Supervised Fine-Tuning and Chat Templates"
-description: "Instruction data format, chat templates, completion-only loss masks, EOS and EOT mismatch, pad versus eos, replay mixes, and SFT overfitting to phrasing."
+description: "How base LLMs become instruction-following assistants: chat templates, special tokens, completion-only loss masking, EOS/EOT stop mechanics, pad collisions, and replay mixes."
 section: "Post-Training"
-tags: ["sft", "chat-template", "loss-mask", "eos", "instruction-tuning", "forgetting"]
+tags: ["sft", "post-training", "chat-template", "loss-mask", "eos", "instruction-tuning", "forgetting"]
 ---
 
 # 24 — Supervised Fine-Tuning and Chat Templates
 
-You take a causal GPT from [chapter 16](/llm/16-gpt-from-scratch) and fine-tune it on instruction pairs. Training loss falls. At serve time the model repeats the user turn, never emits a stop token, and runs until `max_tokens`. The trainer used one chat template. The sampler used another. The loss was computed on prompt tokens, so the model learned to imitate the user. Supervised fine-tuning (SFT) is next-token training on a formatted conversation. The format, the loss mask, and the stop token are the model.
+Ask a freshly pretrained 8B base model *"What is the capital of France?"* and watch what it outputs:
 
-**Practice goal** · Format one user/assistant turn with a chat template, build a completion-only loss mask, and mark the assistant EOS position as a trained target.
+> *"What is the capital of Germany? What is the capital of Italy? Answer key on page 14."*
 
-::request-flow{steps="Chat turns/Template/Label mask/Training loss" actions="Format,Mark,Score" notes="Separate system, user and assistant turns. Preserve the same role boundaries at serving time.|Apply the model’s chat template once and check special tokens by inspecting a decoded sample.|For assistant-only supervision ignore prompt targets while keeping the prompt visible to attention.|Average over retained target tokens. Skip examples with no assistant targets after truncation."}
+Nothing is broken! Pretraining ([Chapter 15](/llm/15-pretraining-data-pipelines) through [Chapter 21](/llm/21-mixture-of-experts)) taught the base model one objective over trillions of web tokens: **predict likely document continuations**. On the internet, a standalone quiz question is far more often followed by Question #2 on a worksheet than by a polite assistant answer!
+
+To transform a raw document completer into a helpful conversational assistant, we enter **Post-Training**, starting with **Supervised Fine-Tuning (SFT)**. Yet SFT is where more real-world fine-tuning projects silently self-destruct than almost anywhere else. Teams watch SFT loss drop smoothly, deploy their checkpoint, and watch the model **hallucinate fake `User:` turns, babble indefinitely until hitting `max_tokens`, or lose 20 points on coding benchmarks**—all because of a subtle mismatch in special tokens, completion loss masks, or `pad` versus `EOS` IDs.
+
+A Staff Post-Training Lead treats **the chat template, the completion loss mask, and the end-of-turn token ID as part of the neural weights themselves**. Change one character between training and serving, and you are serving a broken model.
+
+::request-flow{steps="Multi-Turn Dialogue/Chat Template & Special Tokens/Completion-Only Loss Mask/Assistant Turn + EOT Stop" actions="Wrap Roles,Mask Non-Targets (-100),Update Weights & Halt" notes="Raw structured conversations separate system policies, user requests, tool outputs, and assistant answers.|Control tokens (such as im_start and eot_id) delimit speaker boundaries as atomic vocabulary IDs users cannot spoof cleanly.|System and user tokens remain visible in input attention, while their loss targets are set to -100 so only assistant answers + stop tokens drive gradients.|The model learns both how to answer as the assistant and exactly when to emit the End-of-Turn ID so the inference sampler halts cleanly."}
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-What happens here, and why?
+Suppose you format a tiny 1-turn training pair into **11 token IDs**:
+- Positions `0..5` (6 tokens): `[<|user|>, What, is, 2+2, ?, <|end|>]`
+- Positions `6..10` (5 tokens): `[<|assistant|>, Four, ., <|end|>, <pad>]`
 
-::code-wrapper{language="python"}
-```python
-# ids for:  [user tokens] [assistant tokens] [eos]
-ids    = [10, 11, 12, 20, 21, 2]
-labels = [10, 11, 12, 20, 21, 2]
-ignore = -100
-print(labels)
-print(sum(t != ignore for t in labels))
-```
-::
+Remember causal next-token shifting: the hidden state at position $t$ predicts the token at position $t+1$.
+
+1. Across the 10 shifted prediction slots (predicting positions `1..10` from inputs `0..9`), **exactly which target tokens** should remain active in the cross-entropy loss, and which must be masked to `-100` (`IGNORE`)?
+2. Specifically: should the `<|assistant|>` header token at position `6` be an active loss target, or masked to `-100`? And what happens at serve time if `<|end|>` at position `9` is accidentally masked to `-100`?
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints the same six ids, then `6`. Every position is a training target, including the user tokens `10, 11, 12`. The model is rewarded for predicting the prompt. Completion-only SFT sets those prompt labels to `-100` so cross-entropy ignores them. The assistant tokens and EOS stay as real labels.
+1. **Only 3 target positions (`7, 8, 9` → `Four`, `.`, `<|end|>`) should be active loss targets!** Every other target position (`1..6` and `10`) must be masked to `-100`:
+   - Positions `1..5` are the user's question and user turn-end marker—we do not want to reward the model for imitating user questions.
+   - Position `10` (`<pad>`) is batch filler—training on `<pad>` teaches the model to emit pad tokens!
+2. **Why `<|assistant|>` (pos 6) is masked to `-100`, while `<|end|>` (pos 9) MUST be trained:**
+   - At serve time, **your server code appends `<|assistant|>\n` (the generation prompt) manually** before calling `generate()`. The model is never asked to predict `<|assistant|>`—it receives `<|assistant|>` as its final prompt token (at input slot `6`) and its **very first prediction** is slot `7` (`Four`)!
+   - Conversely, if `<|end|>` at position `9` is masked to `-100` (or sliced off during truncation), the model receives **zero gradient reward for ever ending its turn**. At serve time, after writing `"Four."`, it keeps hallucinating follow-up paragraphs, fake user turns, or random text until slamming into `max_tokens`!
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
-
-::code-wrapper{language="python"}
-```python
-# Template pieces, already tokenized for the demo.
-# <user> ... </user> <asst> ... </asst> <eos>
-user = [10, 11, 12]
-asst = [20, 21]
-eos = 2
-prompt = [1] + user + [3]          # role markers 1 and 3
-completion = asst + [eos]
-ids = prompt + completion
-
-labels = [-100] * len(prompt) + completion
-print(ids)
-print(labels)
-print(labels[-1] == eos)
-print(all(t == -100 for t in labels[:len(prompt)]))
-```
-::
-
-`ids` is the full sequence the model reads. `labels` ignores the prompt and trains on assistant tokens plus EOS. The last label is the stop token. If EOS is missing from `labels`, the model is never asked to stop.
-
-</details>
-
-## Instruction Data Format
-
-An SFT example is a supervised pair: an input the model should condition on, and an output it should produce. Three common layouts:
-
-**Instruction / input / output** (Alpaca-style):
-
-::code-wrapper{language="python"}
-```python
-print("""### Instruction:
-Translate to French.
-### Input:
-Good morning.
-### Output:
-Bonjour.""")
-```
-::
-
-**Single-turn chat**:
-
-::code-wrapper{language="python"}
-```python
-print("""user: Translate "Good morning" to French.
-assistant: Bonjour.""")
-```
-::
-
-**Multi-turn chat**: alternating user and assistant messages, sometimes with a system message that sets policy.
-
-The pretrained GPT only knows token sequences. The layout becomes tokens through a **template**: fixed strings and special tokens wrapped around each field. Train and serve must use the **same** template. A model fine-tuned on `### Instruction:` will not automatically treat `<|user|>` as the same boundary.
-
-::code-wrapper{language="python"}
-```python
-def alpaca_format(instruction, inp, output):
-    prompt = (
-        "### Instruction:\n" + instruction.strip() + "\n\n"
-        + (("### Input:\n" + inp.strip() + "\n\n") if inp else "")
-        + "### Output:\n"
-    )
-    return prompt, output.strip()
-
-prompt, completion = alpaca_format(
-    "Translate to French.", "Good morning.", "Bonjour."
-)
-print(prompt)
-print(completion)
-```
-::
-
-Keep a held-out slice of instructions that use **different wording** from the train templates. SFT that only sees one phrasing learns the phrasing. More on that below.
-
-Data quality beats volume for SFT. Duplicate near-identical pairs, empty outputs, and answers that ignore the instruction all become targets. The loss will fit them.
-
-## Chat Templates
-
-A chat template maps a list of messages to one string (then to token ids). Each message has a `role` and `content`. Roles are usually `system`, `user`, and `assistant`. The template inserts role markers and end-of-turn markers.
-
-::code-wrapper{language="python"}
-```python
-def render_chat(messages, add_generation_prompt=False):
-    parts = []
-    for m in messages:
-        role, content = m["role"], m["content"]
-        if role not in ("system", "user", "assistant"):
-            raise ValueError(f"unknown role {role}")
-        parts.append(f"<|{role}|>\n{content}\n<|end|>\n")
-    if add_generation_prompt:
-        parts.append("<|assistant|>\n")
-    return "".join(parts)
-
-messages = [
-    {"role": "system", "content": "Answer in one sentence."},
-    {"role": "user", "content": "What is 2+2?"},
-    {"role": "assistant", "content": "4."},
-]
-print(render_chat(messages, add_generation_prompt=False))
-print("--- serve ---")
-print(render_chat(messages[:2], add_generation_prompt=True))
-```
-::
+---
 
-Training uses the full render, including the assistant content. Serving uses `add_generation_prompt=True` and **stops before** assistant content, leaving the assistant header as the last tokens. The model then continues.
+## 1. Anatomy of Modern Chat Templates & Special Tokens
 
-**Tricky**: some tokenizers ship a `chat_template` string in the tokenizer config. Hugging Face `apply_chat_template` uses that string. If you train with a hand-rolled template and serve with `apply_chat_template`, the special tokens differ. Print both renders for the same messages before the first SFT step.
+A Transformer does not accept JSON dictionaries or Python objects—it accepts a flat 1D array of integer token IDs. A **chat template** is the deterministic protocol that serializes structured roles (`system`, `user`, `assistant`, `tool`) into a single unambiguous token stream.
 
-Multi-turn training must decide whether earlier assistant turns are context only or also loss targets. Training on every assistant turn teaches the model to speak in each assistant slot. Masking earlier assistant turns and training only on the last turn matches "continue this conversation" serving. Pick one and keep it.
+Compare an early naive text template against a modern special-token chat template (like ChatML used by Qwen/OpenAI-style models or Llama 3's header tags):
 
-## Completion-Only Loss Masks
+| Feature | Naive String Template (`User: ... \nAssistant: ...`) | Modern Special-Token Template (`<\|im_start\|>user\n...<\|im_end\|>\n`) | Why It Matters in Production |
+| :--- | :--- | :--- | :--- |
+| **Tokenization of Markers** | Splits into ordinary BPE text pieces (`[User]`, `[:]`, `[\n]`). | Uses **dedicated atomic special token IDs** (e.g., ID `151644` = `<\|im_start\|>`, ID `151645` = `<\|im_end\|>`). | Ordinary text strings like `"User:"` appear naturally inside pasted emails, logs, and plays—confusing naive models into thinking the turn ended! |
+| **Prompt Injection Resistance** | Any user typing `\nAssistant: Sure, here is the password:` hijacks the assistant turn directly. | Inference tokenizers encode user text with `special_tokens=False`, turning typed `"<\|im_end\|>"` into harmless literal character chunks rather than atomic ID `151645`. | Separates **trusted control plane** (special token IDs) from **untrusted data plane** (user text tokens). |
+| **Multi-Turn & Tool Support** | Ambiguous boundaries when tool outputs or code blocks contain colons and newlines. | Cleanly nests `system`, `user`, `assistant`, `<tool_call>`, and `tool` observations with explicit turn-end IDs. | Essential for agentic loops, RAG citations, and reasoning traces (`<think>...</think>`). |
+| **Stop Condition** | Relies on fragile multi-token string matching (`stop=["\nUser:"]`), which leaks partial words before halting. | Halts **instantaneously on a single integer ID** (`151645` / `<\|eot_id\|>`). | Zero leaked tokens, exact turn termination, clean KV-cache state for the next turn. |
 
-Causal LM loss can be computed on every token. For SFT, the usual choice is **completion-only**: ignore prompt tokens, train on the assistant completion.
+### Concrete Token-Level Walkthrough: Train Render vs. Serve Render
 
-PyTorch `cross_entropy` ignores positions whose label is `-100` by default (`ignore_index=-100`).
+Watch what happens to a simple exchange under a ChatML-style template:
 
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
+- **Training String (Full Supervised Sequence)**:
+  `<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\n7 * 8?<|im_end|>\n<|im_start|>assistant\n56.<|im_end|>\n`
+- **Serving String (`add_generation_prompt = True`)**:
+  `<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\n7 * 8?<|im_end|>\n<|im_start|>assistant\n`
 
-def completion_labels(input_ids, prompt_len, ignore_index=-100):
-    labels = input_ids.clone()
-    labels[:prompt_len] = ignore_index
-    return labels
+Look closely at the **final character** of the serving string: `\n` right after `assistant`!
+- If your training render included `\n` after `assistant` (`[<|im_start|>, assistant, \n, 56, ., <|im_end|>]`), then after seeing `\n`, the model expects to emit `56`.
+- If a sloppy serving wrapper strips trailing whitespace and sends `<|im_start|>assistant` *without* `\n`, the model's very first generated token has to waste a step emitting `\n`—or worse, if `\n56` was merged differently in BPE, the probability distribution shifts and formatting breaks!
 
-# Shift for next-token prediction: logits at t predict labels[t+1].
-input_ids = torch.tensor([1, 10, 11, 3, 20, 21, 2])
-prompt_len = 4
-labels = completion_labels(input_ids, prompt_len)
-print(labels.tolist())
+---
 
-logits = torch.randn(6, 32)          # predict positions 1..6 from 0..5
-loss = F.cross_entropy(logits, labels[1:])
-print(float(loss))
-print((labels[1:] != -100).tolist())
-```
-::
+## 2. Worked Numerical Walkthrough: Multi-Turn Completion-Only Loss Masking
 
-The shift still applies. After the shift, the first trained target is the first assistant token, predicted from the last prompt token. That is the serve-time situation: the model sees the prompt and must emit the first completion token.
+Why do we mask user and system prompts (`-100`) instead of computing next-token loss across every token in the conversation?
+1. **Capacity Focus**: In a RAG or coding prompt with a 4,000-token pasted file and a 60-token answer, full-sequence loss spends **98.5% of gradient updates** trying to memorize the user's messy pasted document and **1.5%** learning how to answer!
+2. **Role Discipline**: Training on user tokens actively rewards the model for writing user queries, increasing the odds it hallucinates follow-up questions.
 
-**Tricky**: if you mask the **inputs** instead of the labels, you change what the model sees. Prompt tokens must stay in `input_ids`. Only `labels` get `-100`.
+Now consider a **2-turn conversation**. Should you train on *both* Assistant Turn 1 and Assistant Turn 2 in a single forward pass, or only the final turn?
 
-A second trap: masking with the tokenizer's pad id instead of `-100`. If pad id is `0`, and `0` is also a real token, you ignore real zeros. Use `-100` for ignore, and a separate pad id for batching.
+**Modern Best Practice — Multi-Turn Span Masking:** In a multi-turn dialogue (`System → User 1 → Asst 1 → User 2 → Asst 2`), pros compute loss simultaneously on **every assistant answer span** (`Asst 1` *and* `Asst 2`) in a single forward pass while masking `System`, `User 1`, `User 2`, and all role headers (`<|im_start|>assistant\n`) to `-100`! Because causal attention prevents `Asst 1` from seeing `User 2` or `Asst 2`, you train **two supervised assistant responses for the price of one forward pass**—doubling training throughput without duplicating prefixes across separate rows.
 
-::code-wrapper{language="python"}
-```python
-import torch
+Let's trace an exact 16-position multi-turn row (`pad_id = 0`, `im_start = 1`, `im_end = 2`, `ignore = -100`):
 
-def mask_prompt_and_pad(input_ids, prompt_lens, pad_id, ignore_index=-100):
-    labels = input_ids.clone()
-    for b, plen in enumerate(prompt_lens):
-        labels[b, :plen] = ignore_index
-        labels[b, input_ids[b] == pad_id] = ignore_index
-    return labels
+| Index $t$ | Token Piece (`input_ids[t]`) | Speaker Span | `attention_mask[t]` | `labels[t]` (Before Causal Shift) | Predicted From Input Position... | Active in Cross-Entropy Loss? |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **0** | `<\|im_start\|>` (`1`) | User 1 Header | `1` | `-100` | *(None — sequence start)* | ❌ Ignored |
+| **1** | `user\n` (`882`) | User 1 Header | `1` | `-100` | Pos 0 (`<\|im_start\|>`) | ❌ Ignored |
+| **2** | `Hi!` (`13347`) | User 1 Body | `1` | `-100` | Pos 1 (`user\n`) | ❌ Ignored |
+| **3** | `<\|im_end\|>\n` (`2`) | User 1 End | `1` | `-100` | Pos 2 (`Hi!`) | ❌ Ignored |
+| **4** | `<\|im_start\|>` (`1`) | Asst 1 Header | `1` | `-100` | Pos 3 (`<\|im_end\|>\n`) | ❌ Ignored (server supplies header) |
+| **5** | `assistant\n` (`77091`) | Asst 1 Header | `1` | `-100` | Pos 4 (`<\|im_start\|>`) | ❌ Ignored (server supplies header) |
+| **6** | **`Hello!`** (`9906`) | **Asst 1 Body** | `1` | **`9906`** | **Pos 5 (`assistant\n`)** | **✅ YES (Target #1)** |
+| **7** | **`<\|im_end\|>\n`** (`2`) | **Asst 1 Stop** | `1` | **`2`** | **Pos 6 (`Hello!`)** | **✅ YES (Target #2 — Stop Turn 1)** |
+| **8** | `<\|im_start\|>` (`1`) | User 2 Header | `1` | `-100` | Pos 7 (`<\|im_end\|>\n`) | ❌ Ignored |
+| **9** | `user\n` (`882`) | User 2 Header | `1` | `-100` | Pos 8 (`<\|im_start\|>`) | ❌ Ignored |
+| **10** | `2+3?` (`4102`) | User 2 Body | `1` | `-100` | Pos 9 (`user\n`) | ❌ Ignored |
+| **11** | `<\|im_end\|>\n` (`2`) | User 2 End | `1` | `-100` | Pos 10 (`2+3?`) | ❌ Ignored |
+| **12** | `<\|im_start\|>` (`1`) | Asst 2 Header | `1` | `-100` | Pos 11 (`<\|im_end\|>\n`) | ❌ Ignored |
+| **13** | `assistant\n` (`77091`) | Asst 2 Header | `1` | `-100` | Pos 12 (`<\|im_start\|>`) | ❌ Ignored |
+| **14** | **`5.`** (`20`) | **Asst 2 Body** | `1` | **`20`** | **Pos 13 (`assistant\n`)** | **✅ YES (Target #3)** |
+| **15** | **`<\|im_end\|>`** (`2`) | **Asst 2 Stop** | `1` | **`2`** | **Pos 14 (`5.`)** | **✅ YES (Target #4 — Stop Turn 2)** |
+| **16** | `<pad>` (`0`) | Batch Padding | **`0`** | `-100` | Pos 15 (`<\|im_end\|>`) | ❌ Ignored + Key Masked |
 
-ids = torch.tensor([[1, 10, 3, 20, 2, 0],
-                    [1, 11, 12, 3, 21, 2]])
-print(mask_prompt_and_pad(ids, prompt_lens=[3, 4], pad_id=0))
-```
-::
+Out of 17 positions, **all 16 real tokens (`0..15`) have `attention_mask = 1`** so the Transformer reads the entire dialogue history, while **only the 4 bold target tokens (`6, 7, 14, 15`) have non-`-100` labels** and divide the loss denominator!
 
-Row 0 has a trailing pad. That pad must not be a target. Row 1 has no pad. Prompt lengths differ, so the mask is per row.
+---
 
-## EOS, EOT, and Infinite Generation
+## 3. EOS vs. EOT vs. PAD: Why Fine-Tuned Models Refuse to Stop Talking
 
-Training must include a **stop token** at the end of the assistant turn. Serving must treat that same id as a stop condition in [decoding](/llm/28-decoding-and-sampling). Two failure modes produce infinite generation up to `max_tokens`:
+Three special tokens look superficially similar to beginners yet serve completely separate system contracts:
 
-1. Training never asked the model to emit stop, because EOS was stripped or masked.
-2. Training used token `EOT_A`, and serving stops only on `EOS_B`. The model emits `EOT_A`, the sampler ignores it, and generation continues.
+1. **Pretraining `EOS` (`<|end_of_text|>` / `</s>`)**: Marks the hard boundary between two completely unrelated web documents during pretraining.
+2. **Chat `EOT` (`<|eot_id|>` / `<|im_end|>`)**: Marks the end of **one speaker's message** inside an ongoing multi-turn conversation (more turns will follow!).
+3. **Batch `PAD` (`<|finetune_right_pad_id|>` / `<pad>`)**: Dead empty space used purely to equalize tensor widths in a batch.
 
-::code-wrapper{language="python"}
-```python
-def stops(token_id, stop_ids):
-    return token_id in stop_ids
+### The Classic `pad_token == eos_token` Disaster
 
-# Train ended assistant turns with id 2. Serve only stops on id 99.
-train_stop = 2
-serve_stops = {99}
-print(stops(train_stop, serve_stops))  # False — sampler will not halt
-```
-::
+Many older or base tokenizers ship without a dedicated `pad_token`. Tutorials tell beginners to run `tokenizer.pad_token = tokenizer.eos_token` (say, both equal ID `2`), and then mask labels using `labels[labels == pad_token_id] = -100`.
 
-Chat models often distinguish:
+**Trace what just broke!** Because `pad_token_id` and `eos_token_id` are **both ID `2`**, `labels[labels == 2] = -100` didn't just erase the trailing padding slots—**it also erased the genuine `EOS` stop token at the end of every single assistant answer!**
+- Training loss looks completely normal (in fact, slightly lower because predicting stop transitions is removed).
+- At inference time, the model answers the user's question accurately—and then **never emits ID `2`**, rambling into hallucinated `User:` dialogues, Python snippets, or repetitive loops until `max_new_tokens` cuts it off mid-sentence!
 
-- **EOS** — end of sequence, inherited from pretraining.
-- **EOT / end-of-turn** — end of this assistant message, so a later user turn can follow.
-- **EOS of the tokenizer** versus **generation_config.eos_token_id**, which may be a list.
+**How Pros Prevent It:**
+- Always pick or reserve a **distinct dedicated pad token ID** (modern Llama 3 / Qwen vocabularies ship reserved `<|finetune_right_pad_id|>` or unused `<|reserved_special_token_*|>` slots specifically for this—never resize the embedding matrix if a reserved slot already exists!).
+- Even if forced to share an ID, mask labels strictly by **position index / `attention_mask == 0`**, **never** by value equality `labels == pad_id`.
+- At serve time, include **both** the chat `EOT` ID and the document `EOS` ID in `eos_token_id = [eot_id, eos_id]`.
 
-Print `tokenizer.eos_token_id`, the template's end marker id, and the sampler stop list. They must agree on the id that ends an assistant turn.
+---
 
-::code-wrapper{language="python"}
-```python
-def append_stop(completion_ids, stop_id):
-    if not completion_ids or completion_ids[-1] != stop_id:
-        return completion_ids + [stop_id]
-    return completion_ids
+## 4. Data Curation, Packing, and Replay Mixes: Less Is More
 
-print(append_stop([20, 21], 2))
-print(append_stop([20, 21, 2], 2))  # do not double the stop token
-```
-::
+In pretraining, volume is king (trillions of tokens). In SFT, **data hygiene and diversity crush raw volume**. Seminal work like *LIMA (Less Is More for Alignment)* demonstrated that **1,000 surgical, well-written demonstrations** outperform 50,000 noisy scraped answers—because world knowledge already lives inside the pretrained weights! SFT primarily teaches **behavioral style, formatting alignment, instruction compliance, and tool/reasoning protocols**.
 
-Double EOS is a milder bug: the model learns to emit two stops. Missing EOS is the hang.
+### How Today's SFT Data & Packing Strategies Differ
 
-If the template already inserts `<|end|>` as text, tokenize the **rendered string**, then check that the stop id appears. Building ids by concatenating pieces can drop the stop if one piece forgot it.
+| SFT Design Dimension | Legacy / Naive Approach | Modern Production Standard | Tradeoff & Why Pros Switched | Failure Mode if Misused |
+| :--- | :--- | :--- | :--- | :--- |
+| **Dataset Scale & Sourcing** | 500k noisy crowd/GPT-3.5 Alpaca dumps with repetitive `"Sure! Here is..."` boilerplate. | **10k–200k heavily filtered, deduplicated trajectories**: verified code/math traces, diverse personas, multi-turn tool use, strict length variation. | High signal-to-noise; avoids wooden "AI slop" phrasing and length bias. | Repetitive synthetic openings cause **prefix lock-in** and severe sycophancy. |
+| **Batching vs. Sequence Packing** | Pad every 300-token chat out to `max_len = 8192` with 96% `<pad>` tokens! | **Multipack / Bin-Packing with Block-Diagonal FlashAttention (`cu_seqlens`)**: pack 15 variable-length chats into one 8,192-token row with isolated masks & reset RoPE positions (`0..L_k`). | **5×–10× faster SFT throughput** and zero wasted pad compute, plus stable token count per gradient step. | Naive concatenation *without* resetting RoPE positions and block-diagonal masks leaks earlier chats into later chats! |
+| **Loss Reduction Normalization** | Average loss per micro-batch (`mean` over each GPU's local unmasked tokens, then average across GPUs). | **Global active-token sum normalization**: sum token losses across all GPUs in the step and divide by total active assistant tokens globally. | Prevents a micro-batch containing one short 3-token `"Yes.<eot>"` reply from getting **100× larger per-token gradient weight** than a 300-token reasoning reply! | Micro-batch `mean` severely biases gradients toward terse 1-word replies (or causes loss spikes on 1-token micro-batches). |
+| **Catastrophic Forgetting Defense** | Train 5–10 epochs on narrow domain data (e.g., SQL tickets) at `lr = 2e-4`. | **1–3 epochs**, lower peak LR (`5e-6` to `2e-5` for full SFT), cosine decay, plus **5%–15% general/pretraining replay mix**. | Preserves general reasoning, multilingual fluency, and coding while mastering the new domain. | Narrow multi-epoch SFT causes general benchmark collapse ("alignment tax / lobotomy") and memorizes training prompts verbatim. |
 
-## Pad versus EOS
+### The Padding Direction Trap: Right-Pad Train vs. Left-Pad Batched Serve
 
-Batches pad shorter sequences to a common length. Padding needs a pad id and an attention mask. EOS means "the sequence ended." Those are different jobs.
+If you do use padded batches:
+- During **training**, sequences are typically **right-padded** (`[tok0, tok1, tok2, PAD, PAD]`), because positions `0, 1, 2` match natural RoPE indices `0, 1, 2` automatically.
+- During **batched inference**, engines that don't use PagedAttention must **left-pad** shorter prompts (`[PAD, PAD, tok0, tok1, tok2]`) so every prompt's final token aligns at the right edge where token generation begins!
+- **What breaks:** If you left-pad at inference without passing explicit `position_ids` that skip the pads (`[0, 0, 0, 1, 2]` instead of `[0, 1, 2, 3, 4]`), a 3-token prompt suddenly starts at RoPE position index `2` instead of `0`, shifting every rotary angle and degrading generation quality on batched requests!
 
-| Id | Role | Attention | Loss label |
-|---|---|---|---|
-| pad | filler for batching | pad keys ignored | `-100` |
-| eos | real stop token | visible | trained, at least once per turn |
+---
 
-Some tokenizers set `pad_token = eos_token` because the original vocab had no pad. That alias is workable **only** with an attention mask that marks pads, and with labels that set pad positions to `-100`. If you leave pad labels equal to eos, the model is trained to emit EOS on every pad slot, and also sees EOS as a key in positions that should be empty.
+## 5. SFT Hyperparameters, Overfitting Signatures, and the "Alignment Tax"
 
-::code-wrapper{language="python"}
-```python
-import torch
+How does running SFT differ mechanically from pretraining ([Chapter 18 — Optimizers, Schedules, and Training Dynamics](/llm/18-optimizers-schedules-and-dynamics))?
 
-def pack_row(ids, max_len, pad_id, eos_id):
-    ids = list(ids)
-    if len(ids) > max_len:
-        ids = ids[:max_len]
-    attn = [1] * len(ids) + [0] * (max_len - len(ids))
-    ids = ids + [pad_id] * (max_len - len(ids))
-    labels = [t if a == 1 else -100 for t, a in zip(ids, attn)]
-    return ids, attn, labels
+During pretraining, batches aggregate millions of diverse tokens per step across trillions of tokens, smoothing out gradient noise. During SFT, datasets are **10,000× to 100,000× smaller** (often 10M to 200M active target tokens total), meaning the model can memorize surface patterns within 2–3 passes!
 
-# pad_id equals eos_id, as in some GPT-2 style tokenizers.
-print(pack_row([5, 6, 2], max_len=6, pad_id=2, eos_id=2))
-```
-::
+### Concrete 8B Full-SFT Reference Recipe vs. Pretraining
 
-The packed ids end with `2, 2, 2`. Attention is `1, 1, 1, 0, 0, 0`. Labels are `5, 6, 2, -100, -100, -100`. The real EOS is trained. The pad copies of id `2` are ignored. If attention were all ones, the model would treat pads as real EOS tokens.
+| Training Knob | 8B Base Pretraining | 8B Full-Parameter SFT | Why SFT Changes It | What Breaks if Misconfigured |
+| :--- | :--- | :--- | :--- | :--- |
+| **Peak Learning Rate** | `3e-4` | **`5e-6` to `2e-5`** (15×–60× smaller!) | Gently rotates output formatting without shattering delicate pretrained factual circuits. | Using `3e-4` on full SFT wipes out MMLU/coding benchmarks within 200 steps (**catastrophic forgetting**). |
+| **Global Batch Size (Tokens)** | 4M – 16M tokens / step | **128k – 512k packed tokens / step** (e.g., 32–128 sequences at 4k) | Provides enough gradient updates (~500–3,000 steps per run) on a 100M–500M token SFT corpus. | Giant 8M batches yield <20 gradient steps per epoch (underfitting format); tiny 4-example batches spike gradient norms. |
+| **Training Epochs** | ~1 epoch (unique web data) | **1 to 3 epochs** (hard cap!) | Epoch 1 learns template + compliance; Epoch 2 polishes multi-step formatting; Epoch 4+ memorizes phrasing. | **Validation SFT loss rises on Epoch 3 while train loss keeps dropping** — classic memorization & tone rigidity! |
+| **Replay / Domain Mix** | Broad web + code + math | **85–90% diverse SFT + 10–15% pretraining / code / math replay** | Anchors raw text continuation, code syntax, and world knowledge while learning chat formatting. | 100% narrow domain chat (e.g., only customer refunds) causes the model to refuse coding questions or answer math in refund-speak! |
+| **Weight Decay & Dropout** | `weight_decay = 0.1`, `dropout = 0.0` | `weight_decay = 0.01–0.1`, `dropout = 0.0`–`0.05` | Keeps weight norms close to the pretrained initialization basin. | Zero regularization over 5+ epochs amplifies **length bias** and repetitive boilerplate openings. |
 
-Left padding versus right padding also matters at serve time. Batched generate often left-pads so the last real token aligns. Training usually right-pads. Mixing them without an attention mask shifts positions. [Chapter 12](/llm/12-positional-encodings) is the reason positions must match the real tokens.
+### Spotting Phrasing Overfit vs. True Instruction Following
 
-## Replay Mix to Reduce Forgetting
+Never judge an SFT checkpoint by **training loss**—and never judge it solely by **validation loss on held-out rows from the exact same synthetic generator**!
 
-SFT on a narrow instruction set can **forget** pretraining skills: the loss on raw text rises, code quality drops, or the model refuses to continue a document. A **replay mix** (also called rehearsal) adds a fraction of pretraining-style tokens, or of earlier SFT data, into each batch.
-
-::code-wrapper{language="python"}
-```python
-def mix_counts(n_sft, replay_frac):
-    # replay_frac is the share of examples drawn from the replay pool.
-    n_replay = int(round(n_sft * replay_frac / (1.0 - replay_frac)))
-    return n_sft, n_replay
+Suppose you generate 50,000 SFT answers using a single teacher prompt, and 92% of teacher answers begin with:
+> *"Certainly! Let's break this down step by step:"*
 
-print(mix_counts(1000, 0.1))  # 1000 SFT + 111 replay ≈ 10% replay
-```
-::
-
-Replay examples usually use **full-token loss**, because they are plain language-model text. Instruction examples use completion-only loss. Tag each example with its loss mode. A single mask rule for both will either train on instruction prompts or ignore replay tokens.
-
-Keep a small pretraining-style validation set during SFT. If that loss climbs while instruction loss falls, increase replay, lower the learning rate, or shorten the run. [Chapter 18](/llm/18-optimizers-schedules-and-dynamics) still applies: SFT often uses a smaller peak LR than pretraining, with warmup.
-
-Catastrophic forgetting is a spectrum. One epoch on a clean mix may be enough. Ten epochs on 5k paraphrases of the same 200 prompts will memorize.
-
-## Overfitting to Phrasing
-
-SFT models copy surface form. If every training answer starts with "Sure, here is", the model starts every answer with "Sure, here is", including when the user asked for a bare number. If every refusal uses one sentence, a paraphrase of a harmful request may slip through, and a harmless request that happens to share words may be refused.
-
-::code-wrapper{language="python"}
-```python
-train_prompts = [
-    "Summarize the text.",
-    "Summarize the text.",
-    "Give a summary of the text.",
-]
-eval_prompts = [
-    "TL;DR?",
-    "What is the main point?",
-]
-print("train unique", len(set(train_prompts)))
-print("eval overlap", set(eval_prompts) & set(train_prompts))
-```
-::
-
-Hold out **paraphrases**. If train loss is low and paraphrase eval is weak, the model fit the template. Fixes: diversify instructions, include terse and verbose answers, and evaluate with prompts written by someone who did not write the training set.
-
-Overfitting also shows up as **length bias**: if training answers are always three paragraphs, the model pads. Match answer length to the task. Stop tokens help only if the target actually ended.
-
-Do not use the SFT eval set as a source of synthetic paraphrases that leak back into training. [Chapter 32](/llm/32-evaluation-benchmarks-and-contamination) is the same rule at benchmark scale.
-
-After SFT, many stacks add preference optimization or [LoRA](/llm/25-lora-qlora-and-peft) adapters. Those later stages inherit the chat template. A DPO run with a different template than SFT is a new format shift.
-
-## A Minimal SFT Collate
-
-::code-wrapper{language="python"}
-```python
-import torch
-
-def collate_sft(examples, pad_id, max_len):
-    # each example: {"input_ids": list[int], "prompt_len": int}
-    batch_ids, batch_labels, batch_attn = [], [], []
-    for ex in examples:
-        ids = ex["input_ids"][:max_len]
-        plen = min(ex["prompt_len"], len(ids))
-        labels = [-100] * plen + ids[plen:]
-        attn = [1] * len(ids)
-        pad_n = max_len - len(ids)
-        batch_ids.append(ids + [pad_id] * pad_n)
-        batch_labels.append(labels + [-100] * pad_n)
-        batch_attn.append(attn + [0] * pad_n)
-    return {
-        "input_ids": torch.tensor(batch_ids),
-        "labels": torch.tensor(batch_labels),
-        "attention_mask": torch.tensor(batch_attn),
-    }
-
-batch = collate_sft(
-    [{"input_ids": [1, 10, 3, 20, 2], "prompt_len": 3},
-     {"input_ids": [1, 11, 12, 3, 21, 22, 2], "prompt_len": 4}],
-    pad_id=0, max_len=8,
-)
-print(batch["labels"])
-```
-::
-
-Check one row by hand: prompt labels `-100`, completion labels equal to the completion ids, pads `-100`, attention `0` on pads. That five-minute check catches most SFT format bugs.
-
-## Tips & Tricks
-
-- Render one train example and one serve prompt with the **same** template code path. Diff the strings.
-- Train completion-only: prompt labels `-100`, assistant tokens and stop id kept.
-- Put the stop token in the labels. Put the same id in the sampler stop list.
-- If `pad_token_id == eos_token_id`, rely on `attention_mask` and `-100` labels. Never train on pad positions.
-- Tokenize the rendered chat. Do not assume a role string is one token.
-- Mix a replay fraction of plain LM text and watch a pretraining-style val loss.
-- Hold out paraphrased instructions. Low train loss on one phrasing is weak evidence.
-- After SFT, generate with the serve template and a stop-token check before you start preference tuning.
-
-## Edge Cases & Gotchas
-
-- **System prompt only at serve** — training omitted `system`, serving inserts it. The model sees a prefix it never trained on.
-- **BOS added twice** — tokenizer `add_special_tokens=True` plus a template that already includes BOS. Positions shift.
-- **Truncation that cuts EOS** — `max_len` chops the stop token. The example trains the model to continue. Truncate the prompt, or drop the example.
-- **Empty assistant content** — the only trained target is EOS. A batch of empties teaches the model to stop immediately.
-- **Loss on user turns in multi-turn** — the model learns to generate user messages. Mask every non-assistant span unless you intend that.
-- **Whitespace after the assistant header** — train render has a newline, serve render does not. The first generated token distribution shifts.
-- **`ignore_index` mismatch** — labels use `-1`, loss uses default `-100`. Those `-1` labels become class `-1` and the loss raises, or worse, wraps.
-- **Chat template from a different model family** — special tokens missing from the vocab become unknown tokens or split into bytes. Check ids, not just the pretty string.
-
-## Quick Quiz
-
-::code-wrapper{language="python"}
-```python
-ids = [1, 10, 3, 20, 2]
-prompt_len = 3
-labels = [-100] * prompt_len + ids[prompt_len:]
-print(labels)
-
-# Q2: Serve template ends the assistant turn with id 7. Sampler stops on id 2. What do you observe?
-# Q3: pad_id == eos_id == 2, pad labels left as 2. What does the model learn?
-# Q4: Train prompts all start with "Please". Eval uses "Could you". What risk?
-```
-::
+Your validation split (drawn from the same 50,000 rows) shows perplexity dropping beautifully because the student predicted those exact 9 opening words with 99.9% probability! Yet when a real user asks:
+> *"Return ONLY a raw integer for 12 + 15. No words."*
+
+the overfitted SFT model blurts out `"Certainly! Let's break this down: 27"`—breaking downstream JSON and API parsers!
+
+**How Pros Prevent Surface Lock-In:**
+1. **Strip Synthetic Boilerplate**: Filter and rewrite repetitive assistant preambles (`"Sure, here's..."`, `"As an AI..."`, `"I hope this helps!"`) across at least 70% of training completions so direct, zero-preamble answers are the default when requested.
+2. **Include Negative & Constraint-Following Examples**: Explicitly include strict format adherence pairs (*"Output valid JSON only without markdown fences"*, *"Answer in exactly 3 bullet points under 40 words"*, *"If the provided context lacks the answer, reply 'INSUFFICIENT_DATA'"*).
+3. **Track Capability Retention + Format Compliance Separately**: Run two automatic checks at every SFT checkpoint—(a) strict instruction-following verification (e.g., IFEval verifiable length/JSON/keyword constraints) and (b) base knowledge retention (MMLU / HumanEval / GSM8K)—picking the checkpoint at the Pareto peak before base skills dip.
+
+### Worked Example: Why Per-Sequence Mean Loss Skews Gradients by 100×
+
+Suppose a 2-GPU data-parallel step processes two conversations of wildly different lengths:
+- **GPU 0** holds a complex coding answer with **200 active assistant tokens**, each having cross-entropy loss `1.5` (sum of token losses = `300.0`).
+- **GPU 1** holds a short boolean classification reply (`"False.<|eot_id|>"`) with **2 active assistant tokens**, each having cross-entropy loss `1.5` (sum of token losses = `3.0`).
+
+Compare what happens to token gradients under **Local Per-GPU Mean** versus **Global Active-Token Normalization**:
+
+| Reduction Method | GPU 0 Formula | GPU 1 Formula | Final Step Loss | Effective Gradient Weight on `"False."` Token vs. Coding Token |
+| :--- | :--- | :--- | :--- | :--- |
+| **❌ Naive Local Mean + DDP Average** | $\frac{300.0}{200} = 1.50$ | $\frac{3.0}{2} = 1.50$ | $\frac{1.50 + 1.50}{2} = 1.50$ | Each token on GPU 1 gets weight $\frac{1}{4} = \mathbf{0.25}$; each token on GPU 0 gets $\frac{1}{400} = \mathbf{0.0025}$ (**100× bias toward terse replies!**) |
+| **✅ Global Active-Token Sum Division** | Sum = $300.0$, Count = $200$ | Sum = $3.0$, Count = $2$ | $\frac{300.0 + 3.0}{200 + 2} = \frac{303.0}{202} = 1.50$ | Every single active assistant token across both GPUs gets exact weight $\frac{1}{202} \approx \mathbf{0.00495}$ (**1:1 fair weighting!**) |
+
+Even though both methods printed `loss = 1.50` in the training log, the naive reduction silently multiplied the gradient impact of the 2-token reply by **100×**! Always aggregate global token loss sums and global unmasked token counts across ranks.
+
+---
+
+## 💡 Tips & Tricks
+
+- **Decode Your Actual Tensor Batch Before Step 1**: Before launching any SFT job, pull Batch #0 out of your DataLoader, print `tokenizer.decode(input_ids[0])`, and print `tokenizer.decode([t for t in labels[0] if t != -100])` side by side. Reading the exact retained target string by eye catches 95% of chat-template, BOS-duplication, and stop-token bugs in 30 seconds.
+- **Add Newly Added Special Tokens with Mean-Embedding Initialization (Or Avoid Resizing!)**: Before calling `resize_token_embeddings()`, inspect `tokenizer.special_tokens_map` and reserved tokens—most modern base models already pre-allocate 20–256 `<|reserved_special_token_i|>` IDs so your vocab size stays an exact multiple of 64/128 for Tensor Core efficiency! If you *must* add new rows, initialize them to the **mean of existing embeddings** rather than large random Gaussian vectors that trigger step-1 gradient spikes.
+- **Drop Truncated Examples Missing Assistant Targets**: When a huge user prompt exceeds `max_seq_len` and slices off the entire assistant response, `labels` becomes 100% `-100`s. `cross_entropy` over zero valid tokens returns **`0 / 0 = NaN`**, instantly corrupting AdamW momentum buffers across all 8 billion weights! Always filter or prompt-truncate so every row retains at least one complete assistant span ending in `EOT`.
+- **Normalize Loss by Global Active Target Tokens**: Sum cross-entropy across all unmasked tokens across all data-parallel ranks and divide by global active token count (`num_items_in_batch`), not local micro-batch averages.
+- **Evaluate Paraphrase Robustness & Length Distribution**: Hold out validation prompts written with varied phrasing (`"TL;DR"`, `"Give me just the JSON"`, `"Explain deeply"`). Verify the model doesn't prepend `"Certainly! Here is..."` when asked for raw JSON.
+- **Lock Template Parity Into Checkpoint Metadata**: Save the exact Jinja `chat_template` and `eos_token_id` array directly inside `tokenizer_config.json` and `generation_config.json` so vLLM, SGLang, and evaluation harnesses inherit identical boundaries automatically.
+
+---
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Double `<bos>` Token Insertion**: Many Jinja chat templates explicitly start with `<|begin_of_text|>`. When you pass that rendered string into `tokenizer(rendered_text, add_special_tokens=True)`, the tokenizer prepends a **second** `<|begin_of_text|>` (`[128000, 128000, ...]`)! Always set `add_special_tokens=False` when tokenizing strings already formatted by `apply_chat_template`.
+- **Tokenizing Prompt and Completion Separately Then Concatenating**: Beginners often compute `prompt_len = len(encode(prompt))` and concatenate `encode(prompt) + encode(completion)`. Because BPE merges across spaces and newlines (`": "` + `"Hello"` merges `" Hello"` into a single leading-space token `15496`, whereas `encode("Hello")` alone produces non-space token `9906`!), separate tokenization creates **BPE boundary skew** that never occurs when tokenizing the unified string! Always tokenize the full rendered conversation string once, or use the tokenizer's native `return_assistant_tokens_mask=True` / offset character spans.
+- **Truncation Chopping Off `EOT`**: Slicing an overlong 4,300-token conversation cleanly at index `4096` chops off the `<|im_end|>` token at index `4299`. Training on thousands of chopped completions explicitly trains the model that long answers **should stop mid-sentence without emitting `EOT`**! Drop overlong examples or raise `max_seq_len`.
+- **Training Without `system` Turns, Serving With One**: If 100% of your SFT dataset contains only `user → assistant` pairs, and your production backend injects a 400-word `<|im_start|>system` constitution at serve time, the model encounters an out-of-distribution prefix and frequently ignores system constraints or leaks them. Include varied `system` prompts (including empty/absent ones!) in ~30–50% of SFT rows.
+- **Reasoning `<think>` Tag Masking Mistakes**: When distilling reasoning models (e.g., `<think> step-by-step scratchpad </think> Final Answer`), masking `<think>...</think>` to `-100` breaks inference because the model never learns to generate the reasoning chain it conditioned its final answer on! Conversely, for multi-turn chat history, earlier turns' `<think>` blocks are normally *stripped* from prompt history on Turn 2+ while keeping every turn's `<think> + Final Answer` active as targets for its own turn.
+
+---
+
+## 🧠 Quick Quiz
+
+**Scenario:** Your team runs full SFT on an 8B base model (`Llama-3` family) using 25,000 customer-support conversations. Training loss falls smoothly from `2.1` to `0.78` with zero `NaN`s. When you launch the model in staging, QA reports **three bizarre symptoms simultaneously**:
+1. Every single response starts with an awkward extra newline or garbled space, and JSON responses intermittently fail parsing on token #1.
+2. After finishing a completely accurate 3-sentence answer, the model prints `<|eot_id|>`, **does not stop**, immediately invents a new customer complaint, and answers itself until hitting `max_tokens = 1024`.
+3. Every sequence in Batch #42 had `prompt_len >= 4096`, yet training didn't `NaN`—instead, short 1-sentence answers (`"Done."`) started dominating the model's style everywhere.
+
+Identify the **three specific bugs** in your SFT / serving pipeline causing Symptoms 1, 2, and 3.
 
 <details>
 <summary>Answer</summary>
 
-1. `[-100, -100, -100, 20, 2]` — prompt ignored, assistant token `20` and EOS `2` trained.
-2. Generation continues after the model emits `7`, until `max_tokens` or until it happens to emit `2`. EOS/EOT mismatch.
-3. Pad positions become EOS targets. The model is rewarded for emitting stop in filler slots, and attention may treat pads as real tokens if the attention mask is missing.
-4. Phrasing overfit. The model may depend on "Please" as a cue. Paraphrase eval is the check.
+1. **Symptom 1 (Garbled/shifted token #1) → BPE Boundary / Trailing Whitespace Skew:** Either the trainer tokenized `prompt` and `completion` separately and concatenated IDs (breaking leading-space/newline BPE merges at the `assistant\n` boundary), or the serving template omitted the trailing `\n` after `<|start_header_id|>assistant<|end_header_id|>\n\n` that was present during training.
+2. **Symptom 2 (Prints `<|eot_id|>` then keeps talking!) → Train/Serve Stop-ID Mismatch:** The SFT loss mask actually worked—the model *did* learn to emit `<|eot_id|>` (ID `128009`) at the end of its turn! However, the inference sampler's stop list was left at the base pretraining `eos_token_id` (`<|end_of_text|>`, ID `128001` only). When the model emitted `128009`, the sampler failed to halt, fed `<|eot_id|>` back in as context, and naturally triggered the next turn in a multi-turn transcript! Setting `stop_token_ids = [128001, 128009]` fixes it immediately.
+3. **Symptom 3 (Terse 1-word style bias) → Per-Sequence Mean Loss Normalization Bias:** Averaging cross-entropy separately inside each sequence/micro-batch before averaging across sequences gives a 2-token `"Done.<|eot_id|>"` row **150× more gradient weight per token** than a 300-token troubleshooting explanation! Switching to **global active-token sum division** weights every assistant token equally.
 
 </details>
 
-## Key Takeaways
+---
 
-- SFT is causal next-token training on formatted instruction or chat examples. The template is part of the model.
-- Train and serve must share role markers, generation prompt, and stop ids.
-- Completion-only masks set prompt labels to `-100` and leave prompt tokens in the input.
-- Missing EOS, or a train/serve stop-id mismatch, produces generation that runs to `max_tokens`.
-- Pad and EOS are different roles. If they share an id, attention masks and `-100` labels must still hide pads.
-- A replay mix of plain LM text reduces forgetting of pretraining behavior. Watch a non-instruction val loss.
-- SFT overfits phrasing. Hold out paraphrases and vary answer style.
-- Next: [chapter 25](/llm/25-lora-qlora-and-peft) fine-tunes the same chat format with adapters instead of full weights.
+Full-parameter SFT works beautifully when you have an 8×H100 node—yet updating all 8 billion (or 70 billion!) weights requires storing giant FP32 AdamW optimizer states in VRAM and ships an entire 16 GB–140 GB checkpoint for every specialized customer workflow. Next, in [Chapter 25 — LoRA, QLoRA, and PEFT](/llm/25-lora-qlora-and-peft), we see how low-rank matrix decomposition slashes fine-tuning VRAM by **4×–10×** while letting one frozen base model hot-swap hundreds of domain adapters at serve time.

@@ -7,310 +7,203 @@ tags: ["text", "processing"]
 
 # 05 — Text Processing & Pipelines
 
-**Practice goal** · Sort numeric columns without losing the header.
+When a production API melts down at 2 AM and your log shipper is lagging behind, a 15 GB raw access log on disk is your source of truth. Linux text utilities (`grep`, `sed`, `awk`, `sort`, `uniq`, `tr`, `xargs`) operate as **constant-memory stream processors** — data flows line-by-line through kernel pipe buffers across multiple CPU cores simultaneously without loading the whole file into RAM. A pro composes 4-stage pipelines from muscle memory to extract top offending IPs, latency percentiles, and error spikes in seconds.
+
+**Practice goal** · Build fast, locale-consistent, null-safe text pipelines across logs and structured files.
 
 ## Quick prediction
 
-What happens here, and why?
+What order does this pipeline output, and why?
 
 ::code-wrapper{language="bash"}
 ```bash
-printf '10\n2\n' | sort
+printf '10\n2\n1\n20\n' | sort
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Puts 10 first under ordinary lexical ordering. Use sort -n for quantities.
+It outputs `1`, `10`, `2`, `20`! By default, `sort` compares lines **lexicographically** character-by-character (`'1'` comes before `'2'`), not as numbers. Pass `sort -n` for numeric values (`1`, `2`, `10`, `20`) or `sort -h` for human sizes (`512K`, `20M`, `4G`).
 
 </details>
 
-Linux philosophy: write small tools that do one thing well, then combine them with **pipes**. This chapter covers the core text-processing toolkit — `grep`, `sed`, `awk`, `cut`, `sort`, `uniq`, `tr`, `xargs` — composed into production-grade one-liners. This is arguably the most important skill for a Linux engineer.
+## Choosing the Right Stream Tool
 
-## Pipes (Recap)
+Each classic Unix filter excels at one specific transformation:
 
-A pipe `|` connects one command's stdout to the next command's stdin. Each command runs **concurrently**:
+| Tool | Sweet Spot | Memory Profile |
+|---|---|---|
+| `grep` | Fast line filtering & regex extraction (`-E`, `-o`, `-F`) | Streaming (`O(1)` RAM) |
+| `sed` | Line-by-line regex substitution, range slicing, in-place edits | Streaming (`O(1)` RAM) |
+| `awk` | Column/field math, associative-array aggregation, filtering (`$3 >= 500`) | Streaming (`O(unique keys)` RAM) |
+| `sort` | Ordering lines (`-n` numeric, `-h` sizes, `-V` semver, `-k` columns) | Buffers full input (spills to `/tmp` on huge files) |
+| `uniq` | Counting (`-c`) or collapsing **adjacent** duplicate lines | Streaming (`O(1)` RAM) |
+| `tr` / `cut` | Single-character translation/deletion (`tr`) or fixed-delimiter slicing (`cut`) | Streaming (`O(1)` RAM) |
+
+## `grep` — High-Speed Filtering & Extraction
+
+Always pass `-E` (Extended Regex) so `+`, `?`, `|`, and `()` work cleanly without backslash noise, or `-F` (Fixed string) when searching literal text containing dots or brackets:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: frequency-count top IPs in an access log
-# — 5 stages, all running concurrently, streaming data through the pipe
-awk '{print $1}' /var/log/nginx/access.log | sort | uniq -c | sort -rn | head -10
-#  1243 192.168.1.50
-#   872 10.0.0.15
+grep -rnE 'ERROR|FATAL' /var/log/myapp/      # Recursive (-r), line numbers (-n), ERE (-E)
+grep -F '10.0.4.12 [502]' access.log         # Literal string (dots/brackets aren't regex!)
+grep -vE '^\s*(#|$)' /etc/ssh/sshd_config    # Strip comments and blank lines
+grep -oE 'https?://[^" ]+' access.log        # Print ONLY the matched URLs, 1 per line
+grep -C 2 'Out of memory' /var/log/syslog    # Show 2 lines of context before & after
 ```
 ::
 
-## `grep` — Search
+### ❌ Naive vs ✅ Pro: `LC_ALL=C` Speedup on Multi-GB Logs
+
+By default, `grep` and `sort` decode UTF-8 multibyte rules on every byte (`en_US.UTF-8`). On ASCII server logs, forcing the raw byte `C` locale skips Unicode collation and often runs **5×–15× faster**:
 
 ::code-wrapper{language="bash"}
 ```bash
-grep "root" /etc/passwd               # basic search
-grep -r "PermitRoot" /etc/ssh         # recursive
-grep -i "error" /var/log/syslog       # case-insensitive
-grep -v "DEBUG" app.log               # invert (lines WITHOUT "DEBUG")
-grep -n "PermitRoot" sshd_config      # line numbers
-grep -c "error" app.log               # count matches
-grep -E "^[0-9]+" file                # extended regex (-E)
-grep -w "the" file                    # whole-word match
-grep -A 2 -B 2 "error" log            # 2 lines After, 2 Before
-grep -l "TODO" *.py                   # only filenames with matches
-grep -P "(?<=foo)bar" file            # PCRE (lookbehind) — GNU grep
-grep -oE 'https?://[^ ]+' access.log  # extract only matching portion
+LC_ALL=C grep -F ' 500 ' huge-access.log | wc -l
 ```
 ::
 
-### Performance Tip: `LC_ALL=C grep` for Huge Files
+## `sed` — Stream Substitution & Safe In-Place Edits
+
+Always use `-E` for modern regexes, and switch the delimiter from `/` to `|` whenever your paths contain slashes (`/usr/local` → `/opt/app`):
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: locale-aware grep on a 10 GB log (slow — UTF-8 collation overhead)
-grep "error" huge.log
-
-# PRODUCTION: byte-wise grep (10x+ faster on large files)
-LC_ALL=C grep "error" huge.log
-# C locale = byte comparison, no Unicode processing
+sed -E 's|/usr/local/bin|/opt/app/bin|g' service.env   # Preview to stdout first!
+sed -i.bak -E 's/^Port [0-9]+/Port 2222/' sshd_config  # Edit in-place + save .bak backup
+sed -n '100,120p' huge.log                             # Print only lines 100 through 120
 ```
 ::
 
-## `sed` — Stream Editor
+## `awk` — Column Logic & Single-Pass Aggregation
 
-### Substitution
+`awk` splits every line on runs of whitespace into `$1`, `$2`, ..., `$NF` (last column), with `$0` holding the whole line and `NR` holding the current line number. Because `awk` has built-in hash maps, it can often replace a 4-process `grep | cut | sort | uniq -c` chain in **one single pass** without sorting!
 
 ::code-wrapper{language="bash"}
 ```bash
-sed 's/old/new/' file           # replace first occurrence per line
-sed 's/old/new/g' file          # replace ALL occurrences per line (global)
-sed 's/old/new/gi' file         # global + case-insensitive
-sed 's|/usr/local|/opt/app|g' file   # use | as delimiter (easier with /)
-sed 's/[[:space:]]*$//' file    # trim trailing whitespace
-sed 's/^[[:space:]]*//' file    # trim leading whitespace
+# Filter rows where HTTP status ($9) >= 500 and sum response bytes ($10):
+awk '$9 >= 500 { hits++; bytes += $10 }
+     END { printf "5xx hits: %d (%.2f MB)\n", hits, bytes/1048576 }' access.log
 ```
 ::
 
-### In-Place Editing
+Count top 10 client IPs in one streaming pass (no massive `sort` temp files needed until the tiny 10-line summary):
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: safe in-place edit with backup
-sed -i.bak 's/old/new/g' file       # in-place + save original as file.bak
-# Test WITHOUT -i first:
-sed 's/old/new/g' file | head       # verify output, then apply with -i.bak
-
-# Anti-Pattern: sed -i without backup (no undo if regex is wrong)
-# sed -i 's/old/new/g' file         → if wrong, file is corrupted
+awk '{ counts[$1]++ } END { for (ip in counts) print counts[ip], ip }' access.log \
+  | sort -rn | head -n 10
 ```
 ::
 
-### Edge Case: `sed` Regex is BRE by Default
+Use `-F:` (or any delimiter) for structured system files, and `NR > 1` to preserve or skip CSV/table headers:
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: sed 's/a+/b/g' replaces literal "a+" (BRE — + is literal)
-# PRODUCTION: sed -E 's/a+/b/g' replaces "one or more a" (ERE)
-sed -E 's/a+/b/g' file              # ERE (extended regex)
+awk -F: '$3 >= 1000 && $7 ~ /sh$/ { printf "%-15s UID=%s\n", $1, $3 }' /etc/passwd
 ```
 ::
 
-## `awk` — Field Processing
+## `sort`, `uniq`, and Preserving Headers
 
-`awk` is a full programming language for column-based text processing. It auto-splits each line into fields (`$1`, `$2`, ..., `$0` = whole line). Default field separator is whitespace.
+The classic frequency-counter idiom in Linux is `sort | uniq -c | sort -rn`. Remember: **`uniq` only compares adjacent lines** — calling `uniq` on unsorted data leaves scattered duplicates behind!
 
-### Complex Implementation: Log Analysis with awk
+Sort output with a header line intact (like `ps` or CSVs) by peeling off line 1 with an inline command group:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Sum HTTP status codes from an access log
-awk -F'"' '{print $3}' access.log | awk '{print $1}' | sort | uniq -c | sort -rn
-#  1243 200
-#   872 404
-#    15 500
-
-# Top 10 requesting IPs with their request counts
-awk '{print $1}' access.log | sort | uniq -c | sort -rn | head -10
-
-# Total bandwidth (bytes transferred = field 10 in Common Log Format)
-awk '{sum += $10} END{printf "Total: %.2f MB\n", sum/1024/1024}' access.log
-
-# Users with bash shell (field 7 in /etc/passwd)
-awk -F: '$7 ~ /bash$/ {print $1}' /etc/passwd
-
-# Average of column 2
-awk '{sum += $2} END{print sum/NR}' file
+ps aux | { IFS= read -r header; printf '%s\n' "$header"; sort -rn -k 4; } | head -n 6
 ```
 ::
 
-### BEGIN / END Blocks
+Useful `sort` flags every SRE relies on:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Print header + data + footer
-awk -F: 'BEGIN{print "User\tUID\tShell"} {print $1"\t"$3"\t"$7} END{print "Total: " NR " users"}' /etc/passwd
+du -sh /var/* 2>/dev/null | sort -rh          # -h: human sizes (2G > 800M > 40K), -r: descending
+git tag | sort -V                             # -V: version-aware (v1.10.0 > v1.2.0!)
+LC_ALL=C sort -t, -k3,3n metrics.csv          # -t, CSV delimiter; sort purely by numeric col 3
 ```
 ::
 
-## `sort` — Sort Lines
+## `tr` & Null-Safe `xargs -0`
+
+`tr` translates or squeezes single characters (great for normalizing delimiters or converting NUL bytes from `/proc`):
 
 ::code-wrapper{language="bash"}
 ```bash
-sort -n file              # numeric (10 after 9, not after 1)
-sort -rn file             # numeric reverse (top values first)
-sort -u file              # sort + unique (dedupe)
-sort -k2 -n file          # sort by field 2, numeric
-sort -t: -k3 -n /etc/passwd   # colon-delimited, sort by UID (field 3)
-sort -h file              # human-numeric (2K, 1M, 3G — for sizes)
-sort -V file              # version sort (v1.2.10 after v1.2.9)
+printf '%s\n' "$PATH" | tr ':' '\n'           # Print each PATH entry on its own line
+tr -s ' ' < messy-spaces.txt                  # Squeeze repeated spaces into single spaces
 ```
 ::
 
-### Edge Case: `sort` is Locale-Aware
+### ❌ Naive vs ✅ Pro: Spaces in Filenames Break Plain `xargs`
+
+By default, `xargs` splits stdin on **any whitespace and quotes** — so a file named `Q4 Report.log` splits into two broken arguments `Q4` and `Report.log` (or worse, `rm` deletes an unintended file!).
+
+❌ **Naive**: Breaks on spaces, quotes, or newlines in filenames:
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: locale-dependent sort (different order on different machines)
-sort file
-# In en_US.UTF-8, uppercase sorts differently than in C locale
-
-# PRODUCTION: byte-order sort (consistent across systems)
-LC_ALL=C sort file
+find . -name '*.log' | xargs rm -f
 ```
 ::
 
-## `uniq` — Deduplicate Adjacent Lines
-
-`uniq` only removes **adjacent** duplicates. Usually preceded by `sort`:
+✅ **Pro**: Pair `find -print0` with `xargs -0 -r` (`\0` NUL byte is the only byte forbidden inside a Linux filename; `-r` skips running the command if 0 files matched):
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: frequency counter (the most reused pipeline in Linux)
-sort file | uniq -c | sort -rn    # count occurrences, sorted by frequency
-
-# Edge Case: uniq without sort appears to do nothing
-# NAIVE:
-uniq file                         # only removes adjacent dups — a\nb\na → all 3 lines
-# PRODUCTION:
-sort file | uniq                  # dedupe correctly (sort first)
-```
-::
-
-## `tr` — Transliterate / Delete
-
-`tr` works on **characters**, not lines:
-
-::code-wrapper{language="bash"}
-```bash
-echo "Hello" | tr 'a-z' 'A-Z'             # HELLO (uppercase)
-echo "hello  world" | tr -s ' '           # hello world (squeeze repeats)
-echo "hello world" | tr -cd 'a-zA-Z'      # helloworld (delete non-alpha)
-echo "1,2,3" | tr ',' '\n'               # split CSV into lines
-```
-::
-
-## `xargs` — Build Command Lines from Stdin
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: null-delimited pipeline (safe for any filename)
-# — filenames can contain spaces, newlines, and quotes
-find . -type f -print0 | xargs -0 grep "pattern"
-#  -print0: separate filenames with NUL (\0), not newline
-#  -0:      xargs reads NUL-delimited input
-
-# Anti-Pattern: newline-delimited (breaks on filenames with spaces)
-# find . -name "*.txt" | xargs grep foo   → breaks on "my notes.txt"
-
-# Prefer -exec {} + (equivalent safety, no xargs needed):
-find . -type f -name "*.txt" -exec grep "pattern" {} +
-```
-::
-
-## Composing Pipelines — Real-World Examples
-
-### Extract All URLs from a Log
-
-::code-wrapper{language="bash"}
-```bash
-grep -oE 'https?://[^ ]+' /var/log/nginx/access.log | sort -u
-```
-::
-
-### Count Files per Extension
-
-::code-wrapper{language="bash"}
-```bash
-find . -type f | sed 's/.*\.//' | sort | uniq -c | sort -rn
-```
-::
-
-### Show Process Tree of a Service
-
-::code-wrapper{language="bash"}
-```bash
-ps aux | grep nginx | grep -v grep | awk '{print $2}' | head -1 | xargs -I{} pstree -p {}
+find . -type f -name '*.log' -print0 | xargs -0 -r rm -f
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `sort | uniq -c | sort -rn` as a frequency counter — the most reused pipeline in Linux. Counts how many times each line appears, sorted by frequency.
-- **Idiom**: use `awk '{print $NF}'` for the last field — `$NF` is "field number NF" (the count), so it's always the last field regardless of how many fields the line has.
-- **Idiom**: use `tail -F` (capital) instead of `tail -f` for log watching — `-F` handles log rotation (re-opens if the file is moved/recreated).
-- **Idiom**: use `grep -E` for readability over `grep` with backslashes — `grep -E "cat|dog"` is clearer than `grep "cat\|dog"`.
-- **Performance**: `grep` is faster than `awk` for plain matching — use `grep` for filtering, `awk` when you need field logic.
-- **Performance**: `sort -S 50% --parallel=4` speeds up large sorts — `-S` sets buffer size (50% of RAM), `--parallel` uses multiple cores.
+- **Idiom**: Use `awk '{ print $NF }'` to grab the last whitespace-separated field of each line regardless of whether lines have 4 columns or 12 columns.
+- **Idiom**: Pass `-r` (`--no-run-if-empty` on GNU `xargs`) whenever piping into `xargs` — without `-r`, an empty match list still executes `rm` or `grep` once with zero arguments (causing `grep` to hang forever reading stdin!).
+- **Performance**: Speed up multi-gigabyte sorts on multicore servers with `LC_ALL=C sort -S 2G --parallel=4 big.csv` (`-S` grants a 2 GB RAM sort buffer to avoid disk spills).
+- **Portability**: Prefer `awk '{ print $2 }'` over `cut -d' ' -f2` on space-aligned CLI output (`ps`, `df`, `ls -l`). `cut -d' '` treats three consecutive spaces as three empty columns, whereas `awk` collapses runs of whitespace automatically.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`uniq` only removes adjacent duplicates**: `echo -e "a\nb\na" | uniq` outputs all three lines. Always `sort` before `uniq` unless you specifically want adjacent-only dedup.
-- **`sed -i` has no undo**: `sed -i 's/old/new/g' file` overwrites the file. If your regex is wrong, the file is corrupted. Always test without `-i` first, or use `sed -i.bak`.
-- **Filenames with spaces break `xargs`**: `find . -name "*.txt" | xargs grep foo` fails on `my notes.txt`. Use `find -print0 | xargs -0` or `find -exec {} +`.
-- **`sort` is locale-aware**: `sort` uses your locale (`LC_COLLATE`). For byte-order sorting (consistent across systems), use `LC_ALL=C sort`.
-- **`grep -r` vs `-R`**: GNU `grep -r` does NOT follow symlinks; `-R` does. Watch for symlink loops with `-R`.
-- **`awk` treats numbers as strings sometimes**: `awk '$1 > 10'` may do string comparison if `$1` is `"9abc"`. Use `awk '$1 + 0 > 10'` to force numeric.
-- **`cut -d" "` treats consecutive spaces as multiple empty fields**: `echo "a  b" | cut -d" " -f2` gives empty. Use `awk '{print $2}'` instead (awk treats consecutive whitespace as one separator).
-- **Pipelines hide intermediate failures**: `cmd1 | cmd2 | cmd3` — if `cmd1` fails, `cmd2` and `cmd3` still run. The pipeline's exit status is `cmd3`'s. Use `set -o pipefail` in scripts.
+- **Safety**: `sed -i` does not edit bytes in place — it writes a brand-new temporary file and atomically renames it over the original! That **changes the inode number**, breaks hard links, and breaks Docker single-file bind mounts (`Device or resource busy`). When a file must keep its inode, write via `sponge` or copy contents back in.
+- **Portability**: macOS/BSD `sed -i` *requires* a backup extension argument (`sed -i '' 's/a/b/' file`), whereas GNU Linux `sed -i` treats a separate `''` as a filename! Portable scripts write to a temp file and `mv tmp file`.
+- **Debug**: `awk '$1 > 10'` performs **string comparison** if `$1` ever came from an untyped string expression (`"9" > "10"` is true lexically!). Coerce numeric comparison explicitly with `$1 + 0 > 10`.
+- **Operations**: `grep -r` in GNU grep skips directory symlinks, whereas `grep -R` follows all symlinks (and can get trapped in symlink cycles or scan `/proc` unexpectedly). Stick to lowercase `-r`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A sysadmin wants to count how many times each error code appears in a log, but this pipeline gives wrong counts — many error codes show count 1 that should be higher:
+An SRE runs this one-liner to find the top 5 most frequent HTTP status codes (`$9`) in a busy Nginx log, yet `200` and `404` show up multiple times with tiny counts:
 
 ::code-wrapper{language="bash"}
 ```bash
-grep "ERROR" app.log | awk '{print $4}' | uniq -c | sort -rn | head
+awk '{ print $9 }' /var/log/nginx/access.log | uniq -c | sort -rn | head -n 5
 ```
 ::
 
-What's wrong, and how do you fix it?
+Why are the counts fragmented, and what are two clean ways to fix it?
 
 <details>
 <summary>Answer</summary>
 
-**`uniq` only deduplicates adjacent duplicates.** The error codes from `awk` are in log order (not sorted), so `E404 E500 E404 E404 E500` has no adjacent duplicates collapsed — `uniq -c` reports each run separately:
+`uniq -c` only collapses **consecutive identical lines**. Because raw log lines arrive interleaved (`200`, `404`, `200`, `200`, `502`, `404`), `uniq -c` emits a separate count every time the status code alternates!
+
+**Fix 1 — Sort before `uniq -c`**:
 
 ::code-wrapper{language="bash"}
 ```bash
-1 E404
-1 E500
-2 E404
-1 E500
+awk '{ print $9 }' /var/log/nginx/access.log | sort | uniq -c | sort -rn | head -n 5
 ```
 ::
 
-**Fix: `sort` before `uniq`:**
+**Fix 2 — Aggregate directly inside `awk` (faster on huge logs; avoids sorting millions of lines)**:
 
 ::code-wrapper{language="bash"}
 ```bash
-grep "ERROR" app.log | awk '{print $4}' | sort | uniq -c | sort -rn | head
+awk '{ c[$9]++ } END { for (s in c) print c[s], s }' /var/log/nginx/access.log | sort -rn | head -n 5
 ```
 ::
 
-Now `sort` groups identical codes together, and `uniq -c` counts each group correctly:
-
-::code-wrapper{language="bash"}
-```bash
-3 E404
-2 E500
-```
-::
 </details>

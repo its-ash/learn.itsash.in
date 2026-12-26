@@ -7,7 +7,9 @@ tags: ["error", "handling"]
 
 # 09 — Error Handling, `pcall` & Structured Errors
 
-**Practice goal** · Distinguish a false result from a thrown error.
+Lua skips `try`/`catch`/`throw` syntax in favor of two distinct idioms: **return `nil, err` values** for expected operational failures (missing files, network timeouts, invalid user input), and **`error()` + `pcall`/`xpcall`** (which unwind the Lua stack via C `longjmp` / exceptions) for programmer bugs and panic boundaries. Knowing when to return vs throw — and how to capture stack traces *before* the VM unwinds frames — separates resilient services from silent black-hole crashes.
+
+**Practice goal** · Choose `nil, err` vs `error()`, blame the right caller with error levels, preserve tracebacks via `xpcall`, and clean up deterministically with `<close>`.
 
 ## Quick prediction
 
@@ -15,515 +17,208 @@ What happens here, and why?
 
 ::code-wrapper{language="lua"}
 ```lua
-print(pcall(function() return false end))
+print(pcall(function() return false, "denied" end))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints true then false. The first result records call success.
+Prints `true  false  denied`. `pcall` prepends its own boolean status (`true` = no `error()` was thrown; `false` = caught an error). Returning `false` normally does **not** trigger `pcall` failure!
 
 </details>
 
-Lua's error model: `error()` throws, `pcall()`/`xpcall()` catch. There are no `try`/`catch` keywords — error handling is functional. Errors carry a message (string or any value). The `debug` library provides stack traces and local variable introspection. Lua 5.4 adds `<close>` for deterministic cleanup. This chapter covers production patterns: structured errors, error propagation with level correction, retry/circuit-breaker logic, and traceback-preserving error handlers.
+## Idiom 1: `nil, err` & `assert()` for Expected Failures
 
-## `error()` — Throwing
+Standard Lua I/O and production libraries return `result` on success or `nil, err_msg, err_code` on expected failures — zero stack-unwinding overhead and crystal-clear control flow. Callers can handle `nil, err` gracefully or promote it to a hard panic with `assert(...)`, which returns *all* arguments untouched when the first argument is truthy:
 
 ::code-wrapper{language="lua"}
 ```lua
--- error(msg, level?): throws an error
--- msg: string (converted with tostring) OR any value (table, number)
--- level: controls which line the error points to
---   1 (default): the error() call itself
---   2: the caller of the function containing error() (useful for library functions)
---   0: no position info added
+local function parse_port(raw)
+  local n = tonumber(raw)
+  if not n or n < 1 or n > 65535 then return nil, "invalid port: " .. tostring(raw) end
+  return n
+end
 
+local port, err = parse_port("8080")
+local strict_port = assert(parse_port("80"))  -- promotes nil, err into error(err)
+```
+::
+
+## Idiom 2: `error(msg, level)` & Caller Blame
+
+When a contract or precondition is violated, throw with `error(value, level)`. The `level` argument controls which stack frame gets prepended as `file:line:` when `value` is a string:
+
+| Level | Location Prepended | When to Use |
+|---|---|---|
+| `1` (default) | Inside the function calling `error()` | Internal invariant failures inside your own function |
+| `2` | The **caller** of your function | Public API argument validation (`bad argument` points at the caller's mistake) |
+| `0` | None (raw string untouched) | Re-throwing an already formatted message or CLI user-facing errors |
+
+::code-wrapper{language="lua"}
+```lua
 local function divide(a, b)
-  if b == 0 then
-    error("division by zero", 2)  -- level 2: error points to divide() CALLER, not this line
+  if type(a) ~= "number" or type(b) ~= "number" then
+    error("numbers expected", 2)  -- blames the line that called divide()!
   end
+  if b == 0 then return nil, "division by zero" end
   return a / b
 end
-
--- Without level 2, the error points to line 4 (inside divide) — misleading
--- With level 2, the error points to the line that CALLED divide(10, 0)
-divide(10, 0)  -- error: stdin:LINE: division by zero (points here, not inside divide)
-
--- Error with a table (structured error — Lua 5.2+ preserves the table)
-error({code = "E_AUTH", message = "invalid token", details = {user = "alice"}})
 ```
 ::
 
-## `pcall()` — Protected Call
+## `pcall` vs `xpcall`: The Stack-Unwind Trap
+
+`pcall(fn, arg1, ...)` executes `fn(arg1, ...)` in protected mode, returning `true, ...results` or `false, err_val`.
+
+**❌ Naive**: Calling `debug.traceback()` *after* `pcall` returns loses the entire call stack where the crash actually happened — `pcall` has already unwound and destroyed those frames!
 
 ::code-wrapper{language="lua"}
 ```lua
--- pcall(f, args...): calls f in protected mode
--- Returns: true, result1, result2, ... on success (all return values)
--- Returns: false, error_message on failure (only 2 values)
+local function inner() error("db exploded") end
+local ok, err = pcall(inner)
+-- Too late! Stack already unwound; traceback only shows current frame, not inner()!
+print(debug.traceback(err))
+```
+::
 
-local ok, result = pcall(function(a, b)
-  return a / b
-end, 10, 2)
-print(ok, result)  -- true  5
+**✅ Pro**: Use `xpcall(fn, msgh, arg1, ...)`. The message handler `msgh` runs **inside the failing stack frame before unwinding**, letting `debug.traceback` snapshot the full live call chain and locals:
 
-local ok2, err = pcall(function()
-  error("boom")
+::code-wrapper{language="lua"}
+```lua
+local function inner() error("db exploded") end
+local function on_err(e) return debug.traceback(tostring(e), 2) end
+
+local ok, trace = xpcall(inner, on_err)
+if not ok then print(trace) end  -- shows inner() frame & exact line!
+```
+::
+
+## Structured Error Objects with Metatables
+
+`error()` can throw **any Lua value**, including tables! Attaching a metatable with `__tostring` gives callers machine-readable error codes (`err.code`, `err.retryable`) while remaining safe if an outer logger calls `tostring(err)`:
+
+::code-wrapper{language="lua"}
+```lua
+local AppErr = {}; AppErr.__index = AppErr
+function AppErr.__tostring(e) return string.format("[%s] %s", e.code, e.msg) end
+function AppErr.new(code, msg, retryable)
+  return setmetatable({ code = code, msg = msg, retryable = retryable == true }, AppErr)
+end
+
+local ok, err = pcall(function()
+  error(AppErr.new("E_TIMEOUT", "upstream 504", true))
 end)
-print(ok2, err)  -- false  "stdin:LINE: boom" (error adds source:line prefix to string errors)
-
--- pcall with multiple return values:
-local function minmax(a, b) return a < b and a or b, a < b and b or a end
-local ok3, lo, hi = pcall(minmax, 10, 5)
-print(ok3, lo, hi)  -- true  5  10
-
--- On error: only 2 return values (ok, err) — extra values are nil
-local ok4, e1, e2 = pcall(function() error("oops") end)
-print(ok4, e1, e2)  -- false  "oops"  nil (only ok + err, no 3rd value)
+print(ok, err.code, err.retryable, tostring(err))  -- false  E_TIMEOUT  true  [E_TIMEOUT] upstream 504
 ```
 ::
 
-## `xpcall()` — Protected Call with Handler
+Notice that Lua does **not** prepend `file:line:` to non-string error objects — attach `trace = debug.traceback("", 2)` inside `AppErr.new` or inside an `xpcall` handler when you need both structured fields and stack traces.
+
+## Resilience Patterns: Retry & Circuit Breaker
+
+With structured `retryable` flags, an exponential backoff wrapper stays under 15 lines and avoids retrying permanent `4xx` validation errors:
 
 ::code-wrapper{language="lua"}
 ```lua
--- xpcall(f, handler, args...): like pcall, but handler runs before the stack unwinds
--- The handler receives the error message and can capture a traceback
--- CRITICAL: debug.traceback() must be called in the handler, not later —
--- the stack is unwound by the time pcall returns.
-
-local function with_traceback(fn)
-  return xpcall(fn, function(err)
-    -- err is the raw error value (string, table, or anything thrown by error())
-    return {
-      message = tostring(err),
-      traceback = debug.traceback(tostring(err), 2),  -- capture NOW, before unwind
-      timestamp = os.time(),
-    }
-  end)
-end
-
-local ok, err_obj = with_traceback(function()
-  error({code = "E_FAIL", msg = "something broke"})
-end)
-if not ok then
-  print(err_obj.message)     -- "table: 0x..." (tostring on a table)
-  print(err_obj.traceback)   -- full stack trace
-end
-```
-::
-
-## Structured Errors with Metatables
-
-::code-wrapper{language="lua"}
-```lua
--- Production: typed error objects with error code, category, context
-local Error = {}
-Error.__index = Error
-Error.__tostring = function(self)
-  return string.format("[%s] %s: %s", self.category, self.code, self.message)
-end
-
-function Error.new(opts)
-  return setmetatable({
-    code = opts.code or "UNKNOWN",
-    message = opts.message or "",
-    category = opts.category or "GENERIC",
-    context = opts.context or {},
-    cause = opts.cause,  -- chain: original error if wrapping
-  }, Error)
-end
-
--- Error constructors by category
-local function err_validation(msg, context)
-  return Error.new({code = "VALIDATION", message = msg, category = "CLIENT", context = context})
-end
-local function err_not_found(resource, id)
-  return Error.new({code = "NOT_FOUND", message = resource .. " not found: " .. tostring(id), category = "CLIENT"})
-end
-local function err_internal(msg, context)
-  return Error.new({code = "INTERNAL", message = msg, category = "SERVER", context = context})
-end
-
--- Usage: throw structured errors
-local function get_user(id)
-  if type(id) ~= "number" then
-    error(err_validation("user id must be number", {provided = id}), 2)
-  end
-  if id < 0 then
-    error(err_not_found("user", id), 2)
-  end
-  -- ... fetch user
-  return {id = id, name = "Alice"}
-end
-
--- Catch and inspect
-local ok, result = pcall(get_user, "abc")
-if not ok then
-  if getmetatable(result) == Error then
-    print(tostring(result))      -- [CLIENT] VALIDATION: user id must be number
-    print(result.context)        -- {provided = "abc"}
-  else
-    -- unexpected error type (string, etc.)
-    error("unexpected error: " .. tostring(result))
+local function retry(fn, max_tries, sleep_fn)
+  for attempt = 1, max_tries do
+    local ok, res = pcall(fn, attempt)
+    if ok then return res end
+    if type(res) == "table" and not res.retryable then return nil, res end
+    if attempt == max_tries then return nil, res end
+    sleep_fn(math.min(0.1 * (2 ^ (attempt - 1)), 5.0))
   end
 end
 ```
 ::
 
-## `try`/`catch`/`finally` Simulation
+Pair retries with a compact **circuit breaker** so an overloaded downstream service fails fast instead of stalling worker coroutines:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Lua has no try/catch. Simulate with pcall + a helper.
--- The key: `finally` must run whether or not an error occurred.
-
-local function try_catch_finally(try_block, catch_block, finally_block)
-  local ok, err = xpcall(try_block, function(e)
-    return e  -- raw error (preserve for catch_block)
-  end)
-  if not ok and catch_block then
-    catch_block(err)
-  end
-  if finally_block then finally_block() end
-  if ok then return err end  -- the result (if success)
-  return nil, err  -- nil + error (if failure and catch handled it)
-end
-
--- Usage:
-local file
-local content = try_catch_finally(
-  function()
-    file = io.open("data.txt", "r")
-    if not file then error("file not found") end
-    return file:read("*a")
-  end,
-  function(err)
-    print("caught: " .. tostring(err))
-  end,
-  function()
-    if file then file:close() end  -- always cleanup
-  end
-)
-print(content)  -- file content or nil
-```
-::
-
-## Error Propagation with Level Correction
-
-::code-wrapper{language="lua"}
-```lua
--- When re-raising an error from a pcall, use the correct level so the
--- error points to the original caller, not the re-raise line.
-
-local function log_and_reraise(fn, context)
-  local ok, err = pcall(fn)
-  if not ok then
-    -- Log with full context, then re-raise pointing to the CALLER of this function
-    log_error(context, err)
-    error(err, 2)  -- level 2: blame the caller of log_and_reraise, not this line
-  end
-  return err  -- the result (since ok was true, err holds the return value)
-end
-
--- Without level 2: error always points to the error() line inside log_and_reraise
--- With level 2: error points to where log_and_reraise was called
-log_and_reraise(function() error("original") end, "processing user input")
--- error: "original" — traceback points to the log_and_reraise call site
-```
-::
-
-## `debug` Library — Introspection
-
-::code-wrapper{language="lua"}
-```lua
--- debug.getinfo(level_or_fn, what): get info about a function or stack frame
-local function outer()
-  local function inner()
-    local info = debug.getinfo(2, "Slu")  -- 2 = caller frame; "Slu" = Source, lines, Upvalues
-    print(info.source)       -- "@script.lua" (or "stdin")
-    print(info.currentline)  -- current line in that frame
-    print(info.what)         -- "Lua" (or "C", "main")
-    print(info.nups)        -- number of upvalues
-  end
-  inner()
-end
-outer()
-
--- debug.getlocal(level, index): get local variable by index in a stack frame
--- Returns: name, value (or nil if no more locals at that index)
-local function dump_locals(level)
-  level = level or 2
-  local i = 1
-  while true do
-    local name, value = debug.getlocal(level, i)
-    if not name then break end
-    print(string.format("  %s = %s", name, tostring(value)))
-    i = i + 1
-  end
-end
-
-local function example(a, b)
-  local c = a + b
-  dump_locals(1)  -- dumps: a, b, c (and maybe internal temporaries)
-end
-example(10, 20)
-
--- debug.setlocal(level, index, value): set a local variable (powerful, risky)
--- debug.setupvalue(fn, index, value): set an upvalue of a closure
-
--- debug.traceback(msg, level): return a string with the stack trace
-print(debug.traceback("custom message", 2))  -- level 2: skip this line
-
--- debug.sethook(callback, events, count): set a hook for line/call/return events
--- Used for: debuggers, profilers, coverage tools
-local function line_hook(event, line)
-  print("line " .. line)  -- fires on every line (slow — debugging only)
-end
-debug.sethook(line_hook, "l")  -- "l" = line, "c" = call, "r" = return
--- ... code to trace ...
-debug.sethook()  -- remove hook (pass nothing)
-```
-::
-
-## Production: Retry with Exponential Backoff
-
-::code-wrapper{language="lua"}
-```lua
-local function retry(fn, opts)
-  opts = opts or {}
-  local max_attempts = opts.max_attempts or 3
-  local base_delay = opts.base_delay or 0.1  -- 100ms
-  local max_delay = opts.max_delay or 10     -- 10s cap
-  local should_retry = opts.should_retry or function(err) return true end
-
-  local last_err
-  for attempt = 1, max_attempts do
-    local ok, result = pcall(fn, attempt)
-    if ok then return result end
-    last_err = result
-    if not should_retry(result) then break end  -- non-retryable error
-    if attempt < max_attempts then
-      local delay = math.min(base_delay * (2 ^ (attempt - 1)), max_delay)  -- exponential
-      if opts.on_retry then opts.on_retry(attempt, delay, result) end
-      os.execute("sleep " .. tostring(delay))  -- or a proper sleep function
+local function make_breaker(limit, cooldown, now_fn)
+  local fails, opened_at = 0, 0
+  return function(fn)
+    if fails >= limit and (now_fn() - opened_at) < cooldown then
+      return nil, "E_CIRCUIT_OPEN"
     end
+    local ok, res = pcall(fn)
+    if ok then fails = 0; return res end
+    fails, opened_at = fails + 1, now_fn()
+    return nil, res
   end
-  return nil, last_err  -- all attempts failed
 end
-
--- Usage: retry a flaky network call
-local result, err = retry(function(attempt)
-  return fetch_url("https://api.example.com/data")  -- may fail transiently
-end, {
-  max_attempts = 5,
-  base_delay = 0.5,
-  should_retry = function(err)
-    -- Only retry on connection errors (not 4xx client errors)
-    return tostring(err):match("timeout") or tostring(err):match("connection")
-  end,
-  on_retry = function(attempt, delay, err)
-    print(string.format("attempt %d failed, retrying in %.1fs: %s", attempt, delay, err))
-  end,
-})
 ```
 ::
 
-## Production: Circuit Breaker
+## Deterministic Cleanup with `<close>` (Lua 5.4+)
+
+Before Lua 5.4, simulating `try / finally` required wrapping every body in `pcall`, saving results with `table.pack`, running cleanup, and re-throwing. With `<close>`, cleanup runs automatically on normal return, `break`, **and** uncaught errors — receiving the in-flight error object as its second parameter:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Circuit breaker: stop calling a failing service after N failures, try again after cooldown
-local CircuitBreaker = {}
-CircuitBreaker.__index = CircuitBreaker
-
-function CircuitBreaker.new(opts)
-  return setmetatable({
-    failure_count = 0,
-    failure_threshold = opts.failure_threshold or 5,
-    cooldown = opts.cooldown or 30,  -- seconds
-    last_failure_time = 0,
-    state = "closed",  -- "closed", "open", "half_open"
-  }, CircuitBreaker)
+local function defer(fn)
+  return setmetatable({}, { __close = function(_, err) fn(err) end })
 end
 
-function CircuitBreaker:call(fn)
-  if self.state == "open" then
-    if os.time() - self.last_failure_time >= self.cooldown then
-      self.state = "half_open"  -- try once
-    else
-      return nil, "circuit open"  -- fail fast
-    end
-  end
-
-  local ok, result = pcall(fn)
-  if ok then
-    self.failure_count = 0
-    self.state = "closed"
-    return result
-  else
-    self.failure_count = self.failure_count + 1
-    self.last_failure_time = os.time()
-    if self.failure_count >= self.failure_threshold then
-      self.state = "open"
-    end
-    return nil, result  -- the error
-  end
-end
-
--- Usage
-local breaker = CircuitBreaker.new({failure_threshold = 3, cooldown = 60})
-for i = 1, 10 do
-  local result, err = breaker:call(function()
-    return fetch_from_service()  -- may fail
+local function with_tx(db)
+  db:exec("BEGIN")
+  local _ <close> = defer(function(err)
+    db:exec(err and "ROLLBACK" or "COMMIT")
   end)
-  if not result then print("call " .. i .. " failed: " .. tostring(err)) end
-end
-```
-::
-
-## `<close>` for Deterministic Cleanup (Lua 5.4+)
-
-::code-wrapper{language="lua"}
-```lua
--- <close> ensures cleanup runs when the variable goes out of scope
--- Works with any object that has a __close metamethod (or a function value)
--- Runs even on error (like defer/finally, not like GC-based finalization)
-
-local function with_file(path, fn)
-  local f <close> = assert(io.open(path, "r"))  -- auto-close on scope exit
-  return fn(f)
-  -- f:close() called here automatically (even if fn errors)
-end
-
-local content = with_file("data.txt", function(f)
-  return f:read("*a")
-end)
--- File guaranteed closed, even if the function body threw an error
-
--- Custom closeable object:
-local function acquire_lock(name)
-  local lock = {name = name}
-  local mt = {
-    __close = function(self)
-      print("releasing lock: " .. self.name)
-      release_lock(self.name)  -- your cleanup logic
-    end,
-  }
-  return setmetatable(lock, mt)
-end
-
-do
-  local lock <close> = acquire_lock("resource1")
-  use_locked_resource()
-  -- lock released here automatically (deterministic, not GC-based)
+  db:exec("INSERT INTO jobs VALUES (1)")
 end
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**`assert` returns its arguments on success**: `local f = assert(io.open("file"))` — assert returns the file handle if truthy.
-
-::code-wrapper{language="lua"}
-```lua
-local f = assert(io.open("data.txt", "r"))  -- returns f if truthy, errors if nil
--- Equivalent to:
-local f = io.open("data.txt", "r")
-if not f then error("cannot open data.txt") end
-```
-::
-
-**Use `error(err, 0)` to suppress position prefix**: When the error message already contains location info, level 0 skips adding `file:line:`.
-
-::code-wrapper{language="lua"}
-```lua
-error("custom error without file:line prefix", 0)  -- just "custom error..."
-```
-::
-
-**`xpcall` handler can modify the error**: Transform errors before they reach the caller.
-
-::code-wrapper{language="lua"}
-```lua
-local ok, err = xpcall(function() error("raw error") end, function(e)
-  return "wrapped: " .. tostring(e)  -- transform the error
-end)
-print(err)  -- "wrapped: stdin:LINE: raw error"
-```
-::
+- **Performance**: Never use `error()` / `pcall()` for normal loop exits or routine cache misses — return `nil, err`. Unwinding frames and building tracebacks allocates strings and breaks LuaJIT trace compilation in older runtimes.
+- **Performance**: Avoid `assert(ok, string.format("failed: %s", dump(big_table)))` on hot paths! Lua evaluates function arguments **eagerly** before calling `assert`, running `string.format` and `dump` even when `ok` is `true`. Use `if not ok then error(...) end`.
+- **Debug**: `debug.getinfo(2, "Sl")` returns `{ short_src = ..., currentline = ... }` for lightweight structured logging without building a full multi-frame traceback string.
+- **Safety**: Inside an `xpcall` message handler, never perform risky I/O that could throw a *second* error — if `msgh` throws, Lua aborts up to ~200 recursive retries and returns `"error in error handling"`, losing the original failure!
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`pcall` errors with table objects don't get `file:line` prefix**: Only string errors get the prefix. Tables, numbers, and other values are passed as-is.
+- **Trap (Lua 5.1 `xpcall` drops extra arguments)**: In strict Lua 5.1 (unlike LuaJIT and Lua 5.2+), `xpcall(fn, msgh)` does **not** forward extra arguments to `fn`! Wrap arguments in a closure `xpcall(function() return fn(a, b) end, msgh)` if supporting stock Lua 5.1.
+- **Trap (Preserving multiple return values + `nil` holes across `pcall`)**: If a wrapped function can return `(nil, "reason")`, capturing `local ok, a, b = pcall(fn)` works for fixed arity, or use `table.pack(pcall(fn))` and `table.unpack(res, 2, res.n)` for arbitrary variadic returns.
+- **Trap (Catching everything hides bugs)**: Blanket `local ok = pcall(fn)` with an empty failure branch swallows syntax typos (`attempt to call a nil value`) alongside network errors. Always inspect or log `err` when `not ok`.
+- **Safety (`debug.sethook` in production)**: Line hooks (`debug.sethook(fn, "l")`) fire on every single VM instruction line and disable JIT compilation, slowing scripts by `10x–100x`. Always clear hooks with `debug.sethook()` immediately after profiling.
+
+## 🔍 Spot the Bug
+
+What happens if `parse_header(pkt)` runs `100,000` times per second on valid packets?
 
 ::code-wrapper{language="lua"}
 ```lua
-error("string error")      -- pcall returns: false, "file:line: string error"
-error({code = 1})          -- pcall returns: false, {code = 1} (NO prefix — table)
-error(42)                  -- pcall returns: false, 42 (NO prefix — number)
-```
-::
-
-**`xpcall` handler errors cause a second error**: If the handler itself errors, xpcall returns `false` with a message about the handler error, not the original.
-
-**Stack traces are only available in the handler**: After pcall returns, the stack is unwound — `debug.traceback()` in the pcall result gives a useless trace.
-
-**`assert` evaluates its message argument eagerly**: `assert(cond, expensive_fn())` calls `expensive_fn()` even when `cond` is true. Use a closure for lazy messages if expensive.
-
-::code-wrapper{language="lua"}
-```lua
--- BAD: expensive_fn() always runs
-assert(x, expensive_format(x))
--- OK: lazy evaluation only on failure
-assert(x) or error(expensive_format(x))
--- or:
-if not x then error(expensive_format(x), 2) end
-```
-::
-
-## 🧠 Spot the Bug
-
-::code-wrapper{language="lua"}
-```lua
-local function risky()
-  error("failed")
+local function hex_dump(s)
+  return (s:gsub(".", function(c) return string.format("%02X ", c:byte()) end))
 end
 
-local function handler()
-  local ok, err = pcall(risky)
-  print(debug.traceback("trace", 2))  -- try to get caller's trace
-  return ok, err
+local function parse_header(pkt)
+  assert(#pkt >= 8, "truncated packet: " .. hex_dump(pkt))
+  return string.unpack(">I4I4", pkt)
 end
-
-handler()
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-The `debug.traceback` call produces a **useless trace** — by the time `pcall` returns, the stack from `risky()` has already been unwound. The trace only shows `handler` → `pcall` → (nothing from `risky`).
+Throughput collapses! `assert` is an ordinary Lua C function, **not** a short-circuiting macro. Lua evaluates `"truncated packet: " .. hex_dump(pkt)` on **every single valid packet** before `assert` even checks `#pkt >= 8`, running `gsub` and `string.format` per byte for nothing.
 
-To capture the **original** stack trace, you must use `xpcall` with a handler that calls `debug.traceback` **before** the stack unwinds:
+**Fix**: Guard expensive diagnostic formatting with an `if` branch (and pass level `2` so the error points at the caller):
 
 ::code-wrapper{language="lua"}
 ```lua
-local function risky() error("failed") end
-
-local function handler()
-  local ok, err = xpcall(risky, function(e)
-    return debug.traceback(tostring(e), 2)  -- capture NOW, stack still alive
-  end)
-  print(err)  -- full trace including risky's frame
-  return ok, err
+local function parse_header(pkt)
+  if #pkt < 8 then
+    error("truncated packet: " .. hex_dump(pkt), 2)
+  end
+  return string.unpack(">I4I4", pkt)
 end
-
-handler()
 ```
 ::
-
-The key insight: `pcall` unwinds the stack before returning control. Only `xpcall`'s handler runs while the stack is still intact.
 
 </details>

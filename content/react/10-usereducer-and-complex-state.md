@@ -7,276 +7,171 @@ tags: ["usereducer", "complex", "state"]
 
 # 10 — `useReducer` & Complex State
 
+When one user interaction has to update four coupled state variables at once — clearing errors, toggling `isSubmitting`, validating fields, and recording history — scattered `useState` setters quickly drift out of sync. `useReducer` moves *how* state changes out of event handlers and into a single, pure `(state, action) => nextState` transition function. Your UI components simply announce **what happened** (`dispatch({ type: 'submit' })`), while the reducer enforces every invariant in one unit-testable place.
+
 **Practice goal** · Log the committed state after a reset.
 
 ## Quick prediction
 
-What happens in this component or test?
+Suppose `state.count` is currently `5`. What does `console.log(state.count)` print immediately after `dispatch`?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-dispatch({ type: 'reset' }); console.log(state)
+dispatch({ type: 'reset' }); console.log(state.count)
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Logs the current render snapshot. Read the result during the next render.
+It prints `5`! Just like `useState` setters, `dispatch` **schedules** a state transition for the *next* render rather than mutating the current render's `state` variable in place. The current closure still holds the immutable snapshot `{ count: 5 }` until React calls your component function again.
 
 </details>
 
-## useState vs useReducer: The Decision
+## `useState` vs `useReducer`: Choosing the Right Tool
 
-::code-wrapper{language="javascript" filename="usestate_vs_usereducer.js"}
+| Signal in Your Component | Prefer `useState` | Prefer `useReducer` |
+|---|---|---|
+| Number & coupling of fields | 1–2 independent primitives | 3+ fields that change together atomically |
+| Transition rules | Direct value assignment (`setOpen(true)`) | Multi-step domain rules or finite state machines |
+| Debugging & auditability | Simple UI toggles | Named domain events (`'item_added'`, `'checkout_failed'`) |
+| Unit testing | Tested through component rendering | Pure JS function tested directly (`expect(reducer(s, a))`) |
+| Prop/Context passing | Multiple `setX`, `setY`, `setZ` callbacks | One permanently stable `dispatch` function |
+
+## Reducer Anatomy & Pure Transitions
+
+A reducer takes the current `state` and an `action` object, computes the next state **without mutating inputs or triggering side effects**, and returns a new reference when data changes:
+
+::code-wrapper{language="javascript" filename="counter_reducer.js"}
 ```javascript
-// useState: independent values, simple updates, 1-3 state fields
-// useReducer: interdependent state, complex transitions, many fields, state machines
+const initial = { count: 0, step: 1 }
 
-// USE useState WHEN:
-// - State is a single primitive or simple object
-// - Updates are independent (setA doesn't affect B)
-// - Few state fields (1-3)
-// - Update logic is a one-liner
-
-// USE useReducer WHEN:
-// - Multiple state fields update together (interdependent)
-// - Next state depends on complex conditions
-// - You need a clear audit trail of state transitions (actions)
-// - State has a finite set of well-defined "modes" or "phases"
-// - Update logic is more than 2-3 lines
-// - Testing the state logic separately matters (reducers are pure functions)
-```
-::
-
-## useReducer Anatomy
-
-::code-wrapper{language="javascript" filename="usereducer_anatomy.js"}
-```javascript
-import { useReducer } from 'react'
-
-// useReducer(reducer, initialState) → [state, dispatch]
-// reducer: (state, action) → newState  (PURE function, no side effects)
-// action: { type: string, ...payload }
-
-const initialState = { count: 0, step: 1 }
-
-function counterReducer(state, action) {
+function reducer(state, action) {
   switch (action.type) {
-    case 'increment':
-      return { ...state, count: state.count + state.step }
-    case 'decrement':
-      return { ...state, count: state.count - state.step }
-    case 'setStep':
-      return { ...state, step: action.step }
-    case 'reset':
-      return initialState
-    default:
-      // CRITICAL: always return state in default — throwing is also acceptable.
-      // Returning state (not throwing) means unknown actions are silently ignored.
-      // Throwing catches bugs in development: assertUnreachable(action.type)
-      return state
+    case 'increment': return { ...state, count: state.count + state.step }
+    case 'set_step':  return { ...state, step: action.step }
+    case 'reset':     return initial
+    default:          throw new Error(`Unhandled action: ${action.type}`)
   }
 }
 
-function Counter() {
-  const [state, dispatch] = useReducer(counterReducer, initialState)
-  return (
-    <div>
-      <span>{state.count}</span>
-      <button onClick={() => dispatch({ type: 'increment' })}>+</button>
-      <button onClick={() => dispatch({ type: 'decrement' })}>−</button>
-      <button onClick={() => dispatch({ type: 'setStep', step: 5 })}>Step 5</button>
-      <button onClick={() => dispatch({ type: 'reset' })}>Reset</button>
-    </div>
-  )
+function StepCounter() {
+  const [state, dispatch] = useReducer(reducer, initial)
+  return <button onClick={() => dispatch({ type: 'increment' })}>+{state.step}: {state.count}</button>
 }
 ```
 ::
 
-## Production Pattern: Multi-Field Form
+## Making Impossible States Unreachable (State Machines)
+
+**❌ Naive Multi-`useState`** — Independent booleans allow contradictory states (`loading === true` *and* `error !== null` *and* stale `data`):
+
+::code-wrapper{language="javascript"}
+```javascript
+const [loading, setLoading] = useState(false)
+const [error, setError] = useState(null)
+const [data, setData] = useState(null)
+// Forgot setError(null) on retry? UI renders Spinner AND red ErrorBanner simultaneously!
+```
+::
+
+**✅ Pro Fix** — Model explicit status transitions in a reducer (even better with a TypeScript discriminated union):
+
+::code-wrapper{language="typescript" filename="request_machine.ts"}
+```typescript
+type State<T> =
+  | { status: 'idle' | 'loading'; data: null; error: null }
+  | { status: 'success'; data: T; error: null }
+  | { status: 'error'; data: null; error: string }
+
+type Action<T> = { type: 'start' } | { type: 'resolve'; data: T } | { type: 'reject'; error: string }
+
+function requestReducer<T>(_state: State<T>, action: Action<T>): State<T> {
+  switch (action.type) {
+    case 'start':   return { status: 'loading', data: null, error: null }
+    case 'resolve': return { status: 'success', data: action.data, error: null }
+    case 'reject':  return { status: 'error', data: null, error: action.error }
+  }
+}
+```
+::
+
+**Why**: Every transition constructs the complete legal state shape at once. Forgetting to clear `error` on `'start'` becomes impossible at the type and runtime level.
+
+## Coordinated Multi-Field Form Updates
+
+When editing a form field must simultaneously update `values`, clear field-level `errors`, and preserve `touched` flags, one dispatched action keeps event handlers clean and declarative:
 
 ::code-wrapper{language="javascript" filename="form_reducer.js"}
 ```javascript
-const initialFormState = {
-  values: { name: '', email: '', password: '' },
-  errors: {},
-  touched: { name: false, email: false, password: false },
-  isSubmitting: false,
-}
-
 function formReducer(state, action) {
   switch (action.type) {
-    case 'field_change':
-      // Update a single field value, clear its error, keep touched as-is
+    case 'change':
       return {
         ...state,
         values: { ...state.values, [action.field]: action.value },
-        errors: { ...state.errors, [action.field]: undefined },
+        errors: { ...state.errors, [action.field]: null },
       }
-    case 'field_blur':
-      // Mark field as touched and validate it
-      return {
-        ...state,
-        touched: { ...state.touched, [action.field]: true },
-        errors: {
-          ...state.errors,
-          [action.field]: validateField(action.field, state.values[action.field]),
-        },
-      }
-    case 'start_submit':
-      // Validate all fields, set submitting only if no errors
-      const allErrors = validateAll(state.values)
-      return {
-        ...state,
-        touched: { name: true, email: true, password: true },
-        errors: allErrors,
-        isSubmitting: Object.keys(allErrors).length === 0,
-      }
-    case 'submit_success':
-      return { ...initialFormState }  // reset everything
-    case 'submit_error':
-      return { ...state, isSubmitting: false, errors: { ...state.errors, submit: action.error } }
+    case 'submit_fail':
+      return { ...state, submitting: false, errors: action.errors }
     default:
       return state
   }
 }
-
-// Usage: const [formState, dispatch] = useReducer(formReducer, initialFormState)
-// dispatch({ type: 'field_change', field: 'email', value: 'user@test.com' })
-// dispatch({ type: 'field_blur', field: 'email' })
-// dispatch({ type: 'start_submit' })
 ```
 ::
 
-## State Machine: Async Data Fetching
+## Lazy Initialization (3rd Argument)
 
-::code-wrapper{language="javascript" filename="async_state_machine.js"}
+Passing `computeInitialState(props)` as the 2nd argument runs that function on **every render** even though React only uses it on mount! Pass the initializer function as the **3rd argument** (`useReducer(reducer, initArg, initFn)`) so expensive setup runs once:
+
+::code-wrapper{language="javascript" filename="lazy_reducer.js"}
 ```javascript
-// A finite state machine for async operations: idle → loading → success/error
-
-const initialState = { status: 'idle', data: null, error: null }
-
-function asyncReducer(state, action) {
-  switch (action.type) {
-    case 'fetch_start':
-      return { status: 'loading', data: null, error: null }
-    case 'fetch_success':
-      return { status: 'success', data: action.data, error: null }
-    case 'fetch_error':
-      return { status: 'error', data: null, error: action.error }
-    case 'reset':
-      return initialState
-    default:
-      return state
-  }
+function initDraft(storageKey) {
+  const raw = typeof window !== 'undefined' ? localStorage.getItem(storageKey) : null
+  return raw ? JSON.parse(raw) : { text: '', dirty: false }
 }
 
-function useAsyncFetch(fetchFn, deps = []) {
-  const [state, dispatch] = useReducer(asyncReducer, initialState)
-
-  useEffect(() => {
-    let cancelled = false
-    dispatch({ type: 'fetch_start' })
-    fetchFn()
-      .then(data => { if (!cancelled) dispatch({ type: 'fetch_success', data }) })
-      .catch(error => { if (!cancelled) dispatch({ type: 'fetch_error', error: error.message }) })
-    return () => { cancelled = true }
-  }, deps)
-
-  return state
-}
-
-// The state machine makes IMPOSSIBLE states unreachable:
-// You can't be in "loading" and "success" at the same time.
-// With separate useStates (setStatus, setData, setError), you CAN accidentally
-// set inconsistent combinations: setStatus('loading') + setData(oldData).
-```
-::
-
-## Lazy Initialization with useReducer
-
-::code-wrapper{language="javascript" filename="lazy_init_reducer.js"}
-```javascript
-// useReducer supports lazy initialization (same as useState):
-// useReducer(reducer, initialArg, initFunction)
-// initFunction(initialArg) runs only on mount.
-
-function init(initialCount) {
-  // Read from localStorage or compute on mount only
-  const saved = localStorage.getItem('count')
-  return { count: saved ? parseInt(saved, 10) : initialCount, step: 1 }
-}
-
-function Counter({ initialCount }) {
-  const [state, dispatch] = useReducer(reducer, initialCount, init)
-  // init(initialCount) runs once on mount → no localStorage read on re-renders.
-  return <div>{state.count}</div>
-}
+const [draft, dispatch] = useReducer(draftReducer, 'post-draft-42', initDraft)
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript" filename="tips.js"}
-```javascript
-// [Idiom] Extract the reducer and action creators into a separate file for
-// testability. Reducers are PURE functions — you can unit test them in isolation
-// without rendering any React components:
-//   expect(reducer({ count: 0 }, { type: 'increment' })).toEqual({ count: 1 })
-
-// [Idiom] Use a discriminated union for actions (TypeScript) to get autocomplete
-// and exhaustive switch checking:
-//   type Action = { type: 'increment' } | { type: 'setStep', step: number }
-
-// [Debug] If state updates seem wrong, log every action:
-//   function loggingReducer(state, action) { console.log(action); return realReducer(state, action) }
-
-// [Idiom] For truly complex state, consider XState (finite state machine library)
-// — it formalizes states, transitions, and guards. useReducer is a mini-FSM;
-// XState is the full version when transitions have conditions and side effects.
-
-// [Performance] dispatch is GUARANTEED stable (same as useState setters) — no
-// need to useCallback it. Safe to pass dispatch directly to memoized children
-// or include in dependency arrays without causing re-runs.
-```
-::
+- **Testing**: Export your reducer as a plain function and unit-test every edge case in milliseconds with Vitest (`expect(reducer(prev, action)).toEqual(next)`) — zero DOM or component mounting needed.
+- **Performance**: `dispatch` has **guaranteed referential stability** for the lifetime of the component. Pass `dispatch` directly into `React.memo` children, `useEffect` deps, or a dedicated `DispatchContext` without `useCallback`.
+- **Idiom**: Name actions after **past/present domain events** (`'cart_item_removed'`, `'coupon_applied'`) rather than imperative setter clones (`'setItems'`, `'setTotal'`). Event names keep business logic inside the reducer instead of leaking it back into click handlers.
+- **Clarity**: When deeply nested immutable spreads (`...state.columns[id].tasks`) get noisy, `use-immer` (`useImmerReducer`) lets you write clean draft mutations that compile into immutable structural sharing automatically.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript" filename="edge_cases.js"}
+- **Gotcha (Mutating `state` in Place Bails Out of Rendering!)**: React compares `Object.is(prevState, nextState)` after calling your reducer. If you mutate `state` and `return state`, `Object.is` sees the **exact same object reference** and skips re-rendering completely:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Gotcha] Reducers MUST be pure — no side effects, no async, no mutations.
-// Don't fetch data, set timeouts, or dispatch from inside a reducer. Side effects
-// belong in useEffect (triggered by state changes), not in the reducer itself.
-
-// [Gotcha] Always return a NEW state object — never mutate the existing one.
-// return state with a mutation → React sees the same reference → no re-render.
-// return { ...state, count: state.count + 1 } → new object → re-render.
-
-// [Gotcha] The default case in a switch should return state (not throw) for
-// resilience, OR throw/assert for strictness. Silently returning state on
-// unknown actions can mask typos in action type strings.
-
-// [Gotcha] dispatch is stable but the state value changes. If you pass dispatch
-// to a memoized child, it won't cause re-renders. But if you pass state, the
-// child re-renders whenever state changes — even parts of state it doesn't use.
-// Consider splitting state or using selectors (useSyncExternalStore).
+// ❌ Bug: mutates array in place & returns same state reference → UI never updates!
+case 'add': state.items.push(action.item); return state
+// ✅ Fix: return new object & array references
+case 'add': return { ...state, items: [...state.items, action.item] }
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha (Dropping Sibling Keys Without `...state`)**: Unlike legacy class `this.setState()`, a reducer **replaces** the entire state value with whatever you return. Returning `{ theme: 'dark' }` wipes out `fontSize`, `locale`, and every other key unless you spread `{ ...state, theme: 'dark' }`.
+- **Gotcha (Impure Side Effects Inside Reducers)**: In `<StrictMode>` (and concurrent renders), React invokes your reducer **twice** with the same arguments to verify purity. Firing `fetch()`, `localStorage.setItem()`, or analytics inside a reducer will execute duplicate network/storage writes! Trigger side effects in event handlers or `useEffect` instead.
+- **Gotcha (Silent Typos in `default: return state`)**: Returning `state` in `default` silently swallows `dispatch({ type: 'incremnet' })`. Throwing `new Error('Unknown action: ' + action.type)` (or an exhaustive TypeScript `never` check) catches typos immediately.
 
-A reducer seems to "lose" other fields when updating one:
+## 🔍 Spot the Bug
+
+Clicking "Add Item" logs the updated array length inside the reducer, yet the `<ul>` on screen never renders the new item (and in `<StrictMode>`, once another state triggers a render, the item appears **twice**!):
 
 ::code-wrapper{language="javascript" filename="spot_the_bug.js"}
 ```javascript
-function settingsReducer(state, action) {
+function cartReducer(state, action) {
   switch (action.type) {
-    case 'setTheme':
-      return { theme: action.theme }  // ← replaces the entire state object
-    case 'setFontSize':
-      return { fontSize: action.fontSize }  // ← replaces again
+    case 'add':
+      state.items.push(action.item)
+      state.total += action.item.price
+      return state
     default:
       return state
   }
@@ -287,42 +182,22 @@ function settingsReducer(state, action) {
 <details>
 <summary>Answer</summary>
 
-Each case returns a **new object** with only one field — `return { theme: action.theme }` **replaces** the entire state, losing `fontSize` (and any other fields). The next `setFontSize` then loses `theme`.
+`cartReducer` **mutates `state` in place** and returns the exact same `state` reference.
 
-**Fix**: spread the previous state and override only the changed field:
+1. Because `Object.is(prevState, nextState)` is `true`, React concludes nothing changed and **bails out of re-rendering**!
+2. Worse, in development `<StrictMode>`, React calls `cartReducer(state, action)` **twice** to detect impurity — mutating the shared `state.items` array twice so two copies of the item and double the price accumulate silently!
+
+**Fix**: Return a brand-new state object and a new `items` array without mutating `state`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-case 'setTheme':
-  return { ...state, theme: action.theme }
-case 'setFontSize':
-  return { ...state, fontSize: action.fontSize }
+case 'add':
+  return {
+    ...state,
+    items: [...state.items, action.item],
+    total: state.total + action.item.price,
+  }
 ```
 ::
-
-The spread preserves all other fields while updating only the target. This is the same pattern as `useState` with object state (Chapter 4) — always create a new object with the previous fields merged in.
 
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
-```javascript
-// 1. useReducer over useState when: state has interdependent fields, complex
-//    transitions, many fields, or a finite set of "modes." Reducers are pure
-//    functions: (state, action) → newState, no side effects.
-
-// 2. Reducers are testable in isolation — no React rendering needed. Extract to
-//    a separate file for unit testing state transitions.
-
-// 3. Always spread previous state in the reducer: { ...state, changedField: value }.
-//    Returning a partial object replaces the entire state — other fields are lost.
-
-// 4. State machines (idle → loading → success/error) make impossible states
-//    unreachable. With separate useStates, you can accidentally set inconsistent
-//    combinations (loading=true + data=stale). A reducer prevents this by design.
-
-// 5. dispatch is guaranteed stable (like useState setters) — safe in dependency
-//    arrays and memoized children. Lazy initialization: useReducer(reducer, arg, initFn).
-```
-::

@@ -7,6 +7,8 @@ tags: ["enums"]
 
 # 12 — Enums
 
+Rust **enums** are full **algebraic sum types** (tagged unions): a value is guaranteed to be *exactly one* variant at any moment, and each variant can carry completely different inline data. While structs multiply possibilities (`A` *and* `B`), enums restrict them (`A` *or* `B`), letting you make illegal states unrepresentable at compile time. Under the hood, an enum sits inline in memory as a small discriminant tag plus space for its largest variant — and thanks to **niche optimization**, wrappers like `Option<&T>` or `Option<NonZeroU64>` cost zero extra tag bytes!
+
 **Practice goal** · Distinguish an absent record from a missing field.
 
 ## Quick prediction
@@ -22,298 +24,155 @@ println!("{:?}", Some(None::<u8>).flatten());
 <details>
 <summary>Check your reasoning</summary>
 
-Prints None. Flatten loses which layer was missing.
+Prints `None`. `Option::flatten()` collapses `Option<Option<T>>` into `Option<T>`, erasing whether the outer record was missing (`None`) or the record existed with an empty optional field (`Some(None)`). Keep the two layers separate (or define a 3-variant domain enum) when that distinction matters!
 
 </details>
 
-An **enum** is a type whose value is exactly **one** of several variants. Each variant can carry its own data.
+## Making Illegal States Unrepresentable
 
-## Simple Enums
-
-::code-wrapper{language="rust"}
-```rust
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Direction { North, East, South, West }
-
-fn turn_right(d: Direction) -> Direction {
-    match d {
-        Direction::North => Direction::East,
-        Direction::East => Direction::South,
-        Direction::South => Direction::West,
-        Direction::West => Direction::North,
-    }
-}
-
-fn main() {
-    let d = turn_right(Direction::West);
-    println!("{d:?}");                       // North
-    println!("{}", d == Direction::North);   // true (needs PartialEq)
-}
-```
-::
-
-**Tricky**: without `#[derive(PartialEq)]` you can't even compare variants with `==`:
+**❌ Naive** — Modeling mutually exclusive states with bag-of-`Option` structs allows impossible combinations (`both None` or `both Some`) that require defensive runtime panics:
 
 ::code-wrapper{language="rust"}
 ```rust
-enum D { A, B }
-
-fn main() {
-    let d = D::A;
-    // if d == D::A {}                 // error[E0369]: binary operation `==` cannot be applied to type `D`
-    if matches!(d, D::A) { println!("A"); }   // works without any derive
-}
-```
-::
-
-### Numbers behind variants
-
-::code-wrapper{language="rust"}
-```rust
-enum Color { Red = 1, Green = 2, Blue = 4 }
-enum Auto { A, B, C = 10, D }
-
-fn main() {
-    println!("{}", Color::Blue as i32);   // 4
-    println!("{}", Auto::B as i32);       // 1  — counts from 0
-    println!("{}", Auto::D as i32);       // 11 — continues after the explicit 10
-}
-```
-::
-
-The reverse (`4 as Color`) is not allowed — not every number is a valid variant. Write a `match` or `TryFrom` for that.
-
-## Variants With Data
-
-::code-wrapper{language="rust"}
-```rust
-#[derive(Debug)]
-enum Shape {
-    Circle { r: f64 },          // named fields
-    Rect { w: f64, h: f64 },
-    Triangle(f64, f64, f64),    // tuple-style
-    Point,                      // no data
-}
-
-impl Shape {
-    fn area(&self) -> f64 {
-        match self {
-            Shape::Circle { r } => 3.14 * r * r,
-            Shape::Rect { w, h } => w * h,
-            Shape::Triangle(a, b, c) => {
-                let s = (a + b + c) / 2.0;
-                (s * (s - a) * (s - b) * (s - c)).sqrt()
-            }
-            Shape::Point => 0.0,
-        }
-    }
-}
-
-fn main() {
-    let shapes = vec![
-        Shape::Circle { r: 1.0 },
-        Shape::Rect { w: 2.0, h: 3.0 },
-        Shape::Triangle(3.0, 4.0, 5.0),
-        Shape::Point,
-    ];
-    for s in &shapes {
-        println!("{s:?} → {}", s.area());
-    }
-}
-```
-::
-
-**Tricky**: a variant is **not** a type. You can't take "just a Circle" as a parameter:
-
-::code-wrapper{language="rust"}
-```rust
-enum Shape { Circle(f64), Square(f64) }
-
-// fn circle_area(s: Shape::Circle) {}   // error[E0573]: expected type, found variant `Shape::Circle`
-
-struct Circle(f64);                      // make it its own struct...
-enum Shape2 { Circle(Circle), Square(f64) }   // ...and wrap it
-fn circle_area(c: &Circle) -> f64 { 3.14 * c.0 * c.0 }
-```
-::
-
-## Make Invalid States Impossible
-
-::code-wrapper{language="rust"}
-```rust
-// Weak: nothing stops `card` AND `wallet` both being Some, or both None
 struct PaymentLoose {
-    card: Option<String>,
-    wallet: Option<String>,
-}
-
-// Strong: exactly one, always
-enum Payment {
-    Card(String),
-    Wallet(String),
-}
-
-fn describe(p: &Payment) -> String {
-    match p {
-        Payment::Card(n) => format!("card ending {}", &n[n.len() - 4..]),
-        Payment::Wallet(id) => format!("wallet {id}"),
-    }
-}
-
-fn main() {
-    println!("{}", describe(&Payment::Card("4111111111111111".into())));
+    card_last4: Option<String>,
+    wallet_id: Option<String>, // Bug waiting to happen: what if both are Some or both None?
 }
 ```
 ::
 
-## `Option` and `Result` Are Just Enums
+**✅ Pro** — Use an enum with payload-carrying variants so invalid states cannot even be constructed:
 
 ::code-wrapper{language="rust"}
 ```rust
-// enum Option<T> { None, Some(T) }
-// enum Result<T, E> { Ok(T), Err(E) }
-
-fn divide(a: i32, b: i32) -> Option<i32> {
-    if b == 0 { None } else { Some(a / b) }
-}
-
-fn main() {
-    println!("{:?}", divide(10, 2));               // Some(5)
-    println!("{:?}", divide(1, 0));                // None
-    println!("{}", divide(1, 0).unwrap_or(-1));    // -1
-    println!("{:?}", divide(9, 3).map(|n| n * 10)); // Some(30)
-
-    let r: Result<i32, String> = "42".parse::<i32>().map_err(|e| e.to_string());
-    println!("{r:?}");                             // Ok(42)
-}
-```
-::
-
-There is no `null` in Rust. If a value may be missing, its type says so (`Option<T>`), and the compiler forces you to handle `None`.
-
-## Recursive Enums Need a Box
-
-::code-wrapper{language="rust"}
-```rust
-// enum List { Nil, Cons(i32, List) }
-// error[E0072]: recursive type `List` has infinite size
-// help: insert some indirection (e.g., a `Box`, `Rc`, or `&`) to break the cycle
-
 #[derive(Debug)]
-enum List {
-    Nil,
-    Cons(i32, Box<List>),
+enum Payment {
+    Card { last4: [u8; 4], exp_month: u8 },
+    Wallet(String),
+    Cash,
 }
+```
+::
 
-fn sum(list: &List) -> i32 {
-    match list {
-        List::Nil => 0,
-        List::Cons(v, rest) => v + sum(rest),
+Every `match` on `Payment` is checked for exhaustiveness by the compiler:
+
+::code-wrapper{language="rust"}
+```rust
+fn label(p: &Payment) -> String {
+    match p {
+        Payment::Card { exp_month, .. } => format!("card (exp {exp_month:02})"),
+        Payment::Wallet(id) => format!("wallet:{id}"),
+        Payment::Cash => String::from("cash"),
     }
 }
-
-fn main() {
-    let l = List::Cons(1, Box::new(List::Cons(2, Box::new(List::Nil))));
-    println!("{}", sum(&l));   // 3
-}
 ```
 ::
 
-## Size of an Enum
+## Equality, `matches!`, and Explicit Discriminants
 
-**Tricky**: an enum is as big as its **biggest** variant (plus a tag):
+Without `#[derive(PartialEq)]`, comparing enum values with `==` fails to compile. When you just want a quick boolean check without deriving `PartialEq` (or when ignoring payload fields), use the `matches!` macro:
 
 ::code-wrapper{language="rust"}
 ```rust
-enum Big { Small(u8), Huge([u8; 1000]) }
+enum State { Idle, Running(u32) }
 
-fn main() {
-    println!("{}", std::mem::size_of::<Big>());   // 1001 — even a `Small` uses 1001 bytes
-}
+let s = State::Running(42);
+println!("{}", matches!(s, State::Running(n) if n > 10)); // true — no PartialEq needed!
 ```
 ::
 
-Box the big variant (`Huge(Box<[u8; 1000]>)`) if most values are small.
-
-**Tricky**: `Option` is sometimes free:
+Fieldless ("C-like") enums assign integer discriminants starting at `0` (or `prev + 1` after an explicit `= N`) and can be cast *to* integers via `as`, though casting raw integers *back* to an enum requires `TryFrom` because arbitrary integers might not match any variant:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    use std::mem::size_of;
-    println!("{}", size_of::<Option<&i32>>());     // 8  — same as &i32: None uses the null pointer
-    println!("{}", size_of::<Option<Box<i32>>>()); // 8
-    println!("{}", size_of::<Option<bool>>());     // 1  — bool only uses 2 of 256 byte values
-    println!("{}", size_of::<Option<f64>>());      // 16 — every f64 bit pattern is valid, so a tag is added
+enum Code { A, B = 10, C }
+println!("{} {} {}", Code::A as u8, Code::B as u8, Code::C as u8); // 0 10 11
+```
+::
+
+## `Option<T>` and `Result<T, E>` Are Ordinary Enums
+
+Rust has no `null` pointer and no hidden exceptions. Absence and recoverable errors are modeled in the standard library as regular generic enums:
+
+::code-wrapper{language="rust"}
+```rust
+fn safe_div(a: i32, b: i32) -> Option<i32> {
+    (b != 0).then(|| a / b)
+}
+
+println!("{:?} {}", safe_div(10, 2), safe_div(1, 0).unwrap_or(-1)); // Some(5) -1
+let parsed: Result<u16, _> = "8080".parse();
+println!("{:?}", parsed.map(|p| p + 1)); // Ok(8081)
+```
+::
+
+## Under the Hood: Enum Sizing, Boxing, & Niche Optimization
+
+Because Rust stores enums inline without heap indirection, **every instance of an enum occupies as much memory as its largest variant** (plus alignment and tag):
+
+::code-wrapper{language="rust"}
+```rust
+enum Bloated { Tiny(u8), Giant([u8; 1024]) }
+enum Lean    { Tiny(u8), Giant(Box<[u8; 1024]>) }
+
+println!("{} vs {} bytes", size_of::<Bloated>(), size_of::<Lean>()); // 1025 vs 16 bytes
+```
+::
+
+When a type has invalid bit patterns (a **niche**), Rust hides the `Option` tag inside that unused bit pattern — for example, `0x0` for references/boxes since references are never null, or values `2..=255` for `bool`:
+
+| Type `T` | `size_of::<T>()` | `size_of::<Option<T>>()` | Why? |
+|---|---|---|---|
+| `&i32` / `Box<i32>` | 8 bytes | **8 bytes** | Null pointer (`0`) represents `None`! |
+| `std::num::NonZeroU64` | 8 bytes | **8 bytes** | `0` is forbidden in `NonZeroU64`, so `0` encodes `None`. |
+| `bool` | 1 byte | **1 byte** | `0` and `1` are `false`/`true`; `2` encodes `None`. |
+| `u64` / `f64` | 8 bytes | **16 bytes** | Every 64-bit pattern is valid → needs tag + 7 padding bytes. |
+
+### Recursive Enums Require Indirection
+
+An enum that directly contains itself has infinite size (`error[E0072]`). Break the cycle with `Box<Self>` (8-byte pointer):
+
+::code-wrapper{language="rust"}
+```rust
+enum Expr {
+    Num(i32),
+    Neg(Box<Expr>), // fixed 8-byte pointer breaks infinite recursion
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — model "one of these" with an enum, not several `Option` fields or a `kind: u8`.
-- **Idiom** — avoid `_ =>` in matches over your own enums, so adding a variant makes the compiler list every place to update.
-- **Idiom** — `matches!(value, Pattern)` for a quick `bool` check.
-- **Performance** — `Box` a variant that is much larger than the others.
-- **Debug** — `#[derive(Debug)]` prints variant names and their data.
+- **Idiom**: Avoid wildcard `_ =>` fallback arms when matching over your own business enums! Listing every variant explicitly means adding a new variant six months later triggers compiler errors at every single call site that needs updating.
+- **Performance**: Run Clippy (`cargo clippy`) — its `large_enum_variant` lint automatically warns you when one huge variant inflates an enum array and should be wrapped in `Box<T>`.
+- **Performance**: Replace `Option<u64>` with `Option<NonZeroU64>` (or `NonZeroUsize` for 1-based IDs) in hot structs to cut field size in half from 16 bytes to 8 bytes.
+- **Idiom**: Need a function to accept *only* one specific variant? Enum variants are not standalone types (`fn f(c: Shape::Circle)` won't compile); define `struct Circle { r: f64 }` and wrap it as `Shape::Circle(Circle)`.
+- **Clarity**: Chain `.map()`, `.and_then()`, and `.ok_or_else()` on `Option`/`Result` instead of deeply nested 3-level `match` pyramids.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Comparison** — `==` on an enum needs `#[derive(PartialEq)]`.
-- **Variants** — `Shape::Circle` is not a type; you can't use it in a function signature.
-- **Casts** — `Variant as i32` works only for data-less enums; `i32 as Enum` never works.
-- **Recursion** — a variant that contains its own enum directly is an infinite-size error; use `Box`.
-- **Size** — every value takes the size of the largest variant.
-- **Discriminants** — after an explicit `= 10`, the next variant is `11`, not `2`.
+- **Variants are not types**: Writing `let c: Payment::Cash = ...` fails with `E0573: expected type, found variant`. The type is always the parent enum `Payment`.
+- **Integer-to-enum casts don't exist**: `Code::B as u8` compiles, but `10 as Code` is rejected because `99 as Code` would create undefined memory. Implement `TryFrom<u8>` instead.
+- **`#[non_exhaustive]` crates**: Enums from external crates marked `#[non_exhaustive]` *force* you to include a `_ =>` wildcard arm so upstream library authors can add variants without breaking semver.
+- **`Option::flatten` information loss**: Flattening `Option<Option<T>>` merges "key omitted from JSON" (`None`) and "key explicitly set to `null`" (`Some(None)`) into the same `None`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Months after shipping this authorization check, a teammate adds `AccountStatus::PendingEmailVerification` to the enum. What subtle production bug happens?
 
 ::code-wrapper{language="rust"}
 ```rust
-#[derive(Debug)]
-enum Status { Active, Suspended, Deleted }
-
-fn can_login(s: &Status) -> bool {
-    match s {
-        Status::Active => true,
-        _ => false,
-    }
+enum AccountStatus {
+    Active,
+    Banned,
+    PendingEmailVerification, // newly added!
 }
-```
-::
 
-Months later someone adds `Status::PendingVerification`. What goes wrong?
-
-<details>
-<summary>Answer</summary>
-
-Nothing fails to compile — the `_` arm silently treats the new status as "can't log in". That might be right, or it might lock out every new user. The compiler had no chance to ask.
-
-List every variant instead:
-
-::code-wrapper{language="rust"}
-```rust
-fn can_login(s: &Status) -> bool {
-    match s {
-        Status::Active => true,
-        Status::Suspended | Status::Deleted => false,
+fn should_send_onboarding_reminder(status: &AccountStatus) -> bool {
+    match status {
+        AccountStatus::Active => false,
+        _ => true,
     }
-}
-```
-::
-
-Now adding a variant gives `error[E0004]: non-exhaustive patterns` right here, forcing a decision.
-
-</details>
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="rust"}
-```rust
-enum E { A = 3, B, C = 1, D }
-
-fn main() {
-    println!("{} {} {}", E::B as u8, E::D as u8, std::mem::size_of::<Option<Option<bool>>>());
 }
 ```
 ::
@@ -321,12 +180,19 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-`4 2 1` — `B` follows `A = 3`, `D` follows `C = 1`. Nested `Option<Option<bool>>` still fits in 1 byte because `bool` leaves 254 unused byte values for the tags.
+The code compiles with **zero warnings**, and `_ => true` silently lumps `Banned` and `PendingEmailVerification` together — spamming banned users with onboarding reminders (or inversely, locking out users if `_ => false` was used in a login check).
+
+Eliminate `_` on internal domain enums so the compiler forces an explicit decision whenever variants change:
+
+::code-wrapper{language="rust"}
+```rust
+fn should_send_onboarding_reminder(status: &AccountStatus) -> bool {
+    match status {
+        AccountStatus::PendingEmailVerification => true,
+        AccountStatus::Active | AccountStatus::Banned => false,
+    }
+}
+```
+::
 
 </details>
-
-## Summary
-
-Enums hold exactly one variant at a time, each with its own data. `match` must handle every variant, which makes enums the best way to model "one of these" states. `Option` and `Result` are ordinary enums.
-
-Next: Pattern Matching.

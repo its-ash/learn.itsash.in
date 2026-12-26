@@ -7,11 +7,13 @@ tags: ["users", "groups", "auth"]
 
 # 07 — Users, Groups & Authentication
 
-**Practice goal** · Compare current group membership with the account database.
+Linux never checks usernames when enforcing security — the kernel only compares integer User IDs (UIDs) and Group IDs (GIDs) stamped onto every running process against those stored on every file inode. Mastering how user databases, PAM, `sudo`, and SSH map human identities to kernel credentials prevents accidental lockouts, privilege escalation holes, and baffling "permission denied" failures in production.
+
+**Practice goal** · Compare a running shell's live group credentials against the account database on disk.
 
 ## Quick prediction
 
-What happens here, and why?
+You just added yourself to the `docker` group in another terminal. What happens when you run this in your current shell, and why?
 
 ::code-wrapper{language="bash"}
 ```bash
@@ -22,263 +24,231 @@ id -Gn
 <details>
 <summary>Check your reasoning</summary>
 
-Shows groups for the current process. A new login may be needed after a membership change.
+`id -Gn` prints the groups attached to the **current process** in kernel memory, so `docker` will not appear yet. Group credentials are inherited at login time via `setgroups()`, meaning existing shells keep their old group list until you open a new login session (or run `newgrp docker`).
 
 </details>
 
-Linux is a multi-user system. Every process runs **as** a user, every file is **owned** by a user, and access is controlled by comparing the process's identity to the file's ownership. This chapter covers the UID/GID model, the PAM authentication stack, `sudo`, SSH key authentication, and the gotchas that cause "permission denied" mysteries.
+## Users, UIDs, and Process Credentials
 
-## Users and UIDs
+Human usernames (`root`, `alice`, `www-data`) exist purely for user-space tools like `ls` and `ps`, which translate numbers via `/etc/passwd` or NSS. Inside the kernel, `UID 0` is always the superuser regardless of the account's username.
 
-A **user** is identified by a **UID** (user ID, an integer). The username is just a human-friendly label mapped to a UID via `/etc/passwd`.
+| UID Range | Typical Purpose | Login Allowed? |
+|---|---|---|
+| `0` | Superuser (`root`) — bypasses standard permission checks | Restricted (`PermitRootLogin no`) |
+| `1–999` | System & daemon accounts (`www-data`, `sshd`, `postgres`) | No (`/usr/sbin/nologin`) |
+| `1000–60000` | Regular human users | Yes (`/bin/bash`, `/bin/zsh`) |
 
-| UID Range | Purpose |
-|---|---|
-| 0 | root (the superuser) |
-| 1–999 | System accounts (daemon, bin, www-data, nobody) |
-| 1000–60000 | Regular users (default range on most distros) |
-
-**UID 0 is root**: the kernel checks `uid == 0` for privileged operations. The name "root" is convention; what matters is UID 0.
-
-A process has three UIDs:
-- **real UID** — who launched the process.
-- **effective UID** — whose permissions it currently runs with (changed by setuid).
-- **saved UID** — allows switching back (used by setuid programs).
+Every process actually carries three UIDs in its kernel `cred` struct:
+- **Real UID (`ruid`)**: Who launched the process.
+- **Effective UID (`euid`)**: What the kernel checks for file and socket permissions (temporarily elevated by setuid binaries like `sudo` or `passwd`).
+- **Saved UID (`suid`)**: Records the previous `euid` so a privileged binary can drop and re-acquire privileges safely.
 
 ::code-wrapper{language="bash"}
 ```bash
-id                # uid=1000(alice) gid=1000(alice) groups=1000(alice),27(sudo)
-whoami            # alice (effective user)
-echo $UID         # 1000 (real UID, shell variable)
+id                # live process credentials: uid, gid, supplementary groups
+id alice          # database lookup: what alice WOULD get on next login
+whoami            # effective username (matches euid)
 ```
 ::
 
-## `/etc/passwd` — User Database
+## `/etc/passwd` and `/etc/shadow`
 
-Format: `username:password:UID:GID:GECOS:home:shell`
+`/etc/passwd` is world-readable because every tool (`ls -l`, `ps`) needs to map UIDs to names. Each colon-separated row follows `username:password:UID:GID:GECOS:home:shell`:
 
 ::code-wrapper{language="bash"}
 ```bash
-cat /etc/passwd
+grep -E '^(root|sshd|alice):' /etc/passwd
 # root:x:0:0:root:/root:/bin/bash
-# daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
-# alice:x:1000:1000:Alice Smith,,,:/home/alice:/bin/bash
+# sshd:x:108:65534::/run/sshd:/usr/sbin/nologin
+# alice:x:1000:1000:Alice Smith:/home/alice:/bin/bash
 ```
 ::
 
-- **password** — `x` means the hash is in `/etc/shadow`. `*` or `!` means the account is locked.
-- **shell** — `/usr/sbin/nologin` and `/bin/false` prevent interactive login (used for service accounts).
-
-## `/etc/shadow` — Password Hashes
-
-Only root can read this. Format: `username:hash:lastchange:min:max:warn:inactive:expire:reserved`
+The `x` in field 2 means the password hash lives in `/etc/shadow`, which is readable only by `root` (`0600` or `0640` `root:shadow`):
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo cat /etc/shadow
-# root:$y$j9T$...:19500:0:99999:7:::       ← yescrypt hash
-# bob:!:19500:0:99999:7:::                 ← locked (no hash)
+sudo grep -E '^(alice|sshd):' /etc/shadow
+# alice:$y$j9T$F8...$9k...:19840:0:99999:7:::
+# sshd:*:19500:0:99999:7:::
 ```
 ::
 
-- **hash** — `$y$` = yescrypt (modern), `$6$` = SHA-512, `$5$` = SHA-256, `$1$` = MD5 (obsolete), `$2b$` = bcrypt. `*` or `!` = locked.
+Hash prefixes reveal the algorithm: `$y$` is modern **yescrypt** (Debian/Ubuntu/Fedora default), `$6$` is SHA-512, and `$2b$` is bcrypt. A leading `!` or `*` makes password authentication mathematically impossible (locked account), though **SSH public keys still work** unless PAM or `sshd` blocks the user!
 
-## Managing Users
+## Creating Users & Service Accounts
+
+Production daemons should run under dedicated, unprivileged system accounts with no home directory and a non-interactive shell:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: create a service account with minimal privileges
-sudo useradd -r -s /usr/sbin/nologin -M -c "App Service Account" appuser
-# -r: system account (UID < 1000)
-# -s /usr/sbin/nologin: no interactive login
-# -M: no home directory
-# -c: GECOS (description)
+# Dedicated daemon account: UID < 1000 (-r), no home (-M), login blocked (-s)
+sudo useradd -r -M -s /usr/sbin/nologin -c "App Daemon" appuser
 
-# Create a regular user with home + groups:
+# Human engineer account: create home (-m), bash shell, supplementary groups (-G)
 sudo useradd -m -s /bin/bash -G sudo,developers alice
-# -m: create home
-# -G: supplementary groups (comma-separated)
 ```
 ::
 
-### Caveat & Anti-Pattern: `usermod -G` vs `-aG`
+### ❌ Naive vs ✅ Pro: The `usermod -aG` Footgun
+
+The most common self-inflicted outage in Linux administration is omitting `-a` (append) when adding a user to a group:
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: -G (without -a) REPLACES the supplementary group list
-sudo usermod -G docker alice
-# Alice is now ONLY in docker — removed from sudo, audio, etc.
+# ❌ NAIVE: -G alone OVERWRITES the user's entire supplementary group list!
+sudo usermod -G docker alice     # Alice just lost sudo, developers, adm!
 
-# PRODUCTION: -aG (append) adds the group while keeping existing ones
+# ✅ PRO: -aG appends to existing supplementary groups
 sudo usermod -aG docker alice
-# Alice is now in docker AND sudo AND everything else she had
-
-# This is the #1 usermod footgun — always use -aG
+# Even safer alternative on Debian/RedHat that cannot wipe existing groups:
+sudo gpasswd -a alice docker
 ```
 ::
 
-## `sudo` — Delegate Privilege
+Without `-a`, `usermod -G` replaces every supplementary group with *only* `docker`, silently stripping `sudo` access on the user's next login.
+
+## `sudo` — Delegating Privilege Safely
+
+`sudo` is a setuid-root binary (`-rwsr-xr-x`) that consults `/etc/sudoers` and `/etc/sudoers.d/*`, logs the invocation, and executes a single command as `root` (or another user via `-u`).
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo command            # run as root
-sudo -u alice command   # run as alice
-sudo -i                 # interactive root shell (login)
-sudo -s                 # interactive root shell (non-login)
-sudo -l                 # list what you're allowed to do
+sudo -l                          # inspect exact privileges granted to you
+sudo -u appuser psql mydb        # run command as service account, not root
+sudo -i                          # clean root login shell (prefer over sudo su -)
 ```
 ::
 
-### `/etc/sudoers` — The Rules
-
-**Never edit `/etc/sudoers` directly** — a syntax error can lock you out of root. Use `visudo`:
+**Never edit `/etc/sudoers` with a plain editor** — a single typo invalidates the file and locks everyone out of `sudo`. Always use `visudo`, which validates grammar in a temp file before atomic replacement:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo visudo
-# Better: use /etc/sudoers.d/ for custom rules
-sudo visudo -f /etc/sudoers.d/alice
-# alice ALL=(root) NOPASSWD: /usr/bin/systemctl restart nginx
-sudo chmod 440 /etc/sudoers.d/alice   # sudoers files must be mode 440
+sudo visudo -f /etc/sudoers.d/deploy
 ```
 ::
 
-### Caveat & Anti-Pattern: `sudo echo > /file` Fails
+Grant the narrowest possible command path with explicit arguments rather than `ALL`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: the redirect runs as YOU, not root
-sudo echo "x" > /etc/protected    # Permission denied (the > is yours, echo runs as root)
-
-# PRODUCTION: use tee (runs as root via sudo)
-echo "x" | sudo tee /etc/protected > /dev/null
-# Or:
-sudo bash -c 'echo "x" > /etc/protected'
+# Inside /etc/sudoers.d/deploy (visudo sets mode 0440 automatically)
+deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp.service
 ```
 ::
 
-## SSH Authentication
+### ❌ Naive vs ✅ Pro: Why `sudo echo >` Fails
 
-### SSH Keys
+Shell redirections (`>`, `>>`) are opened by **your unprivileged shell** *before* `sudo` even starts:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: modern SSH key setup with Ed25519
-ssh-keygen -t ed25519 -C "alice@workstation"
-# -t ed25519: modern, fast, secure (preferred over RSA)
-# Set a passphrase for the private key (recommended)
+# ❌ NAIVE: your shell opens /etc/sysctl.d/99-app.conf as UID 1000 → Permission denied
+sudo echo "vm.swappiness=10" > /etc/sysctl.d/99-app.conf
 
-# Copy the public key to a server:
-ssh-copy-id alice@server
+# ✅ PRO: pipe into sudo tee so the root process opens the file
+echo "vm.swappiness=10" | sudo tee /etc/sysctl.d/99-app.conf > /dev/null
+```
+::
 
-# SSH requires strict permissions (silently refuses if wrong):
+## SSH Key Authentication & Hardening
+
+Modern production servers disable password logins completely and rely on **Ed25519** public-key cryptography:
+
+::code-wrapper{language="bash"}
+```bash
+ssh-keygen -t ed25519 -C "alice@prod-laptop"
+ssh-copy-id -i ~/.ssh/id_ed25519.pub alice@203.0.113.10
+```
+::
+
+`sshd` enforces strict ownership and modes on `~/.ssh` — if another user could write to your `authorized_keys`, they could inject their own key. Fix permissions explicitly when provisioning manually:
+
+::code-wrapper{language="bash"}
+```bash
 chmod 700 ~/.ssh
-chmod 600 ~/.ssh/authorized_keys
-chmod 600 ~/.ssh/id_ed25519          # private key — must be 600
-chmod 644 ~/.ssh/id_ed25519.pub      # public key — can be readable
+chmod 600 ~/.ssh/authorized_keys ~/.ssh/id_ed25519
+chmod 644 ~/.ssh/id_ed25519.pub
 ```
 ::
 
-### `sshd_config` Hardening
+Harden `/etc/ssh/sshd_config.d/99-hardening.conf`, then **validate syntax with `sshd -t` before reloading** while keeping an existing SSH session open as a lifeline:
 
 ::code-wrapper{language="bash"}
 ```bash
-PermitRootLogin no              # disable root login via SSH
-PasswordAuthentication no       # require key auth (after setting up keys!)
+# /etc/ssh/sshd_config.d/99-hardening.conf
+PermitRootLogin no
+PasswordAuthentication no
 PubkeyAuthentication yes
-AllowUsers alice bob            # whitelist (optional)
-MaxAuthTries 3                  # limit password guesses
-ClientAliveInterval 300         # idle timeout (5 min)
+MaxAuthTries 3
 ```
 ::
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo sshd -t                    # test config syntax (don't restart if errors!)
-sudo systemctl reload sshd      # reload without dropping connections
+sudo sshd -t && sudo systemctl reload ssh
 ```
 ::
 
-## PAM — Pluggable Authentication Modules
+## PAM & NSS — How Lookups and Auth Plug Together
 
-PAM is the authentication framework. Login, `sudo`, `su`, `ssh`, `cron` — all call PAM. Config in `/etc/pam.d/`:
+Two modular switchboards sit underneath `login`, `sshd`, `sudo`, and `id`:
+1. **NSS (`/etc/nsswitch.conf`)**: Decides *where* identity records come from (local `/etc/passwd` files, systemd dynamic users, LDAP/SSSD, DNS).
+2. **PAM (`/etc/pam.d/*`)**: Decides *how* authentication (`auth`), account expiry (`account`), session limits (`session`), and password policies (`password`) are verified.
 
-::code-wrapper{language="bash"}
-```bash
-cat /etc/pam.d/common-auth    # the password-checking stack
-# auth [success=1 default=ignore] pam_unix.so nullok
-# auth requisite pam_deny.so
-# auth required pam_permit.so
-```
-::
-
-Each line: `type control module [args]`
-- **type**: `auth` (verify identity), `account` (is account valid?), `password` (change password), `session` (setup/teardown).
-- **control**: `required` (must pass, continue), `requisite` (must pass, stop on fail), `sufficient` (pass = success, stop).
-
-## NSS — Name Service Switch
-
-`/etc/nsswitch.conf` controls where user/group lookups happen — local files, LDAP, etc.:
+Always query users and groups through NSS with `getent` rather than grepping `/etc/passwd`, so remote LDAP/SSSD accounts show up too:
 
 ::code-wrapper{language="bash"}
 ```bash
-cat /etc/nsswitch.conf
-# passwd:  files systemd
-# group:   files systemd
-# hosts:   files dns
-# "files" → /etc/passwd, /etc/group; "dns" → DNS for hostnames
-
-getent passwd alice         # find alice (in files OR LDAP — works for any source)
-getent group developers     # find group
+grep -E '^(passwd|group):' /etc/nsswitch.conf
+getent passwd alice              # queries files + systemd + LDAP/SSSD
+getent group sudo
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: always use `usermod -aG` (not `-G`) to add groups — `-G` alone **replaces** the supplementary group list, removing the user from all other groups. This is the #1 `usermod` footgun.
-- **Idiom**: use `visudo` (never edit `/etc/sudoers` directly) — `visudo` checks syntax before saving. A syntax error in `sudoers` can lock you out of root entirely.
-- **Idiom**: use `sudo -i` (not `sudo su -`) for a root shell — `sudo -i` is the idiomatic way; it's a single command, uses PAM properly, and logs the session.
-- **Idiom**: use `echo "x" | sudo tee /etc/file` (not `sudo echo "x" > /etc/file`) — the redirect runs as *you*, not root, so `sudo echo > /etc/file` fails.
-- **Idiom**: use `ed25519` SSH keys (not RSA) — Ed25519 is faster, shorter, and more secure. Only fall back to `rsa -b 4096` if the server is ancient.
-- **Debug**: use `sudo -l` to see what a user can do — lists all sudoers rules matching the current user.
+- **Safety**: Use `sudo gpasswd -a user group` or `sudo usermod -aG group user` — `gpasswd -a` can *never* accidentally wipe existing groups if you mistype a flag.
+- **Safety**: Keep an active root/SSH terminal open whenever editing `sshd_config`, `/etc/pam.d/*`, or `/etc/sudoers.d/*`, and test login in a **second** terminal before closing the first.
+- **Idiom**: Prefer drop-in files in `/etc/sudoers.d/` (via `sudo visudo -f /etc/sudoers.d/name`) and `/etc/ssh/sshd_config.d/` so OS package upgrades never trigger interactive merge conflicts.
+- **Idiom**: Use Ed25519 keys (`ssh-keygen -t ed25519`) over legacy RSA; keys are 68 characters long, resist side-channel attacks, and verify faster.
+- **Debug**: When SSH silently falls back to asking for a password, check `journalctl -u ssh -n 30` on the server — 90% of the time `~/.ssh` or `authorized_keys` is group-writable (`0775`/`0664`).
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`usermod -G` (without `-a`) replaces groups**: `sudo usermod -G docker alice` removes alice from sudo, audio, etc. — she's now *only* in docker. Always use `-aG`.
-- **`sudo echo > /file` fails**: `sudo echo "x" > /etc/protected` runs `echo` as root but the `>` redirect runs as *you*. Use `echo "x" | sudo tee /etc/protected`.
-- **`su` without `-` keeps your environment**: `su root` (no dash) keeps your PATH, HOME — root commands may not be found. Always `su - root` for a login shell.
-- **SSH key permissions must be strict**: `~/.ssh` must be `700`, `authorized_keys` `600`, private key `600`. SSH silently refuses keys that are group/world-readable.
-- **Service accounts should have `/usr/sbin/nologin`**: setting a shell like `/bin/bash` on `www-data` allows interactive login (if someone gets the password).
-- **Passwordless sudo (`NOPASSWD:`) is a security hole**: any compromise of that user = instant root. Limit it to specific commands.
-- **Group membership changes need re-login**: if you add alice to `docker`, her *existing* shells still have the old groups. She must log out and back in (or `newgrp docker`).
-- **Deleting a user doesn't kill their processes**: `userdel alice` removes the account, but her running processes keep going. Kill them first: `sudo pkill -u alice`.
+- **Locked passwords do NOT block SSH keys**: `passwd -l bob` puts `!` in `/etc/shadow`, disabling password auth, but Bob's `~/.ssh/authorized_keys` still grants entry! To revoke all access immediately, expire the account too: `sudo usermod -L -e 1 bob` and kill active sessions (`sudo loginctl terminate-user bob`).
+- **Group changes require a fresh login**: Adding a running user to `docker` updates `/etc/group`, not already-spawned processes. Log out and back in (or run `newgrp docker` in a single shell).
+- **`su bob` vs `su - bob`**: Omitting `-` preserves the caller's `$HOME`, `$PATH`, and environment variables, causing subtle permission errors on dotfiles. Always use `su - bob` (or `sudo -iu bob`).
+- **`/etc/sudoers.d/` ignores filenames containing a dot**: `sudo` deliberately skips files with `.` (like `alice.conf` or `app.bak`) to avoid package-manager backup files! Name drop-ins without extensions (`/etc/sudoers.d/alice`).
+- **Orphaned UIDs after `userdel`**: Deleting user `1005` leaves files owned by raw integer `1005`. If the next `useradd` reuses UID `1005`, the new user inherits ownership of those old files! Audit with `find / -nouser -o -nogroup 2>/dev/null`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-An admin adds alice to the `docker` group so she can run `docker` without `sudo`:
+An engineer creates a `sudoers` drop-in so the `ci` user can restart `nginx` without a password, verifies syntax with `visudo`, yet `sudo systemctl restart nginx` still prompts `ci` for a password:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo usermod -G docker alice
+sudo visudo -f /etc/sudoers.d/ci-deploy.conf
+# ci ALL=(root) NOPASSWD: /usr/bin/systemctl restart nginx
 ```
 ::
 
-Alice logs out, logs back in, and `docker ps` works — but she can no longer use `sudo`. What happened?
+Why did `sudo` completely ignore this valid rule?
 
 <details>
 <summary>Answer</summary>
 
-**`-G` without `-a` replaces the supplementary group list.** Before, alice was in `alice, sudo, developers`. After `usermod -G docker alice`, she's in *only* `docker` — `sudo` and `developers` are gone. She lost her sudo access.
+The filename `ci-deploy.conf` contains a period (`.`). By design, `#includedir /etc/sudoers.d` **silently skips any filename containing `.` or ending in `~`** so `.bak`, `.dpkg-old`, and `.rpmsave` files aren't accidentally evaluated as root policy.
 
-**Fix — always use `-aG` (append):**
+Rename the drop-in without a dot extension:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo usermod -aG docker alice
+sudo mv /etc/sudoers.d/ci-deploy.conf /etc/sudoers.d/ci-deploy
+sudo visudo -cf /etc/sudoers.d/ci-deploy
 ```
 ::
 
-Now alice is in `docker` *and* all her existing groups (`sudo`, `developers`, etc.).
+Also verify `sudo -l -U ci` — if a *later* rule in `/etc/sudoers` or `/etc/sudoers.d/` matches `ci` without `NOPASSWD`, **the last matching rule wins** in `sudoers` evaluation!
 
-The `-a` flag means "append" — it adds to the supplementary group list instead of replacing it. Without `-a`, `-G` sets the group list to *exactly* what you specify, dropping everything else.
 </details>

@@ -7,7 +7,9 @@ tags: ["exercises", "projects"]
 
 # 19 — Exercises & Projects
 
-**Practice goal** · Collect CPU, memory and storage observations before proposing a fix.
+Reading about kernel `/proc` files, `systemd` units, LVM snapshots, and firewall rules builds recognition; wiring them together on a live VM builds production instinct. Each lab below breaks a real SRE deliverable into small, composable building blocks—paired with a verification runbook so you prove *why* it works rather than hoping it works. Spin up a disposable Ubuntu or Rocky Linux VM, type every snippet deliberately, and break things on purpose to test your recovery reflexes.
+
+**Practice goal** · Combine shell pipelines, user auditing, host hardening, `systemd` timers, LVM/RAID, and containers into production-grade Linux services.
 
 ## Quick prediction
 
@@ -15,599 +17,358 @@ What happens here, and why?
 
 ::code-wrapper{language="bash"}
 ```bash
-uptime; nproc
+uptime && nproc
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Puts load in CPU context. Blocked tasks also contribute to Linux load, so check I/O before scaling.
+Pairing `uptime` with `nproc` scales the 1-, 5-, and 15-minute load averages against your actual vCPU count (`load 4.0` on `4` cores = full capacity; on `16` cores = 75% headroom). Remember that Linux load includes `D`-state tasks blocked on disk I/O, so always verify with `vmstat 1` before blaming CPU!
 
 </details>
 
-Apply everything from chapters 1–18 in real-world projects. These exercises progress from focused drills to a full capstone. Each project lists requirements, hints, and a verification checklist.
+---
 
-## Project 1 — System Inventory Script
+## Lab 1 — Zero-Dependency Host Inventory
 
-Write a script that produces a system inventory report. Covers chapters 02–05 (shell, text processing, files, permissions).
+Build modular one-liners that inspect OS identity, CPU/RAM capacity, real disk mounts, and listening sockets without third-party agents (Chapters 02–06, 10).
 
-**Requirements**: OS, kernel version, architecture, CPU model and core count, total and available memory, disk usage per filesystem, top 5 processes by CPU and memory, listening TCP ports.
+First, query kernel identity and available memory straight from `/etc/os-release` and `free`:
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-
-echo "=== System Inventory ==="
-echo "Date: $(date)"
-echo "Host: $(hostname)"
-echo "OS: $(grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '"')"
-echo "Kernel: $(uname -r)"
-echo "Arch: $(uname -m)"
-echo
-
-echo "=== CPU ==="
-echo "Model: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
-echo "Cores: $(nproc)"
-echo
-
-echo "=== Memory ==="
-free -h | awk '/Mem/ {print "Total:", $2, " Available:", $7}'
-echo
-
-echo "=== Disk Usage ==="
-df -h | awk 'NR==1 || /^\/dev/' | column -t
-echo
-
-echo "=== Top 5 by CPU ==="
-ps aux --sort=-%cpu | head -6 | awk '{printf "%-10s %5s %5s %s\n", $1, $3, $4, $11}'
-echo
-
-echo "=== Top 5 by Memory ==="
-ps aux --sort=-%mem | head -6 | awk '{printf "%-10s %5s %5s %s\n", $1, $3, $4, $11}'
-echo
-
-echo "=== Listening TCP Ports ==="
-ss -tlnp | awk 'NR>1 {print $4, $6}' | column -t
+source /etc/os-release
+printf "Host: %s | OS: %s | Kernel: %s (%s)\n" "$(hostname)" "$PRETTY_NAME" "$(uname -r)" "$(uname -m)"
+printf "CPUs: %s | %s\n" "$(nproc)" "$(awk '/MemTotal|MemAvailable/ {printf "%s %s kB  ", $1, $2}' /proc/meminfo)"
 ```
 ::
 
-**Verification**:
-- [ ] Output is formatted in readable tables.
-- [ ] Script runs with `set -euo pipefail` without errors.
-- [ ] Works on both Debian and RHEL (portable commands).
-
----
-
-## Project 2 — Log Analysis Pipeline
-
-Build a pipeline to analyze web server logs. Covers chapters 05 (text processing) and 12 (logging).
-
-**Requirements**: Top 10 requesting IPs, top 10 requested paths, top 10 HTTP status codes, count of 4xx and 5xx errors, total bandwidth.
+Next, report real block filesystems, top memory-consuming processes, and active TCP listeners (run with `sudo` so `ss -p` reveals process owners):
 
 ::code-wrapper{language="bash"}
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
+df -hT -x tmpfs -x devtmpfs -x squashfs
+ps -eo pid,user,%cpu,%mem,comm --sort=-%mem | head -n 6
+sudo ss -tlnp
+```
+::
 
+- **Verify**: Confirm `set -euo pipefail` exits cleanly (`echo $?` is `0`) and `ss -tlnp` displays `users:(("sshd",...))`.
+
+---
+
+## Lab 2 — Nginx Access Log Triage Pipeline
+
+Turn raw `/var/log/nginx/access.log` text streams into instant traffic and error telemetry during an incident (Chapters 05, 12).
+
+Extract top client IPs and top requested endpoints (`sort` *before* `uniq -c`, because `uniq` only collapses adjacent identical lines!):
+
+::code-wrapper{language="bash"}
+```bash
 LOG="${1:-/var/log/nginx/access.log}"
-[[ -f "$LOG" ]] || { echo "Log not found: $LOG" >&2; exit 1; }
-
-echo "=== Log Analysis: $LOG ==="
-echo "Total requests: $(wc -l < "$LOG")"
-echo
-
-echo "=== Top 10 IPs ==="
-awk '{print $1}' "$LOG" | sort | uniq -c | sort -rn | head -10 | awk '{printf "%6d  %s\n", $1, $2}'
-echo
-
-echo "=== Top 10 Paths ==="
-awk -F'"' '{print $2}' "$LOG" | awk '{print $2}' | sort | uniq -c | sort -rn | head -10 | awk '{printf "%6d  %s\n", $1, $2}'
-echo
-
-echo "=== Status Codes ==="
-awk -F'"' '{print $3}' "$LOG" | awk '{print $1}' | sort | uniq -c | sort -rn
-echo
-
-echo "=== Error Summary ==="
-awk -F'"' '{print $3}' "$LOG" | awk '{print $1}' | awk '$1 >= 400 && $1 < 500 {c4++} $1 >= 500 {c5++} END{print "4xx:", c4+0; print "5xx:", c5+0}'
-echo
-
-echo "=== Bandwidth ==="
-awk '{sum += $10} END{printf "Total: %.2f MB\n", sum/1024/1024}' "$LOG"
+awk '{print $1}' "$LOG" | sort | uniq -c | sort -rn | head -10
+awk -F'"' '{print $2}' "$LOG" | awk '{print $2}' | sort | uniq -c | sort -rn | head -10
 ```
 ::
 
-**Verification**:
-- [ ] Top IPs/paths/status codes are correct (verify with manual `grep | wc`).
-- [ ] `sort` before `uniq -c` (common bug: forgetting to sort).
-- [ ] Bandwidth is in MB (converted from bytes).
-
----
-
-## Project 3 — User & Group Audit
-
-Audit user accounts and sudo access. Covers chapter 07.
+Aggregate HTTP `4xx`/`5xx` error rates and total response megabytes in a single linear `awk` pass (no temp files or extra pipes needed):
 
 ::code-wrapper{language="bash"}
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-echo "=== User Audit ==="
-echo
-
-echo "Regular users (UID ≥ 1000):"
-awk -F: '$3 >= 1000 && $3 < 65534 {printf "  %-15s UID:%s  Shell:%s\n", $1, $3, $7}' /etc/passwd
-echo
-
-echo "Users with login shells:"
-awk -F: '$7 !~ /nologin|false$/ {printf "  %-15s %s\n", $1, $7}' /etc/passwd
-echo
-
-echo "Sudo users:"
-getent group sudo 2>/dev/null || getent group wheel
-echo
-
-echo "Password aging (regular users):"
-for user in $(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd); do
-  echo "  --- $user ---"
-  sudo chage -l "$user" 2>/dev/null | sed 's/^/    /'
-done
-echo
-
-echo "Accounts with no password or locked:"
-sudo awk -F: '($2 == "!" || $2 == "*" || $2 == "!!") {print "  " $1 ": " $2}' /etc/shadow
+awk '
+  $9 ~ /^4/ { c4++ }
+  $9 ~ /^5/ { c5++ }
+  { bytes += $10; total++ }
+  END { printf "Reqs: %d | 4xx: %d | 5xx: %d | Sent: %.2f MB\n", total, c4, c5, bytes/1048576 }
+' "$LOG"
 ```
 ::
 
-**Verification**:
-- [ ] All regular users listed.
-- [ ] Sudo group membership correct (cross-check with `id <user>`).
-- [ ] Locked accounts flagged correctly (`passwd -S`).
+- **Verify**: Test against an empty file (`total: 0`, zero division avoided) and cross-check `5xx` counts with `grep -c`.
 
 ---
 
-## Project 4 — Hardened Web Server
+## Lab 3 — User, Shell & Privilege Audit
 
-Set up an nginx web server with full hardening. Covers chapters 11, 14, 10.
+Detect rogue human accounts, interactive shells on system accounts, and unlocked `/etc/shadow` hashes (Chapters 04, 07, 14).
+
+List human accounts (`UID >= 1000`), unexpected login shells, and `sudo`/`wheel` members:
 
 ::code-wrapper{language="bash"}
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
+awk -F: '$3 >= 1000 && $3 < 65534 {printf "%-14s UID=%-5s %s\n", $1, $3, $7}' /etc/passwd
+awk -F: '$3 < 1000 && $7 !~ /(nologin|false|sync|shutdown|halt)$/ {print "System shell:", $1, $7}' /etc/passwd
+getent group sudo wheel 2>/dev/null || true
+```
+::
 
-# 1. Install
+Flag dangerous empty-password accounts (`$2 == ""`) separately from locked accounts (`!` or `*`) in `/etc/shadow`:
+
+::code-wrapper{language="bash"}
+```bash
+sudo awk -F: '$2 == "" {print "CRITICAL empty password:", $1}' /etc/shadow
+sudo awk -F: '$2 ~ /^(!|\*)/ {print "Locked:", $1}' /etc/shadow | head -5
+```
+::
+
+- **Verify**: Cross-check every member of `sudo`/`wheel` with `sudo -l -U <username>`.
+
+---
+
+## Lab 4 — Hardened TLS Web Server
+
+Combine packet filtering, drop-in SSH hardening, `fail2ban`, and security-header TLS Nginx (Chapters 10, 11, 14).
+
+**Step 1 — Firewall & Key-Only SSH** (verify key login in a *second* terminal before reloading `sshd`!):
+
+::code-wrapper{language="bash"}
+```bash
 sudo apt update && sudo apt install -y nginx ufw fail2ban
-
-# 2. Firewall
-sudo ufw allow 22/tcp
-sudo ufw allow 80/tcp
-sudo ufw allow 443/tcp
-sudo ufw --force enable
-
-# 3. SSH hardening (verify key auth first!)
-sudo sed -i 's/^#*PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
-sudo sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+sudo ufw limit 22/tcp && sudo ufw allow 80,443/tcp && sudo ufw --force enable
+printf "PermitRootLogin no\nPasswordAuthentication no\n" | sudo tee /etc/ssh/sshd_config.d/99-lockdown.conf
 sudo sshd -t && sudo systemctl reload ssh
-
-# 4. fail2ban
 sudo systemctl enable --now fail2ban
+```
+::
 
-# 5. TLS cert (self-signed — use certbot for real)
+**Step 2 — TLS Site Config with Security Headers** (`/etc/nginx/conf.d/hardened.conf`):
+
+::code-wrapper{language="bash"}
+```bash
 sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
-  -keyout /etc/ssl/private/selfsigned.key \
-  -out /etc/ssl/certs/selfsigned.crt \
-  -subj "/CN=localhost"
+  -keyout /etc/ssl/private/lab.key -out /etc/ssl/certs/lab.crt -subj "/CN=localhost"
+```
+::
 
-# 6. nginx config with security headers
-sudo tee /etc/nginx/sites-available/hardened <<'EOF'
-server {
-    listen 80;
-    return 301 https://$host$request_uri;
-}
+::code-wrapper{language="ini"}
+```ini
+# /etc/nginx/conf.d/hardened.conf
+server { listen 80; return 301 https://$host$request_uri; }
 server {
     listen 443 ssl;
-    ssl_certificate /etc/ssl/certs/selfsigned.crt;
-    ssl_certificate_key /etc/ssl/private/selfsigned.key;
+    ssl_certificate     /etc/ssl/certs/lab.crt;
+    ssl_certificate_key /etc/ssl/private/lab.key;
     add_header Strict-Transport-Security "max-age=31536000" always;
-    add_header X-Frame-Options "SAMEORIGIN" always;
     add_header X-Content-Type-Options "nosniff" always;
-    location / {
-        root /var/www/html;
-        index index.html;
-    }
+    root /var/www/html;
 }
-EOF
-sudo ln -sf /etc/nginx/sites-available/hardened /etc/nginx/sites-enabled/hardened
-sudo nginx -t && sudo systemctl reload nginx
-
-# 7. Verify
-curl -kI https://localhost/
-ss -tlnp | grep -E ':80|:443'
-sudo ufw status
 ```
 ::
 
-**Verification**:
-- [ ] `curl -kI https://localhost/` returns 200.
-- [ ] `ufw status` shows only 22/80/443.
-- [ ] `fail2ban-client status sshd` shows the jail active.
-- [ ] HTTP redirects to HTTPS.
+- **Verify**: `sudo nginx -t && sudo systemctl reload nginx`, then run `curl -kI https://localhost` and confirm `Strict-Transport-Security` appears.
 
 ---
 
-## Project 5 — Automated Backup with systemd Timers
+## Lab 5 — Atomic Backups with `systemd` Timers
 
-Create a backup system using systemd timers (replacing cron). Covers chapters 09, 11.
+Replace silent cron jobs with journald-logged, low-priority `systemd` timers that verify archive integrity before pruning old backups (Chapters 09, 11, 15).
+
+Create `/usr/local/sbin/backup-home.sh` (`chmod 0750`):
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-# /opt/backup/backup.sh
 set -euo pipefail
-
-SRC="${1:-/home}"
-DST="${2:-/backup}"
-KEEP=7
-
+SRC="${1:-/home}" DST="${2:-/var/backups/home}"
 mkdir -p "$DST"
-timestamp=$(date +%Y%m%d_%H%M%S)
-archive="$DST/backup_${timestamp}.tar.gz"
-
-echo "Backing up $SRC to $archive"
-tar -czf "$archive" -C "$(dirname "$SRC")" "$(basename "$SRC")"
-
-# Verify integrity
-if ! gzip -t "$archive"; then
-  echo "ERROR: Backup $archive is corrupt" >&2
-  exit 1
-fi
-
-# Rotate old backups
-mapfile -t backups < <(ls -1 "$DST"/backup_*.tar.gz 2>/dev/null | sort -r)
-if (( ${#backups[@]} > KEEP )); then
-  for old in "${backups[@]:KEEP}"; do
-    echo "Removing old backup: $old"
-    rm -f "$old"
-  done
-fi
-
-echo "Backup complete: $archive ($(du -h "$archive" | cut -f1))"
+ARCH="$DST/home_$(date +%Y%m%d_%H%M%S).tar.gz"
+tar -czf "$ARCH" -C "$(dirname "$SRC")" "$(basename "$SRC")"
+gzip -t "$ARCH"   # abort before pruning if archive is corrupt!
+ls -1t "$DST"/home_*.tar.gz | tail -n +8 | xargs -r rm -f
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# /etc/systemd/system/backup.service
-sudo tee /etc/systemd/system/backup.service <<'EOF'
-[Unit]
-Description=Daily backup
-After=network.target
+Pair an idle-priority `oneshot` service with a `Persistent=true` daily timer:
 
+::code-wrapper{language="ini"}
+```ini
+# /etc/systemd/system/backup-home.service
+[Unit]
+Description=Verified Home Backup
 [Service]
 Type=oneshot
-ExecStart=/opt/backup/backup.sh /home /backup
 Nice=19
 IOSchedulingClass=idle
-EOF
+ExecStart=/usr/local/sbin/backup-home.sh /home /var/backups/home
+```
+::
 
-# /etc/systemd/system/backup.timer
-sudo tee /etc/systemd/system/backup.timer <<'EOF'
+::code-wrapper{language="ini"}
+```ini
+# /etc/systemd/system/backup-home.timer
 [Unit]
-Description=Daily backup at 2 AM
-
+Description=Run backup-home daily at 02:00
 [Timer]
 OnCalendar=*-*-* 02:00:00
 Persistent=true
-
 [Install]
 WantedBy=timers.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now backup.timer
-systemctl list-timers | grep backup
 ```
 ::
 
-**Verification**:
-- [ ] `systemctl start backup.service` creates a backup.
-- [ ] `journalctl -u backup.service` shows log output.
-- [ ] Old backups are rotated (keep 7).
-- [ ] Corrupt backup detection works (test with `gzip -t`).
+- **Verify**: `sudo systemctl daemon-reload && sudo systemctl enable --now backup-home.timer`, trigger a manual test run with `sudo systemctl start backup-home.service`, and inspect `journalctl -u backup-home.service`.
 
 ---
 
-## Project 6 — Process & Resource Monitor
+## Lab 6 — Lightweight `/proc` Threshold Monitor
 
-Build a monitoring script that alerts on resource thresholds. Covers chapters 06, 15, 12.
+Read `/proc/loadavg` and `/proc/meminfo` directly (zero `top`/`ps` fork overhead) and emit structured `syslog` warnings to `journald` (Chapters 06, 12, 15).
+
+Save `/usr/local/sbin/host-check.sh` (`chmod 0755`) and pass variables safely to `awk -v` (never interpolate raw bash variables inside AWK code strings!):
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-# /opt/monitor/monitor.sh
 set -euo pipefail
-
-CPU_THRESHOLD=80
-DISK_THRESHOLD=90
-MEM_THRESHOLD=90
-CRITICAL_PROCS=("sshd" "nginx")
-
-while true; do
-  # CPU (load avg / cores * 100)
-  load=$(awk '{print $1}' /proc/loadavg)
-  cores=$(nproc)
-  cpu_pct=$(awk "BEGIN{printf \"%.0f\", ($load / $cores) * 100}")
-  if (( cpu_pct > CPU_THRESHOLD )); then
-    logger -t monitor -p user.warn "CPU load high: ${cpu_pct}% (load $load, $cores cores)"
-  fi
-
-  # Disk
-  while read -r line; do
-    usage=$(echo "$line" | awk '{print $5}' | tr -d '%')
-    part=$(echo "$line" | awk '{print $6}')
-    if (( usage > DISK_THRESHOLD )); then
-      logger -t monitor -p user.warn "Disk $part at ${usage}%"
-    fi
-  done < <(df -h | awk 'NR>1 && /^\/dev/')
-
-  # Memory
-  mem_avail=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)
-  mem_total=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
-  mem_pct=$(awk "BEGIN{printf \"%.0f\", (1 - $mem_avail/$mem_total) * 100}")
-  if (( mem_pct > MEM_THRESHOLD )); then
-    logger -t monitor -p user.warn "Memory usage high: ${mem_pct}%"
-  fi
-
-  # Critical processes
-  for proc in "${CRITICAL_PROCS[@]}"; do
-    if ! pgrep -x "$proc" >/dev/null; then
-      logger -t monitor -p user.err "Critical process $proc is NOT running!"
-    fi
-  done
-
-  sleep 60
+LOAD=$(awk '{print $1}' /proc/loadavg)
+awk -v l="$LOAD" -v c="$(nproc)" 'BEGIN { if ((l/c)*100 > 80) exit 1 }' \
+  || logger -t host-check -p user.warn "High load ratio: $LOAD"
+awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END { if ((1-a/t)*100 > 90) exit 1 }' /proc/meminfo \
+  || logger -t host-check -p user.warn "Available RAM below 10%"
+for svc in ssh nginx; do
+  systemctl is-active --quiet "$svc" || logger -t host-check -p user.err "Service down: $svc"
 done
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-sudo tee /etc/systemd/system/monitor.service <<'EOF'
-[Unit]
-Description=Resource Monitor
-After=network.target
-
-[Service]
-ExecStart=/opt/monitor/monitor.sh
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now monitor
-journalctl -t monitor -f
-```
-::
-
-**Verification**:
-- [ ] High load (use `stress --cpu $(nproc)`) triggers a log entry.
-- [ ] Stopping nginx triggers "not running" alert.
-- [ ] `journalctl -t monitor` shows all alerts.
+- **Verify**: Trigger `/usr/local/sbin/host-check.sh` via a 1-minute `OnUnitActiveSec=60s` `systemd` timer, stop `nginx` briefly, and watch `journalctl -t host-check -f` fire the alert.
 
 ---
 
-## Project 7 — LVM + RAID Storage Setup
+## Lab 7 — Resilient RAID 1 + LVM Snapshot Stack
 
-Configure a resilient storage setup. Covers chapter 09.
+Using two spare loop devices or scratch VM disks (`/dev/sdb`, `/dev/sdc`), layer `mdadm` RAID 1 mirroring beneath LVM logical volumes so you get both disk-failure survival and instant copy-on-write backups (Chapter 09).
+
+**Step 1 — Build RAID 1 + LVM + `ext4`** (lab VM scratch disks only!):
+
+::code-wrapper{language="bash"}
+```bash
+sudo mdadm --create /dev/md0 --level=1 --raid-devices=2 /dev/sdb /dev/sdc
+sudo pvcreate /dev/md0 && sudo vgcreate vg_data /dev/md0
+sudo lvcreate -L 10G -n lv_app vg_data && sudo mkfs.ext4 /dev/vg_data/lv_app
+sudo mkdir -p /srv/data && sudo mount /dev/vg_data/lv_app /srv/data
+```
+::
+
+**Step 2 — Point-in-Time Snapshot Backup & Degraded Disk Drill**:
+
+::code-wrapper{language="bash"}
+```bash
+sudo lvcreate -L 1G -s -n lv_app_snap /dev/vg_data/lv_app
+sudo mkdir -p /mnt/snap && sudo mount -o ro /dev/vg_data/lv_app_snap /mnt/snap
+sudo tar -czf /tmp/srv-data.tgz -C /mnt/snap .
+sudo umount /mnt/snap && sudo lvremove -f /dev/vg_data/lv_app_snap
+# Drill: fault one mirror leg and verify /srv/data stays online:
+sudo mdadm --fail /dev/md0 /dev/sdb && cat /proc/mdstat
+```
+::
+
+- **Verify**: Persist RAID metadata (`sudo mdadm --detail --scan | sudo tee -a /etc/mdadm/mdadm.conf && sudo update-initramfs -u`) and mount by `UUID=` with `nofail` in `/etc/fstab`.
+
+---
+
+## Lab 8 — Multi-Container Compose Stack
+
+Wire an isolated backend network, persistent database volume, healthcheck gating, and memory limits in Compose (Chapter 17).
+
+Create `compose.yaml` (note `127.0.0.1:8080:80` so host firewall rules aren't bypassed on public NICs):
+
+::code-wrapper{language="yaml"}
+```yaml
+services:
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_DB: app, POSTGRES_USER: app, POSTGRES_PASSWORD: secret }
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U app"], interval: 5s, retries: 5 }
+    mem_limit: 512m
+  web:
+    image: nginx:1.27-alpine
+    ports: ["127.0.0.1:8080:80"]
+    depends_on: { db: { condition: service_healthy } }
+    read_only: true
+    tmpfs: [/var/cache/nginx, /var/run, /tmp]
+    mem_limit: 128m
+volumes:
+  pgdata:
+```
+::
+
+::code-wrapper{language="bash"}
+```bash
+docker compose up -d && docker compose ps
+docker compose down      # preserves pgdata volume (avoid -v in prod!)
+```
+::
+
+---
+
+## Capstone — Production Server Readiness Checklist
+
+Provision one clean VM end-to-end combining every discipline in this track, then audit your build against these 8 production gates:
+
+| Gate | Requirement | Exact Verification Command |
+|---|---|---|
+| **1. Access** | Non-root sudo admin; key-only SSH; root SSH disabled | `sudo sshd -T \| grep -E "permitrootlogin\|passwordauthentication"` |
+| **2. Network** | Firewall active (22 rate-limited, 80/443 open); `fail2ban` active | `sudo ufw status && sudo fail2ban-client status sshd` |
+| **3. MAC** | SELinux `Enforcing` or AppArmor profiles enforced | `getenforce` or `sudo aa-status` |
+| **4. Storage** | `/srv/data` on LVM by `UUID=` with `noatime,nofail` | `sudo findmnt --verify && findmnt /srv/data` |
+| **5. Runtime** | Rootless Podman or hardened container bounded by cgroups | `systemctl --failed` (must return `0` failed units) |
+| **6. Backups** | `systemd` timer enabled, `gzip -t` verified, 7-day retention | `systemctl list-timers --all \| grep backup` |
+| **7. Tuning** | `vm.swappiness=10`, BBR enabled, journal capped at `500M` | `sysctl vm.swappiness net.ipv4.tcp_congestion_control` |
+| **8. Recovery** | Documented tested runbook for backup restore & boot rescue | Drill restore into `/tmp/restore-test` and diff checksums |
+
+## 💡 Tips & Tricks
+
+- **Operations**: Every lab's verification command doubles as a 3 AM incident runbook — `systemctl --failed`, `curl -kI https://localhost`, and `ufw status` isolate daemon, TLS, and firewall faults in under 10 seconds.
+- **Performance**: Reading `/proc/loadavg` and `/proc/meminfo` directly (Lab 6) avoids spawning `top`/`ps` subprocesses on every sample, keeping monitoring overhead near zero.
+- **Safety**: Passing shell values into AWK via `awk -v var="$VAL"` (Lab 6) instead of double-quoted string interpolation prevents syntax injection when an input is empty or contains spaces.
+- **Safety**: Testing `gzip -t "$ARCH"` *before* running the retention `rm` loop (Lab 5) guarantees a broken backup run never deletes your last 7 good backups!
+- **Idiom**: Mounting LVM snapshots read-only (`-o ro`, Lab 7) gives `tar` a frozen point-in-time filesystem image while live services continue writing to the origin LV uninterrupted.
+
+## ⚠️ Edge Cases & Gotchas
+
+- **`ss -tlnp` Without `sudo` Hides Process Names**: Running `ss -tlnp` as an unprivileged user succeeds with exit code `0` but silently leaves the owning PID/process column blank!
+- **SSH Lockout in Automation Scripts**: Never run Lab 4's `PasswordAuthentication no` script over a password-authenticated SSH session until you have verified an active Ed25519 key login in a second terminal.
+- **`depends_on: service_healthy` Only Gates Start Order**: In Compose (Lab 8), `depends_on` waits for Postgres to accept connections at boot, *not* during mid-day Postgres restarts—your application code must still implement DB reconnect retries.
+- **`docker compose down -v` Wipes Stateful Volumes**: Passing `-v` deletes `pgdata` permanently; reserve `-v` strictly for tearing down local test fixtures.
+- **Destructive Block Commands (`mdadm` / `mkfs`)**: Always verify unused target block devices with `lsblk -f` before running `mdadm --create` or `mkfs` so you never overwrite an existing partition.
+
+## 🔍 Spot the Bug
+
+A teammate writes a quick script to sum the total disk bytes of `.log` files in `/var/log`, piping `find` into a `while read` loop, and cannot figure out why `$TOTAL` always prints `0` at the end:
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-set -euo pipefail
-
-# 1. Create RAID 1
-sudo mdadm --create /dev/md0 --level=1 --raid-devices=2 /dev/sdb /dev/sdc
-cat /proc/mdstat
-
-# 2. LVM on the RAID
-sudo pvcreate /dev/md0
-sudo vgcreate vg_data /dev/md0
-sudo lvcreate -L 50G -n lv_data vg_data
-
-# 3. Filesystem + mount
-sudo mkfs.ext4 /dev/vg_data/lv_data
-sudo mkdir -p /mnt/data
-echo "/dev/vg_data/lv_data /mnt/data ext4 defaults,noatime 0 2" | sudo tee -a /etc/fstab
-sudo mount -a
-
-# 4. Snapshot + backup
-sudo lvcreate -L 5G -s -n lv_data_snap /dev/vg_data/lv_data
-sudo mount -o ro /dev/vg_data/lv_data_snap /mnt/snap
-tar -czf /tmp/data-backup.tar.gz -C /mnt/snap .
-sudo umount /mnt/snap
-sudo lvremove -f /dev/vg_data/lv_data_snap
-
-# 5. Simulate disk failure
-sudo mdadm --fail /dev/md0 /dev/sdb
-sudo mdadm --remove /dev/md0 /dev/sdb
-cat /proc/mdstat                    # shows degraded
-
-# Save RAID config
-sudo mdadm --detail --scan | sudo tee -a /etc/mdadm/mdadm.conf
-sudo update-initramfs -u
+TOTAL=0
+find /var/log -name '*.log' -printf '%s\n' 2>/dev/null | while read -r size; do
+  TOTAL=$(( TOTAL + size ))
+done
+echo "Total bytes: $TOTAL"   # Always prints 0!
 ```
 ::
 
-**Verification**:
-- [ ] `lsblk` shows the RAID + LVM stack.
-- [ ] `cat /proc/mdstat` shows the RAID status.
-- [ ] Snapshot was created and removed cleanly.
-- [ ] `mdadm --fail` showed the array going degraded.
-
----
-
-## Project 8 — Containerized App Stack
-
-Deploy a multi-container app stack. Covers chapter 17.
-
-::code-wrapper{language="yaml" filename="docker-compose.yml"}
-```yaml
-version: "3.8"
-
-services:
-  db:
-    image: postgres:16
-    environment:
-      POSTGRES_DB: myapp
-      POSTGRES_USER: appuser
-      POSTGRES_PASSWORD: secret
-    volumes:
-      - dbdata:/var/lib/postgresql/data
-    networks:
-      - appnet
-    healthcheck:
-      test: ["CMD", "pg_isready", "-U", "appuser"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 512M
-          cpus: "1.0"
-    restart: unless-stopped
-
-  backend:
-    build: ./backend
-    environment:
-      DATABASE_URL: postgres://appuser:secret@db:5432/myapp
-    depends_on:
-      db:
-        condition: service_healthy
-    networks:
-      - appnet
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-          cpus: "0.5"
-    restart: unless-stopped
-    user: "1000:1000"
-
-  web:
-    image: nginx:1.27
-    ports:
-      - "8080:80"
-    volumes:
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
-    depends_on:
-      - backend
-    networks:
-      - appnet
-    restart: unless-stopped
-
-volumes:
-  dbdata:
-
-networks:
-  appnet:
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-docker compose up -d
-docker compose ps
-docker compose logs -f
-docker compose down           # stop + remove
-docker compose down -v        # also remove volumes (data!)
-```
-::
-
-**Verification**:
-- [ ] `docker compose ps` shows all services healthy.
-- [ ] `curl http://localhost:8080` returns the app.
-- [ ] Backend can reach `db:5432` (DNS resolution works).
-- [ ] Data persists across `docker compose down` + `up` (volume).
-
----
-
-## Capstone — Build a Production Linux Server
-
-Combine everything into a fully configured production server.
-
-**Requirements**:
-- **Base system**: fresh install, fully updated.
-- **Users**: one admin user with sudo (key-only SSH), one service account.
-- **Hardening**: UFW (22/80/443), SSH hardened, fail2ban, SELinux/AppArmor enforcing.
-- **Services** (systemd): nginx (web), PostgreSQL (database), a custom app.
-- **Storage**: LVM for `/data`, ext4 with `noatime`.
-- **Backups**: systemd timer daily, 7-day retention, integrity verified.
-- **Monitoring**: resource monitor (Project 6), logs to journald + forwarded to a central server.
-- **Logging**: journald persistent, logrotate configured.
-- **Performance**: `swappiness=10`, `noatime` mounts, `LimitNOFILE`/`MemoryMax` on the app.
-- **Containers**: the custom app runs in a container (rootless via Podman), managed by systemd.
-- **Documentation**: a README documenting the setup, recovery procedures, and credential locations.
-
-**Verification (full checklist)**:
-- [ ] `apt upgrade` / `dnf upgrade` shows nothing to update.
-- [ ] `ufw status` shows only 22/80/443.
-- [ ] `sshd -T | grep permitrootlogin` shows `no`.
-- [ ] `fail2ban-client status sshd` is active.
-- [ ] `getenforce` (RHEL) shows `Enforcing` or AppArmor profiles active.
-- [ ] `systemctl list-units --state=failed` shows nothing.
-- [ ] `journalctl --disk-usage` is within limits.
-- [ ] `df -h` shows adequate free space.
-- [ ] `docker ps` (or `podman ps`) shows the app container running.
-- [ ] `curl -I https://localhost` returns 200.
-- [ ] Backup timer is active (`systemctl list-timers | grep backup`).
-- [ ] Monitor is running (`systemctl status monitor`).
-- [ ] Logs are persistent (`ls /var/log/journal/`).
-- [ ] `sysctl vm.swappiness` shows 10.
-
-## 💡 Tips & Tricks
-
-- **Idiom**: every project's verification checklist doubles as a runbook — when Project 4's hardened server goes down at 3am, `curl -kI https://localhost/`, `ufw status`, and `fail2ban-client status sshd` are the fastest first three checks, in that order, because they narrow "network," "firewall," and "auth" independently.
-- **Debug**: `systemctl list-units --state=failed` (used in the Capstone) is the single fastest way to see everything currently broken on a box — run it before diving into individual `journalctl -u` calls, since it tells you *what* to investigate instead of guessing.
-- **Performance**: Project 6's monitor script computes CPU from `/proc/loadavg` rather than parsing `top`/`ps` output — reading `/proc` directly avoids spawning a subprocess per sample, which matters when the check loop runs every 60 seconds indefinitely as a long-lived systemd service.
-- **Safety**: Project 5's `gzip -t "$archive"` integrity check after every backup is the difference between "we have backups" and "we have backups that restore" — untested backups are a liability that looks identical to a working backup strategy until the day you need it.
-- **Idiom**: Project 7's LVM snapshot-then-backup-then-remove pattern (`lvcreate -s` → mount read-only → `tar` → `umount` → `lvremove`) lets you back up a live, mounted filesystem in a crash-consistent state without stopping the service using it — the snapshot freezes a point-in-time view via copy-on-write.
-
-## ⚠️ Edge Cases & Gotchas
-
-- **`awk "BEGIN{printf ...}"` in Project 6 embeds shell variables directly into the AWK program string**: `cpu_pct=$(awk "BEGIN{printf ... ($load / $cores) * 100}")` interpolates `$load`/`$cores` via bash *before* AWK ever sees the program — if `/proc/loadavg` ever produced a non-numeric or empty value (e.g., during a container's very first tick before the file is populated), the resulting AWK program is syntactically broken and errors instead of failing gracefully with a sentinel value.
-- **Project 4 disables `PasswordAuthentication` before confirming key-based login actually works**: the script comments "verify key auth first!" for a reason — running the `sed` hardening steps over an SSH session that itself relies on password auth, without a second confirmed key-based session open, is how you lock yourself out of a remote box with no console access.
-- **`ss -tlnp` (Projects 1 and 4) requires root to show the owning process**: run unprivileged, the `p` (process) column comes back empty rather than erroring — a report generated by a non-root cron job will silently omit the process-per-port mapping without any visible failure.
-- **Project 7's RAID failure simulation (`mdadm --fail` / `--remove`) is destructive and irreversible on that disk**: this is meant for a lab/test VM only — running it against `/dev/sdb` on a system where that device also holds unrelated data (common when experimenting on a box that isn't dedicated to the exercise) destroys that data with no confirmation prompt.
-- **Docker Compose's `depends_on: condition: service_healthy` (Project 8) only gates container *start order*, not application readiness inside the dependent container**: `backend` won't start until `db`'s healthcheck passes, but if `backend` itself opens its DB connection before its own app server is ready to accept traffic, `web`'s `depends_on: - backend` (a plain dependency, no healthcheck) can still route traffic to a backend that isn't actually serving yet.
-
-## 🧠 Quick Quiz
-
-Project 6's monitor loop logs a disk-usage warning like this:
-
-::code-wrapper{language="bash"}
-```bash
-while read -r line; do
-  usage=$(echo "$line" | awk '{print $5}' | tr -d '%')
-  part=$(echo "$line" | awk '{print $6}')
-  if (( usage > DISK_THRESHOLD )); then
-    logger -t monitor -p user.warn "Disk $part at ${usage}%"
-  fi
-done < <(df -h | awk 'NR>1 && /^\/dev/')
-```
-::
-
-A teammate suggests simplifying it to `df -h | awk 'NR>1 && /^\/dev/' | while read -r line; do ... done` (a plain pipe instead of process substitution) to make it "more readable." What breaks if any of the loop body's variables (`usage`, `part`) were meant to be visible *after* the loop ends, and why does the process-substitution version avoid that problem?
+Why is `$TOTAL` still `0` after the loop finishes, and how do you fix it cleanly with process substitution?
 
 <details>
 <summary>Answer</summary>
 
-A plain pipe (`cmd | while read ...`) runs the `while` loop in a subshell, because every command in a pipeline gets its own subshell in bash — any variables set inside the loop (including `usage` and `part`) vanish when the loop exits, since they only existed in the child subshell's memory. The process-substitution form (`done < <(df -h | ...)`) keeps the `while` loop in the *current* shell — only the `df`/`awk` producer runs in a subshell (via `<(...)`), so variables assigned inside the loop persist afterward. Project 6 doesn't rely on this (each iteration is self-contained), but it's the exact reason this idiom — not a plain pipe — appears throughout this course whenever a loop needs to accumulate state (a running total, an array built line-by-line) across iterations.
+In Bash, every stage of a pipeline (`cmd1 | cmd2`) runs in its own **subshell**. The `while` loop increments `TOTAL` inside a child subshell, and when the loop exits, that child memory vanishes—leaving the parent shell's `TOTAL=0` untouched!
+
+Keep the `while` loop in the current parent shell using **process substitution** (`< <(...)`):
+
+::code-wrapper{language="bash"}
+```bash
+TOTAL=0
+while read -r size; do
+  TOTAL=$(( TOTAL + size ))
+done < <(find /var/log -name '*.log' -printf '%s\n' 2>/dev/null)
+echo "Total bytes: $TOTAL"
+```
+::
 
 </details>

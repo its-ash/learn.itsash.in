@@ -7,6 +7,8 @@ tags: ["modules", "crates"]
 
 # 20 — Modules & Crates
 
+As a codebase grows past a single file, unrestricted access to struct fields lets any caller break your invariants. Rust decouples the **module tree** (logical namespaces and privacy boundaries) from the **filesystem** (files exist only when declared with `mod`). Under the hood, a crate (`lib.rs` or `main.rs`) is the fundamental unit of `rustc` compilation—everything inside starts strictly private, letting you refactor internals freely while exposing a minimal public surface.
+
 **Practice goal** · Expose a helper to sibling modules only.
 
 ## Quick prediction
@@ -22,239 +24,145 @@ pub(crate) fn reset() {}
 <details>
 <summary>Check your reasoning</summary>
 
-Allows sibling modules in the crate to call through a visible path. External crates cannot import it.
+Makes `reset` callable from anywhere inside **this** crate, while keeping it completely invisible and unimportable to external downstream crates.
 
 </details>
 
-- A **crate** is one compiled unit: a binary (`src/main.rs`) or a library (`src/lib.rs`).
-- A **module** (`mod`) groups code inside a crate and controls what is visible.
-- A **package** is a folder with a `Cargo.toml`; it holds one or more crates.
+## Crates, Packages, and Visibility Levels
 
-## Modules and Privacy
+- **Crate**: One compilation target—either a library (`src/lib.rs`) or a binary (`src/main.rs`, `src/bin/*.rs`).
+- **Package**: A directory with `Cargo.toml` containing at least one crate (at most one library, any number of binaries).
+- **Module (`mod`)**: A privacy boundary inside a crate.
 
-Everything is **private by default**. `pub` makes it visible to the parent module.
+| Visibility | Who can access the item? |
+|---|---|
+| *(default)* | Current module **and** its child submodules |
+| `pub(super)` | Parent module (and its descendants) |
+| `pub(crate)` | Any module in the same crate, never external users |
+| `pub` | Everyone (provided the enclosing module path is reachable) |
+
+## Privacy Protects Struct Invariants
+
+Even on a `pub struct`, fields default to **private**. One private field prevents outsiders from constructing or mutating the struct with `{ ... }` literals, forcing them through your validating constructor:
 
 ::code-wrapper{language="rust"}
 ```rust
 mod shop {
     pub struct Item {
-        pub name: String,   // public field
-        price: u32,         // private field
+        pub name: String,
+        price_cents: u32, // private!
     }
-
     impl Item {
-        pub fn new(name: &str, price: u32) -> Self {
-            Item { name: name.into(), price }
+        pub fn new(name: &str, price_cents: u32) -> Self {
+            Self { name: name.into(), price_cents }
         }
-        pub fn price(&self) -> u32 { self.price }
+        pub fn price_cents(&self) -> u32 { self.price_cents }
     }
-
-    fn secret_discount() -> u32 { 10 }   // private function
-}
-
-fn main() {
-    let item = shop::Item::new("pen", 30);
-    println!("{} {}", item.name, item.price());
-    // println!("{}", item.price);       // error[E0616]: field `price` of struct `Item` is private
-    // shop::secret_discount();          // error[E0603]: function `secret_discount` is private
 }
 ```
 ::
 
-**Tricky**: one private field means outsiders can't build the struct with `{ }` at all:
+By contrast, `pub enum` makes **every** variant public automatically—enums exist to be matched exhaustively:
 
 ::code-wrapper{language="rust"}
 ```rust
 mod shop {
-    pub struct Item { pub name: String, price: u32 }
+    pub enum Tier { Free, Pro } // both Free and Pro are public
 }
-
-fn main() {
-    // let i = shop::Item { name: "a".into(), price: 1 };
-    // error[E0451]: field `price` of struct `Item` is private
-}
+let _t = shop::Tier::Pro;
 ```
 ::
 
-This is how you force everyone through `Item::new` (where you can validate).
+## Paths (`crate`, `super`, `self`) and Re-exports (`pub use`)
 
-**Tricky**: enum variants are all public if the enum is `pub` — no per-variant privacy:
-
-::code-wrapper{language="rust"}
-```rust
-mod shop {
-    pub enum Size { Small, Large }   // both variants are public automatically
-}
-
-fn main() {
-    let _s = shop::Size::Large;
-}
-```
-::
-
-## Paths: `crate`, `super`, `self`
+Internal layout shouldn't leak into your callers' imports. Use `pub use` to flatten deep modules into an ergonomic top-level API:
 
 ::code-wrapper{language="rust"}
 ```rust
 mod shop {
     pub struct Item { pub price: u32 }
-
     pub mod billing {
-        use super::Item;                        // parent module
-        pub fn total(items: &[Item]) -> u32 {
-            items.iter().map(|i| i.price).sum()
-        }
-        pub(crate) fn tax(t: u32) -> u32 {      // visible anywhere in THIS crate only
-            t / 10
-        }
+        use super::Item;
+        pub fn total(items: &[Item]) -> u32 { items.iter().map(|i| i.price).sum() }
     }
-
-    pub use billing::total;                     // re-export: shop::total works too
-}
-
-use crate::shop::Item;                          // absolute path from the crate root
-
-fn main() {
-    let items = vec![Item { price: 30 }, Item { price: 70 }];
-    println!("{}", shop::total(&items));        // 100
-    println!("{}", shop::billing::tax(100));    // 10
+    pub use billing::total; // callers write `shop::total`, not `shop::billing::total`
 }
 ```
 ::
 
-## Splitting Into Files
+## Mapping Modules to Files
 
-::code-wrapper{language="bash"}
-```bash
+In modern Rust (no legacy `mod.rs` needed), `mod shop;` in `src/lib.rs` tells the compiler to load `src/shop.rs`, and submodules of `shop` live in `src/shop/*.rs`:
+
+::code-wrapper{language="shell"}
+```shell
 src/
-├── main.rs          # mod shop;   ← declares the module, Rust looks for the file
-├── shop.rs          # contents of `shop`;  contains: pub mod billing;
+├── lib.rs            # contains: pub mod shop;
+├── shop.rs           # contains: pub mod billing;
 └── shop/
-    └── billing.rs   # contents of `shop::billing`
+    └── billing.rs    # contents of crate::shop::billing
 ```
 ::
 
-::code-wrapper{language="rust" filename="src/main.rs"}
-```rust
-mod shop;            // NOT `use shop;` — `mod` creates it, `use` only shortens a path
+**❌ Naive**: Creating `src/utils.rs` and immediately writing `use crate::utils::helper;` fails—Rust ignores undeclared `.rs` files on disk!
 
-fn main() {
-    shop::hello();
-}
-```
-::
-
-::code-wrapper{language="rust" filename="src/shop.rs"}
-```rust
-pub mod billing;
-
-pub fn hello() {
-    println!("hello from shop");
-}
-```
-::
-
-**Tricky**: a file is **not** part of the crate until some `mod name;` line declares it. An undeclared `src/utils.rs` is silently ignored — not even compiled.
-
-## Name Clashes and `as`
+**✅ Pro**: Declare `mod utils;` **once** in its parent (`lib.rs` or `main.rs`) to attach it to the module tree, then `use crate::utils::helper;` anywhere else:
 
 ::code-wrapper{language="rust"}
 ```rust
-// use std::fmt::Result;
-// use std::io::Result;     // error[E0252]: the name `Result` is defined multiple times
+mod shop; // declares & compiles src/shop.rs (do this ONCE)
 
-use std::fmt::Result as FmtResult;
-use std::io::Result as IoResult;
-
-fn a() -> FmtResult { Ok(()) }
-fn b() -> IoResult<()> { Ok(()) }
-
-fn main() {
-    a().unwrap();
-    b().unwrap();
-}
+use crate::shop::total; // creates a local shortcut
 ```
 ::
 
-Grouped and glob imports:
+## Resolving Name Clashes and Grouped Imports
+
+Alias colliding names with `as`, and group shared prefixes cleanly:
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};    // `self` imports `io` itself too
-// use std::collections::*;    // glob — fine in tests and preludes, avoid elsewhere
+use std::fmt::Result as FmtResult;
+use std::io::{self, Result as IoResult, Write};
 ```
 ::
 
-## Private Types in Public Functions
+When using an external crate (`cargo add rand`), remember that calling trait methods requires importing the trait into scope too:
 
 ::code-wrapper{language="rust"}
 ```rust
-mod a {
-    struct Hidden;
-    pub fn make() -> Hidden { Hidden }
-    // warning: type `Hidden` is more private than the item `make`
-}
-
-fn main() {
-    // a::make();     // error: type `Hidden` is private
-}
-```
-::
-
-Make the type `pub` too, or return something public (e.g. `impl Trait`).
-
-## Using External Crates
-
-::code-wrapper{language="bash"}
-```bash
-cargo add rand
-```
-::
-
-::code-wrapper{language="rust"}
-```rust
-use rand::Rng;                      // bring the trait into scope (chapter 16)
-
-fn main() {
-    let n: u32 = rand::thread_rng().gen_range(1..=6);
-    println!("rolled {n}");
-}
+use rand::Rng; // required in scope to call .random_range(...)
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — keep `main.rs` thin; put logic in `lib.rs` so tests and other binaries can use it.
-- **Idiom** — `pub(crate)` for helpers shared inside your crate but not part of the public API.
-- **Idiom** — `pub use` to re-export a clean public path (`mycrate::Thing` instead of `mycrate::internal::deep::Thing`).
-- **Idiom** — private fields + a `new()` constructor to protect invariants.
-- **Debug** — "file not found for module" → check the file name and folder match the `mod` path.
+- **Idiom**: Keep `src/main.rs` tiny (CLI arg parsing + calling `my_crate::run()`) and put real logic in `src/lib.rs` so integration tests and benchmarks can import it.
+- **Idiom**: Default internal helpers to `pub(crate)` rather than `pub` so you don't accidentally commit to semver stability for implementation details.
+- **Idiom**: Organize modules by **domain feature** (`auth`, `billing`, `orders`) rather than technical layer (`models`, `handlers`, `utils`).
+- **Clarity**: Avoid `mod.rs` in new projects; prefer `src/shop.rs` alongside `src/shop/billing.rs` so editor tabs don't all say `mod.rs`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Default** — everything is private unless marked `pub`, including struct fields.
-- **Struct literals** — any private field blocks `Struct { .. }` construction from outside.
-- **Enums** — variants of a `pub enum` are always public.
-- **Files** — a `.rs` file without a matching `mod` declaration is not compiled at all.
-- **`mod` vs `use`** — `mod x;` declares (once); `use` just creates a shortcut.
-- **Name clashes** — two imports with the same name need `as`.
+- **Child sees parent**: A child module (`mod tests` inside `shop.rs`) can read **private** items of its parent module! Privacy walls face *outward* toward parents and outsiders, not inward toward children.
+- **Orphaned files**: An undeclared `src/foo.rs` is not even syntax-checked by `cargo check` until a parent file has `mod foo;`.
+- **`mod foo;` twice**: Writing `mod foo;` in two different files compiles `foo.rs` twice as two separate, incompatible modules with distinct types! Declare `mod` once; share via `use`.
+- **Private-in-public (`E0446`)**: A `pub fn` cannot expose a private struct or error type in its parameter or return signature.
+- **Trait visibility**: Importing a struct does **not** import the traits it implements—`File::write_all` fails until `use std::io::Write;` is in scope.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why is the overdraft protection inside `Account::withdraw` completely ineffective?
 
 ::code-wrapper{language="rust"}
 ```rust
 mod account {
-    pub struct Account {
-        pub balance: i64,
-    }
-
+    pub struct Account { pub balance: i64 }
     impl Account {
-        pub fn withdraw(&mut self, amount: i64) -> Result<(), String> {
-            if amount > self.balance {
-                return Err("insufficient funds".into());
-            }
-            self.balance -= amount;
+        pub fn withdraw(&mut self, amt: i64) -> Result<(), &'static str> {
+            if amt > self.balance { return Err("insufficient funds"); }
+            self.balance -= amt;
             Ok(())
         }
     }
@@ -263,7 +171,6 @@ mod account {
 fn main() {
     let mut acc = account::Account { balance: 50 };
     acc.balance -= 500;
-    println!("{}", acc.balance);
 }
 ```
 ::
@@ -271,34 +178,20 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-Prints `-450`. The `withdraw` check is useless because `balance` is `pub` — any code can change it directly and skip the rule.
+Marking `pub balance: i64` lets any external module construct `Account { balance: -999 }` or mutate `acc.balance -= 500` directly, bypassing `withdraw` entirely (`acc.balance` becomes `-450`).
 
-Make the field private and offer methods:
+Drop `pub` from `balance` and expose a constructor plus a read-only getter:
 
 ::code-wrapper{language="rust"}
 ```rust
 mod account {
     pub struct Account { balance: i64 }
-
     impl Account {
-        pub fn new(balance: i64) -> Self { Account { balance } }
+        pub fn new(balance: u32) -> Self { Self { balance: i64::from(balance) } }
         pub fn balance(&self) -> i64 { self.balance }
-        pub fn withdraw(&mut self, amount: i64) -> Result<(), String> {
-            if amount > self.balance { return Err("insufficient funds".into()); }
-            self.balance -= amount;
-            Ok(())
-        }
     }
 }
 ```
 ::
 
-Now `acc.balance -= 500` is a compile error outside the module.
-
 </details>
-
-## Summary
-
-Modules organize code and draw privacy lines; everything starts private. `mod` declares, `use` shortens paths, `pub use` re-exports. Private fields plus constructors are the main tool for keeping data valid.
-
-Next: Testing.

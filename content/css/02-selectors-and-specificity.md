@@ -7,145 +7,169 @@ tags: ["selectors", "specificity"]
 
 # 02 — Selectors, Specificity & the Cascade Algorithm
 
-**Practice goal** · Make a component easy to override inside an ID selector.
+When five different CSS rules target the exact same button, the browser never guesses — it executes a deterministic tie-breaking algorithm called **the Cascade**. In production codebases, engineers who don't know this tie-breaker accidentally lock components behind `#id` selectors or deep chains like `.nav ul li a.active`, forcing teammates into `!important` hacks. A pro thinks of specificity as a strict **four-column budget `(Inline, ID, Class, Type)`** and knows that browsers actually match selectors **right-to-left**, starting from the target element and walking up the DOM tree.
+
+**Practice goal** · Write low-specificity, override-friendly component selectors using flat classes, `:where()`, and `@layer`.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+Which link color renders on `<div id="app"><a href="/">Home</a></div>`, and why?
 
 ::code-wrapper{language="css"}
 ```css
-:where(#app) a { color: red } a { color: blue }
+:where(#app) a { color: crimson; }
+a { color: royalblue; }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Uses blue. The selector inside where contributes zero specificity.
+The link renders `royalblue`. Everything inside `:where(...)` contributes **`(0,0,0,0)` specificity** — even an `#id` selector! Both rules end up with `(0,0,0,1)` specificity (from `a`), so `a { color: royalblue; }` wins cleanly by appearing later in source order.
 
 </details>
 
-The cascade is an algorithm, not a vibe. When N rules match an element, the engine computes a winner in this order: **origin/importance → cascade layer → specificity → source order → inheritance → initial value**. Misunderstanding any tier produces "why isn't my style applying?" Every selector you write is a specificity budget — spend it flat.
+## The Cascade Tie-Breaker Ladder
 
-## Selector Inventory — with specificity cost
+Whenever multiple declarations set the same property on an element, the browser filters them top-to-bottom until one winner remains:
+
+| Priority Step | Who Wins | Pro Takeaway |
+|---|---|---|
+| **1. Origin & `!important`** | Transition > `!important` (User-Agent > User > Author) > Normal Author > User-Agent | `!important` flips layer precedence too — reserve it strictly for emergency a11y overrides |
+| **2. Cascade `@layer`** | Later `@layer` beats earlier `@layer`; unlayered beats all layers (for normal rules) | Your #1 architectural tool: `utilities` beats `components` without touching specificity |
+| **3. Specificity `(a,b,c,d)`** | Compare columns left-to-right: `(Inline, ID, Class/Attr/Pseudo-class, Type/Pseudo-el)` | Keep almost every rule at `(0,0,1,0)` (a single class) |
+| **4. Source Order** | Last declaration parsed wins when Steps 1–3 tie | Predictable overrides when specificity is flat |
+
+## The 4-Column Specificity Tuple `(a, b, c, d)`
+
+Compare columns strictly left-to-right — **columns never carry over like base-10 decimals** (`(0,0,25,0)` still loses to `(0,1,0,0)`!):
+
+| Selector Example | Tuple `(a,b,c,d)` | Why |
+|---|---|---|
+| `*` or `:where(#app, .card)` | `(0, 0, 0, 0)` | Universal `*` and `:where()` add zero weight |
+| `article` or `::before` | `(0, 0, 0, 1)` | Element types and pseudo-elements (`::after`) count in `d` |
+| `.btn`, `[type="email"]`, `:hover` | `(0, 0, 1, 0)` | Classes, attributes, and pseudo-classes count in `c` |
+| `:is(.card, #hero)` or `:not(#hero)` | `(0, 1, 0, 0)` | `:is()` and `:not()` adopt their **most specific** argument! |
+| `#sidebar` | `(0, 1, 0, 0)` | IDs count in `b` — beats any number of classes |
+| `style="color: red"` | `(1, 0, 0, 0)` | Inline `style` attribute counts in `a` |
+
+### Watch Out: `:is()` vs `:where()` Specificity Hoisting
 
 ::code-wrapper{language="css"}
 ```css
-/* specificity (a,b,c,d): a=style attr, b=ID count, c=class/attr/pseudo-class, d=type/pseudo-element */
-*                  { } /* (0,0,0,0) — universal: matches all, zero specificity. Safe for resets. */
-p                  { } /* (0,0,0,1) — type */
-.highlight         { } /* (0,0,1,0) — class (the production workhorse) */
-[type="text"]      { } /* (0,0,1,0) — attribute selector */
-a[href^="https"]   { } /* (0,0,1,1) — attr + type; ^= starts-with, $= ends-with, *= contains */
-#header            { } /* (0,1,0,0) — ID: avoid for styling (unoverridable by classes) */
-p::before          { } /* (0,0,0,2) — pseudo-element counts as a type */
-p:hover            { } /* (0,0,1,0) — pseudo-class counts as a class */
-:is(.a, #b, p)     { } /* takes the HIGHEST specificity in the list → (0,1,0,1) */
-:where(.a, #b)     { } /* always (0,0,0,0) — zero-specificity grouping, the override-friendly :is */
-:not(.error)       { } /* specificity of the ARGUMENT → (0,0,1,0), not of :not itself */
+/* ❌ :is() takes the HIGHEST argument weight → #promo hoists the whole rule to (0,1,0,1)! */
+:is(.card, #promo) h2 { color: purple; }
+
+/* ✅ :where() zeroes out the wrapper → total specificity stays (0,0,0,1) for h2 */
+:where(.card, #promo) h2 { color: slateblue; }
 ```
 ::
 
-## Combinators — and what they cost the engine
+## Right-to-Left Engine Matching & Combinators
+
+When the browser evaluates `article .card p`, it **does not** find `<article>` and search downward. Its selector engine finds **every `<p>` on the page first** (the rightmost *key selector*), then walks *up* each `<p>`'s ancestors checking for `.card` and `article`.
 
 ::code-wrapper{language="css"}
 ```css
-/* The engine matches RIGHT-TO-LEFT. The rightmost selector is the "key" —
-   the engine finds all key matches, then walks UP the DOM checking ancestors.
-   Deep descendant chains = O(depth) per key match. BEM's flat single-class
-   selectors are O(1) by comparison. */
-article p            { } /* descendant: any <p> at any depth under <article> */
-ul > li              { } /* child: direct children only — tighter, faster */
-h1 + p               { } /* adjacent sibling: the <p> immediately after <h1> */
-h1 ~ p               { } /* general sibling: any <p> after <h1>, not nested */
+/* ❌ Expensive & brittle: matches EVERY <a> in the DOM, then walks 4 levels up */
+.dashboard .main ul li a { text-decoration: none; }
+
+/* ✅ O(1) key match & flat (0,0,1,0) specificity */
+.nav-link { text-decoration: none; }
 ```
 ::
 
-## The Specificity Trap — and the production escape
-
-### Anti-pattern: ID selectors start an arms race
+Use the four combinators intentionally when structural relationships genuinely define the rule:
 
 ::code-wrapper{language="css"}
 ```css
-/* ❌ Once you use #id, classes can NEVER override it. You're forced into !important or more IDs. */
-#sidebar .btn { background: blue; }   /* (0,1,1,0) */
-.btn { background: green; }           /* (0,0,1,0) — loses forever, even with source order */
-.btn.green { background: green; }     /* (0,0,2,0) — still loses: 1 ID > any number of classes */
+.prose p       { margin-block: 1rem; }   /* Descendant: any <p> inside .prose */
+.menu > li     { list-style: none; }     /* Direct child: immediate <li> children only */
+h2 + p         { font-size: 1.125rem; }  /* Next sibling: the <p> right after <h2> */
+.toggle:checked ~ .panel { display: block; } /* Subsequent siblings after .toggle */
 ```
 ::
 
+## Escaping the ID Specificity Trap
+
+### ❌ Naive: Styling with `#id` blocks class modifiers
+
 ::code-wrapper{language="css"}
 ```css
-/* ✓ PRODUCTION — flat class selectors + cascade layers. No IDs for styling. */
-@layer components, overrides;
-@layer components {
-  .sidebar__btn { background: blue; }   /* (0,0,1,0) in `components` layer */
-}
-@layer overrides {
-  .sidebar__btn--green { background: green; }  /* later layer wins regardless of specificity */
-}
+#sidebar .btn { background: slategray; } /* (0,1,1,0) */
+.btn--danger  { background: crimson; }   /* (0,0,1,0) — loses forever to #sidebar! */
 ```
 ::
 
-**Why:** `@layer` makes precedence a *declared order*, not a specificity shootout. A utility in the last layer beats a component in an earlier layer at (0,0,1,0) vs (0,0,10,0) — specificity is irrelevant *across* layers.
-
-## Cascade Layers in Practice — taming third-party CSS
+### ✅ Pro: Flat classes + `@layer` (or `[id="..."]` if HTML is locked)
 
 ::code-wrapper{language="css"}
 ```css
-@layer reset, third-party, base, components, utilities;
-/* third-party (framework, design system) is an EARLY layer → your base/components override it
-   for FREE, no matter how specific their selectors are. The end of !important wars. */
-@layer third-party {
-  @import url("bootstrap.css") layer(framework);  /* if you must @import, scope it to a layer */
-}
+@layer components, modifiers;
+
+@layer components { .sidebar__btn { background: slategray; } }
+@layer modifiers  { .btn--danger  { background: crimson; } }
 ```
 ::
 
-## Inheritance vs Non-Inherited Properties
+If you ever inherit legacy HTML with `<div id="sidebar">` that you cannot edit, `[id="sidebar"]` matches the exact same element at **attribute specificity `(0,0,1,0)`** instead of ID specificity `(0,1,0,0)`!
+
+## Inheritance & Reset Keywords (`inherit`, `initial`, `unset`, `revert`)
+
+Typography properties (`color`, `font-*`, `line-height`, `text-align`) **inherit** down the DOM tree automatically; box properties (`border`, `padding`, `background`, `width`) **do not**.
 
 ::code-wrapper{language="css"}
 ```css
-body { color: #333; border: 1px solid black; }
-/* `color` INHERITS → every descendant text node gets #333 unless overridden.
-   `border` does NOT inherit → only <body> gets a border. */
-.card { border: inherit; }    /* explicitly inherit a non-inherited property */
-.badge { all: revert; }       /* reset EVERYTHING to UA defaults (nuclear) */
-/* unset  = inherit if the property is inheritable, else initial.
-   revert = UA default (not the spec initial — e.g. `display: revert` → inline for <span>).
-   initial = the spec's initial value (display: initial → inline for everything). */
+.callout a { color: inherit; }     /* pull link color from .callout instead of UA blue */
+.plain-btn { all: unset; }         /* ⚠️ wipes UA <button> styles AND display: inline-block */
+.clean-btn { all: revert; }        /* resets to browser UA stylesheet defaults */
+.override  { all: revert-layer; }  /* rolls back to the previous @layer's value! */
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `:where()` for zero-specificity grouping — `.card :where(h1, h2, h3) { }` styles headings inside `.card` at specificity (0,0,1,0), so a single `.prose-h2` class can override it. `:is()` would hoist `h2`'s type specificity into the group.
-- **Idiom**: use BEM (`.block__element--modifier`) to keep every selector at (0,0,1,0) — flat specificity means source order and layers are the only precedence levers, exactly as intended.
-- **Idiom**: reserve IDs for JS hooks (`#submit-btn`) and fragment links, never styling. If you must target an ID, wrap it: `.app #header` is still (0,1,1,0) — better to refactor to a class.
-- **Idiom**: `@layer` is the modern specificity strategy — declare order once, put utilities last, and you never need `!important` or chained selectors for overrides.
+- **Idiom**: Wrap default prose or reset wrappers in `:where()` — e.g., `.prose :where(h2, h3, ul)` keeps specificity at `(0,0,1,0)` so any utility class like `.mt-0` overrides spacing without friction.
+- **Idiom**: Use attribute prefix/suffix matchers for zero-JS link affordances: `a[href^="https://"]:not([href*="itsash.in"])::after` targets external links cleanly.
+- **Architecture**: Fence third-party stylesheets inside an early layer (`@import url("vendor.css") layer(vendor);`) so your own `@layer components` rules always beat vendor selectors regardless of specificity.
+- **Idiom**: Reach for `revert-layer` when cancelling a modifier inside a later `@layer` — unlike `initial` (which sets `display: inline` even on a `<div>`!), `revert-layer` restores the exact value from your earlier `base` or `components` layer.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Specificity is NOT decimal**: (0,0,10,0) does not "roll over" to (0,1,0,0). Ten classes still lose to one ID. Compare each column independently, left-to-right.
-- **`!important` reverses origin but keeps specificity**: two `!important` rules compete by specificity. `#x { color: red !important }` beats `.a.b.c { color: blue !important }`. It's a trap that forces *more* `!important`.
-- **`:not()` takes its argument's specificity**: `:not(.x)` is (0,0,1,0), `:not(#x)` is (0,1,0,0). A `:not()` with an ID inside is an ID-strength selector.
-- **Unlayered rules beat ALL layered rules**: a bare `.btn { }` outside `@layer` beats `.btn { }` in `@layer utilities`. This is the escape hatch — and the reason to layer *everything* or nothing.
-- **Pseudo-elements (`::before`) count as a type** (0,0,0,1); pseudo-classes (`:hover`) count as a class (0,0,1,0). `p::first-line:hover` is (0,0,1,2).
-- **`inherit`/`initial`/`unset`/`revert` are values, not properties**: `color: revert` resets to UA default; `all: unset` nukes everything. `revert` ≠ `initial` for UA-styled elements (`<button>`).
+- **Cascade**: `!important` **inverts `@layer` order**! In normal rules, a later layer beats an earlier layer; with `!important`, an *earlier* layer (`@layer reset`) beats a *later* layer (`@layer utilities`). That ensures defensive resets (like `[hidden] { display: none !important; }`) stay protected.
+- **Specificity**: `:not()` has no weight of its own, **but passes through its argument's weight**. `.btn:not(#primary)` silently jumps to `(0,1,1,0)` because `#primary` is inside `:not()`. Use `.btn:not(:where(#primary))` if you need zero added weight.
+- **Syntax**: One invalid selector in a plain comma list kills the **entire rule**! If an older engine doesn't recognize `.a, :-webkit-unknown`, `.a` is also dropped — whereas `:is(.a, :-webkit-unknown)` uses **forgiving parsing** and keeps `.a` working.
+- **Pseudo-elements**: `::before` and `::after` sit in column `d` `(0,0,0,1)`, while `:hover` and `:focus-visible` sit in column `c` `(0,0,1,0)`, and legacy single-colon `:before` parses identically to `::before`.
+- **Reset Trap**: `display: initial` on a `<div>` does **not** make it `block` — the CSS spec's `initial` value for `display` is `inline`! Always use `display: revert` if you want the browser's default tag behavior (`block` for `<div>`, `table` for `<table>`).
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why do all headings inside `.hero` turn `coral` even on `<h2 class="muted-heading">`?
 
 ::code-wrapper{language="css"}
 ```css
-#sidebar .btn { background: blue; }
-.btn { background: green; }
+:is(.card, #hero-banner) h2 {
+  color: coral;
+}
+
+.muted-heading {
+  color: slategray;
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`#sidebar .btn` is (0,1,1,0); `.btn` is (0,0,1,0). Specificity beats source order, so the button stays blue. Ten `.btn`-class rules stacked later still lose. Fix: remove the ID (`--sidebar` as a class → (0,0,2,0), overridable by adding a class) or use `@layer` to declare precedence by layer, not specificity. The root cause: an ID in a selector makes it unoverridable by the class-based architecture the rest of the codebase uses.
+Even when matching a `.card` element (where `#hero-banner` isn't even present!), `:is(.card, #hero-banner)` takes the specificity of its **heaviest argument** in the list (`#hero-banner` = `(0,1,0,0)`). That makes the first rule `(0,1,0,1)`, which crushes `.muted-heading` `(0,0,1,0)`.
+
+**Fix**: Replace `:is(...)` with `:where(...)` so the grouping wrapper adds `(0,0,0,0)`, or replace `#hero-banner` with a `.hero-banner` class:
+
+::code-wrapper{language="css"}
+```css
+:where(.card, #hero-banner) h2 { color: coral; } /* (0,0,0,1) */
+.muted-heading { color: slategray; }             /* (0,0,1,0) — wins! */
+```
+::
 
 </details>

@@ -7,9 +7,9 @@ tags: ["getting", "started"]
 
 # 01 — Runtime Architecture, Embedding & Execution Model
 
-At a Lua prompt, enter `local price = 4; print(price * 3)` as one line. The local name lives within the submitted chunk. A later interactive line may run as a separate chunk.
+Every piece of Lua code you run — whether a file, a REPL line, or a Redis script — is compiled as a **chunk** into register-based VM bytecode before a single instruction executes. In production software, Lua rarely runs alone; its entire engine is a tiny C library (`liblua`) embedded inside hosts like Neovim, NGINX, or Roblox. A pro pictures every file or string handed to Lua as an anonymous function compiled against an environment table (`_ENV`), giving you complete control over error boundaries, hot-reloading, and security sandboxes.
 
-**Practice goal** · Record the interpreter version beside a failing test.
+**Practice goal** · Compile, isolate, and execute dynamic Lua chunks without crashing the host or leaking globals.
 
 ## Quick prediction
 
@@ -17,402 +17,218 @@ What happens here, and why?
 
 ::code-wrapper{language="lua"}
 ```lua
-print(_VERSION)
+local fn = load("return _VERSION")
+print(type(fn), fn())
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Reports the active interpreter. A second installed binary can run a different language version.
+Prints `function` followed by your active Lua version (such as `Lua 5.4`). `load()` compiles source text into a callable Lua function **without** executing it; calling `fn()` runs the bytecode.
 
 </details>
 
-Lua is a register-based VM that compiles source to bytecode, then executes on a stack-machine. The entire runtime is a C library (`liblua`) — the `lua` executable is a thin 200-line wrapper. Understanding the compilation→execution boundary, the registry, and how chunks are loaded is the difference between "scripting" and engineering with Lua.
+## Installing & Verifying Your Toolchain
 
-## Installation
-
-::code-wrapper{language="bash"}
-```bash
-brew install lua         # macOS — Lua 5.4
-sudo apt install lua5.4  # Debian/Ubuntu
-lua -v                   # Lua 5.4.6  Copyright (C) 1994-2023 Lua.org, PUC-Rio
-
-luajit -v               # LuaJIT 2.1 — drop-in, JIT-compiled, 10-100x faster
-```
-::
+You can run standard PUC-Rio Lua (`lua`, currently 5.4) or LuaJIT (`luajit`, a blazing-fast JIT targeting Lua 5.1 semantics). Always verify which runtime is active before debugging version-specific features.
 
 ::code-wrapper{language="bash"}
 ```bash
-luarocks --version      # package manager: luarocks install lua-cjson
-luacheck --version      # static analyzer: catches globals, shadowing, dead code
+brew install lua luarocks   # macOS (use `sudo apt install lua5.4 luarocks` on Debian/Ubuntu)
+luarocks install luacheck   # static linter that catches accidental globals
+lua -v && luacheck -v
 ```
 ::
 
-## Chunk Compilation & Execution
-
-A **chunk** is the unit of compilation. Lua compiles the entire chunk to bytecode before executing any statement — syntax errors abort before any side effects.
-
-::code-wrapper{language="lua" filename="chunk_demo.lua"}
-```lua
--- loadstring compiles source → bytecode; returns a function (the "main" of the chunk)
--- The returned closure captures the global environment at compile time.
-local chunk = load([[
-  local x = 10          -- local: stored in the closure's upvalue slot
-  y = 20                -- global: writes to _G via the chunk's environment
-  return x + 5
-]])
-
--- load() does NOT execute; it returns a function. Call it to run.
-local ok, result = pcall(chunk)   -- pcall: protected call, catches runtime errors
-print(ok, result)                 -- true   15
-print(y)                          -- 20     (side effect: global created)
-
--- load() with a custom environment (sandbox boundary):
-local env = { print = print, math = math }   -- whitelist only safe globals
-local sandbox = load("print(math.sqrt(16))", "sandbox", "t", env)
-sandbox()                        -- 4.0    — cannot access io, os, debug, _G
-```
-::
+In the interactive REPL (`lua`), note that each line you submit is compiled as its own separate chunk, so a `local` variable declared on one line vanishes on the next unless wrapped in a `do ... end` block:
 
 ::code-wrapper{language="lua"}
 ```lua
--- loadfile: compile a file without executing. nil + error message on failure.
-local fn, err = loadfile("plugin.lua")
+do local price = 4; print(price * 3) end -- 12 (lives inside one chunk)
+```
+::
+
+## Chunk Compilation: `load`, `loadfile`, `dofile`, and `require`
+
+Lua gives you four ways to load code, each with different caching and error behavior:
+
+| Function | Compiles? | Executes Immediately? | Caches Result? | Error Behavior |
+|---|---|---|---|---|
+| `load(str)` | Yes (string) | No — returns function | No | Returns `nil, err_msg` |
+| `loadfile(path)` | Yes (file) | No — returns function | No | Returns `nil, err_msg` |
+| `dofile(path)` | Yes (file) | Yes | No | **Throws uncaught error** |
+| `require(mod)` | Yes (`package.path`) | Yes (once) | Yes (`package.loaded`) | Throws if unprotected |
+
+`load` turns a string into a regular closure. Syntax errors are caught cleanly at compile time before any side effects happen:
+
+::code-wrapper{language="lua"}
+```lua
+local chunk, err = load("local x = 10; return x + 5")
+assert(chunk, err)
+local ok, res = pcall(chunk)
+print(ok, res) -- true  15
+```
+::
+
+### ❌ Naive vs ✅ Pro: Loading External Scripts
+
+Beginners often reach for `dofile()` to load user configs or plugins, which immediately crashes the host process if the file has a syntax typo or runtime bug:
+
+::code-wrapper{language="lua"}
+```lua
+-- ❌ Naive: uncaught syntax or runtime error terminates the host process
+dofile("user_plugin.lua")
+```
+::
+
+Pros separate compilation (`loadfile` in text-only `"t"` mode) from protected execution (`pcall`):
+
+::code-wrapper{language="lua"}
+```lua
+-- ✅ Pro: text-only compile check + protected runtime call
+local fn, compile_err = loadfile("user_plugin.lua", "t")
 if not fn then
-  error("Failed to compile plugin: " .. err)   -- err contains line:col from parser
-end
--- fn is the chunk's main function; call it when ready (deferred execution)
-fn()
-
--- dofile: compile + execute immediately. No error handling — crashes on failure.
-dofile("config.lua")    -- returns the chunk's value (usually discarded)
-
--- require: compile + execute + cache in package.loaded[name]
--- Returns cached value on subsequent calls; never re-executes unless cache cleared.
-local mod = require("mymod")         -- searches package.path
-package.loaded["mymod"] = nil       -- evict from cache
-local mod2 = require("mymod")       -- re-executes the chunk
-```
-::
-
-### Anti-pattern: `dofile` in production
-
-::code-wrapper{language="lua"}
-```lua
--- BAD: dofile has no error handling. A syntax error or runtime error crashes
--- the entire host process. No way to catch, no way to log.
-dofile(user_script)         -- if user_script has a typo → uncaught error → process dies
-
--- GOOD: loadfile + pcall gives compile-time and run-time isolation
-local fn, compile_err = loadfile(user_script)
-if not fn then
-  log_error("Compile failed: " .. compile_err)
-  return
-end
-local ok, runtime_err = pcall(fn)
-if not ok then
-  log_error("Runtime: " .. runtime_err)   -- full error, process survives
+  io.stderr:write("Compile error: ", compile_err, "\n")
+else
+  local ok, run_err = pcall(fn)
+  if not ok then io.stderr:write("Runtime error: ", run_err, "\n") end
 end
 ```
 ::
 
-## The Registry & Global Table (`_G`)
+## Sandboxing Untrusted Code
 
-Every Lua state has a **registry** — a hidden table accessible from C via `LUA_REGISTRYINDEX`. The global table `_G` is stored in the registry under the key `LUA_RIDX_GLOBALS`.
+The 4th argument to `load(chunk, name, mode, env)` replaces the chunk's global lookup table (`_ENV`). Any global not explicitly whitelisted in `env` resolves to `nil`, blocking access to `os.execute`, `io.open`, or `debug`:
 
 ::code-wrapper{language="lua"}
 ```lua
--- _G is just a regular table. All globals are entries in it.
-x = 42
-print(_G.x)                    -- 42
-print(rawget(_G, "x"))          -- 42  (rawget bypasses __index metamethod)
+local safe_env = {
+  print = print,
+  math = { sqrt = math.sqrt, floor = math.floor },
+}
 
--- _G is itself accessible from _G (circular reference)
-print(_G._G._G == _G)           -- true
+local untrusted = "print(math.sqrt(81)); os.exit(1)"
+local fn, err = load(untrusted, "=sandbox", "t", safe_env)
+local ok, run_err = pcall(fn)
+print(ok, run_err) -- prints 9.0, then: false  sandbox:1: attempt to index a nil value (global 'os')
+```
+::
 
--- Enumerate all globals (note: includes standard library tables)
-for name in pairs(_G) do
-  print(name)                   -- print, string, table, math, io, os, _G, ...
-end
+Notice `"t"` as the 3rd argument: it rejects precompiled binary bytecode, closing a classic VM escape vector where crafted bytecode bypasses parser invariants.
 
--- Production: lock down globals to catch typos at runtime
+## The Global Table (`_G`) & Strict Mode
+
+Every Lua state keeps a normal table of globals accessible via `_G`. Forgetting `local` silently pollutes `_G`:
+
+::code-wrapper{language="lua"}
+```lua
+accidental_global = 42
+print(_G["accidental_global"] == 42) -- true
+print(_G._G == _G)                   -- true (_G references itself)
+```
+::
+
+In production apps, attach a metatable to `_G` during startup so typos in variable names fail fast instead of silently returning `nil` or creating globals:
+
+::code-wrapper{language="lua"}
+```lua
 setmetatable(_G, {
-  __index = function(t, k)
-    error("attempt to read undefined global: " .. k, 2)
-  end,
-  __newindex = function(t, k, v)
-    error("attempt to create global: " .. k .. " (use local)", 2)
-  end,
+  __index = function(_, k) error("read undefined global: " .. tostring(k), 2) end,
+  __newindex = function(_, k) error("write global blocked: " .. tostring(k), 2) end,
 })
 ```
 ::
 
-## Standard Library Map
+## Hot-Reloading Modules via `package.loaded`
 
-| Library | Key Functions | When to Use |
-|---|---|---|
-| `string` | `match`, `gsub`, `gmatch`, `format`, `byte`, `char` | Pattern matching, formatting |
-| `table` | `insert`, `remove`, `concat`, `sort`, `move`, `pack`, `unpack` | Array/dict manipulation |
-| `math` | `random`, `randomseed`, `floor`, `ceil`, `huge`, `maxinteger` | Math operations |
-| `io` | `open`, `read`, `write`, `lines`, `popen`, `stderr` | File I/O |
-| `os` | `time`, `date`, `clock`, `exit`, `getenv`, `execute` | OS interface |
-| `debug` | `traceback`, `getinfo`, `getlocal`, `setlocal`, `sethook` | Introspection, profiling |
-| `coroutine` | `create`, `resume`, `yield`, `status`, `wrap` | Cooperative multitasking |
-| `utf8` | `codes`, `codepoint`, `len`, `char`, `offset` | UTF-8 (Lua 5.3+) |
-| `package` | `loaded`, `path`, `cpath`, `searchpath`, `preload` | Module system |
+`require("my.mod")` searches `package.path`, runs the file once, and caches its return value in `package.loaded["my.mod"]`. Clearing that cache slot forces the next `require` to reload from disk — handy for live game AI or Neovim plugin development:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Localize hot-path standard library functions: global lookup → local upvalue
--- This is the single most impactful micro-optimization in Lua.
-local sformat = string.format    -- 3x faster than string.format on hot paths
-local tinsert  = table.insert    -- avoids _G.table.insert chain per call
-local mrandom = math.random
-
-local function generate_uuid()
-  return sformat("%04x%04x", mrandom(0, 0xFFFF), mrandom(0, 0xFFFF))
+local function hot_reload(mod_name)
+  package.loaded[mod_name] = nil
+  return require(mod_name)
 end
 ```
 ::
 
-## The `arg` Table & Command-Line Interface
+## Command-Line Arguments (`arg`) & Bytecode (`luac`)
 
-::code-wrapper{language="lua" filename="cli.lua"}
-```lua
--- arg[0] = script name, arg[1..n] = command-line args, arg[-n..-1] = interpreter args
-print(arg[0])          -- "cli.lua" (script path)
-print(arg[-1])        -- "lua" (interpreter name, when invoked as `lua cli.lua`)
-
--- Production argument parser: no external deps, handles flags + values
-local function parse_args(args)
-  local opts, positional = {}, {}
-  local i = 1
-  while i <= #args do
-    local arg = args[i]
-    if arg:sub(1, 2) == "--" then
-      local name, value = arg:match("^%-%-([%w_-]+)=?(.*)$")
-      if value == "" and args[i + 1] and not args[i + 1]:match("^%-") then
-        value = args[i + 1]; i = i + 1     -- --flag value
-      else
-        value = value == "" and true or value  -- --flag (boolean) or --flag=val
-      end
-      opts[name] = value
-    else
-      positional[#positional + 1] = arg
-    end
-    i = i + 1
-  end
-  return opts, positional
-end
-
-local opts, args_rest = parse_args(arg)
-print(opts.verbose, opts.output, args_rest[1])
--- $ lua cli.lua --verbose --output=result.txt input.txt
--- true    result.txt    input.txt
-```
-::
-
-## Embedding Boundary: Lua State as a Sandbox
+When invoked from a shell as `lua script.lua --port 8080`, Lua populates a global `arg` table where `arg[0]` is `"script.lua"`, `arg[-1]` is `"lua"`, and `arg[1..n]` hold positional arguments:
 
 ::code-wrapper{language="lua"}
 ```lua
--- load() with a custom environment creates a sandboxed execution context.
--- The chunk can ONLY access what's in the env table. This is how game engines,
--- Neovim, and Redis isolate untrusted scripts.
-
-local function create_sandbox()
-  local env = {}
-  -- Whitelist safe standard library functions
-  env.print    = print
-  env.pairs    = pairs
-  env.ipairs   = ipairs
-  env.tostring = tostring
-  env.tonumber = tonumber
-  env.type     = type
-  env.error    = error
-  env.assert   = assert
-  env.select   = select
-  env.unpack   = table.unpack
-  env.string   = { format = string.format, sub = string.sub, len = string.len }
-  env.math     = { floor = math.floor, ceil = math.ceil, random = math.random }
-  env.table    = { insert = table.insert, remove = table.remove, concat = table.concat }
-  -- NO io, os, debug, require, loadfile, dofile, load — cannot escape
-  return env
+for i = 1, #arg do
+  print(i, arg[i])
 end
-
-local function run_untrusted(code_str)
-  local fn, err = load(code_str, "user_code", "t", create_sandbox())
-  if not fn then return false, "compile: " .. err end
-  local ok, result = pcall(fn)
-  if not ok then return false, "runtime: " .. result end
-  return true, result
-end
-
--- Even if the user code tries:  os.execute("rm -rf /")
--- → attempt to index nil value (global 'os')  → caught, sandbox holds
 ```
 ::
 
-## Hot-Reload via `package.loaded` Eviction
-
-::code-wrapper{language="lua"}
-```lua
--- Production hot-reload: evict a module from cache, re-require, preserve state
-local function reload_module(name, state_preserver)
-  local old = package.loaded[name]
-  local preserved_state = state_preserver and state_preserver(old) or {}
-  package.loaded[name] = nil          -- evict: next require re-executes the chunk
-  local new = require(name)           -- fresh module table
-  if state_preserver then
-    state_preserver(new, true, preserved_state)  -- restore state into new module
-  end
-  return new, old
-end
-
--- Usage: reload a game system without restarting the process
-local GameAI = require("game.ai")
--- ... modify game/ai.lua on disk ...
-GameAI = reload_module("game.ai", function(mod, is_restore, state)
-  if not is_restore then return { current_target = mod.current_target } end
-  mod.current_target = state.current_target  -- restore into fresh module
-end)
-```
-::
-
-## `luac` — Bytecode Compiler & Inspector
+To inspect the VM instructions Lua generates for your script without running it, use `luac -l`:
 
 ::code-wrapper{language="bash"}
 ```bash
-luac -o compiled.out script.lua    # precompile to bytecode (faster startup)
-luac -l script.lua                  # disassemble: list bytecode instructions
-luac -l -l script.lua               # full disassembly with constants & upvalues
-```
-::
-
-::code-wrapper{language="lua"}
-```lua
--- Precompiled chunks load faster (skip parse step) but are NOT portable across
--- Lua versions or architectures. Distribute source for portability; precompile
--- for startup-critical embedded deployments.
-local f = loadfile("compiled.out")  -- loadstring/loadfile accept bytecode too
-f()
+luac -l -p script.lua   # -l lists VM opcodes; -p parses/compiles without writing luac.out
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**Localize standard library functions in hot paths**: `local sformat = string.format` turns a global table lookup into a fast upvalue reference. Measurable on any profile.
+- **Performance**: Localize hot standard-library functions at the top of performance-critical modules so the VM reads a fast local register/upvalue instead of doing two hash lookups (`_G["string"]["format"]`) per iteration.
 
 ::code-wrapper{language="lua"}
 ```lua
--- In a tight loop doing 10M string formats:
--- Global:     string.format(...)   →  _G → string → format  (2 hash lookups)
--- Localized:  local sfmt = string.format; sfmt(...)  → upvalue (direct pointer)
+local sformat, mrandom = string.format, math.random
+local function short_id() return sformat("%04x%04x", mrandom(0, 0xffff), mrandom(0, 0xffff)) end
 ```
 ::
 
-**Use `load()` with `mode` parameter to prevent bytecode injection**: `load(src, name, "t")` only accepts text, never bytecode — defends against precompiled malicious chunks.
-
-::code-wrapper{language="lua"}
-```lua
-local fn = load(user_input, "user", "t")   -- "t" = text only, "b" = bytecode, "bt" = both
-```
-::
-
-**`debug.getinfo(1, "Sl")` gives source + line for error reporting**: Build structured error objects with location info.
-
-::code-wrapper{language="lua"}
-```lua
-local function err_at(level, msg)
-  local info = debug.getinfo(level + 1, "Sl")  -- +1 to skip this function
-  return string.format("%s:%d: %s", info.source, info.currentline, msg)
-end
-```
-::
+- **Security**: Always pass `"t"` (text-only mode) to `load` and `loadfile` whenever input comes from users, network sockets, or mod directories. The default `"bt"` accepts raw binary bytecode.
+- **Debug**: Prefix chunk names in `load(src, "=my_plugin", "t", env)` with `"="` so stack traces print clean `my_plugin:12:` locations instead of `[string "my_plugin"]:12:`.
+- **Portability**: Ship `.lua` source files rather than `luac` bytecode files. Lua bytecode is tied to the exact Lua minor version and CPU endianness/word size.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`load()` inherits `_ENV` at compile time, not call time**: Changing `_ENV` after `load()` has no effect. Pass the environment as the 4th arg to `load()`.
+- **Sandbox leak via shared sub-tables**: Putting `string = string` inside a sandbox `env` exposes the **real** `string` table; untrusted code can overwrite `string.gsub` for the entire host VM, or inspect `getmetatable("")`. Always copy only needed functions into a fresh table (`string = { sub = string.sub }`).
+- **`load()` binds `_ENV` at compile time, not call time**: Reassigning `_ENV` after `load("x = 1")` does **not** redirect `x`; `load` without an explicit 4th argument always binds the global `_G` stored in the VM registry.
 
 ::code-wrapper{language="lua"}
 ```lua
-local fn = load("x = 1")    -- compiles with _ENV = _G
-_ENV = {}                    -- too late — fn already bound to _G
-fn()
-print(x)                     -- 1 (wrote to _G, not the new _ENV)
+local fn = load("leaked = 99") -- bound to _G right now
+do
+  local _ENV = {}              -- only affects code compiled inside this block
+  fn()
+end
+print(_G.leaked)               -- 99 (still wrote to _G!)
 ```
 ::
 
-**`dofile` does not search `package.path`**: It takes a literal file path. `require` searches `package.path` with `?` substitution. Don't mix them.
+- **Double side-effects on hot-reload**: Evicting `package.loaded[name] = nil` only clears the cache pointer. If the old module registered timers, event listeners, or global hooks when loaded, re-requiring registers them a **second** time unless you tear down old hooks first.
+- **`dofile` ignores `package.path`**: `dofile("utils.lua")` looks relative to the current working directory, whereas `require("utils")` searches `package.path` templates (`?.lua;?/init.lua`).
 
-**`require` caches the return value, not the side effects**: If a module has side effects (registering callbacks) and you evict + re-require, side effects fire again — can cause double-registration bugs.
+## 🔍 Spot the Bug
 
-::code-wrapper{language="lua"}
-```lua
--- module_with_side_effects.lua
-local M = {}
-hooks["on_tick"] = function() ... end   -- side effect: modifies global hooks
-return M
-
--- Evicting and re-requiring runs the hook registration AGAIN:
-package.loaded["module_with_side_effects"] = nil
-require("module_with_side_effects")      -- hooks["on_tick"] now registered twice
-```
-::
-
-**`loadfile` returns `nil` for both missing file and syntax errors**: Always check the second return value.
+A developer builds a sandbox for player-authored calculator formulas, assuming `env` snapshots values at compile time. What does this print, and where is the subtle mutation bug?
 
 ::code-wrapper{language="lua"}
 ```lua
-local fn, err = loadfile("missing.lua")
--- fn == nil, err == "missing.lua: No such file or directory."
--- Don't just check fn — the error message tells you if it's missing vs malformed
-```
-::
+local base_math = { pi = 3.14159 }
+local env = { math = base_math }
 
-**Bytecode is not stable across versions**: A `.out` compiled with Lua 5.3 won't load in 5.4. Always ship source unless you control the exact runtime.
-
-## 🧠 Spot the Bug
-
-What does this print?
-
-::code-wrapper{language="lua"}
-```lua
-local env = { x = 100 }
-local fn = load("return x + 1", "test", "t", env)
-print(fn())
-env.x = 200
-print(fn())
+local run_player = load("math.pi = 0; return Tax + 1", "=calc", "t", env)
+env.Tax = 100
+print(run_player(), base_math.pi)
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Prints `101` then `201`.
+It prints `101   0`.
 
-`load()` compiles with the provided `env` table as the chunk's `_ENV`. The closure captures a reference to the **same table** — it doesn't snapshot values. So when `env.x` changes, the next call sees the updated value. This is because `x` in the chunk is a global lookup into `_ENV` (the env table), evaluated at call time, not compile time.
-
-If you wanted a snapshot, you'd need to pass `x` as a parameter or upvalue, not via the environment table.
-
-</details>
-
-## 🔍 Spot the Bug II
-
-::code-wrapper{language="lua"}
-```lua
-local sandbox = { print = print }
-local fn = load("print('hello'); os.exit(1)", "test", "t", sandbox)
-fn()
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-It errors with: `attempt to index a nil value (global 'os')`.
-
-The sandbox env table only has `print`. When the chunk tries `os.exit(1)`, Lua looks up `os` in the env table, finds `nil`, then tries to index it (`nil.exit`) — which throws. The sandbox **holds** — `os.exit` never runs. This is exactly the security property you want. But if you had accidentally put `os = os` in the env, the script could call `os.execute("rm -rf /")`. Audit every key you whitelist.
+There are two critical lessons here:
+1. `env` is captured **by table reference**, not snapshotted. Setting `env.Tax = 100` after `load()` is visible when `run_player()` executes `Tax + 1` (`101`).
+2. Because `env.math` points directly to `base_math` without cloning or read-only protection, the untrusted script overwrote `base_math.pi = 0` for every future script sharing `base_math`! Fix it by giving each sandbox a shallow copy of whitelisted library tables (`math = { pi = base_math.pi }`).
 
 </details>

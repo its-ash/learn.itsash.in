@@ -7,173 +7,151 @@ tags: ["css", "variables"]
 
 # 15 — CSS Variables: Custom Properties as the Theming Engine
 
+CSS custom properties (`--*`) look like Sass `$variables` on the surface, yet they work nothing alike: Sass variables vanish at build time, whereas CSS custom properties live **inside the browser's live DOM cascade**—inheriting down subtrees, switching automatically inside `@media` or `[data-theme]`, and responding in a single frame to JavaScript `setProperty()` updates. Under the hood, unregistered `--*` tokens store raw token streams without knowing whether they will eventually feed `color`, `padding`, or `calc()`, deferring type validation until **computed-value time** on each consuming property. Understanding that deferred resolution—and how `@property` upgrades tokens with real types—unlocks bulletproof design-system theming.
+
 **Practice goal** · Handle both a missing token and an invalid length token.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+What text color does `<p>` render with when its parent `<body>` has `color: navy`?
 
 ::code-wrapper{language="css"}
 ```css
-p { --ink: 12px; color: var(--ink, red); }
+p { --ink: 12px; color: var(--ink, crimson); }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Inherits color. The variable exists so the fallback is skipped even though the substituted color is invalid.
+**`navy` (inherited from `<body>`)—NOT `crimson`!** Because `--ink` *is* defined (`12px`), `var(--ink, crimson)` discards the `crimson` fallback and substitutes `color: 12px`. Only then does the engine realize `12px` is illegal for `color`, making the declaration **Invalid at Computed-Value Time (IACVT)**—which resets `color` to `unset` (`inherit` for inherited properties like `color`, `initial` for non-inherited ones like `padding`).
 
 </details>
 
-CSS custom properties (`--name`) are real properties that cascade, inherit, and are readable/writable from JS at runtime. They are *not* preprocessor text substitution. This is what makes them the theming engine: change a variable on `:root`, and every consumer re-paints in one frame.
+## Three-Tier Design Token Architecture & Scoped Overrides
 
-## Defining and Using — with fallback semantics
+Production design systems layer custom properties into three tiers so swapping a theme or overriding one card variant never touches component rules:
 
-::code-wrapper{language="css"}
-```css
-:root {
-  --primary: #3498db;
-  --spacing: 1rem;
-  --radius: 8px;
-}
-.button {
-  background: var(--primary);
-  padding: var(--spacing);
-  border-radius: var(--radius);
-  color: var(--text-color, #333);  /* fallback: used ONLY if --text-color is UNSET, not if it's invalid */
-}
-```
-::
-
-## The Cascade — variables inherit and cascade
-
-::code-wrapper{language="css"}
-```css
-:root { --color: blue; }              /* global — every descendant inherits */
-.card { --color: red; }               /* .card and descendants see red; others still blue */
-.card .title { color: var(--color); } /* red (inherits from .card) */
-.other { color: var(--color); }       /* blue (inherits from :root) */
-/* Variables follow the normal cascade: later/more-specific rules override. They are
-   NOT static text substitution — they're real properties that inherit and cascade. */
-```
-::
-
-## The Invalid-Value Trap — fallback ≠ invalid
-
-::code-wrapper{language="css"}
-```css
-:root { --gap: 10; }  /* unitless — invalid when used in padding */
-.box { padding: var(--gap); }  /* var(--gap) → "10" → padding: 10 → INVALID → property set to INITIAL (0) */
-/* ⚠️ The fallback in var(--gap, 10px) applies ONLY if --gap is UNSET, NOT if its value is invalid.
-   An invalid variable value makes the WHOLE property invalid → it goes to initial/inherited, not the fallback. */
-```
-::
-
-### Anti-pattern: missing unit in a variable value
-
-::code-wrapper{language="css"}
-```css
-/* ❌ --gap: 10 (no unit) → padding: 10 is invalid → padding becomes 0 (initial), not the fallback */
-:root { --gap: 10; }
-.box { padding: var(--gap); }
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ Give the variable a unit, or multiply by 1px in calc(). */
-:root { --gap: 10px; }
-.box { padding: var(--gap); }  /* 10px */
-/* or */
-:root { --gap: 10; }
-.box { padding: calc(var(--gap) * 1px); }  /* 10px — adds the unit at use-site */
-```
-::
-
-## Theming — light/dark with `prefers-color-scheme` + `data-theme`
+1. **Primitive palette** (`--blue-600`): Raw `oklch()` / `px` scale values—never referenced directly inside components.
+2. **Semantic tokens** (`--c-surface`, `--c-accent`): Intent-based aliases that flip automatically via `light-dark()` or `[data-theme="dark"]`.
+3. **Component tokens** (`--btn-bg`): Scoped hooks defaulting to semantic tokens (`var(--_bg, var(--c-accent))`).
 
 ::code-wrapper{language="css"}
 ```css
 :root {
-  --bg: #fff; --fg: #333; --primary: #3498db;
+  color-scheme: light dark; /* unlocks native light-dark() + themed scrollbars & form controls */
+  --c-canvas: light-dark(oklch(0.985 0.003 250), oklch(0.16 0.01 250));
+  --c-surface: light-dark(oklch(1 0 0), oklch(0.21 0.012 250));
+  --c-ink: light-dark(oklch(0.2 0.01 250), oklch(0.94 0.005 250));
 }
-@media (prefers-color-scheme: dark) {  /* system preference */
-  :root { --bg: #1a1a1a; --fg: #eee; --primary: #5dade2; }
-}
-[data-theme="dark"] {  /* manual toggle override (wins via attribute specificity) */
-  --bg: #1a1a1a; --fg: #eee; --primary: #5dade2;
-}
-body { background: var(--bg); color: var(--fg); }  /* one rule, themed by variables */
+[data-theme="light"] { color-scheme: light; } /* 1-line manual toggle override! */
+[data-theme="dark"]  { color-scheme: dark; }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// Toggle theme at runtime — set the attribute, CSS variables update, page re-paints. No reload.
-document.documentElement.setAttribute('data-theme', 'dark');
-// Persist + respect system preference on load:
-const saved = localStorage.getItem('theme');
-if (saved) document.documentElement.setAttribute('data-theme', saved);
-```
-::
+Setting `color-scheme: light` or `dark` on `[data-theme]` flips **every `light-dark()` token across the entire app** without duplicating a second `:root` block of dark variables!
 
-## JS ↔ CSS Bridge — `setProperty` / `getPropertyValue`
+## The Invalid-at-Computed-Value-Time (IACVT) Trap
 
-::code-wrapper{language="javascript"}
-```javascript
-// Read
-const primary = getComputedStyle(document.documentElement).getPropertyValue('--primary').trim();
-// Set globally
-document.documentElement.style.setProperty('--primary', '#ff0000');
-// Set per-element (scoped to that element + descendants)
-el.style.setProperty('--x', `${pointerX}px');
-// CSS: transform: translateX(var(--x)) — JS drives the value, CSS owns the logic.
-```
-::
+Unlike standard CSS cascade fallbacks (where `color: red; color: 12px;` discards `12px` at parse time and keeps `red`), the browser **cannot know at parse time** that `color: var(--ink)` will fail! By the time `var(--ink)` substitutes at computed-value time, earlier `color: red` rules in the cascade have **already been discarded**.
 
-## Responsive Tokens — redefining in `@media`
+### ❌ Naive: Expecting Parse-Time Cascade Fallback or Unitless Lengths
 
 ::code-wrapper{language="css"}
 ```css
-:root { --spacing: 1rem; }
-@media (min-width: 768px) { :root { --spacing: 2rem; } }  /* token becomes responsive */
-.container { padding: var(--spacing); }  /* 1rem mobile, 2rem tablet+ — no per-use-site media queries */
-/* You CANNOT use var() inside @media conditions: @media (min-width: var(--break)) is invalid.
-   But you CAN redefine variables INSIDE @media blocks (as above). */
+:root { --space: 16; } /* unitless number */
+.box {
+  padding: 1rem;
+  padding: var(--space, 24px); /* ❌ substitutes padding: 16 -> IACVT -> padding resets to 0px! */
+}
+```
+::
+
+### ✅ Pro: Explicit Units (or `calc(var(--n) * 1px)`) + Typed `@property`
+
+::code-wrapper{language="css"}
+```css
+@property --space {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 16px;
+}
+:root { --space: 16; } /* rejected AT PARSE TIME because "16" violates <length>; keeps 16px! */
+.box  { padding: var(--space); }
+```
+::
+
+**Why**: Registering a token with `@property` teaches the CSS parser its exact grammar (`<length>`, `<color>`, `<number>`, `<angle>`). Invalid assignments like `--space: 16` are rejected early instead of poisoning downstream properties into `0px`, **and** typed variables become smoothly animatable inside `@keyframes` and `transition` (e.g., animating a gradient's `--angle` or `--stop-color`)!
+
+## The Inheritance Performance Trap on `:root` & `*`
+
+Custom properties inherit down the entire DOM tree by default. Two patterns silently cause expensive style recalculations:
+
+1. **Mutating `:root` on `pointermove` / `scroll`**: Setting `document.documentElement.style.setProperty('--mouse-x', ...)` at 120Hz invalidates inherited styles across **all 3,000+ DOM nodes** on the page! Scope rapidly changing JS coordinates strictly to the lowest leaf element (`card.style.setProperty('--x', ...)`), and register non-inheriting dynamic properties with `inherits: false`.
+2. **Inheritance Breaking Component Defaults**: If `.parent` sets `--card-bg: navy`, an inner nested `.card` expecting its own fallback `var(--card-bg, white)` inherits `navy` from `.parent` unless `.card` resets `--card-bg: initial` (or uses `@property` with `inherits: false`).
+
+::code-wrapper{language="javascript"}
+```javascript
+// Scope pointer-tracking variables to the target card—NEVER documentElement!
+card.addEventListener("pointermove", (e) => {
+  const rect = e.currentTarget.getBoundingClientRect();
+  e.currentTarget.style.setProperty("--spot-x", `${e.clientX - rect.left}px`);
+  e.currentTarget.style.setProperty("--spot-y", `${e.clientY - rect.top}px`);
+});
+```
+::
+
+::code-wrapper{language="css"}
+```css
+@property --spot-x { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --spot-y { syntax: "<length>"; inherits: false; initial-value: 0px; }
+```
+::
+
+## Responsive Tokens Inside `@media`
+
+You **cannot** use `var()` inside `@media` query conditions (`@media (width >= var(--bp-md))` is invalid because `:root` styles depend on `@media`, which would create a circular dependency!). Flip the mental model: redefine the **tokens** inside `@media`, and every component automatically adapts without component-level media queries.
+
+::code-wrapper{language="css"}
+```css
+:root { --grid-cols: 1; --gutter: 1rem; }
+@media (width >= 48rem) { :root { --grid-cols: 3; --gutter: 1.5rem; } }
+
+.dashboard { display: grid; grid-template-columns: repeat(var(--grid-cols), minmax(0, 1fr)); gap: var(--gutter); }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: design tokens on `:root` (`--color-primary`, `--space-md`, `--radius`) — change one value, the whole UI updates in one paint. This is the modern theming foundation.
-- **Idiom**: `data-theme` attribute + CSS variables for manual theme toggles — instant, no reload. Persist in `localStorage`, respect `prefers-color-scheme` on first load.
-- **Idiom**: JS↔CSS bridge via custom properties — JS sets `el.style.setProperty('--x', '100px')`, CSS uses `transform: translateX(var(--x))`. JS drives values, CSS owns the presentation logic (overridable by classes).
-- **Idiom**: redefine variables in `@media` for responsive tokens — the token adapts, every use-site updates. No per-component media queries.
-- **Idiom**: `var(--name, fallback)` for robustness — the fallback applies if the variable is *unset*. Useful for components that should work even if the consumer didn't define the token.
+- **Idiom**: Combine `:root { color-scheme: light dark; }` with `light-dark(lightVal, darkVal)` so OS preference AND manual `[data-theme="dark"] { color-scheme: dark; }` switches share a single non-duplicated token list.
+- **Idiom**: Prefix private component-internal variables with an underscore (`--_pad: var(--btn-pad, 0.75rem)`) to signal public theming tokens (`--btn-pad`) vs local implementation math (`--_pad`).
+- **Idiom**: Use the **space-toggle** or `@container style(--variant: danger)` query when one semantic token controls multiple distinct CSS properties on a component variant.
+- **Performance**: Always set `inherits: false` inside `@property` for per-element animation or pointer variables (`--spot-x`, `--spin-angle`) so updates don't walk the descendant DOM subtree.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Invalid variable values make the *property* invalid, not the fallback**: `--gap: 10` (no unit) + `padding: var(--gap)` → `padding` invalid → `initial` (0). The fallback only applies if the variable is *unset*.
-- **Variables are for VALUES only**: `var(--prop): red` (property name) and `.var(--cls)` (selector) don't work. No variable in media query conditions either.
-- **`var()` in shorthand can invalidate the whole shorthand**: `margin: var(--gap) var(--gap2)` — if either is invalid, the whole `margin` is invalid.
-- **URLs in variables**: `--img: url("x.png")` then `background: var(--img)` works. But `--url: "x.png"` then `background: url(var(--url))` doesn't (can't use `var()` inside `url()`).
-- **`!important` on variables**: `--primary: blue !important` makes the *variable* important (harder to override). Rarely needed; avoid.
-- **CSS variables are case-sensitive**: `--Color` ≠ `--color`. Stick to kebab-case (`--primary-color`).
-- **Initial value is guaranteed-invalid (unset)**: `var(--undefined)` with no fallback makes the property invalid → initial/inherited.
+- **`url(var(--path))` is a syntax error**: In the CSS tokenizer, legacy unquoted `url(...)` parses as a single raw `url-token` rather than a function call, so `url(var(--img))` fails! Store the entire `url("/bg.avif")` inside the variable (`--bg-img: url("/bg.avif"); background-image: var(--bg-img);`).
+- **`--foo: initial` makes `--foo` guaranteed-invalid (unset!)**: Setting `--brand: initial` resets the variable to the empty guaranteed-invalid state, which triggers `var(--brand, fallback)` fallbacks on children (useful for resetting leaked inherited variables!).
+- **Cyclic references reset BOTH variables to guaranteed-invalid**: Writing `--a: var(--b); --b: var(--a);` detects the cycle at computed-value time and marks both unset.
+- **Custom properties are strictly case-sensitive**: Unlike standard CSS properties (`COLOR` === `color`), `--Brand` and `--brand` are two completely separate variables!
+- **One bad `var()` kills an entire shorthand**: In `border: 1px solid var(--missing-without-fallback)`, if `--missing-without-fallback` is unset, the entire `border` shorthand becomes IACVT—wiping out `1px` and `solid` too.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does `.card` render with **zero border at all** instead of falling back to the `2px solid black` declaration right above it?
 
 ::code-wrapper{language="css"}
 ```css
-:root { --gap: 10; }
-.box { padding: var(--gap); }
+.card {
+  border: 2px solid black;
+  border: 2px solid var(--accent-border); /* --accent-border is never defined anywhere */
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`--gap: 10` is unitless. `padding: var(--gap)` resolves to `padding: 10` — invalid (lengths need a unit: `10px`, `10rem`). When `var()` resolves to an invalid value, the *whole property* is invalid → `padding` is set to its `initial` value (0), not a fallback. The fallback only applies if the variable is *unset* (`var(--undefined, 10px)`), not if its value is invalid. Fix: give `--gap` a unit (`--gap: 10px`), or multiply by `1px` in calc (`calc(var(--gap) * 1px)`). Always include units in variable values used as lengths.
+Cascade resolution happens **before** custom-property substitution! At parse time, `border: 2px solid var(--accent-border)` is syntactically valid, so the cascade **throws away** the earlier `border: 2px solid black`. Later, at computed-value time, `--accent-border` resolves as undefined with no fallback, making the entire `border` declaration **Invalid at Computed-Value Time (IACVT)**—which resets `border` to its initial value (`none`), **not** the discarded `2px solid black` rule! Fix it by putting the fallback inside `var()`: `border: 2px solid var(--accent-border, black);`.
 
 </details>

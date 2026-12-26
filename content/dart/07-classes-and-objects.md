@@ -7,6 +7,8 @@ tags: ["classes", "objects"]
 
 # Dart — Classes, Sealed Hierarchies & Mixin Composition
 
+Dart's object model blends nominal single inheritance with compile-time `const` canonicalization, algebraic `sealed` type hierarchies, linearized mixins, and zero-cost static extensions. Mastering these building blocks lets you eliminate invalid states at compile time in domain models and rebuild Flutter UI trees with near-zero heap allocation. Under the hood, a pro pictures every regular class as **an implicit interface**, every `const` instance as a deduplicated pointer in the VM's constant pool, and every `with` clause as a compiler-synthesized superclass chain resolved strictly from left to right.
+
 **Practice goal** · Reject February 29 in a non-leap year.
 
 ## Quick prediction
@@ -15,399 +17,194 @@ What happens here, and why?
 
 ::code-wrapper{language="dart"}
 ```dart
-print(DateTime(2024, 2, 30).day);
+print(DateTime(2025, 2, 29));
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 1. The constructor normalizes overflow into March. Validate input by comparing components.
+Prints `2025-03-01 00:00:00.000` without throwing! Dart's `DateTime` generative constructor normalizes out-of-range calendar fields by rolling overflow into the next month. To validate strict calendar dates in a factory constructor, compare `dt.year == y && dt.month == m && dt.day == d` after construction.
 
 </details>
 
-## Const Constructors — Canonicalization & Immutability
+## `const` Constructors, Canonicalization & Value Equality
+
+A `const` constructor requires every field to be `final` and has no runtime body. When invoked in a `const` context, the compiler interns identical instances into a single canonical object in read-only memory (`identical(a, b) == true`).
+
+However, non-`const` allocations create distinct heap objects—and Dart's default `==` checks **object identity**, not field values!
+
+**❌ Naive Beginner Snippet — Missing `==` and `hashCode` on Value Objects**
 
 ::code-wrapper{language="dart"}
 ```dart
-// A const constructor creates compile-time constant instances.
-// Requirements: all fields final, no body, all constructor params const-eligible.
-// Benefit: canonicalization — identical const instances are the SAME object.
+class Money {
+  final int cents;
+  const Money(this.cents);
+}
 
-class Color {
-  final int r, g, b;
-  const Color(this.r, this.g, this.b);
+print(Money(500) == Money(500)); // false! Different heap instances
+print({Money(500), Money(500)}.length); // 2! Duplicate entries in Set/Map
+```
+::
 
-  // Static const instances — shared everywhere, zero allocation.
-  static const red = Color(255, 0, 0);
-  static const green = Color(0, 255, 0);
-  static const blue = Color(0, 0, 255);
+**✅ Pro Fix — Override `==` & `Object.hash` Together (or Use a Record)**
+
+::code-wrapper{language="dart"}
+```dart
+class Money {
+  final int cents;
+  final String currency;
+  const Money(this.cents, this.currency);
 
   @override
   bool operator ==(Object other) =>
-      other is Color && r == other.r && g == other.g && b == other.b;
+      identical(this, other) ||
+      (other is Money && cents == other.cents && currency == other.currency);
 
   @override
-  int get hashCode => Object.hash(r, g, b);
-}
-
-void main() {
-  const a = Color(255, 0, 0);
-  const b = Color(255, 0, 0);
-  print(identical(a, b));  // true — same object (canonicalized at compile time)
-  print(a == b);           // true — value equality (overridden)
-
-  final c = Color(255, 0, 0);  // non-const — runtime allocation
-  final d = Color(255, 0, 0);  // non-const — another allocation
-  print(identical(c, d));  // false — distinct heap objects
-  print(c == d);           // true — value equality (overridden)
-
-  // const in a non-const context: `const Color(...)` is always canonicalized,
-  // `Color(...)` (no const) always allocates. Use const for fixed values.
+  int get hashCode => Object.hash(cents, currency);
 }
 ```
 ::
 
-### The Value Equality Trap
+**Why**: Hash-based collections (`Set`, `Map`) probe buckets via `hashCode` first and confirm hits via `==`. Checking `identical(this, other)` short-circuits `const` canonicalized instances in `O(1)`, while `Object.hash` mixes field hashes consistently across VM runs.
+
+## `sealed` Hierarchies & Dart 3 Class Modifiers
+
+Dart 3 introduced explicit class modifiers to lock down library boundaries and unlock algebraic data types:
+
+| Modifier | Construct? | `extends` Outside Library? | `implements` Outside Library? | Exhaustive `switch`? |
+|---|---|---|---|---|
+| `sealed` | No (implicitly abstract) | No | No | **Yes** |
+| `final` | Yes | No | No | No |
+| `interface` | Yes | No | Yes | No |
+| `base` | Yes | Yes (forces `base`/`final`) | No | No |
+
+Because all direct subtypes of a `sealed` class must live in the **same library**, the compiler knows the complete closed universe of cases:
 
 ::code-wrapper{language="dart"}
 ```dart
-// ❌ Anti-pattern: a "value class" without == / hashCode override.
-class PointBad {
-  final double x, y;
-  const PointBad(this.x, this.y);
+sealed class AuthState { const AuthState(); }
+final class SignedOut extends AuthState { const SignedOut(); }
+final class SignedIn extends AuthState {
+  final String userId;
+  const SignedIn(this.userId);
 }
 
-var a = PointBad(1, 2);
-var b = PointBad(1, 2);
-print(a == b);  // false — default == is identity (different objects)
-print({a, b}.length);  // 2 — both in the Set (different hashes by default)
-
-// ✓ Correct: override == and hashCode together (consistency required).
-class Point {
-  final double x, y;
-  const Point(this.x, this.y);
-
-  @override
-  bool operator ==(Object other) =>
-      other is Point && x == other.x && y == other.y;
-
-  @override
-  int get hashCode => Object.hash(x, y);  // must be consistent with ==
-}
-
-var a2 = Point(1, 2);
-var b2 = Point(1, 2);
-print(a2 == b2);  // true — value equality
-print({a2, b2}.length);  // 1 — same hash, same == → deduplicated in Set
-
-// Or use records (Dart 3) for automatic value equality:
-var ra = (1.0, 2.0);
-var rb = (1.0, 2.0);
-print(ra == rb);  // true — structural equality built in, no override needed
-```
-::
-
-## Sealed Classes — Closed Hierarchies & Exhaustiveness
-
-::code-wrapper{language="dart"}
-```dart
-// sealed: all direct subtypes must be in the same library. The compiler
-// knows the complete set → exhaustive switches without `default`.
-// Adding a subtype → compile error at every non-exhaustive switch.
-
-sealed class Result<T> {
-  const Result();
-}
-
-class Success<T> extends Result<T> {
-  final T value;
-  const Success(this.value);
-}
-
-class Failure<T> extends Result<T> {
-  final String error;
-  const Failure(this.error);
-}
-
-// Pattern matching with destructuring — no casts, no defaults:
-T unwrap<T>(Result<T> r) => switch (r) {
-  Success(:final value) => value,  // destructures .value directly
-  Failure(:final error) => throw Exception(error),
-};
-
-// Exhaustiveness: if you add `class Loading<T> extends Result<T> {}`,
-// this switch becomes a compile error: "Loading not handled."
-
-// Real-world: state machines, AST nodes, Either/Option types.
-sealed class AppState {}
-class Idle extends AppState {}
-class Loading extends AppState {}
-class Loaded<T> extends AppState { final T data; Loaded(this.data); }
-class Error extends AppState { final String message; Error(this.message); }
-
-Widget renderState(AppState state) => switch (state) {
-  Idle() => Text('Idle'),
-  Loading() => CircularProgressIndicator(),
-  Loaded(:final data) => DataWidget(data),
-  Error(:final message) => ErrorWidget(message),
+String labelFor(AuthState state) => switch (state) {
+  SignedOut() => 'Guest',
+  SignedIn(:final userId) => 'User #$userId', // destructured, no default needed!
 };
 ```
 ::
 
-## Mixins — Linearization & Constraints
+## Mixins — Left-to-Right Linearization & `on` Constraints
+
+Dart uses single class inheritance, using `mixin` declarations applied with `with` to share behavior horizontally. Mixins cannot declare generative constructors, and multiple mixins linearize **left to right**—the **rightmost** mixin sits closest to your class and wins method collisions!
 
 ::code-wrapper{language="dart"}
 ```dart
-// Mixins provide reusable implementation across unrelated class hierarchies.
-// Dart has single inheritance — mixins fill the multiple-inheritance gap.
-// Mixins can't have constructors (applied via `with`, not instantiated).
+class Base { String tag() => 'Base'; }
+mixin A on Base { @override String tag() => '${super.tag()} -> A'; }
+mixin B on Base { @override String tag() => '${super.tag()} -> B'; }
 
-mixin Drawable {
-  void draw() => print('Drawing $this');
+class WidgetNode extends Base with A, B {}
 
-  // Mixin can define fields — they become part of the applying class.
-  bool _dirty = true;
-  void markDirty() => _dirty = true;
-  void markClean() => _dirty = false;
-}
-
-mixin Loggable {
-  void log(String msg) => print('[$runtimeType] $msg');
-}
-
-// `on` constraint: the mixin can only be applied to subclasses of the constraint.
-// This gives the mixin access to the constraint's methods.
-mixin disposableView on StatefulWidget {
-  void registerDispose(void Function() fn) {
-    // Can access State methods because of the `on` constraint.
-    // addCallback(() => fn());
-  }
-}
-
-// Multiple mixins — applied left-to-right (linearization):
-class Canvas with Drawable, Loggable {
-  final String name;
-  Canvas(this.name);
-
-  @override
-  String toString() => 'Canvas($name)';
-}
-
-var canvas = Canvas('main');
-canvas.draw();  // 'Drawing Canvas(main)' — from Drawable
-canvas.log('Created');  // '[Canvas] Created' — from Loggable
-
-// ❌ Anti-pattern: mixins with state that conflict.
-mixin A { int value = 1; }
-mixin B { int value = 2; }
-// class C with A, B { }  // compile error: value is defined in both A and B
+void main() => print(WidgetNode().tag()); // 'Base -> A -> B'
 ```
 ::
 
-## Factory Constructors — Caching & Subtypes
+**Why**: The compiler desugars `class WidgetNode extends Base with A, B` into an anonymous superclass chain `(Base + A) + B -> WidgetNode`. Because `B` wraps `Base + A`, `super.tag()` inside `B` dispatches up to `A.tag()`, which in turn dispatches up to `Base.tag()`.
+
+## Factory Constructors — Validation, Caching & Subtype Dispatch
+
+Generative constructors always allocate a fresh instance of their exact class and cannot return early before initializing fields. A `factory` constructor acts like a static creator: it has no `this`, can validate inputs, return cached singletons, or return a private subtype.
 
 ::code-wrapper{language="dart"}
 ```dart
-// factory constructors don't always create a new instance — they can return
-// a cached instance, a subtype, or compute which to return. Like a static method
-// that returns an instance of the class (or a subtype).
+class StrictDate {
+  final DateTime value;
+  StrictDate._(this.value);
 
-class Logger {
-  static final _cache = <String, Logger>{};
-  final String name;
-
-  // Private generative constructor — only accessible within the library.
-  Logger._internal(this.name);
-
-  // Factory — returns cached instance if available.
-  factory Logger(String name) {
-    return _cache.putIfAbsent(name, () => Logger._internal(name));
+  factory StrictDate(int y, int m, int d) {
+    final dt = DateTime(y, m, d);
+    if (dt.year != y || dt.month != m || dt.day != d) {
+      throw ArgumentError('Invalid calendar date: $y-$m-$d');
+    }
+    return StrictDate._(dt);
   }
 }
-
-var a = Logger('app');
-var b = Logger('app');
-print(identical(a, b));  // true — cached, same instance
-
-// Factory returning a subtype based on input:
-abstract class Animal {
-  final String name;
-  Animal(this.name);
-  factory Animal.fromType(String type, String name) {
-    return switch (type) {
-      'dog' => Dog(name),
-      'cat' => Cat(name),
-      _ => throw ArgumentError('Unknown animal type: $type'),
-    };
-  }
-  String speak();
-}
-
-class Dog extends Animal {
-  Dog(super.name);
-  @override
-  String speak() => '$name barks';
-}
-
-class Cat extends Animal {
-  Cat(super.name);
-  @override
-  String speak() => '$name meows';
-}
-
-var pet = Animal.fromType('dog', 'Rex');  // returns Dog (a subtype of Animal)
-print(pet.speak());  // 'Rex barks'
 ```
 ::
 
-## Enhanced Enums — Stateful Enumerations
+## Enhanced Enums & Static Extension Methods / Extension Types
+
+Enhanced `enum` declarations support `final` fields, `const` constructors, methods, interfaces, and exhaustive `switch` expressions:
 
 ::code-wrapper{language="dart"}
 ```dart
-// Dart 2.17+ enhanced enums: fields, methods, constructors (like a class).
-// All instances are const. Can implement interfaces, use mixins (no `with`).
-
 enum HttpStatus {
-  ok(200, 'OK'),
-  created(201, 'Created'),
-  badRequest(400, 'Bad Request'),
-  unauthorized(401, 'Unauthorized'),
-  notFound(404, 'Not Found'),
-  serverError(500, 'Internal Server Error');
+  ok(200), notFound(404), serverError(500);
 
   final int code;
-  final String label;
-  const HttpStatus(this.code, this.label);
-
-  // Methods on enum values:
+  const HttpStatus(this.code);
   bool get isSuccess => code >= 200 && code < 300;
-  bool get isClientError => code >= 400 && code < 500;
-  bool get isServerError => code >= 500;
-
-  static HttpStatus fromCode(int code) =>
-      values.firstWhere((s) => s.code == code,
-          orElse: () => throw ArgumentError('No status for code $code'));
 }
-
-// Usage:
-print(HttpStatus.ok.isSuccess);  // true
-print(HttpStatus.notFound.isClientError);  // true
-print(HttpStatus.fromCode(404).label);  // 'Not Found'
-
-// Exhaustive switch over enhanced enum (no default needed):
-String describe(HttpStatus s) => switch (s) {
-  HttpStatus.ok => 'Success',
-  HttpStatus.created => 'Created',
-  HttpStatus.badRequest => 'Client error: bad request',
-  HttpStatus.unauthorized => 'Client error: auth',
-  HttpStatus.notFound => 'Client error: not found',
-  HttpStatus.serverError => 'Server error',
-};
-// Adding a new HttpStatus value → compile error here (non-exhaustive).
 ```
 ::
 
-## Extension Methods — Adding to Existing Types
+**Extension methods** add helper APIs to existing types statically, while Dart 3.3+ **`extension type`** wraps an underlying representation with **zero runtime wrapper allocation** (erased at compile time—ideal for type-safe IDs or FFI/JS interop):
 
 ::code-wrapper{language="dart"}
 ```dart
-// Extensions add methods to existing types (even library types like String, int).
-// They don't modify the original type — they're syntactic sugar for static methods.
-
-extension StringX on String {
-  bool get isPalindrome => this == reversed;
-  String get reversed => split('').reversed.join();
-  String capitalize() => isEmpty ? this : this[0].toUpperCase() + substring(1);
-  String truncate(int maxLen) =>
-      length <= maxLen ? this : '${substring(0, maxLen - 3)}...';
+extension type const UserId(String raw) {
+  bool get isValid => raw.startsWith('usr_');
 }
 
-print('racecar'.isPalindrome);  // true
-print('hello'.reversed);        // 'olleh'
-print('hello world'.capitalize());  // 'Hello world'
-print('A very long string here'.truncate(10));  // 'A very...'
-
-// Extension on a generic type:
-extension ListX<T> on List<T> {
-  T? get firstOrNull => isEmpty ? null : first;
-  List<T> separatedBy(T separator) {
-    if (isEmpty) return [];
-    final result = <T>[];
-    for (var i = 0; i < length; i++) {
-      result.add(this[i]);
-      if (i < length - 1) result.add(separator);
-    }
-    return result;
-  }
-}
-
-print([1, 2, 3].separatedBy(0));  // [1, 0, 2, 0, 3]
-
-// Extensions are resolved at compile time — they don't participate in polymorphism.
-// An extension method on `Object` is available everywhere but can be surprising.
+void deleteUser(UserId id) => print('Deleting ${id.raw}');
+// deleteUser('usr_123'); // ✗ compile error: String isn't assignable to UserId!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `sealed` for closed hierarchies (Result, Option, states, ASTs) — the compiler enforces exhaustiveness, so adding a subtype flags every switch that needs updating. Use `abstract class` for open hierarchies.
-- **Idiom**: always override `==` and `hashCode` together on value classes — the default `==` is identity (different instances are "not equal"). Use `Object.hash(field1, field2)` for the hash. Or use records (Dart 3) for automatic structural equality.
-- **Idiom**: use `factory` constructors for caching/singleton/subtype dispatch — `factory Logger(name)` returns a cached instance. `factory Animal.fromType(type)` returns a subtype. The factory is a static method disguised as a constructor.
-- **Idiom**: use `const` constructors for immutable value types — `const Point(x, y)` is canonicalized (same instance everywhere). All fields must be `final`. Zero allocation at runtime. Use for colors, points, config constants.
-- **Idiom**: use mixins (`mixin` + `with`) for cross-hierarchy reuse — `class Canvas with Drawable, Loggable`. Mixins can't have constructors. Use `on` constraints to restrict to a base type and access its methods.
+- **Performance**: Mark immutable data classes and stateless config objects with `const` constructors so repeated literals share a single canonical pointer and allow Flutter to short-circuit widget subtree rebuilds.
+- **Safety**: Prefer `extension type` over raw `String` or `int` primitives for domain identifiers (`UserId`, `OrderId`)—you get compile-time type safety with zero heap wrapper overhead.
+- **Idiom**: Use forwarding `super.field` parameters (`Dog(super.name);`) in subclass constructors instead of repeating types and `: super(name)` initializer boilerplate.
+- **Safety**: Pair `sealed` union bases with `final` leaf classes so external callers cannot subclass your leaf variants and sneak unexpected state past your pattern matches.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`_` prefix is library-private, not class-private**: `int _x` in a class is accessible from other classes in the same file/library. Dart has no class-private visibility. If you need class-private, use a closure or a nested class.
-- **`@override` is a hint, not enforced at runtime**: forgetting `@override` still overrides (if the signature matches). But the annotation catches typos (a method that doesn't actually override is flagged). Always use it.
-- **`const` constructor requires all fields `final` and no body**: `const Point(this.x, this.y);` — `final` fields, no body. A non-`final` field or a body disqualifies `const`.
-- **`implements` requires all methods**: `class X implements Y` — X must implement ALL of Y's methods (even if Y has implementations). Use `extends` to inherit, `implements` for interface contract.
-- **Mixins can't have constructors**: `mixin X { X(); }` is invalid. Mixins are applied via `with`, not instantiated. Initialize via the class's constructor.
-- **Sealed subtypes must be in the same library**: you can't add a subtype from another file. This is what enables exhaustive checking. Use `abstract class` if the hierarchy is open.
-- **Factory constructors can't use `this`**: `factory Point()` is like a static method — no `this` (no instance yet). It returns an instance (cached, subtype, or new).
-- **Enhanced enums are `const`**: all enum instances are `const`. You can use them in `const` contexts and switch expressions. They can have fields, methods, and implement interfaces.
-- **Extension methods don't participate in polymorphism**: they're resolved at compile time. An extension on `Object` is available everywhere but can be surprising. Use extensions for utility methods, not for overriding behavior.
-- **`late` fields throw on early read**: `late int x; print(x)` throws `LateInitializationError`. Use `late final x = initializer` for safe lazy initialization.
+- **Gotcha — `_` Privacy Is Library-Scoped, Not Class-Scoped**: Every class or top-level function inside the same `.dart` file (including `part` files) can read and mutate `_private` fields of any other class in that library.
+- **Gotcha — Every Class Is an Implicit Interface**: Unless marked `base`, `final`, or `sealed`, any external user can write `class FakeRepo implements YourConcreteRepo`, bypassing your constructors and private invariants completely.
+- **Gotcha — Extension Methods Dispatch Statically**: Extensions resolve using the variable's **static compile-time type**, never `runtimeType`, and never run on `dynamic` receivers (calling an extension method on `dynamic` throws `NoSuchMethodError`!).
+- **Gotcha — Never Put `_` Wildcards on `sealed` Switches**: Adding `_ => ...` silences the compiler when you add a new subtype later, turning a guaranteed compile error into a silent production bug.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A developer uses a sealed `Result` type but adds a `default` case "just in case":
+What does this snippet print—and why doesn't `DogGreet` run?
 
 ::code-wrapper{language="dart"}
 ```dart
-sealed class Result<T> {}
-class Success<T> extends Result<T> { final T value; Success(this.value); }
-class Failure<T> extends Result<T> { final String error; Failure(this.error); }
+class Animal {}
+class Dog extends Animal {}
 
-T unwrap<T>(Result<T> r) => switch (r) {
-  Success(:final value) => value,
-  _ => throw Exception('Unexpected'),
-};
+extension AnimalGreet on Animal { String hi() => 'generic animal'; }
+extension DogGreet on Dog { String hi() => 'woof!'; }
+
+void main() {
+  final Animal pet = Dog();
+  print(pet.hi());
+}
 ```
 ::
-
-Later, `Loading<T>` is added to the sealed class. What happens?
 
 <details>
 <summary>Answer</summary>
 
-The `_` (wildcard) catches `Loading` and throws `Exception('Unexpected')` — a runtime error that should have been a compile-time error. The wildcard defeats the exhaustiveness checking that sealed classes provide.
+It prints **`generic animal`**, not `'woof!'`.
 
-Without `_`, adding `Loading` would cause a **compile error**: "The switch expression does not exhaustively cover all possible cases of Result<T>." The compiler would force you to handle `Loading` before the code even compiles.
-
-The fix — remove `_`, handle every case explicitly:
-
-::code-wrapper{language="dart"}
-```dart
-T unwrap<T>(Result<T> r) => switch (r) {
-  Success(:final value) => value,
-  Failure(:final error) => throw Exception(error),
-  Loading() => throw Exception('Still loading — unwrap called too early'),
-};
-```
-::
-
-Now adding a new subtype to `Result` causes a compile error here, forcing you to decide how to handle it. This is the entire point of sealed classes — **never add `_` or `default` to a switch over a sealed type.**
+Unlike instance methods—which dispatch virtually via the object's runtime vtable (`Dog`)—Dart **extension methods resolve purely at compile time** based on the receiver's static type (`Animal`). The compiler rewrites `pet.hi()` directly to the static call `AnimalGreet(pet).hi()`. If behavior must vary polymorphically by subtype at runtime, define a real method on `Animal` or switch exhaustively over a `sealed class Animal`.
 
 </details>

@@ -7,217 +7,207 @@ tags: ["attributes", "cfg"]
 
 # 27 — Attributes & `cfg`
 
-**Practice goal** · Keep a test helper out of release builds.
+Attributes are compile-time annotations (`#[...]`) that steer how `rustc` generates code, enforces lints, lays out memory, and strips platform-specific items out of the syntax tree. In real systems, they let one codebase compile cleanly across Linux, macOS, Windows, and WebAssembly while keeping test helpers and unused drivers completely out of production binaries. Under the hood, a pro treats `#[derive]` and `#[cfg]` as AST passes that run *before* type checking—if an item's `#[cfg]` evaluates to `false`, the compiler erases it as if you never typed it.
+
+**Practice goal** · Keep a test helper out of release builds and guard platform-specific calls without breaking cross-platform compilation.
 
 ## Quick prediction
 
-What happens here, and why?
+What happens when an integration test in `tests/api.rs` tries to call `mycrate::fixture()`, and why?
 
 ::code-wrapper{language="rust"}
 ```rust
-#[cfg(test)] fn fixture() {}
+#[cfg(test)]
+pub fn fixture() -> &'static str { "seed" }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Removes the item outside test builds. Integration tests link the ordinary library build.
+It fails to compile (`cannot find function fixture`). `#[cfg(test)]` is only active when compiling a crate's *own* unit-test harness (`cargo test --lib`). Integration tests in `tests/` are separate crates that link against the normal library build—where `fixture()` was stripped out. Put shared integration fixtures in `tests/common/mod.rs` or behind a Cargo feature instead.
 
 </details>
 
-An **attribute** is metadata in `#[...]` that tells the compiler something about the next item. `#![...]` (with `!`) applies to the **whole enclosing** module or crate.
+## Outer vs Inner Attributes
+
+Outer attributes (`#[...]`) attach to the **next item**; inner attributes (`#![...]`, with `!`) attach to the **enclosing module or crate root**.
 
 ::code-wrapper{language="rust"}
 ```rust
-#![allow(dead_code)]          // inner: applies to this entire file/crate
+#![warn(missing_debug_implementations)] // inner: applies to the whole crate/module
 
-#[derive(Debug)]              // outer: applies to the struct below
-struct Point { x: i32, y: i32 }
+#[derive(Debug)]                        // outer: applies only to `Point`
+pub struct Point { pub x: i32, pub y: i32 }
 ```
 ::
 
-## Derive
+## `#[derive]` & Declaration-Order Traps
+
+`#[derive]` expands trait boilerplate at compile time. For `Default` on enums, mark one unit variant with `#[default]`.
 
 ::code-wrapper{language="rust"}
 ```rust
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Level {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Priority {
     Low,
-    #[default]                 // which variant Default::default() returns
-    Mid,
-    High,
-}
-
-#[derive(Debug, Default)]
-struct Config {
-    retries: u32,
-    name: String,
-    verbose: bool,
-    level: Level,
+    #[default]
+    Normal,
+    Critical,
 }
 
 fn main() {
-    println!("{:?}", Config::default());
-    // Config { retries: 0, name: "", verbose: false, level: Mid }
-    println!("{}", Level::Low < Level::High);   // true — derived Ord follows declaration order
+    assert_eq!(Priority::default(), Priority::Normal);
+    assert!(Priority::Low < Priority::Critical); // derived Ord uses top-to-bottom order
 }
 ```
 ::
 
-**Tricky**: derived ordering uses **declaration order**. Reordering enum variants silently changes `sort()` results and `<` comparisons.
+**❌ Naive reorder**: Moving `Critical` to the top of `enum Priority` for readability silently flips `Priority::Critical < Priority::Low` to `true`, breaking priority queues and `sort()`. Implement `Ord` manually or test ordering explicitly when variant order carries business meaning.
 
-## Lint Attributes
+## Lint Control: `#[expect]` Over `#[allow]`
 
-::code-wrapper{language="rust"}
-```rust
-#[allow(unused_variables)]     // silence a warning here
-fn demo() { let x = 1; }
+Rust provides four lint levels, plus `#[expect]` (stabilized in Rust 1.81) so suppressed warnings never go stale:
 
-#![deny(unused_variables)]     // (at crate top) turn the warning into an error
-// error: unused variable: `x`
-```
-::
-
-| Level | Effect |
+| Attribute | Compiler Behavior |
 |---|---|
-| `allow` | silent |
-| `warn` | warning (default for most lints) |
-| `deny` | error, but an inner `#[allow]` can override |
-| `forbid` | error, and **cannot** be overridden |
-
-## Helpful Warnings You Can Add
-
-::code-wrapper{language="rust"}
-```rust
-#[must_use = "the result tells you if saving worked"]
-fn save() -> bool { true }
-
-#[deprecated(note = "use new_api instead")]
-fn old_api() {}
-
-fn main() {
-    save();       // warning: unused return value of `save` that must be used
-    old_api();    // warning: use of deprecated function `old_api`: use new_api instead
-    let _ = save(); // `let _ =` explicitly ignores it — no warning
-}
-```
-::
-
-## Conditional Compilation: `#[cfg]`
-
-Code under a false `#[cfg(...)]` is **removed before compiling**, as if it never existed:
+| `#[allow(lint)]` | Silences the lint forever—even after the underlying issue is fixed. |
+| `#[expect(lint, reason = "...")]` | Silences the lint now, and **warns** once the code no longer triggers it. |
+| `#[warn(lint)]` | Emits a compiler warning (default for most lints). |
+| `#[deny(lint)]` | Turns the lint into a hard error, overridable locally by inner `#[allow]`/`#[expect]`. |
+| `#[forbid(lint)]` | Turns the lint into a hard error that **cannot** be overridden anywhere inside. |
 
 ::code-wrapper{language="rust"}
 ```rust
-#[cfg(target_os = "macos")]
-fn os() -> &'static str { "mac" }
-
-#[cfg(target_os = "linux")]
-fn os() -> &'static str { "linux" }
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn os() -> &'static str { "other" }
-
-fn main() {
-    println!("{}", os());
-
-    #[cfg(debug_assertions)]                // only in debug builds
-    println!("debug build");
-}
+#[expect(dead_code, reason = "wired up in the Linux epoll backend next")]
+fn poll_ready() -> bool { true }
 ```
 ::
 
-Common conditions:
+## Guiding Callers: `#[must_use]`, `#[deprecated]`, `#[non_exhaustive]`
 
-| Condition | True when |
+Library authors use attributes to prevent callers from ignoring return values or breaking when new enum variants arrive:
+
+::code-wrapper{language="rust"}
+```rust
+#[must_use = "ignoring a Guard unlocks or drops the resource immediately"]
+pub fn validate_token(tok: &str) -> bool { !tok.is_empty() }
+
+#[deprecated(since = "2.1.0", note = "use `validate_token` instead")]
+pub fn check_tok(tok: &str) -> bool { validate_token(tok) }
+
+#[non_exhaustive] // downstream crates MUST include a `_ =>` wildcard arm
+pub enum ApiError { Timeout, Unauthorized }
+```
+::
+
+Calling `validate_token("abc");` without binding or checking the `bool` emits an immediate unused-return warning; writing `let _ = validate_token("abc");` explicitly opts out.
+
+## Conditional Compilation with `#[cfg]` and `#[cfg_attr]`
+
+Code gated by a false `#[cfg(...)]` is stripped from the AST before name resolution and type checking. Combine predicates with `all(...)`, `any(...)`, and `not(...)`:
+
+| Predicate | Active When |
 |---|---|
-| `test` | running `cargo test` |
-| `debug_assertions` | debug build (not `--release`) |
-| `target_os = "windows"` | building for Windows |
-| `unix` / `windows` | building for that family |
-| `target_pointer_width = "64"` | 64-bit target |
-| `feature = "json"` | Cargo feature `json` is on (chapter 28) |
+| `test` | Compiling unit tests (`rustc --test`) |
+| `debug_assertions` | Unoptimized/dev builds (off in `--release` unless enabled in profile) |
+| `unix` / `windows` | Target belongs to POSIX/Unix or Windows OS family |
+| `target_os = "linux"` | Exact target OS (`"macos"`, `"windows"`, `"freebsd"`, `"android"`) |
+| `target_arch = "aarch64"` | CPU architecture (`"x86_64"`, `"wasm32"`, `"riscv64"`) |
+| `target_pointer_width = "64"` | 64-bit pointer targets (`"32"`, `"64"`) |
+| `feature = "serde"` | Cargo feature `"serde"` is enabled (Chapter 28) |
 
-Combine with `all(...)`, `any(...)`, `not(...)`.
+::code-wrapper{language="rust"}
+```rust
+#[cfg(unix)]
+fn newline() -> &'static str { "\n" }
 
-## `cfg!()` vs `#[cfg]`
+#[cfg(windows)]
+fn newline() -> &'static str { "\r\n" }
 
-**Tricky**: the `cfg!()` macro is just a `true`/`false` value — **both branches are still compiled**:
+// `cfg_attr` conditionally applies another attribute (e.g. optional serde derive):
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Packet { pub id: u64 }
+```
+::
+
+## `#[cfg(...)]` vs `cfg!(...)` Macro
+
+**❌ Naive**: Using `if cfg!(windows)` to call a function that only exists on Windows.
 
 ::code-wrapper{language="rust"}
 ```rust
 #[cfg(windows)]
-fn win_only() {}
+fn win32_handle() -> u32 { 1 }
 
-fn main() {
-    // if cfg!(windows) { win_only(); }
-    // On macOS/Linux: error[E0425]: cannot find function `win_only` in this scope
-    // — the call is still compiled, but the function was removed.
-
-    #[cfg(windows)]
-    win_only();                 // correct: the call is removed together with the function
-
-    if cfg!(debug_assertions) { // fine when both branches compile everywhere
-        println!("debug");
-    }
+fn bad() {
+    // error[E0425] on Linux/macOS: `cfg!()` becomes `if false`,
+    // so `rustc` STILL type-checks `win32_handle()`!
+    // if cfg!(windows) { let _ = win32_handle(); }
 }
 ```
 ::
 
-**Tricky**: `not(target_os = "linux")` is not "Windows" — it also matches macOS, FreeBSD, wasm, Android…
-
-**Tricky**: a typo in a cfg name is not an error by itself — `#[cfg(featrue = "json")]` is simply always false. Cargo now warns: `unexpected cfg condition name`. Read those warnings.
-
-## Other Useful Attributes
+**✅ Pro**: Gate platform-only symbols with `#[cfg]`, and save `cfg!()` for runtime booleans where **both** branches compile everywhere.
 
 ::code-wrapper{language="rust"}
 ```rust
-#[inline]                         // hint: copy this small function into callers
-fn square(x: i32) -> i32 { x * x }
+fn good() {
+    #[cfg(windows)]
+    let _ = win32_handle(); // erased completely on Linux/macOS
 
-#[non_exhaustive]                 // other crates must use `_` when matching — you may add variants later
-pub enum Error { NotFound, Timeout }
+    let mode = if cfg!(debug_assertions) { "dev" } else { "prod" };
+    println!("{mode}");
+}
+```
+::
 
-#[repr(C)]                        // C-compatible layout (chapter 11, 26)
-struct Header { tag: u8, len: u32 }
+## Layout & Optimization Attributes
 
-#[cfg(test)]                      // compiled only for `cargo test` (chapter 21)
-mod tests {}
+Low-level attributes control function inlining and struct layout across FFI boundaries:
 
-#[test]
-#[ignore = "slow"]
-fn big_test() {}
+::code-wrapper{language="rust"}
+```rust
+#[inline]                // lets LLVM inline across crate boundaries
+pub const fn align_up(n: usize) -> usize { (n + 7) & !7 }
+
+#[repr(transparent)]     // guaranteed identical ABI layout to `u64`
+pub struct UserId(pub u64);
+
+#[repr(C)]               // predictable C field order & alignment for FFI
+pub struct FrameHeader { pub tag: u8, pub len: u32 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Debug** — `rustc --print cfg` lists every `cfg` value active for your target.
-- **Idiom** — `#[must_use]` on functions whose result is the whole point (builders, `Result`-like status values).
-- **Idiom** — `#[cfg(test)]` helpers and test-only dependencies keep release binaries small.
-- **Idiom** — `#![deny(warnings)]` belongs in CI flags (`RUSTFLAGS="-D warnings"`), not in library source.
-- **Idiom** — prefer `#[cfg]` over `cfg!()` whenever the code inside only exists on some platforms.
+- **Debug**: Run `rustc --print cfg` (or add `--target wasm32-unknown-unknown`) to inspect every built-in `cfg` key active for a target.
+- **Idiom**: Prefer `#[expect(lint, reason = "...")]` over `#[allow(lint)]` so tech debt notifies you the moment it becomes obsolete.
+- **Safety**: Centralize crate lints in `Cargo.toml` under `[lints.rust]` / `[lints.clippy]` rather than pasting `#![warn(...)]` headers in every crate.
+- **Idiom**: Never put `#![deny(warnings)]` inside library source—a new compiler release adding a harmless lint would break every user's build. Pass `RUSTFLAGS="-D warnings"` in CI instead.
+- **Performance**: Put `#[must_use]` on custom `Result`-like types, builders, and RAII guards so dropped work never slips past code review.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **cfg!()** — both branches must compile on every platform.
-- **not(...)** — `not(linux)` includes many platforms, not just the one you're thinking of.
-- **Typos** — a misspelled cfg is silently false (Cargo warns about unknown names).
-- **Derive order** — derived `PartialOrd`/`Ord` follow field/variant order; reordering changes behavior.
-- **forbid** — can't be relaxed later with `#[allow]`, even for one line.
-- **debug_assertions** — code under it disappears in release; never put real logic there.
+- **Portability**: `#[cfg(not(target_os = "linux"))]` does **not** mean Windows—it also matches macOS, iOS, FreeBSD, Android, and `wasm32`. Match positive targets (`#[cfg(windows)]`) and end with `#[cfg(not(any(...)))] compile_error!("unsupported target");` when required.
+- **Safety**: `#[cfg(debug_assertions)]` vanishes in `cargo build --release`. Never place input validation, auth checks, or side-effecting state transitions inside it.
+- **Ordering**: Reordering fields in a `#[derive(PartialOrd, Ord)]` struct or variants in a derived enum silently alters `<`, `>`, `BTreeMap` key order, and `.sort()`.
+- **Tooling**: Misspelled conditions like `#[cfg(featrue = "tls")]` evaluate to `false`. Modern `rustc` (1.80+ `check-cfg`) emits `unexpected cfg condition name`—treat that warning as a bug.
+- **Visibility**: `#[non_exhaustive]` on a `pub struct` prevents external crates from constructing it with struct-literal syntax (`Config { a: 1 }`) or exhaustively destructuring it without `..`.
+- **Irrevocable Lints**: `#![forbid(unsafe_code)]` at crate root blocks `#[allow(unsafe_code)]` everywhere in the crate, including macro expansions.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does this withdrawal guard pass every unit test in `cargo test` yet allow negative transfers in production?
 
 ::code-wrapper{language="rust"}
 ```rust
-fn validate(amount: i64) -> i64 {
+pub fn withdraw(balance: i64, amount: i64) -> Option<i64> {
     #[cfg(debug_assertions)]
-    if amount < 0 {
-        panic!("negative amount");
+    if amount <= 0 {
+        return None;
     }
-    amount
+    (balance >= amount).then_some(balance - amount)
 }
 ```
 ::
@@ -225,27 +215,19 @@ fn validate(amount: i64) -> i64 {
 <details>
 <summary>Answer</summary>
 
-The negative-amount check only exists in debug builds. In production (`--release`) it is removed entirely, and negative amounts pass straight through. Tests pass (they run in debug), production is wrong.
+`cargo test` compiles in dev mode where `debug_assertions` is `true`, so `withdraw(100, -50)` returns `None` in tests. In `cargo build --release`, `debug_assertions` is `false`, `rustc` strips the `if amount <= 0` block completely, and `withdraw(100, -50)` computes `100 - (-50) = Some(150)`—minting money out of thin air!
 
-Real validation must exist in every build:
+Keep security and domain validation unconditional in all builds:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn validate(amount: i64) -> Result<i64, String> {
-    if amount < 0 {
-        return Err("negative amount".into());
+pub fn withdraw(balance: i64, amount: i64) -> Option<i64> {
+    if amount <= 0 || balance < amount {
+        return None;
     }
-    Ok(amount)
+    balance.checked_sub(amount)
 }
 ```
 ::
 
-Use `debug_assertions` / `debug_assert!` only for extra self-checks you're happy to lose in release.
-
 </details>
-
-## Summary
-
-Attributes configure items: `derive` generates code, lint levels control warnings, `#[must_use]`/`#[deprecated]` guide callers, and `#[cfg]` removes code per platform or build. Remember that `cfg!()` still compiles both branches.
-
-Next: Cargo Features.

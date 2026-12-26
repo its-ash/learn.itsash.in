@@ -1,262 +1,174 @@
 ---
 title: "08 — References & Borrowing"
 description: "`&T`/`&mut T`, NLL, borrow rules."
-section: "Intermediate"
+section: "Ownership & Borrowing"
 tags: ["references", "borrowing"]
 ---
 
 # 08 — References & Borrowing
 
-**Practice goal** · Move the last read across a mutation and explain the compiler error.
+Borrowing lets functions and data structures read or mutate memory without taking ownership or copying heap buffers. Under the hood, the borrow checker enforces a compile-time **Readers-Writer Lock (aliasing XOR mutability)**: at any point in execution, a piece of memory can have **any number of shared readers (`&T`) OR a single exclusive writer (`&mut T`)**, never both at once, and no reference may outlive its owner. This single rule eradicates iterator invalidation, dangling pointers, and multithreaded data races at zero runtime cost — and even lets LLVM optimize `&T` aggressively knowing its bytes cannot change behind your back.
+
+**Practice goal** · Navigate Non-Lexical Lifetimes (NLL), prevent reallocation aliasing bugs, and split mutable borrows cleanly across struct fields and slices.
 
 ## Quick prediction
 
-What happens here, and why?
+Does this compile, and what happens if you move `println!("{r}");` down to the very end after `s.clear()`?
 
 ::code-wrapper{language="rust"}
 ```rust
-let mut s = String::from("x"); let r = &s; println!("{r}"); s.clear();
+let mut s = String::from("x");
+let r = &s;
+println!("{r}");
+s.clear();
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Compiles because the borrow ends after its last use. Move the print after clear to expose the conflict.
+Compiles cleanly as written! Thanks to **Non-Lexical Lifetimes (NLL)**, a borrow ends at its **last actual use** (`println!("{r}");`), not at the closing `}` of the block — freeing `s` to be mutably borrowed by `s.clear()`. Moving `println!("{r}");` below `s.clear()` extends `r`'s lifetime across `s.clear()`, triggering `error[E0502]: cannot borrow s as mutable because it is also borrowed as immutable`.
 
 </details>
 
-A **reference** lets you use a value without taking ownership. Creating one is called **borrowing**.
+## Shared (`&T`) vs Exclusive Mutable (`&mut T`) References
 
-## Shared References `&T`
-
-::code-wrapper{language="rust"}
-```rust
-fn length(s: &String) -> usize {   // borrows, does not take
-    s.len()
-}
-
-fn main() {
-    let s = String::from("hello");
-    let n = length(&s);
-    println!("{s} has {n} bytes");   // s still usable
-}
-```
-::
-
-You can have **many** shared references at once, but you cannot change the value through them:
+Shared borrows `&T` allow unlimited concurrent readers; `&mut T` grants **exclusive** write access (and requires the underlying variable binding to be declared `let mut`):
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let s = String::from("hi");
-    let a = &s;
-    let b = &s;
-    println!("{a} {b}");      // fine
-    // a.push('!');           // error[E0596]: cannot borrow `*a` as mutable, as it is behind a `&` reference
-}
-```
-::
-
-## Mutable References `&mut T`
-
-::code-wrapper{language="rust"}
-```rust
-fn shout(s: &mut String) {
+fn append_bang(s: &mut String) {
     s.push('!');
 }
 
 fn main() {
-    let mut s = String::from("hi");   // the variable must be `mut` too
-    shout(&mut s);
-    println!("{s}");                  // hi!
+    let mut msg = String::from("rust");
+    let (r1, r2) = (&msg, &msg); // multiple `&T` readers OK
+    println!("{r1} {r2}");       // readers finish here (NLL)!
 
-    let mut x = 5;
-    let r = &mut x;
-    *r += 1;                          // `*` to reach the value behind the reference
-    println!("{x}");                  // 6
+    append_bang(&mut msg);       // exclusive `&mut T` writer OK now
+    println!("{msg}");           // rust!
 }
 ```
 ::
 
-## The Two Rules
-
-At any moment you may have **either**:
-
-- any number of `&T`, **or**
-- exactly one `&mut T`.
-
-…and a reference must never outlive the value it points to.
+When mutating a primitive or replacing an entire value behind `&mut T`, dereference the pointer with `*`:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let mut s = String::from("a");
-    let r1 = &mut s;
-    // let r2 = &mut s;    // error[E0499]: cannot borrow `s` as mutable more than once at a time
-    r1.push('b');
+fn bump(counter: &mut u32) {
+    *counter += 1; // `*` writes through the pointer to the target `u32`
 }
 ```
 ::
 
-**Why**: if two parts of the code could change the same data at once, one could invalidate memory the other is still using (for example, a `Vec` reallocating while someone holds a pointer into it).
+## Why Aliasing + Mutation Is a Real Memory Crash (Not Pedantry)
 
-## Borrows End at Last Use
-
-A borrow lasts until the **last time it is used**, not until the end of the block:
+Look at a bug that routinely crashes C++ programs in production: holding a reference to `v[0]` while pushing onto `v`:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let mut s = String::from("hi");
-    let r = &s;
-    println!("{r}");     // last use of r → the borrow ends here
-    s.push('!');         // fine
-    println!("{s}");     // hi!
+    let mut v = vec![10, 20, 30];
+    let first = &v[0]; // borrows `v` immutably
+    // v.push(40);     // error[E0502]! `push` may reallocate `v` to a brand-new heap address,
+    println!("{first}"); // leaving `first` pointing at freed memory!
 }
 ```
 ::
 
-**Tricky**: move the `println!` one line down and it breaks:
+** Subtle twist (Two-Phase Borrows)**: Why does `v.push(v.len())` compile, whereas `let r = &v[0]; v.push(*r);` fails? Because in `v.push(v.len())`, Rust reserves the mutable borrow of `v` in two phases — allowing `v.len()` to finish reading and return an owned `usize` **before** `push` activates exclusive mutation!
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let mut v = vec![1, 2, 3];
-    let first = &v[0];
-    // v.push(4);          // error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable
-    println!("{first}");   // first is still used here, so the borrow is still alive above
+    let mut v = vec![10, 20];
+    v.push(v.len()); // OK: `v.len()` finishes producing `2` before `push` mutates `v`
+    println!("{v:?}"); // [10, 20, 2]
 }
 ```
 ::
 
-**Why this is a real bug, not pedantry**: `push` may reallocate the `Vec` to a new address. `first` would then point at freed memory.
+## Disjoint Field Borrows vs Slice Splitting & Method Traps
 
-**Tricky**: this one **does** compile, even though it looks like the same thing:
+The compiler understands that **distinct struct fields** occupy non-overlapping memory, so you can hold `&mut` to two fields simultaneously:
 
 ::code-wrapper{language="rust"}
 ```rust
+struct Engine { cache: Vec<u8>, hits: u64 }
+
 fn main() {
-    let mut v = vec![1, 2, 3];
-    v.push(v.len());   // OK
-    v.push(v[0]);      // OK
-    println!("{v:?}"); // [1, 2, 3, 3, 1]
+    let mut eng = Engine { cache: vec![1], hits: 0 };
+    let c = &mut eng.cache;
+    let h = &mut eng.hits; // OK! Compiler sees `eng.cache` and `eng.hits` don't overlap
+    c.push(2);
+    *h += 1;
 }
 ```
 ::
 
-The argument (`v.len()`, `v[0]`) is fully computed **before** `push` starts changing `v` ("two-phase borrow"), and the result is a copied `usize`/`i32`, not a reference.
+However, two boundaries stop automatic borrow splitting:
 
-## Borrowing Different Fields
-
-The compiler tracks struct fields separately:
+1. **Getter methods (`&mut self`) lock the entire struct**: Calling `let c = eng.cache_mut();` borrows **all of `eng`** for as long as `c` lives, blocking access to `eng.hits` because the signature `fn cache_mut(&mut self) -> &mut Vec<u8>` hides which fields were touched.
+2. **Slice indexing (`&mut v[0]` and `&mut v[1]`)**: The compiler doesn't prove runtime indices `i != j`. Use `split_at_mut` (or `get_disjoint_mut` in modern Rust) instead:
 
 ::code-wrapper{language="rust"}
 ```rust
-struct Point { x: i32, y: i32 }
-
 fn main() {
-    let mut p = Point { x: 1, y: 2 };
-    let a = &mut p.x;
-    let b = &mut p.y;      // fine — different fields
-    *a += 10;
-    *b += 20;
-    println!("{} {}", p.x, p.y);   // 11 22
+    let mut buf = [1, 2, 3, 4];
+    let (head, tail) = buf.split_at_mut(2); // proves non-overlapping sub-slices!
+    head[0] += 10;
+    tail[0] += 20;
+    println!("{buf:?}"); // [11, 2, 23, 4]
 }
 ```
 ::
 
-**Tricky**: it does **not** track different *indexes* of a `Vec` or slice:
+## Deref Coercion: Always Accept `&str` and `&[T]`
+
+Thanks to `Deref` coercion, `&String` automatically coerces to `&str`, and `&Vec<T>` (or `&[T; N]`) automatically coerces to `&[T]`. Writing parameters with `&str` and `&[T]` makes your API strictly more flexible at zero cost:
 
 ::code-wrapper{language="rust"}
 ```rust
+fn sum_all(xs: &[i32]) -> i32 { xs.iter().sum() }
+
 fn main() {
-    let mut v = vec![1, 2, 3];
-    // let (a, b) = (&mut v[0], &mut v[1]);   // error[E0499] — the compiler can't prove 0 != 1
-    let (left, right) = v.split_at_mut(1);    // std proves they don't overlap
-    left[0] += 10;
-    right[0] += 20;
-    println!("{v:?}");                        // [11, 22, 3]
+    let vec = vec![1, 2, 3];
+    println!("{} {}", sum_all(&vec), sum_all(&[4, 5])); // works for Vec AND arrays/slices!
 }
 ```
 ::
 
-**Tricky**: the same applies through methods — a `&mut self` method borrows the **whole** struct:
+## No Dangling References Ever
+
+Returning a reference to a local variable fails at compile time because the stack frame is destroyed on return — return the **owned value** instead (moves only copy the 24-byte stack header):
 
 ::code-wrapper{language="rust"}
 ```rust
-struct Game { players: Vec<String>, round: u32 }
-
-impl Game {
-    fn players_mut(&mut self) -> &mut Vec<String> { &mut self.players }
-}
-
-fn main() {
-    let mut g = Game { players: vec![], round: 0 };
-    let p = g.players_mut();
-    // g.round += 1;     // error[E0503]: cannot use `g.round` because it was mutably borrowed
-    p.push("Ada".into());
-    g.round += 1;        // fine after p's last use
-}
-```
-::
-
-## No Dangling References
-
-::code-wrapper{language="rust"}
-```rust
-// fn dangle() -> &String {
-//     let s = String::from("hi");
-//     &s
-// }   // error[E0106]: missing lifetime specifier
-//     // help: ...you are more likely to want to return an owned value
-
-fn no_dangle() -> String {
-    String::from("hi")       // return the value itself
-}
-
-fn main() {
-    println!("{}", no_dangle());
-}
-```
-::
-
-## Prefer `&str` and `&[T]` Parameters
-
-::code-wrapper{language="rust"}
-```rust
-fn count_words(s: &str) -> usize { s.split_whitespace().count() }
-fn total(v: &[i32]) -> i32 { v.iter().sum() }
-
-fn main() {
-    let owned = String::from("a b c");
-    println!("{}", count_words(&owned));    // &String → &str automatically
-    println!("{}", count_words("x y"));      // literal works too
-
-    let v = vec![1, 2, 3];
-    println!("{}", total(&v));               // &Vec<i32> → &[i32]
-    println!("{}", total(&[4, 5]));          // array works too
+// fn bad() -> &String { let s = String::from("hi"); &s } // error[E0106] / `s` dropped at `}`!
+fn good() -> String {
+    String::from("hi") // moves 24-byte header to caller cleanly
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — read-only methods take `&self`; only take `&mut self` when you really change something.
-- **Idiom** — copy a small value out first (`let x = v[0];`) before mutating the collection.
-- **Idiom** — use `split_at_mut`, `iter_mut`, `chunks_mut` to get several `&mut` into one slice safely.
-- **Lint** — `clippy::ptr_arg` warns on `&Vec<T>` / `&String` parameters.
-- **Debug** — when an error says "borrow later used here", look at that later line — that is what keeps the borrow alive.
+- **Architecture**: When `&mut self` helper methods fight with borrows of sibling fields, pass only the specific fields into an associated function (`Self::flush_cache(&mut self.cache, &self.config)`) or borrow fields directly inside the method.
+- **Idiom**: Copy tiny `Copy` values out (`let first = v[0];`) *before* mutating `v` rather than holding `let first = &v[0];` across mutations.
+- **Modern Stdlib**: To mutably borrow arbitrary distinct indices of a slice like `0` and `3`, use `slice.get_disjoint_mut([0, 3])` (stabilized in Rust 1.86) instead of chaining `split_at_mut`.
+- **Debug**: When `rustc` reports `cannot borrow x as mutable`, read the **last note** (`immutable borrow later used here`) first — moving or finishing that later read is almost always the real fix.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Mut binding** — `&mut s` needs `let mut s`, even if you never reassign `s`.
-- **Indexes** — `&mut v[0]` and `&mut v[1]` at once is rejected; fields `&mut p.x` and `&mut p.y` are allowed.
-- **Methods** — a `&mut self` getter locks the whole struct while its result is alive.
-- **Last use** — a borrow ends at its last use; adding a `println!` later can turn working code into an error.
-- **Two-phase** — `v.push(v.len())` compiles; `let r = &v[0]; v.push(*r);` does not.
+- **Getter Lockout**: Returning `&mut Field` from `fn field_mut(&mut self)` locks **every** field on `self` until the returned reference is dropped.
+- **Reborrowing vs Moving `&mut T`**: Passing `r: &mut String` into `helper(r)` performs an implicit **reborrow** (`helper(&mut *r)`), freezing `r` only during the call so `r` stays usable afterward!
+- **Temporary Lifetime Drop**: `let r = &String::from("tmp").to_uppercase();` fails (`temporary value dropped while borrowed`) unless bound (`let tmp = ...; let r = &tmp;`) because the intermediate `String` drops at the semicolon.
+- **`RefCell` Moves Checks to Runtime**: Never reach for `RefCell` just to dodge a normal borrow error unless you genuinely need shared interior mutability — `RefCell` turns compile-time `E0502` errors into runtime panics!
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does this three-line operation reject compilation, and how do you fix it cleanly in two lines without cloning `names`?
 
 ::code-wrapper{language="rust"}
 ```rust
@@ -264,7 +176,6 @@ fn main() {
     let mut names = vec![String::from("ada")];
     let first = &names[0];
     names.push(first.to_uppercase());
-    println!("{names:?}");
 }
 ```
 ::
@@ -272,27 +183,19 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-`error[E0502]: cannot borrow names as mutable because it is also borrowed as immutable`.
+`let first = &names[0];` holds an active shared borrow `&names` across `names.push(...)`, which tries to take `&mut names` before evaluating/consuming `first` (`error[E0502]`).
 
-`first` borrows `names`, and is used as the argument to `push`. Unlike `v.push(v.len())`, here the argument is computed from a **reference that was created before** `push` — the compiler can't let `push` reallocate while `first` exists.
-
-Fix: finish using the borrow before mutating:
+Fix: compute the owned `String` (`to_uppercase()` allocates the new uppercase string anyway) **before** calling `push`, so the temporary borrow of `names[0]` ends on line 3:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
     let mut names = vec![String::from("ada")];
-    let upper = names[0].to_uppercase();   // owned String, no borrow left
+    let upper = names[0].to_uppercase(); // borrow starts and ends right on this line!
     names.push(upper);
-    println!("{names:?}");                 // ["ada", "ADA"]
+    println!("{names:?}");               // ["ada", "ADA"]
 }
 ```
 ::
 
 </details>
-
-## Summary
-
-Many `&T` **or** one `&mut T`, never both. A borrow ends at its last use. The compiler splits borrows across struct fields but not across slice indexes — use `split_at_mut` for that.
-
-Next: Slices.

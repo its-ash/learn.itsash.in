@@ -9,32 +9,58 @@ order: 16
 
 # System Design & Architecture
 
-Start with one request. Follow it through a growing system and decide where to spend your next hour of engineering time. Each lesson gives you a design decision, a flow to trace, numbers to check and a failure to explain.
+Every production outage tells an honest story about physics, math, and missing boundaries. A single user clicking **Buy Now** sends bytes across TLS sockets, reverse-proxy worker pools, stateless compute tiers, connection multiplexers, memory caches, consensus logs, and NVMe disks. When a system collapses at peak load, it almost never fails because the team picked an unpopular programming language. It fails because 60 application pods opened 1,500 connections against a PostgreSQL primary configured for 200, or because an asynchronous replica served stale checkout state 40 milliseconds after a write, or because a Redis fork doubled memory during a background snapshot and triggered the Linux OOM killer.
 
-## Follow an order through the system
+This track teaches you to see, wire, size, and break distributed systems the way a Principal Infrastructure Architect does. You will move from back-of-the-envelope demand estimates all the way to multi-region consensus, high-throughput streaming pipelines, and real engineering war stories—without hiding behind vague boxes or hand-wavy slogans.
 
-NGINX picks an application server. That server routes the order by its ID. A primary database accepts the write before its replica receives a copy. Use the controls below to pause between these decisions.
+## What This Track Is & Who You Become
+
+Most system design guides stop at drawing three boxes labeled *Client*, *API*, and *Database*. In real production environments, the space **between** those boxes is where reliability lives or dies.
+
+By completing this curriculum, you shift from drawing whiteboard cartoons to designing **operable production topologies**:
+
+1. **You trace exact network and storage hops**: You know why traffic passes from Cloudflare DNS and CDN edge caches to NGINX or Envoy L7 proxies, into stateless application pools, through PgBouncer transaction multiplexers, and finally onto a primary PostgreSQL instance with streaming WAL replicas and Redis cache-aside clusters.
+2. **You name real tools and tune critical operational levers**: You understand what happens when NGINX exhausts `worker_connections`, why Redis `allkeys-lru` behaves completely differently from `noeviction`, when Kafka requires `acks=all` with `min.insync.replicas=2`, and why switching database isolation from `READ COMMITTED` to `SERIALIZABLE` changes lock contention and retry rates.
+3. **You prove capacity with concrete numbers**: Before choosing hardware, you calculate peak requests per second (RPS), concurrency via Little's Law, Redis key and allocator overhead in gigabytes, network egress in megabits per second, and disk IOPS with replication and compaction multipliers.
+4. **You predict failure cascades before deployment**: You spot deadlocks from unordered row locks, cache stampedes on hot-key expiry, split-brain writes during network partitions, and retry storms that turn a 2-second blip into a 4-hour outage.
+
+## Follow an Order Through a Sharded Topology
+
+Before reading a single chapter, watch how state actually moves across nodes. In the live simulation below, NGINX terminates HTTPS and distributes incoming traffic across two stateless API servers in round-robin order. A data router hashes odd order IDs to Shard A and even order IDs to Shard B. Each primary database commits writes to its local log immediately, while its replica catches up asynchronously.
 
 ::network-lab
 ::
 
-**Try the network** · Write two orders, then read the newest one. Copy one log entry at a time and repeat the read. Select any node to inspect it. Solid arrows carry requests, dashed arrows copy committed changes, and the highlighted path shows the last operation. The response returns along the request path.
+**Try this exact failure experiment** · Click **Write order** twice so orders land on both Primary A and Primary B. Immediately click **Read replica** before copying the log—notice how the replica misses the brand-new order even though the buyer already saw a confirmation screen! Now click **Copy** to advance the replication stream one log entry at a time and read again. Select any node in the diagram to inspect what state it owns and what promises it can safely make.
 
-Each shard holds a different set of orders. Its replica holds a second copy of that set. The simulation pauses asynchronous replication so you can see the gap. Real shards can advance independently.
-
-Trace the [load balancer](/architecture/17-load-balancing), inspect [replication](/architecture/23-replication-vs-clustering), then design [checkout](/architecture/82-e-commerce-checkout). In each diagram, select a node to see its job. Follow the main path before exploring the side branch.
+Once you see that replication gap with your own eyes, trace how [load balancing](/architecture/17-load-balancing) keeps traffic off unhealthy API hosts, inspect how [replication vs clustering](/architecture/23-replication-vs-clustering) protects durability, and see how a complete [e-commerce checkout](/architecture/82-e-commerce-checkout) prevents overselling during a flash sale.
 
 ::architecture-browser
-## How to Use This Course
+## The Beginner-to-Principal System Design Roadmap
 
-**Prerequisites** · You should be able to read a basic HTTP request, recognize a database row and calculate a percentage. Start with the foundations if capacity planning is new to you.
+**Prerequisites** · Zero programming code is required anywhere in this track. If you understand what a web browser sends in an HTTP request, what a row in a table looks like, and how to multiply rates and percentages, you have everything you need to start at Chapter 01.
 
-**Learn** follows all 15 phases. **Patterns** helps you compare approaches by problem. **Case studies** links 16 engineering accounts to independent design exercises. **Design challenges** gives you 20 briefs with solutions hidden until you are ready.
+Every lesson in this course is built around **four engineering pillars**. Whenever you study a chapter—or design a production system at work—walk through these four steps in order:
 
-Before opening an answer, draw the write path and circle the component that can promise success. Estimate peak work in units per second. Remove one dependency, explain what a user sees and decide how to restore normal operation.
+| Pillar | The Architect's Question | What You Practice in Every Chapter |
+|---|---|---|
+| **1. Exact Component Wiring** | *Who connects to whom, and where does state live?* | Tracing synchronous request paths versus asynchronous background streams across CDNs, L4/L7 proxies, stateless workers, connection pools, caches, queues, and storage engines. |
+| **2. Technology & Parameter Choices** | *Which battle-tested tool fits, and which knob breaks it?* | Choosing between real systems (PostgreSQL, ScyllaDB, Spanner, Redis, Memcached, Kafka, RabbitMQ, Envoy, NGINX) and setting timeouts, pool limits, quorum sizes, and eviction policies. |
+| **3. Back-of-the-Envelope Sizing Math** | *How many servers, gigabytes, sockets, and IOPS does peak load require?* | Translating active users into peak RPS, calculating memory overhead (including metadata and fragmentation), sizing replication bandwidth, and adding N+1 failover headroom. |
+| **4. Failure & Deadlock Analysis** | *When this link drops or that queue fills, what cascades?* | Walking Trigger → Cascade → Fix for deadlocks, connection starvation, OOM kills during background snapshots, read-your-own-writes bugs, thundering herds, and split-brain partitions. |
 
-All sizing examples use illustrative workloads. Company reports describe specific published designs at a point in time. They do not establish the companies’ entire current stacks.
+### How to Navigate the Four Modes Above
 
+Use the switcher bar at the top of this curriculum browser to match how you want to study today:
+
+- **Learn (15 Sequential Phases)**: The complete path from **Phase 1 (Foundations)** through **Phase 13 (Cost & Evolution)**, followed by real-world **Case Studies** and **Design Challenges**. Follow this order if you want deep, compounding intuition.
+- **Patterns (Phases 2–13)**: Jump straight to architectural building blocks—monoliths vs microservices, SQL vs NoSQL, sharding, Redis caching, Kafka vs RabbitMQ, consensus, circuit breakers, connection pooling, Kubernetes, observability, and rate limiting.
+- **Case Studies (Chapters 66–81)**: Study 16 published production architectures from Netflix, YouTube, WhatsApp, Uber, Amazon Dynamo, Google Spanner, Discord, Stripe, Cloudflare, Shopify, and more—examining the exact bottleneck each team hit and the trade-off they accepted.
+- **Design Challenges (Chapters 82–101)**: Test yourself against 20 realistic architecture briefs (checkout, payment ledgers, market data, celebrity feeds, ride dispatch, multiplayer games, AI inference clusters, ticket booking). Grab a blank sheet of paper, commit to your write path, calculate peak RPS and storage, identify the first bottleneck, and only then expand the reference architecture to compare your design.
+
+> **Study habit that separates seniors from beginners**: Never accept "we will just add a cache" or "we will scale horizontally" as an answer. Always ask: *What key is cached? How many bytes per entry including overhead? What happens on a cold-cache stampede? Which node holds write authority if the network splits?*
+
+All sizing calculations use realistic illustrative workloads so you can verify every number by hand. Published company case studies analyze specific architectural eras and public engineering reports rather than claiming to represent a company's entire current internal stack.
 
 ## Phase 1 · Foundations
 

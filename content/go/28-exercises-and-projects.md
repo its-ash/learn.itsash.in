@@ -7,7 +7,9 @@ tags: ["exercises", "projects"]
 
 # 28 — Exercises & Project Ideas
 
-**Practice goal** · Reject an empty record while retaining an empty field.
+Reading Go makes you nod along; building systems under `go test -race`, context cancellation, and allocation budgets turns you into a Go engineer. Every project below targets a real production mechanism—generic memory retention, lock contention, channel backpressure, HTTP socket draining, and crash-safe task delivery. Treat each specification as an engineering ticket: write table-driven tests first, thread `context.Context` through every blocking boundary, and verify zero goroutine leaks before moving up a tier.
+
+**Practice goal** · Reject an empty input line while still preserving intentionally empty CSV/delimited fields, then progress through four tiers of production Go challenges.
 
 ## Quick prediction
 
@@ -15,462 +17,203 @@ What happens here, and why?
 
 ::code-wrapper{language="go"}
 ```go
-fmt.Println(strings.Split("", ","))
+parts := strings.Split("", ",")
+fmt.Println(len(parts), fmt.Sprintf("%q", parts))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Looks like an empty slice but contains one empty string. Check length before accepting an import.
+Prints `1 [""]`, **not** `0 []`! When the input string is empty and the separator is non-empty, `strings.Split` returns a 1-element slice containing `""`. Guard empty inputs explicitly (`if s == "" { return nil }`) before splitting!
 
 </details>
 
-Practice exercises progressing from beginner to expert, covering every chapter. Set up a module and work through them.
+## Tier 1 — Foundations & Generics
 
-## Beginner
+| # | Challenge | Core Packages & Concepts | Acceptance Bar |
+| :--- | :--- | :--- | :--- |
+| **1** | **Streaming CSV-to-JSON Filter CLI** | `flag`, `encoding/csv`, `encoding/json` | Stream row-by-row via `r.Read()` (never load whole file with `ReadAll`), exit `2` on invalid flags. |
+| **2** | **Leak-Free Generic `Stack[T]` & `Queue[T]`** | Type parameters (`[T any]`), slices | Zero memory retention of popped pointer elements; 100% table-driven test coverage. |
+| **3** | **Top-K Word Frequency Counter** | `bufio.Scanner`, `maps`, `slices.SortFunc` | Handle tokens $>64$ KB via `scanner.Buffer`, break ties deterministically alphabetically. |
+| **4** | **Thread-Safe In-Memory URL Shortener** | `sync.RWMutex`, `crypto/rand`, custom errors | Concurrent `Shorten`/`Resolve` passes `go test -race` with 100 parallel goroutines. |
 
-### 1. CLI Tool with Flags
+### Watch Out in Exercise 1: Stream CSV Rows Instead of `ReadAll()`
 
-Build a CLI tool that reads a CSV file, filters rows by a column value, and outputs JSON. Use `flag`, `encoding/csv`, `encoding/json`.
+Beginners call `csv.NewReader(f).ReadAll()`, which loads a 4 GB CSV entirely into RAM. Stream one record at a time until `io.EOF`:
 
 ::code-wrapper{language="go"}
 ```go
-package main
-
-import (
-	"encoding/csv"
-	"encoding/json"
-	"flag"
-	"fmt"
-	"os"
-)
-
-func main() {
-	input := flag.String("input", "", "input CSV file path")
-	filterCol := flag.Int("col", 0, "column index to filter on")
-	filterVal := flag.String("value", "", "value to match")
-	flag.Parse()
-
-	if *input == "" || *filterVal == "" {
-		fmt.Fprintln(os.Stderr, "usage: filter -input file.csv -col 0 -value alice")
-		os.Exit(2)
+r := csv.NewReader(f)
+for {
+	row, err := r.Read()
+	if errors.Is(err, io.EOF) {
+		break
 	}
-
-	f, err := os.Open(*input)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "open: %v\n", err)
-		os.Exit(1)
+		return err
 	}
-	defer f.Close()
-
-	r := csv.NewReader(f)
-	records, err := r.ReadAll()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "read csv: %v\n", err)
-		os.Exit(1)
-	}
-
-	var result []map[string]string
-	if len(records) == 0 {
-		return
-	}
-	headers := records[0]
-	for _, row := range records[1:] {
-		if len(row) > *filterCol && row[*filterCol] == *filterVal {
-			m := make(map[string]string)
-			for i, h := range headers {
-				if i < len(row) {
-					m[h] = row[i]
-				}
-			}
-			result = append(result, m)
-		}
-	}
-
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	enc.Encode(result)
+	emitIfMatch(enc, row)
 }
 ```
 ::
 
-### 2. Stack and Queue with Generics
+### Watch Out in Exercise 2: Clear Popped Slots in Generic Slices!
 
-Implement a generic `Stack[T]` and `Queue[T]` using slices. Include `Push`, `Pop`, `Len`, and tests.
+### ❌ Naive Generic `Pop` (Pins Dead Pointers in Backing Array)
 
 ::code-wrapper{language="go"}
 ```go
-package stack
-
-type Stack[T any] struct{ items []T }
-
-func (s *Stack[T]) Push(v T) {
-	s.items = append(s.items, v)
-}
-
 func (s *Stack[T]) Pop() (T, bool) {
 	var zero T
-	if len(s.items) == 0 {
-		return zero, false
-	}
+	if len(s.items) == 0 { return zero, false }
 	v := s.items[len(s.items)-1]
-	s.items = s.items[:len(s.items)-1]
+	s.items = s.items[:len(s.items)-1] // ❌ backing array still holds reference to v!
 	return v, true
 }
-
-func (s *Stack[T]) Len() int { return len(s.items) }
-
-// Tests:
-// func TestStack(t *testing.T) {
-//     s := &Stack[int]{}
-//     s.Push(1); s.Push(2)
-//     v, ok := s.Pop()
-//     assert(v == 2 && ok)
-//     assert(s.Len() == 1)
-// }
 ```
 ::
 
-### 3. Word Frequency Counter
-
-Read a text file, count word frequencies, print the top 10. Use `bufio.Scanner`, `strings.Fields`, `map`, sorting.
-
-### 4. Safe URL Shortener
-
-Implement an in-memory URL shortener with a `sync.RWMutex`-protected map. Support `Shorten(url) string` and `Resolve(short) (string, error)`.
-
-## Intermediate
-
-### 5. Worker Pool with Cancellation
-
-Implement a worker pool that processes jobs from a channel, respects `context.Context`, and returns results. Test with 1000 jobs and 10 workers, ensuring all results are collected even on cancellation.
-
-### 6. Pipeline with Backpressure
-
-Build a 3-stage pipeline (generate → process → collect) with bounded buffers. Measure what happens with unbuffered vs buffered channels. Write benchmarks for each.
-
-### 7. Custom Error Types with `errors.As`
-
-Define a `ValidationError` with `Field`, `Message`, and `Code`. Implement `Error()`. Write a function that returns wrapped errors, and a caller that uses `errors.As` to extract the validation details for HTTP status mapping.
-
-### 8. Rate Limiter (Token Bucket)
-
-Implement a token-bucket rate limiter using a `time.Ticker` and a channel. Support `Allow() bool` for rate-limited access. Test with concurrent goroutines.
-
-### 9. Concurrent Cache with TTL
-
-Build a cache with time-based expiration. Use `sync.RWMutex`, a map, and a background goroutine for eviction. Support `Get`, `Set(key, val, ttl)`, and `Delete`.
+### ✅ Leak-Free Generic `Pop`
 
 ::code-wrapper{language="go"}
 ```go
-package cache
-
-import (
-	"sync"
-	"time"
-)
-
-type entry struct {
-	value any
-	expiry time.Time
+func (s *Stack[T]) Pop() (T, bool) {
+	var zero T
+	if len(s.items) == 0 { return zero, false }
+	idx := len(s.items) - 1
+	v := s.items[idx]
+	s.items[idx] = zero // ✅ zero the slot so GC can collect pointers inside T!
+	s.items = s.items[:idx]
+	return v, true
 }
+```
+::
 
-type Cache struct {
-	mu      sync.RWMutex
-	items   map[string]entry
-}
+**Why**: Shrinking slice length (`s.items[:idx]`) leaves the underlying backing array intact; if `T` is `*BigPayload`, the garbage collector treats that unreachable slot above `len` (up to `cap`) as live until overwritten!
 
-func New() *Cache {
-	return &Cache{items: make(map[string]entry)}
-}
+## Tier 2 — Concurrency, Errors & Time
 
-func (c *Cache) Set(key string, val any, ttl time.Duration) {
+| # | Challenge | Core Packages & Concepts | Acceptance Bar |
+| :--- | :--- | :--- | :--- |
+| **5** | **Cancellable Worker Pool** | `context.Context`, `sync.WaitGroup` (`wg.Go`), channels | 1,000 jobs across 10 workers; canceling after 50 jobs leaves 0 leaked goroutines. |
+| **6** | **3-Stage Backpressure Pipeline** | Directional channels (`<-chan`, `chan<-`), benchmarks | Benchmark throughput & allocs across buffer sizes `0`, `16`, and `256` with `b.Loop()`. |
+| **7** | **Typed `ValidationError` Mapper** | `fmt.Errorf("%w")`, `errors.As` / `errors.AsType` | Unwrap multi-layer domain errors into RFC 9457 JSON problem responses. |
+| **8** | **Token-Bucket Rate Limiter** | `time.Ticker` or monotonic token math, `synctest` | Deterministic burst + refill tests using `testing/synctest` (zero real `time.Sleep`). |
+| **9** | **Sharded TTL Cache** | `sync.RWMutex`, monotonic `time.Time`, background sweep | Lazy expiry without TOCTOU race + cancellable background eviction loop. |
+
+### Watch Out in Exercise 9: Double-Check Under Write Lock (TOCTOU)
+
+Upgrading from `RLock()` to `Lock()` drops the lock in between—another goroutine can refresh the key with a fresh TTL right before you delete it! Always re-verify expiry after acquiring `Lock()`:
+
+::code-wrapper{language="go"}
+```go
+func (c *Cache) deleteIfExpired(key string, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.items[key] = entry{value: val, expiry: time.Now().Add(ttl)}
-}
-
-func (c *Cache) Get(key string) (any, bool) {
-	c.mu.RLock()
-	e, ok := c.items[key]
-	c.mu.RUnlock()
-	if !ok {
-		return nil, false
-	}
-	if time.Now().After(e.expiry) {
-		c.mu.Lock()
-		delete(c.items, key)  // lazy eviction
-		c.mu.Unlock()
-		return nil, false
-	}
-	return e.value, true
-}
-
-func (c *Cache) StartEvictor(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			c.evictExpired()
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (c *Cache) evictExpired() {
-	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, e := range c.items {
-		if now.After(e.expiry) {
-			delete(c.items, k)
-		}
+	if e, ok := c.items[key]; ok && now.After(e.expiry) {
+		delete(c.items, key) // safe: re-checked after taking write lock!
 	}
 }
 ```
 ::
 
-## Advanced
+## Tier 3 — Production Network & Performance Systems
 
-### 10. Concurrent Web Crawler
+| # | Challenge | Core Packages & Concepts | Acceptance Bar |
+| :--- | :--- | :--- | :--- |
+| **10** | **Bounded Concurrent Web Crawler** | `net/http`, `sync.Map`, worker pool / queue | Deduplicate URLs via `LoadOrStore`, bound concurrency without deadlocking cyclic graphs. |
+| **11** | **NDJSON Streaming HTTP Endpoint** | `http.ResponseController`, `json.Encoder` | Flush each JSON line immediately (`rc.Flush()`), stop streaming when `r.Context()` cancels. |
+| **12** | **Zero-Allocation Log Line Parser** | `pprof`, `strings.Cut`, `strconv`, `-gcflags='-m'` | Bring steady-state `ParseLine([]byte)` down to **`0 allocs/op`** verified by `-benchmem`. |
+| **13** | **Graceful HTTP Server** | `http.Server`, `signal.NotifyContext`, timeouts | Set `ReadHeaderTimeout`, drain in-flight requests on `SIGTERM` within a 15s deadline. |
 
-Build a web crawler that:
-- Starts from a seed URL, fetches pages concurrently (worker pool)
-- Extracts links, follows them (bounded depth)
-- Respects `robots.txt` and rate limits per domain
-- Uses `context.Context` for cancellation and timeouts
-- Deduplicates visited URLs with a `sync.Map`
-- Reports results to a channel
+### Watch Out in Exercise 10: Cyclic Worker-Enqueue Deadlock
+
+If $K$ workers pull from a bounded `jobs` channel of capacity 100 and synchronously push discovered child links **back into the same `jobs` channel**, all $K$ workers eventually block on `jobs <- child` waiting for a free worker that doesn't exist! Decouple work tracking with an unbounded in-memory coordinator queue or track in-flight work count with a semaphore over `WaitGroup`.
+
+### Watch Out in Exercise 13: Graceful `http.Server` Skeleton
+
+Always configure explicit timeouts on `http.Server` (Slowloris protection) and pass a bounded shutdown context to `srv.Shutdown`:
 
 ::code-wrapper{language="go"}
 ```go
-package crawler
-
-import (
-	"context"
-	"net/http"
-	"net/url"
-	"sync"
-	"time"
-)
-
-type Crawler struct {
-	client    *http.Client
-	workers   int
-	maxDepth  int
-	visited   sync.Map  // URL → struct{}
-	rateLimit time.Duration
-}
-
-type Result struct {
-	URL   string
-	Title string
-	Depth int
-	Err   error
-}
-
-func New(workers, maxDepth int, rateLimit time.Duration) *Crawler {
-	return &Crawler{
-		client:    &http.Client{Timeout: 10 * time.Second},
-		workers:   workers,
-		maxDepth:  maxDepth,
-		rateLimit: rateLimit,
+go func() {
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("listen: %v", err)
 	}
-}
-
-func (c *Crawler) Crawl(ctx context.Context, seed string) <-chan Result {
-	out := make(chan Result, 100)
-	jobs := make(chan job, 100)
-
-	var wg sync.WaitGroup
-	for i := 0; i < c.workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			c.worker(ctx, jobs, out)
-		}()
-	}
-
-	go func() {
-		defer close(jobs)
-		c.enqueue(ctx, jobs, seed, 0)
-	}()
-
-	go func() {
-		wg.Wait()
-		close(out)
-	}()
-
-	return out
-}
-
-type job struct {
-	url   string
-	depth int
-}
-
-func (c *Crawler) enqueue(ctx context.Context, jobs chan<- job, u string, depth int) {
-	if depth > c.maxDepth {
-		return
-	}
-	if _, loaded := c.visited.LoadOrStore(u, struct{}{}); loaded {
-		return  // already visited
-	}
-	select {
-	case jobs <- job{url: u, depth: depth}:
-	case <-ctx.Done():
-	}
-}
-
-func (c *Crawler) worker(ctx context.Context, jobs <-chan job, out chan<- Result) {
-	for {
-		select {
-		case j, ok := <-jobs:
-			if !ok {
-				return
-			}
-			result, links := c.fetch(ctx, j)
-			select {
-			case out <- result:
-			case <-ctx.Done():
-				return
-			}
-			for _, link := range links {
-				c.enqueue(ctx, jobs, link, j.depth+1)
-			}
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (c *Crawler) fetch(ctx context.Context, j job) (Result, []string) {
-	req, err := http.NewRequestWithContext(ctx, "GET", j.url, nil)
-	if err != nil {
-		return Result{URL: j.url, Depth: j.depth, Err: err}, nil
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return Result{URL: j.url, Depth: j.depth, Err: err}, nil
-	}
-	defer resp.Body.Close()
-
-	title, links := parseHTML(resp.Body, j.url)
-	return Result{URL: j.url, Title: title, Depth: j.depth}, links
-}
+}()
+<-sigCtx.Done() // blocks until SIGINT or SIGTERM
+shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+defer cancel()
+_ = srv.Shutdown(shutCtx) // stops new accepts and drains active handlers
 ```
 ::
 
-### 11. JSON Streaming Server
+## Tier 4 — Staff-Level Systems & Capstone
 
-Build an HTTP server that streams large JSON responses (NDJSON) without buffering. Use `json.Encoder`, `flusher.Flush()` for chunked transfer.
+| # | Challenge | Core Packages & Concepts | Acceptance Bar |
+| :--- | :--- | :--- | :--- |
+| **14** | **Fuzz-Verified Binary Frame Codec** | `encoding/binary`, `io.ReadFull`, `testing.F` | Length-prefixed + CRC32 codec survives 5 minutes of `go test -fuzz` with 0 panics. |
+| **15** | **Threshold-Gated Parallel Merge Sort** | Goroutines, `errgroup`/semaphore, `benchstat` | Fall back to `slices.Sort` below a measured cutoff size $K$; beat sequential sort on $10^7$ ints. |
+| **16** | **SPSC Lock-Free Ring Buffer** | `sync/atomic.Uint64`, cache-line padding (`[64]byte`) | Zero `allocs/op` under `-race`; measure throughput with vs without false-sharing padding. |
+| **17** | **Fixed-Point `Money` Type** | `int64` minor units, `json.Marshaler`, overflow checks | Reject float rounding (`"$12.34"` ↔ `1234` cents), detect `int64` addition/multiply overflow. |
+| **18** | **Capstone: Distributed Task Queue** | Redis/Postgres lease queue, DLQ, `/metrics`, graceful drain | At-least-once visibility-timeout leasing, exponential retry + dead-letter queue, clean `SIGTERM` drain. |
 
-### 12. Benchmark-Driven Optimization
+### Watch Out in Exercise 17: Minor-Unit Overflow Guard
 
-Write a function that parses a custom log format. Benchmark it, profile with `pprof`, and reduce allocations to zero. Use `sync.Pool`, `strings.Builder`, and pre-allocation.
-
-### 13. Graceful HTTP Server
-
-Build an HTTP server that shuts down gracefully on SIGINT/SIGTERM — drains in-flight requests, closes idle connections, and stops accepting new ones. Use `signal.NotifyContext` and `http.Server.Shutdown`.
+Never store currency in `float64` (`0.1 + 0.2 != 0.3`). Store integer minor units (`int64` cents) and guard arithmetic boundaries with `math/bits` or `math.MaxInt64`:
 
 ::code-wrapper{language="go"}
 ```go
-package main
-
-import (
-	"context"
-	"log"
-	"net/http"
-	"os/signal"
-	"syscall"
-	"time"
-)
-
-func main() {
-	srv := &http.Server{
-		Addr:         ":8080",
-		Handler:      mux(),
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  120 * time.Second,
+func AddCents(a, b int64) (int64, error) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, errors.New("money overflow")
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(),
-		syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	go func() {
-		log.Printf("listening on %s", srv.Addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("listen: %v", err)
-		}
-	}()
-
-	<-ctx.Done()
-	log.Println("shutdown signal received")
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("forced shutdown: %v", err)
-	}
-	log.Println("server stopped")
+	return a + b, nil
 }
 ```
 ::
-
-## Expert
-
-### 14. Generic Result Type
-
-Implement a `Result[T]` type (like Rust's Result) with `Ok`, `Err`, `Unwrap`, `Map`, `AndThen`. Use generics. Write property-based tests with `testing/quick`.
-
-### 15. Concurrent Merge Sort
-
-Implement merge sort using goroutines for the recursive splits. Use a worker pool to limit concurrency. Benchmark against the sequential version — find the crossover point where parallelism helps.
-
-### 16. Memory-Efficient Ring Buffer
-
-Implement a lock-free ring buffer using `atomic` operations. Benchmark with multiple producers and consumers. Use `pprof` to verify zero allocations in the hot path.
-
-### 17. Custom `json.Marshaler` for Money
-
-Implement a `Money` type that serializes as a string (`"$12.34"`) to avoid float precision issues. Support `MarshalJSON`, `UnmarshalJSON`, and arithmetic (`Add`, `Sub`, `Mul`) with overflow checking.
-
-### 18. Distributed Task Queue (Capstone)
-
-Build a task queue with:
-- A Redis-backed queue (using `go-redis`)
-- Worker processes that claim and execute tasks
-- At-least-once delivery (tasks are requeued if a worker dies)
-- Dead letter queue for failed tasks
-- Metrics (Prometheus) for throughput, latency, error rate
-- Graceful shutdown with in-flight task draining
-
-## How to Approach These Exercises
-
-1. **Start with a test** — write the test first, then implement. This clarifies the interface.
-2. **Use `context.Context`** — every long-running function should accept and respect cancellation.
-3. **Check errors** — never ignore an error. At minimum, log it.
-4. **Benchmark hot paths** — use `b.ReportAllocs()` and `benchstat` to verify improvements.
-5. **Run `go vet` and `golangci-lint`** — catch issues before they become bugs.
-6. **Use `go test -race`** — catch data races in concurrent code.
-7. **Profile with `pprof`** — find the actual bottleneck before optimizing.
 
 ## 💡 Tips & Tricks
 
-**Workflow** · Run the smallest failing input under the race detector before adding more workers.
+- **Workflow**: Run `go test -race -count=1 ./...` from your very first test — debugging a data race across 30 lines of code takes two minutes; debugging one across 3,000 lines takes two days.
+- **Idiom**: Make `ctx context.Context` the first argument of every I/O, queue, or background-loop method, and test cancellation explicitly by passing an already-canceled context.
+- **Performance**: When optimizing Exercises 12 and 16, inspect `go build -gcflags='-m'` alongside `benchstat` so you understand *why* each heap escape disappeared.
+- **Safety**: Wrap `os.OpenRoot(dir)` (Go 1.24+) whenever a CLI or server opens user-supplied file paths so `../../etc/passwd` traversal is rejected by the OS/stdlib boundary.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Boundary** · A receiver that exits early can strand a sender. Make cancellation reachable at every blocking send.
+- **`strings.Split("", sep)` Returns `[""]`**: Always check `len(strings.TrimSpace(line)) == 0` before splitting delimited text, or an empty file will parse as 1 malformed record.
+- **`bufio.Scanner` Fails Silently Without `scanner.Err()`**: `for scanner.Scan()` stops on **both** `io.EOF` and I/O errors (including lines $> 64$ KB `bufio.MaxScanTokenSize`). Always check `if err := scanner.Err(); err != nil` after the loop!
+- **Passing Expired `sigCtx` into `srv.Shutdown`**: Once `SIGINT` fires, `sigCtx` is **already canceled**—passing `sigCtx` to `srv.Shutdown(sigCtx)` aborts in-flight requests instantaneously! Always derive `shutCtx` from `context.Background()` with a fresh timeout.
+- **Self-Enqueuing Worker Pool Deadlock**: Never let all workers block sending child tasks into the same bounded channel they read from; a cycle or burst deeper than channel capacity deadlocks every worker simultaneously.
+
+## 🔍 Spot the Bug
+
+Why does this line counter silently report **42 lines** on a 10,000-line log file and exit with code `0` (success)?
+
+::code-wrapper{language="go"}
+```go
+func countLines(r io.Reader) (int, error) {
+	sc := bufio.NewScanner(r)
+	n := 0
+	for sc.Scan() {
+		n++
+	}
+	return n, nil
+}
+```
+::
+
+<details>
+<summary>Answer</summary>
+
+Line 43 was longer than `bufio.Scanner`'s default **64 KB** token limit (`bufio.MaxScanTokenSize`). When `sc.Scan()` hits `bufio.ErrTooLong` (or a disk/socket read error), it simply returns `false` to exit the loop! Because `countLines` hardcoded `return n, nil` instead of returning **`sc.Err()`**, the error was silently swallowed as a normal EOF.
+
+**Fix**: Increase the buffer if large lines are expected (`sc.Buffer(make([]byte, 64<<10), 4<<20)`) and **always** `return n, sc.Err()`.
+
+</details>
 
 ## 📚 What's Next
 
-→ [Go Documentation](https://go.dev/doc/) — the official Go documentation for deeper reference.
-→ [Effective Go](https://go.dev/doc/effective_go) — idiomatic Go patterns.
-→ [Go by Example](https://gobyexample.com/) — hands-on examples for every feature.
+→ [Effective Go](https://go.dev/doc/effective_go) & [Go Standard Library Reference](https://pkg.go.dev/std) — keep sharpening your instincts against stdlib source code, one production service at a time.

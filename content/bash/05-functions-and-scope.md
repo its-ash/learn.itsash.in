@@ -7,7 +7,9 @@ tags: ["functions", "scope"]
 
 # 05 — Function Internals, Scope Mechanics & Signal Traps
 
-**Practice goal** · Keep the parent directory unchanged after a failed build.
+Functions in Bash are not isolated boxes like in Python or Go — they are in-process command groups that share the caller's call stack, variables, and file descriptors unless explicitly localized. Understanding **dynamic scoping**, why `local` silently swallows exit codes, and how **signal traps** intercept kernel events separates brittle helper scripts from production automation that cleans up reliably on every failure path. Under the hood, a pro pictures a Bash function as a lightweight stack frame (`FUNCNAME`, `BASH_LINENO`) executing inside the current shell process without a `fork()`.
+
+**Practice goal** · Keep the parent directory and variables unchanged after a failed or isolated operation.
 
 ## Quick prediction
 
@@ -22,727 +24,268 @@ status=idle; (status=busy); echo "$status"
 <details>
 <summary>Check your reasoning</summary>
 
-Prints idle. Parentheses create a subshell. Use braces to keep the assignment.
+Prints `idle`. Parentheses `(...)` fork a **subshell** (a child copy of the shell process), so variable mutations and `cd` calls die when the subshell exits. Use `{ status=busy; }` if you want to group commands inside the current shell.
 
 </details>
 
 ## Function Definition and the Call Stack
 
+Prefer POSIX `name() { ... }` syntax over the Bash-only `function name` keyword so your muscle memory transfers cleanly across POSIX shells. Every function call receives its own positional parameters (`$1`, `$2`, `"$@"`, `$#`), leaving the script's top-level arguments untouched.
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Two syntaxes ──
-# POSIX-compatible (preferred — works in sh too):
 greet() {
-    echo "Hello, $1!"
+    printf 'Hello, %s! (args: %d)\n' "${1:-World}" "$#"
 }
-
-# C-style (Bash-only, `function` keyword):
-function greet() {
-    echo "Hello, $1!"
-}
-# Note: `function greet` (without ()) is Bash-only and doesn't require ().
+greet "Alice"   # Hello, Alice! (args: 1)
 ```
 ::
 
+Bash tracks active calls across three parallel built-in arrays: `FUNCNAME` (function names), `BASH_SOURCE` (file paths), and `BASH_LINENO` (caller line numbers). You can walk them to print an instant stack trace on error:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── The call stack: FUNCNAME, BASH_SOURCE, BASH_LINENO ──
 trace() {
-    local depth=${#FUNCNAME[@]}    # number of frames in the call stack
-    for ((i = 0; i < depth - 1; i++)); do
-        printf '%*s→ %s() at %s:%d\n' \
-            "$((i * 2))" "" \
-            "${FUNCNAME[i]}" \
-            "$(basename "${BASH_SOURCE[i]}")" \
-            "${BASH_LINENO[i]}"
+    local i
+    for ((i = 1; i < ${#FUNCNAME[@]}; i++)); do
+        printf '  at %s (%s:%s)\n' "${FUNCNAME[i]}" "${BASH_SOURCE[i]}" "${BASH_LINENO[i-1]}" >&2
     done
 }
-
-outer() { inner; }
 inner() { trace; }
+outer() { inner; }
 outer
-# Output:
-# → outer() at script.sh:12
-#   → inner() at script.sh:11
-#     → trace() at script.sh:7
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Functions get their own $1, $2, $@ (independent of the script's args) ──
-show_args() {
-    echo "function args ($#): $*"     # the function's args, NOT the script's
-    echo "script args: $SCRIPT_ARGS"  # script args must be passed explicitly
-}
-
-SCRIPT_ARGS="$@"
-show_args "alpha" "beta"   # function sees: alpha beta
-# The script's $@ is NOT visible inside the function as $@ — only the function's $@.
 ```
 ::
 
 ## Return Values: Three Mechanisms
 
+Unlike general-purpose languages, Bash `return` only emits an **8-bit exit status (0–255)** — never a string or array. Choose your output mechanism based on what you are returning:
+
+| Mechanism | Syntax | Best For | Key Caveat |
+| :--- | :--- | :--- | :--- |
+| **Exit status** | `return 0` / `(( n % 2 == 0 ))` | Booleans & success/error checks | Wraps modulo 256 (`return 256` becomes `0`!) |
+| **Stdout capture** | `val=$(my_func)` | Single strings or lines | Forks a subshell; strips all trailing `\n` |
+| **Nameref (`local -n`)** | `local -n out=$1` | Arrays, maps, multiple values, hot loops | Bash 4.3+; caller variable name cannot match nameref name |
+
+For boolean predicates, let arithmetic or `[[ ... ]]` set the implicit return code directly:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── 1. Exit status (return) — 0-255, for boolean/success/failure ──
-is_even() {
-    (( $1 % 2 == 0 ))    # arithmetic: returns exit 0 if true, 1 if false
-    # return is implicit — uses the last command's exit status
-}
+is_even() { (( $1 % 2 == 0 )); }
 
-if is_even 4; then echo "even"; fi    # calls is_even, checks $?
-
-# Explicit return:
-is_even() {
-    if (( $1 % 2 == 0 )); then
-        return 0    # success/true
-    else
-        return 1   # failure/false
-    fi
-}
-
-# ⚠️ return wraps to 0-255 (modulo 256):
-return 300   # actual exit status: 44 (300 % 256)
-# return is for FUNCTIONS. exit is for the SCRIPT. They're different!
+if is_even 42; then
+    echo "42 is even"
+fi
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── 2. stdout capture ($(...)) — for data ──
-get_date() {
-    printf '%s' "$(date +%Y-%m-%d)"   # printf (not echo) — no trailing newline in the capture
-}
-
-today=$(get_date)                    # captures stdout
-echo "$today"                        # 2024-01-15
-
-# ⚠️ echo vs printf in function output:
-get_name() { echo "Alice"; }        # echo adds \n — $(...) strips trailing \n → "Alice"
-get_name() { printf '%s' "Alice"; } # no \n — $(...) → "Alice" (same result, but explicit)
-
-# ⚠️ Don't use echo for binary/special data — use printf:
-get_bytes() { printf '\x01\x02'; }  # raw bytes — echo can't handle \x00 or \x01 safely
-```
-::
+For string data without subshell overhead or trailing-newline stripping, or for returning arrays, pass the destination variable's name into a **nameref** (`local -n`):
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── 3. Nameref (local -n) — for complex data (arrays, multiple values) ──
-parse_version() {
-    local -n _result=$1   # nameref: _result is an alias for the caller's variable
-    local input=$2
-    IFS='.' read -ra _result <<< "$input"   # split into array, write via nameref
+split_semver() {
+    local -n _out=$1          # _out aliases the caller's variable
+    IFS='.' read -ra _out <<< "$2"
 }
-
-parse_version parts "1.2.3"
-echo "${parts[@]}"    # 1 2 3 — the caller's `parts` array was populated by the function
-# The function set a variable in the CALLER's scope by name.
+split_semver parts "2.14.9"
+printf 'major=%s minor=%s patch=%s\n' "${parts[0]}" "${parts[1]}" "${parts[2]}"
 ```
 ::
 
 ## Anti-Pattern: `local` Masks `set -e` Failures
 
+`local` (along with `declare`, `export`, and `readonly`) is itself a built-in command whose exit status is almost always `0`. Combining `local` and `$(...)` on one line overwrites the subshell's exit status with `local`'s success!
+
+**❌ Naive — `local` swallows the failing command:**
+
 ::code-wrapper{language="bash"}
 ```bash
 set -e
-
-# ❌ NAIVE — `local` always returns 0, masking the command's failure
-bad_func() {
-    local x=$(false)    # `local x=$(false)` — local's exit status is 0 (local always succeeds)
-    echo "reached"      # "reached" — false's failure was MASKED by local!
+fetch_token() {
+    local token=$(curl -sf https://invalid.example/token)  # curl fails, local returns 0!
+    echo "Deploying with: $token"                          # BUG: still runs!
 }
-bad_func   # prints "reached" — set -e didn't catch the false
-
-# ✅ CORRECT — separate declaration and assignment
-good_func() {
-    local x
-    x=$(false)          # x=$(false) — false's exit status propagates (set -e catches it)
-    echo "reached"      # NEVER reached — script exits on the x=$(false) line
-}
-good_func   # script exits
+fetch_token
 ```
 ::
 
+**✅ Pro — declare first, assign second:**
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── The mechanism ──
-# `local` is a command that returns exit 0 (it's a variable declaration, always succeeds).
-# When you write `local x=$(false)`, the $(false) runs, but local's exit status overrides it.
-# With `set -e`, the masked failure doesn't trigger the exit.
-# Fix: `local x; x=$(false)` — the assignment's exit status propagates.
-
-# ── This also applies to declare ──
-declare -i y=$(false)   # masked! declare returns 0.
-declare -i y; y=$(false) # not masked — false propagates.
+set -e
+fetch_token() {
+    local token
+    token=$(curl -sf https://invalid.example/token)        # non-zero exit aborts immediately
+    echo "Deploying with: $token"
+}
 ```
 ::
 
-## Dynamic Scoping: How `local` Actually Works
+**Why**: When `token=$(...)` is a standalone assignment with no command prefix, Bash sets `$?` to the exit status of the command substitution, allowing `set -e` (or `|| return 1`) to catch the failure. ShellCheck flags this trap automatically as `SC2155`.
+
+## Dynamic Scoping & Nameref Collisions
+
+Most languages use *lexical* scoping (visibility depends on where functions are written). Bash uses **dynamic scoping**: a `local` variable is visible not only inside the function that declares it, but also inside **every function it calls** down the runtime stack!
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Bash uses DYNAMIC scoping (not lexical) ──
-# A `local` variable is visible to:
-# 1. The function that declares it
-# 2. ALL functions called BY that function (dynamic — based on call stack, not source code)
+callee() { x="mutated by callee"; }   # modifies caller's local x if not localized here!
 
-outer() {
-    local x="outer's value"
-    inner    # inner can SEE outer's x (dynamic scope)
-    echo "after inner: x=$x"   # may have been modified by inner!
+caller_fn() {
+    local x="original"
+    callee
+    echo "$x"                         # prints: mutated by callee
 }
-
-inner() {
-    echo "inner sees: x=$x"    # "outer's value" — sees caller's local
-    x="inner modified it"     # modifies OUTER's x (because inner didn't declare its own local x)
-}
-
-outer
-# inner sees: x=outer's value
-# after inner: x=inner modified it  ← outer's x was modified by inner!
+caller_fn
 ```
 ::
 
+Always declare every loop counter (`local i`) and scratch variable as `local`, otherwise you risk corrupting a caller's state up the stack.
+
+Because of dynamic scoping, a nameref (`local -n ref=$1`) resolves names starting from the current scope outward. If the caller passes a variable with the **exact same name** as your nameref parameter, Bash hits a self-referential loop:
+
+**❌ Naive — colliding nameref name:**
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── `local` shadows: if inner declares its own local, it doesn't see outer's ──
-outer2() {
-    local x="outer2"
-    inner2
-    echo "outer2 after: x=$x"   # "outer2" — inner2's local x is gone, outer2's is restored
-}
-
-inner2() {
-    local x="inner2"           # declares its OWN x — shadows outer2's x
-    echo "inner2 sees: x=$x"   # "inner2"
-}
-
-outer2
-# inner2 sees: x=inner2
-# outer2 after: x=outer2  ← outer2's x was NOT modified (inner2's local x shadowed it)
+fill() { local -n arr=$1; arr=(1 2 3); }
+arr=()
+fill arr   # bash: local: arr: circular name reference
 ```
 ::
 
+**✅ Pro — prefix nameref parameters with `_`:**
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Lexical scoping (Python/JS) vs Dynamic scoping (Bash) ──
-# Python: inner() would NOT see x (x isn't defined in inner's lexical scope).
-# Bash: inner() SEES x (x is on the call stack — outer declared it, inner is called by outer).
-# This is powerful but dangerous — callees can modify caller's locals.
+fill() { local -n _out_arr=$1; _out_arr=(1 2 3); }
+arr=()
+fill arr   # works cleanly: arr is now (1 2 3)
 ```
 ::
 
-## Anti-Pattern: Accidental Global via Dynamic Scope
+## Signal Traps & Graceful Shutdown
+
+`trap` hooks a command or function to kernel signals (`INT`, `TERM`, `HUP`) or Bash pseudo-signals (`EXIT`, `ERR`, `RETURN`, `DEBUG`).
+
+- **`EXIT`** fires on *any* shell termination — normal end-of-file, explicit `exit`, `set -e` abort, or uncaught `INT`/`TERM` — making it the single best place for temporary file cleanup.
+- **`ERR`** fires whenever a command fails under `set -e` semantics, **provided you set `set -E` (`errtrace`)** so functions inherit the trap.
 
 ::code-wrapper{language="bash"}
 ```bash
-# ❌ NAIVE — function modifies a variable without declaring it local
-process() {
-    count=$((count + 1))   # if count isn't local, this modifies the GLOBAL count!
-    echo "processed: $count"
-}
-
-count=0
-process   # processed: 1
-process   # processed: 2
-echo "global: $count"  # 2 — the function clobbered the global!
-
-# ✅ CORRECT — use local for all function variables
-process() {
-    local count=$((count + 1))  # local count — but reads the global? NO!
-    #  ^-- `local count=$((count + 1))` — the RHS reads the GLOBAL count, then local is created.
-    #  This is a common bug: local count copies the global, increments the copy, then discards.
-    echo "processed: $count"
-}
-
-count=0
-process   # processed: 1 (local count = global 0 + 1)
-process   # processed: 1 (local count = global 0 + 1 — global unchanged!)
-echo "global: $count"  # 0 — global was never modified
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── If you WANT to modify a global from a function, don't use local ──
-increment_global() {
-    count=$((count + 1))   # no local — modifies the global
-}
-count=0
-increment_global
-increment_global
-echo "$count"   # 2 — global incremented
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Or use nameref for explicit pass-by-reference ──
-increment_ref() {
-    local -n _c=$1   # nameref to the caller's variable
-    ((_c++))
-}
-count=0
-increment_ref count   # passes the NAME "count"
-echo "$count"   # 1 — modified via nameref
-```
-::
-
-## Namerefs in Depth
-
-::code-wrapper{language="bash"}
-```bash
-# ── `local -n` creates a nameref (Bash 4.3+) ──
-# A nameref is an alias for another variable. Reads and writes go to the target.
-
-target="hello"
-declare -n ref=target   # ref is now a nameref to target
-echo "$ref"              # hello — reads target
-ref="world"             # writes to target
-echo "$target"          # world — target was modified
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Returning arrays from functions via nameref ──
-filter_files() {
-    local -n _out=$1    # nameref to caller's array
-    shift
-    _out=()             # clear the target array
-    local f
-    for f in "$@"; do
-        [[ -f "$f" ]] && _out+=("$f")   # write to caller's array via nameref
-    done
-}
-
-existing_files=()
-filter_files existing_files *.txt *.md *.json
-echo "${existing_files[@]}"   # only files that actually exist
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── ⚠️ Nameref circular reference ──
-# If the nameref has the SAME NAME as the target, it's a circular reference:
-circular() {
-    local -n arr=$1   # if $1 is "arr" (same as the nameref name)...
-    echo "${arr[@]}"
-}
-arr=(1 2 3)
-circular arr   # ✗ "circular name reference" — arr references itself!
-
-# Fix: use a distinct name for the nameref:
-safe() {
-    local -n _ref=$1   # _ref is different from any reasonable caller variable name
-    echo "${_ref[@]}"
-}
-arr=(1 2 3)
-safe arr   # ✓ works — _ref references arr, no collision
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── nameref to an associative array ──
-set_config() {
-    local -n _cfg=$1
-    _cfg[host]="localhost"
-    _cfg[port]=8080
-    _cfg[debug]=true
-}
-declare -A config
-set_config config
-echo "${config[host]}:${config[port]} debug=${config[debug]}"
-# localhost:8080 debug=true
-```
-::
-
-## Signal Traps: Cleanup and Graceful Shutdown
-
-::code-wrapper{language="bash"}
-```bash
-# ── trap registers a handler for signals or pseudo-signals ──
-# Signals: INT (Ctrl-C), TERM (kill), HUP (terminal closed), etc.
-# Pseudo-signals: EXIT (any exit), ERR (command failure), DEBUG (before each command), RETURN
-
-# ── Clean up temp files on any exit ──
-tmpfile=$(mktemp)
-tmpdir=$(mktemp -d)
-trap 'rm -f "$tmpfile"; rm -rf "$tmpdir"' EXIT
-# EXIT fires on: normal end, `exit`, `set -e` abort, and signals (if no specific trap).
-# It fires in the exiting shell — so $tmpfile is still in scope.
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Graceful shutdown of a server ──
-server_pid=""
-cleanup() {
-    if [[ -n "$server_pid" ]] && kill -0 "$server_pid" 2>/dev/null; then
-        echo "shutting down server (PID $server_pid)..." >&2
-        kill "$server_pid"           # SIGTERM — let the server clean up
-        wait "$server_pid" 2>/dev/null
-    fi
-}
-trap cleanup EXIT INT TERM
-# EXIT: normal exit or set -e abort
-# INT:  Ctrl-C (user interrupt)
-# TERM: kill (termination request)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── ERR trap: log the failing command and line ──
-set -E   # -E makes ERR trap inherit into functions (essential!)
-on_error() {
-    local exit_code=$?
-    echo "ERROR: '$BASH_COMMAND' failed (exit $exit_code) at line $LINENO" >&2
-    # BASH_COMMAND: the command that triggered the error
-    # LINENO: current line number
-    # $?: the exit status (capture FIRST — any command overwrites $?)
-}
-trap on_error ERR
-# ERR fires on any command failure (with set -e). Without set -e, ERR doesn't fire.
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── DEBUG trap: trace every command ──
-trace() {
-    echo "DEBUG: line $LINENO: $BASH_COMMAND" >&2
-}
-trap trace DEBUG   # fires BEFORE every command — very verbose, but powerful for debugging
-
-# ── Ignoring a signal (critical section) ──
-trap '' INT    # ignore Ctrl-C during critical section
-# ... critical work that shouldn't be interrupted ...
-trap - INT    # restore default INT behavior (Ctrl-C kills the script)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── HUP for config reload ──
-load_config() {
-    # shellcheck source=/dev/null
-    source "$CONFIG_FILE"
-    echo "config reloaded"
-}
-trap load_config HUP   # kill -HUP $pid reloads config without restart
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Combining traps ──
-# Multiple trap EXIT overwrite — last one wins. Combine in one function:
-cleanup_all() {
-    local exit_code=$?
-    [[ -n "$server_pid" ]] && kill "$server_pid" 2>/dev/null
-    [[ -n "$tmpfile" ]] && rm -f "$tmpfile"
-    [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
-    if ((exit_code != 0)); then
-        echo "script failed (exit $exit_code)" >&2
-    fi
-    exit "$exit_code"   # preserve exit code
-}
-trap cleanup_all EXIT INT TERM
-# Don't use separate trap cleanup EXIT + trap cleanup INT — the second overwrites the first.
-```
-::
-
-## Production Pattern: Worker with Graceful Shutdown
-
-::code-wrapper{language="bash"}
-```bash
-#!/usr/bin/env bash
 set -Eeuo pipefail
+tmpdir=$(mktemp -d)
+cleanup() {
+    local code=$?             # MUST be line 1: preserve original exit status!
+    rm -rf "$tmpdir"
+    exit "$code"
+}
+trap cleanup EXIT
+```
+::
 
-# ── A worker that processes jobs and shuts down gracefully on signal ──
+For long-running workers, avoid killing mid-transaction. Trap `INT` and `TERM` to flip a flag so the current unit of work finishes cleanly:
 
+::code-wrapper{language="bash"}
+```bash
 running=true
-current_job=""
+trap 'echo "Stopping after current job..." >&2; running=false' INT TERM
 
-shutdown() {
-    echo "[$(date -Iseconds)] shutdown requested, finishing current job..." >&2
-    running=false
-    # Don't exit immediately — let the main loop finish the current job.
-    # The loop checks $running and exits cleanly.
-}
-trap shutdown INT TERM
-
-process_job() {
-    local job=$1
-    current_job="$job"
-    echo "[$(date -Iseconds)] processing: $job" >&2
-    sleep 1   # simulate work
-    current_job=""
-}
-
-main() {
-    local jobs=("task1" "task2" "task3" "task4" "task5")
-    for job in "${jobs[@]}"; do
-        $running || break   # check shutdown flag
-        process_job "$job"
-    done
-    echo "[$(date -Iseconds)] all jobs processed or shutdown complete" >&2
-}
-
-main "$@"
+for job in job1 job2 job3; do
+    "$running" || break
+    printf 'Processing %s\n' "$job"
+done
 ```
 ::
 
-## Exporting Functions to Child Processes
+## Child Processes (`export -f`) & Recursion Cost
+
+Subshells `( ... )` inherit functions automatically because they are forked clones of the Bash process. External child processes (`xargs`, `find -exec`, `bash -c`) start a fresh program image and **do not** inherit functions unless you explicitly export them into the environment with `export -f`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Functions are NOT inherited by child processes (only subshells) ──
-my_func() { echo "hello from $0"; }
-my_func                  # hello from script.sh (current shell)
-bash -c 'my_func'        # bash: my_func: command not found (child doesn't see it)
+lint_one() { printf 'Checking %s\n' "$1"; }
+export -f lint_one
 
-# ── `export -f` makes a function available to child processes ──
-export -f my_func
-bash -c 'my_func'        # hello from bash (child now has the function)
+find . -name '*.sh' -print0 | xargs -0 -P4 -I{} bash -c 'lint_one "$1"' _ {}
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── Use case: xargs/find -exec (they run in child processes) ──
-process_file() {
-    local f=$1
-    echo "processing $f"
-    # ... real work ...
-}
-export -f process_file
-
-# xargs runs `bash -c` in a subprocess — the function must be exported
-find . -name '*.txt' -print0 | xargs -0 -P4 -I{} bash -c 'process_file "$1"' _ {}
-```
-::
+Avoid deep recursion with `$(...)` in Bash. A recursive `echo $(( $(fib $((n-1))) + $(fib $((n-2))) ))` forks $O(2^n)$ OS processes! Keep numeric loops iterative in-process:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── ⚠️ `export -f` serializes the function body as an environment variable ──
-# The function becomes BASH_FUNC_my_func%% env var (with the function body as value).
-# This is a potential injection vector if function names come from untrusted input.
-# Don't export functions with names from untrusted sources.
-
-# ── ⚠️ `export -f` doesn't work with local-scope variables ──
-# If the function references global variables, those must ALSO be exported:
-DATA="shared"
-export DATA
-use_data() { echo "$DATA"; }
-export -f use_data
-bash -c 'use_data'   # shared — DATA was exported too
-```
-::
-
-## Recursion: Works But Slow
-
-::code-wrapper{language="bash"}
-```bash
-# ── Each $(...) call forks a subprocess — recursion is O(2^n) subprocesses ──
-fib() {
-    if (( $1 <= 1 )); then
-        echo "$1"
-    else
-        echo $(( $(fib $(($1 - 1))) + $(fib $(($1 - 2))) ))
-        # Each fib call forks: 2 subprocesses per call → exponential
-    fi
-}
-
-time fib 15   # ~2s (300+ subprocess forks)
-time fib 20   # ~30s (thousands of subprocess forks)
-time fib 30   # minutes — don't do this
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Iterative version (no subprocesses) ──
 fib_iter() {
-    local n=$1 a=0 b=1
-    for ((i = 0; i < n; i++)); do
-        ((a, b = b, a + b))   # swap: a gets b's old value, b gets a+b (parallel assignment)
-    done
-    echo "$a"
+    local n=$1 a=0 b=1 i
+    for ((i = 0; i < n; i++)); do ((a = b + (b = a))); done
+    printf '%d\n' "$a"
 }
-time fib_iter 30   # <0.01s — iterative is 1000x faster
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── If you MUST recurse, avoid $() — use namerefs or a different language ──
-# For pure computation, Bash is the wrong tool. Use Python/awk for complex algorithms.
+fib_iter 30   # 832040 in <1ms (zero forks)
 ```
 ::
 
 ## 💡 Tips & Tricks
 
+- **Idiom**: Swap two integers in place without a temp variable using the arithmetic comma operator: `(( a ^= b, b ^= a, a ^= b ))` or `local tmp=$a; a=$b; b=$tmp` for arbitrary strings.
+- **Clarity**: Give positional arguments readable names with defaults at the very top of every function:
 ::code-wrapper{language="bash"}
 ```bash
-# ── Parallel assignment via arithmetic context ──
-a=1; b=2
-((a, b = b, a))   # swap! a=2, b=1 (comma operator in ((...)) evaluates left-to-right)
-# This is the Bash idiom for swapping two variables without a temp.
-
-# ── Default arguments for functions ──
-greet() {
-    local name=${1:-World}   # default to "World" if no arg
-    local greeting=${2:-Hello} # default to "Hello" if no second arg
-    echo "$greeting, $name!"
-}
-greet          # Hello, World!
-greet Alice    # Hello, Alice!
-greet Alice Hi # Hi, Alice!
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Function that accepts a variable number of args ──
-sum() {
-    local total=0 n
-    for n in "$@"; do
-        ((total += n))
-    done
-    echo "$total"
-}
-sum 1 2 3 4 5   # 15
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── `local -A` for function-private associative arrays ──
-parse_kv() {
-    local -A result   # function-local associative array
-    local pair
-    for pair in "$@"; do
-        local key="${pair%%=*}"   # everything before first =
-        local val="${pair#*=}"    # everything after first =
-        result["$key"]="$val"
-    done
-    # Can't return an array — use nameref for the caller
-    # Or print as key=value pairs and parse in the caller
-    for key in "${!result[@]}"; do
-        printf '%s=%s\n' "$key" "${result[$key]}"
-    done
+deploy() {
+    local env=${1:?missing env} tag=${2:-latest}
+    printf 'Deploying %s to %s\n' "$tag" "$env"
 }
 ```
 ::
-
+- **Debug**: Attach `set -E` and an `ERR` trap to print exact failure context without littering your script with boilerplate checks:
 ::code-wrapper{language="bash"}
 ```bash
-# ── `trap '' ''` to clear a trap ──
-trap - EXIT   # remove the EXIT trap (useful in subshells that shouldn't clean up parent's state)
+set -E
+trap 'printf "ERR at %s:%d: %s (exit %d)\n" "${BASH_SOURCE[0]}" "$LINENO" "$BASH_COMMAND" "$?" >&2' ERR
 ```
 ::
+- **Safety**: Reset inherited `EXIT` traps inside explicit subshells (`trap - EXIT`) if the subshell shouldn't delete resources still owned by the parent shell.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="bash"}
-```bash
-# ── Functions must be defined BEFORE they're called ──
-# Bash reads top-to-bottom — no hoisting (unlike Python/JS).
-# A function called before its definition: "command not found".
-# Put all functions at the top, call main "$@" at the bottom.
+- **Gotcha (`local count=$((count + 1))`)**: Bash evaluates the right-hand side *before* creating the local shadow, reading the outer/global `count` once and discarding the local copy on return. Use explicit namerefs or avoid `local` when intentionally mutating state.
+- **Safety (`return` vs `exit` in sourced files)**: Calling `exit 1` inside a file loaded via `source lib.sh` kills the **caller's interactive terminal or parent script**! Use `return 1` in sourced libraries (or `return 1 2>/dev/null || exit 1` to support both sourcing and direct execution).
+- **Gotcha (No function hoisting)**: Bash executes top-to-bottom. Calling a function above its definition fails with `command not found`. Define all functions first and invoke `main "$@"` on the final line.
+- **Gotcha (`$0` inside functions)**: `$0` always holds the script path, never the function name. Read `${FUNCNAME[0]}` for the active function's name.
+- **Trap Overwrite**: Running `trap fn1 EXIT` followed later by `trap fn2 EXIT` silently **replaces** `fn1`. Consolidate all cleanup tasks into a single dispatcher function.
+- **Security (`export -f` environment pollution)**: `export -f foo` serializes the function into an `BASH_FUNC_foo%%` environment variable passed to every child binary. Export only the minimal helper needed for `xargs`/`parallel`, and remember to `export` any global variables that function reads.
 
-# ── `$0` inside a function is the script name, not the function ──
-my_func() { echo "$0"; }   # prints script name, NOT "my_func"
-# Use ${FUNCNAME[0]} for the current function name:
-my_func() { echo "${FUNCNAME[0]}"; }   # "my_func"
-```
-::
+## 🔍 Spot the Bug
+
+Why does CI report this deployment script as green (`exit 0`) even when the build fails?
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── `return` vs `exit` in a sourced script ──
-# `exit` in a sourced script closes the CALLER's shell!
-# `return` exits the function/sourced script and returns to the caller.
-# In a sourced library: use `return`, never `exit`.
-
-# ── `trap` in a subshell doesn't affect the parent ──
-# Traps are shell-specific. `( trap 'echo sub' EXIT )` — the subshell's trap
-# doesn't apply to the parent shell.
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── `trap EXIT` with `set -e` ──
-# On a `set -e` abort, EXIT still fires (good — cleanup runs).
-# But the exit code in the EXIT trap is the failure's code, not 0.
-# Capture it: cleanup() { local code=$?; ...; exit "$code"; }
-
-# ── Nameref to a non-existent variable creates it ──
-declare -n ref=nonexistent
-ref="value"        # creates `nonexistent` with value "value" (not an error)
-echo "$nonexistent"  # value — created on first write
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── `local` on a nameref is Bash 4.3+ ──
-# `local -n` requires Bash 4.3+. On older Bash, use `declare -n` (but not function-scoped).
-
-# ── Functions can be overridden ──
-greet() { echo "v1"; }
-greet() { echo "v2"; }   # redefinition — silently replaces v1
-greet   # v2 — last definition wins. No warning. Be careful with sourcing libraries.
-```
-::
-
-## 🧠 Quick Quiz
-
-What's wrong with this cleanup?
-
-::code-wrapper{language="bash"}
-```bash
-set -e
+#!/usr/bin/env bash
+set -euo pipefail
 tmpfile=$(mktemp)
 trap 'rm -f "$tmpfile"; exit 0' EXIT
-false
+
+make release_binary   # fails with exit code 2!
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Two problems:
+`make release_binary` fails with exit code `2`, triggering `set -e` to abort the script and run the `EXIT` trap. Inside the trap, **`exit 0` overrides the original failure code `2` with `0`**, tricking CI/CD into thinking the build succeeded!
 
-1. **`exit 0` in the EXIT trap overrides the error exit code.** The script fails on `false` (set -e), which should exit with code 1. But the EXIT trap runs `exit 0`, so the script exits with 0 (success) — the failure is **masked**. CI/CD would see success.
-
-2. **The EXIT trap fires on `set -e` abort** — which is good (cleanup runs), but `exit 0` discards the error.
-
-**Fix**: preserve the exit code:
+**Fix**: Capture `$?` as the very first statement of your cleanup handler (or omit `exit` inside an `EXIT`-only trap so Bash preserves the triggering exit status automatically):
 
 ::code-wrapper{language="bash"}
 ```bash
-set -e
-tmpfile=$(mktemp)
 cleanup() {
-    local code=$?    # capture the exit code BEFORE any other command
+    local code=$?
     rm -f "$tmpfile"
-    exit "$code"     # preserve the original exit code (0 for success, non-zero for error)
+    exit "$code"
 }
 trap cleanup EXIT
-false   # exits 1 → cleanup runs → exits 1 (correct)
 ```
 ::
-
-**The lesson**: always capture `$?` as the first thing in an EXIT trap and `exit "$?"` to preserve the original exit code. `exit 0` in cleanup masks failures.
 
 </details>

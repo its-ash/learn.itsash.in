@@ -7,6 +7,8 @@ tags: ["exercises", "projects"]
 
 # 28 — Exercises & Projects
 
+Reading teaches you Python's syntax; building under constraints forces you to confront CPython's actual object model, memory layout, and failure modes. Every production incident starts as an untested assumption about references, concurrency, or input boundaries. Pros treat exercises and projects as controlled flight simulators — designing clean interfaces, verifying invariants with strict types and property tests, and measuring allocations before shipping.
+
 **Practice goal** · Stop a row import when the last column is missing.
 
 ## Quick prediction
@@ -15,291 +17,300 @@ What happens here, and why?
 
 ::code-wrapper{language="python"}
 ```python
-print(list(zip(["a","b"], [1])))
+print(list(zip(["id", "email"], [101])))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Silently loses b. Use strict=True to reject mismatched import columns.
+`[('id', 101)]` — `zip()` stops as soon as the shortest iterable is exhausted, silently dropping `"email"`. In real data pipelines, pass `zip(headers, row, strict=True)` so truncated rows raise `ValueError` immediately instead of writing corrupt records.
 
 </details>
 
-Reading is the first step; building is where you become a pro. This chapter gives you exercises and projects calibrated to internalize everything from chapters 01 through 27.
-
 ## How to Use This Chapter
 
-Each section has:
-- **Exercises**: small, focused tasks to test specific concepts.
-- **Projects**: end-to-end builds with concrete requirements and stretch goals.
-- **Solutions**: don't look anything up until you've tried for at least 30 minutes.
+Treat every exercise like a tiny production component:
+- **No peeking for 30 minutes**: Struggle with the data model and edge cases first; checking an answer early robs you of the mental wiring.
+- **Verify with real tools**: Run `uv run ruff check`, `uv run mypy --strict`, and `uv run pytest` on every solution you write.
+- **Break your own code**: Feed empty inputs, `None`, Unicode edge cases, and truncated streams into your solution before calling it done.
 
-## Warm-Up: Predict the Output
+## Warm-Up: Predict the CPython Output
 
-Answer each one **before** you run it. Every line comes from a gotcha in chapters 02–19.
+Predict every output **before** running a single line. Each snippet isolates a core object-model or evaluation rule from chapters 02–19.
+
+### Part A: Truthiness, References & In-Place Mutation
 
 ::code-wrapper{language="python"}
 ```python
-print([] == False, bool([]) == False)        # 1
-
-a = [1, 2, 3]; b = a; a = a + [4]; print(b)  # 2
-a = [1, 2, 3]; b = a; a += [4];    print(b)  # 3
-
-print(sorted([3, 1, 2]).reverse())           # 4
-
-def f(x=[]):
-    x.append(1)
-    return len(x)
-print(f(), f(), f([]))                       # 5
-
-print((3 > 2) > 1, 3 > 2 > 1)                # 6
-print(all([]), any([]))                      # 7
-print(len(" ".split(" ")))                   # 8
+print([] == False, bool([]) == False)          # 1
+a = [1, 2]; b = a; a = a + [3]; print(b)       # 2
+a = [1, 2]; b = a; a += [3];    print(b)       # 3
+print(sorted([3, 1, 2]).reverse())             # 4
 ```
 ::
 
 <details>
-<summary>Answers</summary>
+<summary>Check Part A</summary>
 
-::code-wrapper{language="bash"}
-```bash
-False True       # 1  [] is falsy, but it is not EQUAL to False
-[1, 2, 3]        # 2  a + [4] builds a new list; b keeps the old one
-[1, 2, 3, 4]     # 3  += mutates the shared list in place
-None             # 4  .reverse() mutates and returns None
-1 2 1            # 5  the default list is shared; an explicit [] is fresh
-False True       # 6  (3 > 2) is True == 1, and 1 > 1 is False; the chain is 3>2 and 2>1
-True False       # 7  all() of nothing is True; any() of nothing is False
-2                # 8  " ".split(" ") → ['', '']
-```
-::
+1. `False True` — `[]` is falsy (`bool([])` is `False`), but list equality only compares equal to another `list`, never a `bool`.
+2. `[1, 2]` — `a + [3]` allocates a brand-new list and rebinds `a`, leaving `b` pointing at the original object.
+3. `[1, 2, 3]` — `list.__iadd__` (`+=`) mutates the shared underlying buffer in place, so `b` sees the change.
+4. `None` — `list.reverse()` mutates the temporary sorted list in place and returns `None` (use `reversed(...)` or `sorted(..., reverse=True)`).
 
 </details>
 
-## Beginner Exercises
-
-### 1. FizzBuzz with Comprehensions
-
-Implement FizzBuzz for `1..=100` as a single list comprehension producing strings, using a conditional expression (chapter 04, 09).
-
-### 2. Stack with `__slots__`
+### Part B: Default Lifetimes, Chained Comparisons & Splitting
 
 ::code-wrapper{language="python"}
 ```python
-class Stack:
+def f(x=[]):
+    x.append(1)
+    return len(x)
+
+print(f(), f(), f([]))                         # 5
+print((3 > 2) > 1, 3 > 2 > 1)                  # 6
+print(all([]), any([]))                        # 7
+print(" ".split(" "), " ".split())             # 8
+```
+::
+
+<details>
+<summary>Check Part B</summary>
+
+5. `1 2 1` — Default argument tuples (`f.__defaults__`) are evaluated once at `def` time; passing an explicit `[]` bypasses the shared default.
+6. `False True` — `(3 > 2)` evaluates to `True`, and `bool` subclasses `int` (`True == 1`), so `1 > 1` is `False`; `3 > 2 > 1` expands to `(3 > 2) and (2 > 1)`.
+7. `True False` — `all()` checks for *no falsy elements* (vacuously `True` on empty), while `any()` checks for *at least one truthy element* (`False` on empty).
+8. `['', ''] []` — Explicit delimiter `" "` splits around the single space into two empty strings; `.split()` with no argument collapses runs of whitespace first.
+
+</details>
+
+## Beginner Exercises (Chapters 01–16)
+
+### 1. FizzBuzz as a Single Expression
+
+Write FizzBuzz for `1..100` as a single list comprehension returning `list[str]`. Avoid string concatenation traps by combining `"Fizz" * (i % 3 == 0) + "Buzz" * (i % 5 == 0) or str(i)` (chapters 03, 04, 09).
+
+### 2. Memory-Compact Stack with `__slots__`
+
+Back a LIFO stack with a `list` while eliminating per-instance `__dict__` allocation via `__slots__`, and iterate top-to-bottom **without** mutating the stack (chapters 12, 14, 15, 19):
+
+::code-wrapper{language="python"}
+```python
+class Stack[T]:
     __slots__ = ("_items",)
-    def __init__(self): ...
-    def push(self, item): ...
-    def pop(self): ...
-    def peek(self): ...
-    def __len__(self): ...
-    def __bool__(self): ...
+    def __init__(self) -> None: self._items: list[T] = []
+    def push(self, item: T) -> None: ...
+    def pop(self) -> T: ...
+    def __iter__(self): return reversed(self._items)
+    def __len__(self) -> int: return len(self._items)
 ```
 ::
 
-Back it with a `list`. Implement `__iter__` so `for x in stack` yields items top-to-bottom without mutating the stack (chapter 14, 15, 19).
+### 3. Chained Exception Hierarchy for CSV Parsing
 
-### 3. Custom Exception Hierarchy
-
-Write `parse_csv_row(row: str) -> list[int]` that raises a custom `CSVParseError` (with the offending row and column attached) rather than letting a bare `ValueError` propagate. Use `raise ... from` to preserve the original exception (chapter 16).
-
-### 4. Linked List
-
-Implement a singly linked list using a `Node` dataclass and `Optional[Node]` links. Then implement `__iter__`, `__len__`, and `__repr__` (chapter 09, 12, 14, 20).
-
-### 5. CLI Calculator
-
-Take `+ 2 3` or `* 4 5` from `sys.argv`, print the result. Handle malformed input with a helpful error message instead of a raw traceback. Add an `argparse`-based version as a stretch goal (chapter 05, 16).
-
-## Intermediate Exercises
-
-### 6. JSON-ish Parser
-
-Hand-write a parser for a JSON subset (objects, arrays, strings, numbers, booleans, `null`) using recursive descent — no `json` module allowed. Cover nested structures and escaped characters in strings (chapter 06, 16).
-
-### 7. Async File Watcher
-
-Poll a directory for new/modified files using `asyncio` and `pathlib`, printing events as they occur. Support clean shutdown on `Ctrl+C` via a cancellation-aware loop (chapter 19, 22).
-
-### 8. Concurrent Counter with Threads
-
-Spawn 10 threads, each incrementing a shared counter 1,000 times as `value = counter; time.sleep(0); counter = value + 1`. Show the lost updates with no lock, then fix it with `threading.Lock`. Report the wrong vs. correct totals. Bonus: explain why plain `counter += 1` often does **not** show the bug on CPython 3.10+ — and why that is not proof the code is safe (chapter 21).
-
-### 9. Custom Iterator for Fibonacci
+Implement `parse_int_row(row: str, expected_cols: int) -> list[int]` that validates column counts and parses integers. Never leak raw `ValueError` to callers — wrap failures in a custom `RowParseError(line, col)` using `raise RowParseError(...) from err` so `__cause__` stays intact (chapter 16).
 
 ::code-wrapper{language="python"}
 ```python
-class Fibonacci:
-    def __init__(self, limit): ...
-    def __iter__(self): ...
-    def __next__(self): ...
+# ❌ Naive — swallows original traceback context and column index
+except ValueError:
+    raise RowParseError("bad integer in row")
 ```
 ::
 
-Make it a proper iterator (raises `StopIteration` at `limit`), then chain it through `itertools.islice`, `map`, and `filter` (chapter 09, 19).
+::code-wrapper{language="python"}
+```python
+# ✅ Pro — preserves __cause__ and attaches structured diagnostic fields
+except ValueError as err:
+    raise RowParseError(row=row, column=idx) from err
+```
+::
 
-### 10. Type-State Builder with `Protocol`
+### 4. Typed Singly Linked List
 
-Design a `QueryBuilder` where `.select(...)`, `.where(...)`, and `.build()` are only valid in certain call orders, enforced via type hints and `Protocol` classes (not runtime checks). Verify the intended misuse fails `mypy`, not just at runtime (chapter 20).
+Build a singly linked list using `@dataclass(slots=True)` nodes and Python 3.12+ generic syntax (`class Node[T]`). Implement `__iter__`, `__len__` (in `O(1)` via tracked size), and an unambiguous `__repr__` (chapters 12, 14, 20).
 
-## Advanced Exercises
+### 5. Safe CLI Calculator
 
-### 11. Custom Descriptor-Based ORM Field
+Accept expressions like `calc add 2.5 4.1` via `argparse` subcommands or positional arguments. Use `decimal.Decimal` so `0.1 + 0.2` prints `0.3` instead of `0.30000000000000004`, and return non-zero exit codes on bad input without printing a raw traceback (chapters 02, 05, 16).
 
-Implement a `Field` descriptor (`__set_name__`, `__get__`, `__set__`) that validates type and range on assignment, used inside a small `Model` base class with `__init_subclass__` collecting all fields into a registry (chapter 15, 23).
+## Intermediate Exercises (Chapters 17–22)
 
-### 12. Metaclass-Based Plugin Registry
+### 6. Recursive-Descent JSON Subset Parser
 
-Build a `PluginMeta` metaclass that auto-registers every subclass of `PluginBase` into a class-level registry, then compare the same behavior implemented with `__init_subclass__` instead. Write a short note on which approach you'd ship to production and why (chapter 23).
+Hand-write a tokenizer and recursive-descent parser for JSON (`dict`, `list`, `str`, `int`/`float`, `bool`, `None`) without importing `json` or `ast`. Handle escaped quotes (`\"`), Unicode escapes (`\u00e9`), and trailing-token rejection cleanly (chapters 06, 16).
 
-### 13. Thread-Safe LRU Cache From Scratch
+### 7. Cancellation-Safe Async File Watcher
 
-Implement your own bounded LRU cache (no `functools.lru_cache`) using `collections.OrderedDict` and a `threading.Lock`, safe for concurrent `get`/`put` from multiple threads. Benchmark against `functools.lru_cache` for the single-threaded case (chapter 21, 26).
+Poll a directory for created, modified, and deleted files using `asyncio` and `pathlib.Path.stat()`. Compare `(st_mtime_ns, st_size)` snapshots every 250 ms, and catch `asyncio.CancelledError` only to flush shutdown logs before re-raising it (chapters 18, 22).
 
-### 14. Async Rate-Limited API Client
+### 8. Proving Thread Race Conditions
 
-Implement an `async` HTTP client wrapper (using `aiohttp` or `httpx`) that limits concurrent requests via `asyncio.Semaphore` and retries transient failures with exponential backoff. Test it against a local mock server, not a real API (chapter 22, 24).
+Spawn 10 threads incrementing a shared counter 1,000 times with a forced context switch (`tmp = count; time.sleep(0); count = tmp + 1`) to demonstrate lost updates, then fix it with `with lock:`:
 
-### 15. Memory Profiler for Your Own Code
+::code-wrapper{language="python"}
+```python
+import threading, time
 
-Use `tracemalloc` to snapshot memory before/after a function call, diff the snapshots, and print the top 5 lines responsible for allocation growth. Apply it to one of your earlier exercises and report a real finding (chapter 26).
+count, lock = 0, threading.Lock()
+def worker() -> None:
+    global count
+    for _ in range(1_000):
+        with lock:  # remove this lock + add time.sleep(0) to watch updates vanish
+            count += 1
+```
+::
 
-### 16. C Extension via `ctypes` or Cython
+Explain why bare `count += 1` *appears* safe on CPython 3.12 due to bytecode eval-breaker timing, yet fails catastrophically on free-threaded Python (`python3.13t` / `3.14t` with `--disable-gil`) (chapter 21).
 
-Write a small numeric function (e.g., a tight loop computing a checksum) in C, call it from Python via `ctypes`, then rewrite the same function in Cython and benchmark both against a pure-Python version (chapter 26).
+### 9. Composable Lazy Fibonacci Iterator
 
-## Project Ideas
+Implement a `Fibonacci` iterator class (`__iter__` returning `self`, `__next__` raising `StopIteration` past `limit`), then compare it against a 5-line generator function piped into `itertools.islice`. Verify why reusing a single exhausted iterator in two `for` loops yields nothing on the second pass (chapters 09, 19).
 
-### Beginner
+### 10. Compile-Time Type-State Builder with `Protocol`
 
-1. **CLI todo app**: `add`, `list`, `done`, `remove` subcommands. JSON file storage via `pathlib`/`json`. Use `argparse` or `click`.
-   - *Requirements*: persists between runs, handles a missing/corrupt storage file gracefully, exit codes reflect success/failure.
-   - *Stretch*: due dates with `datetime`, priority levels, colored terminal output.
-2. **Word frequency counter**: read a text file, print the top 10 most common words.
-   - *Requirements*: case-insensitive, strips punctuation, uses `collections.Counter`.
-   - *Stretch*: exclude a configurable stopword list; handle files too large to fit in memory by streaming.
-3. **Markdown to HTML converter**: minimal converter for headers, bold/italic, links, and lists.
-   - *Requirements*: uses `re` or hand-written parsing, no external Markdown library.
-   - *Stretch*: nested lists, code blocks with syntax-aware escaping.
-4. **Unit converter CLI**: temperature, length, weight conversions.
-   - *Requirements*: rejects invalid units with a clear error message, uses `Decimal` where precision matters.
-   - *Stretch*: a REPL mode using `cmd` from the standard library.
+Design a SQL `QueryBuilder` where `.build()` does not even exist on the type until `.select(...)` has been called, enforced purely via `typing.Protocol` return types (zero runtime state flags). Confirm `mypy --strict` rejects `QueryBuilder().where("x = 1").build()` before running code (chapter 20).
 
-### Intermediate
+## Advanced Exercises (Chapters 23–27)
 
-5. **REST API with FastAPI**: a small "bookmarks" service — create, list, delete, search bookmarks.
-   - *Requirements*: `pydantic` models for request/response validation, SQLite via `sqlalchemy`, `pytest` test suite with a test database fixture.
-   - *Stretch*: pagination, full-text search, JWT-based auth.
-6. **Web scraper with rate limiting**: scrape a public site's listing pages politely.
-   - *Requirements*: `requests`/`httpx` + `beautifulsoup4`, respects `robots.txt`, configurable delay between requests, retries with backoff.
-   - *Stretch*: convert to `asyncio` + `aiohttp` for concurrent (still rate-limited) fetching; compare wall-clock time.
-7. **Log analysis tool**: parse a large web server access log, report top IPs, status code distribution, and slow endpoints.
-   - *Requirements*: streams the file (never loads it fully into memory), uses `re` or a proper log-format parser, outputs a summary table.
-   - *Stretch*: process multiple gigabyte-scale log files in parallel using `multiprocessing`.
-8. **Task queue with workers**: a producer enqueues jobs; multiple worker processes consume and execute them.
-   - *Requirements*: `multiprocessing.Queue` or `redis`-backed queue, graceful shutdown, at-least-once job execution semantics documented.
-   - *Stretch*: a simple retry/dead-letter mechanism for jobs that repeatedly fail.
-9. **Database migration tool**: apply/rollback schema migrations tracked by version number, similar in spirit to `alembic` but hand-built.
-   - *Requirements*: tracks applied migrations in a metadata table, supports up/down migrations, is idempotent (running twice is safe).
-   - *Stretch*: dry-run mode that prints the SQL without executing it.
-10. **Config management library**: load configuration from environment variables, a `.env` file, and a YAML/TOML file, with a defined precedence order.
-    - *Requirements*: validated via `pydantic` (or dataclasses + manual validation), clear error messages for missing required values.
-    - *Stretch*: hot-reload on file change using the async file watcher from Exercise 7.
+### 11. Validated ORM Descriptor Fields
 
-### Advanced
+Build a `BoundedInt` descriptor implementing `__set_name__`, `__get__`, and `__set__` that stores validated values in the instance dict (never on the descriptor instance itself!), paired with a `Model` base class using `__init_subclass__` to collect field metadata (chapters 15, 23):
 
-11. **Async web framework mini-clone**: implement a minimal ASGI-compatible framework — routing, middleware, request/response objects.
-    - *Requirements*: handles path parameters, at least one middleware (logging or auth), runs under `uvicorn`.
-    - *Stretch*: dependency injection similar to FastAPI's `Depends`.
-12. **Distributed task scheduler**: cron-like scheduler that distributes jobs across multiple worker processes/machines.
-    - *Requirements*: jobs survive a worker crash (persisted state, not in-memory only), no job runs twice concurrently.
-    - *Stretch*: a small web dashboard (via FastAPI) showing job history and status.
-13. **Custom ORM**: descriptor-based fields, a `QuerySet`-like lazy query builder, migrations.
-    - *Requirements*: supports at least SQLite, lazy evaluation (a query only hits the database when iterated/materialized), parameterized queries only — no string-formatted SQL anywhere.
-    - *Stretch*: a basic connection pool; support for `JOIN`-like relationships between models.
-14. **Static site generator**: Markdown → HTML with templates, front matter, and an RSS feed, similar in spirit to this very site.
-    - *Requirements*: uses `jinja2` for templating, supports nested content directories, incremental rebuilds (only regenerate changed files).
-    - *Stretch*: a `watch` mode with live-reload using the async file watcher pattern from Exercise 7.
-15. **Package vulnerability scanner**: given a `requirements.txt`/`pyproject.toml`, cross-reference installed versions against a vulnerability database and report findings.
-    - *Requirements*: parses both dependency file formats, calls a real advisory API (or a downloaded OSV dataset), produces a clear pass/fail report.
-    - *Stretch*: a GitHub Action that runs it automatically on every pull request.
-16. **Real-time chat server**: WebSocket-based, multiple rooms, message history.
-    - *Requirements*: `asyncio` + `websockets` or FastAPI's WebSocket support, handles disconnects gracefully, broadcasts to all clients in a room.
-    - *Stretch*: horizontal scaling across multiple server processes using Redis pub/sub for cross-process broadcast.
-17. **Type checker plugin or `mypy` stub package**: write `.pyi` stub files for an untyped third-party library you use often, or a small `mypy` plugin that catches one specific project-specific mistake.
-    - *Requirements*: stubs pass `mypy --strict` on a real consuming file; documents at least 3 real functions/classes accurately.
-    - *Stretch*: publish the stub package to PyPI as a `types-<package>` package.
-18. **Profiler-guided optimization case study**: take one of your own earlier, slower projects (the web scraper or log analyzer are good candidates), profile it with `cProfile`, and optimize it through at least three iterations.
-    - *Requirements*: a before/after benchmark with real numbers, a short written note per iteration explaining what changed and why it helped (or didn't).
-    - *Stretch*: rewrite the single hottest function in Cython or Numba and measure the final delta.
-19. **Secrets-safe configuration loader**: a library that loads secrets from environment variables or a secrets manager (AWS Secrets Manager, HashiCorp Vault, or a local encrypted file), never logging or accidentally serializing secret values.
-    - *Requirements*: secret values use a wrapper type whose `__repr__`/`__str__` redact the value, unit tests confirm no secret ever appears in a log line or exception traceback.
-    - *Stretch*: automatic secret rotation support with a callback on rotation.
-20. **End-to-end capstone**: combine at least four earlier projects into one cohesive application — for example, the CLI todo app (1) backed by the custom ORM (13), exposed via the async web framework (11), with dependencies checked by the vulnerability scanner (15).
-    - *Requirements*: a real `pyproject.toml` with proper dependency groups, a `pytest` suite with meaningful coverage (not just executed-line coverage — see chapter 24), a `README` explaining how to run it, and a CI pipeline (GitHub Actions) running tests, `ruff`, `mypy`, and `pip-audit` on every push.
-    - *Stretch*: containerize it with a `Dockerfile`, and deploy it somewhere reachable over the internet.
+::code-wrapper{language="python"}
+```python
+class BoundedInt:
+    def __set_name__(self, owner: type, name: str) -> None:
+        self.private_name = f"_{name}"
+    def __set__(self, obj: object, val: int) -> None:
+        if not isinstance(val, int) or isinstance(val, bool):
+            raise TypeError("expected int, not bool")
+        setattr(obj, self.private_name, val)
+```
+::
 
-## Reading Code to Mastery
+### 12. Plugin Registry: `__init_subclass__` vs Metaclass
 
-Read source of:
-- `cpython` itself (`Lib/` for pure-Python standard library modules — `collections`, `itertools`, `functools` are approachable starting points).
-- `requests` (a widely-imitated, readable HTTP client design).
-- `flask` or `fastapi` (routing, request/response lifecycle, decorators in production use).
-- `sqlalchemy` (descriptor-heavy ORM internals — directly relevant after chapter 15's descriptor material).
-- `pytest` (plugin architecture, fixture resolution — dense but hugely rewarding).
-- `click` (decorator-based CLI construction, a masterclass in ergonomic API design).
-- `attrs` or the standard library's own `dataclasses` module (class-generation metaprogramming, chapter 23 territory).
+Implement an auto-registering `PluginBase` twice: once with a custom `PluginMeta(type)` metaclass, and once with `__init_subclass__(cls, *, name: str, **kwargs)`. Test what breaks when a subclass also inherits from `abc.ABC` (`TypeError: metaclass conflict`), documenting why pros default to `__init_subclass__` (chapter 23).
 
-The standard library is the best Python code you can read for free. Start with `collections/__init__.py`, `itertools` (implemented in C, but its documentation doubles as a spec you can reimplement in pure Python as an exercise), and `contextlib`.
+### 13. Thread-Safe Bounded LRU Cache
 
-## Practice Sites
+Build a generic `LRUCache[K, V]` from scratch using `collections.OrderedDict.move_to_end()` and `threading.RLock`. Benchmark single-threaded hits against C-accelerated `functools.lru_cache` using `timeit` to quantify the Python-to-C dispatch gap (chapters 08, 21, 26).
 
-- **Exercism Python track**: mentor-reviewed exercises, strong on idiomatic style feedback.
-- **Advent of Code**: annual puzzles; a great forcing function for algorithms plus clean code under time pressure.
-- **LeetCode / HackerRank**: algorithmic practice, useful for interview preparation specifically.
-- **Project Euler**: math-flavored problems that reward writing genuinely efficient code, not just correct code.
-- **CodeWars (Python kata)**: short, focused katas across a huge range of difficulty.
+### 14. Structured Async Rate-Limited Client
 
-## Open Source Contribution
+Wrap `httpx.AsyncClient` with `asyncio.Semaphore(10)`, `asyncio.timeout(5.0)`, and jittered exponential backoff on HTTP `429`/`503`. Fan out batches inside `asyncio.TaskGroup` so one unrecoverable failure cleanly cancels sibling in-flight requests, tested against `httpx.MockTransport` (chapters 22, 24).
 
-- `psf/requests`, `pallets/flask`, `tiangolo/fastapi`: widely used, well-documented codebases with active `good first issue` labels.
-- `pytest-dev/pytest`: testing infrastructure used by nearly the entire ecosystem.
-- `python/cpython`: the interpreter itself — a serious undertaking, but `good first issue`-labeled documentation and test fixes are approachable entry points.
-- `django/django`: a large, mature, well-governed codebase; excellent for learning how a big project structures itself.
-- `astral-sh/ruff` or `astral-sh/uv`: Rust-implemented but Python-ecosystem-facing tooling, if you're curious how the fastest Python tools are actually built.
+### 15. Allocation Diffing with `tracemalloc`
+
+Write a context manager around `tracemalloc.take_snapshot()` that prints the top 5 lines responsible for net heap growth during a block. Run it against a class with and without `__slots__` over 100,000 instances to measure exact MiB saved (chapters 19, 26):
+
+::code-wrapper{language="python"}
+```python
+import tracemalloc
+
+tracemalloc.start()
+before = tracemalloc.take_snapshot()
+records = [{"x": i, "y": i} for i in range(50_000)]
+for stat in tracemalloc.take_snapshot().compare_to(before, "lineno")[:3]:
+    print(stat)
+```
+::
+
+### 16. Native Speedup via `ctypes` or Cython
+
+Write a tight byte-checksum loop in pure Python, then write the exact equivalent in C (loaded via `ctypes` with explicit `argtypes`/`restype`) or Cython. Benchmark 10 MiB payloads and verify where FFI marshaling overhead outweighs the C loop speedup on tiny inputs (chapter 26).
+
+## Capstone Project Roadmap
+
+| Tier | Project | Key Stdlib & Ecosystem Pillars | Production Bar to Clear |
+| :--- | :--- | :--- | :--- |
+| **Beginner** | **1. Atomic CLI Todo App** | `argparse`, `pathlib`, `json`, `tempfile` | Atomic write-then-`os.replace()` so a crash mid-save never corrupts the JSON store. |
+| **Beginner** | **2. Streaming Word Counter** | `collections.Counter`, `re`, file iterators | Constant `O(unique_words)` RAM while streaming a 5 GiB file line by line. |
+| **Beginner** | **3. Minimal Markdown Renderer** | `re`, `html.escape`, `dataclasses` | Escapes raw `<script>` payloads in untrusted text so generated HTML cannot XSS. |
+| **Beginner** | **4. Exact Unit & Currency CLI** | `decimal.Decimal`, `enum.StrEnum`, `cmd` | Zero float drift (`Decimal` from strings, never floats) and crisp exit codes. |
+| **Intermediate** | **5. Async Bookmarks API** | `FastAPI`, `Pydantic v2`, `SQLAlchemy`, `pytest` | Dependency-injected test DB rollback fixtures + zero N+1 queries. |
+| **Intermediate** | **6. Polite Async Web Crawler** | `asyncio.Semaphore`, `httpx`, `urllib.robotparser` | Respects `robots.txt`, caps concurrency, and backs off with jitter on `429`. |
+| **Intermediate** | **7. Multi-Core Log Analyzer** | `ProcessPoolExecutor`, `mmap` or chunked streams | Saturates CPU cores on multi-GiB nginx logs without loading full files into RAM. |
+| **Intermediate** | **8. Durable Worker Queue** | `sqlite3` WAL or `redis`, `signal` handlers | Graceful `SIGTERM` drain + dead-letter queue after max retry attempts. |
+| **Intermediate** | **9. Idempotent Schema Migrator** | `sqlite3`, `hashlib`, transactions | Checksums applied SQL files and rolls back failed DDL atomically. |
+| **Intermediate** | **10. Precedence Config Loader** | `tomllib`, `os.environ`, `dataclasses` | Strict precedence (`CLI > ENV > .env > config.toml`) with redacted secret `__repr__`. |
+| **Advanced** | **11. Mini ASGI Web Framework** | Raw ASGI `(scope, receive, send)`, `uvicorn` | Path param routing, middleware chain, and streaming response bodies. |
+| **Advanced** | **12. Crash-Safe Cron Scheduler** | `asyncio`, advisory DB locks, monotonic clock | Uses `time.monotonic()` (immune to NTP jumps) and prevents duplicate job runs. |
+| **Advanced** | **13. Lazy Parameterized ORM** | Descriptors, `__init_subclass__`, `sqlite3` | Lazy query builder that **only** emits parameterized `?` placeholders (zero SQLi). |
+| **Advanced** | **14. Incremental Static Site Builder** | `jinja2`, `tomllib` frontmatter, `hashlib` | Rebuilds only dirty dependency graphs in `<50 ms` + live-reload watch mode. |
+| **Advanced** | **15. Supply-Chain Vuln Scanner** | `tomllib`, `packaging.specifiers`, OSV API | Parses `pyproject.toml` & `uv.lock`, querying OSV batch APIs for CVEs. |
+| **Advanced** | **16. Pub/Sub WebSocket Chat** | `asyncio`, `websockets`, bounded queues | Uses bounded `asyncio.Queue(maxsize=64)` per client so slow readers never OOM the server. |
+| **Advanced** | **17. Strict `.pyi` Stubs Package** | `typing.Protocol`, `@overload`, `mypy --strict` | Ships verified type stubs for an untyped library tested with `assert_type`. |
+| **Advanced** | **18. Profiler Optimization Study** | `cProfile`, `py-spy`/`tracemalloc`, `pytest-benchmark` | 3 documented optimization passes with flamegraphs and statistical p95 deltas. |
+| **Advanced** | **19. Redacting Secrets Vault SDK** | `secrets.compare_digest`, custom `SecretStr` | Unit-tested guarantee that tracebacks, logs, and JSON dumps never leak raw secrets. |
+| **Advanced** | **20. Full Production Capstone** | `uv`, `ruff`, `mypy --strict`, `pytest`, `pip-audit` | Combines 4 projects in a locked `pyproject.toml` repo with CI and multi-stage Docker. |
+
+## Reading Production Code to Mastery
+
+Reading battle-tested Python teaches idioms no tutorial covers. Start small and trace how real maintainers use the exact features you learned:
+
+- **CPython `Lib/` (`contextlib.py`, `dataclasses.py`, `collections/__init__.py`)**: Pure, dependency-free Python written by core developers — the cleanest masterclass in descriptors, decorators, and code generation.
+- **`click` & `typer`**: Shows how decorators, context stacks, and `inspect.signature` combine into ergonomic CLI APIs.
+- **`httpx` & `anyio`**: Modern structured concurrency, clean sync/async transport abstractions, and timeout propagation.
+- **`pydantic` & `sqlalchemy`**: Industrial-strength `__init_subclass__`, type-annotation introspection, and descriptor-driven state machines.
+- **`pytest`**: Hook-based plugin architecture and AST assertion rewriting (explaining how plain `assert a == b` prints rich diffs).
 
 ## Mastery Self-Check
 
-Can you confidently:
-- Explain why `def f(x, items=[])` is dangerous, without looking it up? (Default arguments are evaluated once, at function definition time, and shared across all calls.)
-- Predict the output of `0.1 + 0.2 == 0.3`? (`False` — binary floating-point can't represent 0.1 or 0.2 exactly.)
-- Explain the difference between `__getattr__` and `__getattribute__`? (Fallback-on-miss vs. every access, unconditionally.)
-- Choose correctly between `threading`, `multiprocessing`, and `asyncio` for a given workload? (I/O-bound + many tasks: `asyncio`; I/O-bound + simpler blocking code: `threading`; CPU-bound: `multiprocessing`.)
-- Explain why `is` and `==` sometimes agree on small integers and sometimes don't? (CPython caches small ints `-5..256`; identity comparison on larger ints is implementation-dependent, never guaranteed.)
-- Write a context manager two different ways — a class with `__enter__`/`__exit__`, and a generator with `@contextmanager`? (Both, and know when each is preferable.)
-- Explain why `pickle.loads` on untrusted data is a security vulnerability, precisely? (`__reduce__` can specify arbitrary code to execute during deserialization.)
-- Read a `Generic[T]` class and a `Protocol` and explain the difference in what they express? (Concrete generic type vs. structural/duck-typed interface.)
-- Explain what the GIL actually prevents, and what it doesn't? (Prevents true parallel *bytecode* execution across threads in one process; doesn't prevent I/O-bound concurrency or multiprocessing parallelism.)
-- Write a metaclass and explain when `__init_subclass__` would have been enough instead? (Yes — most of the time.)
-- Profile a slow function and explain the difference between `tottime` and `cumtime`? (Time in the function alone vs. including everything it calls.)
+You are ready for staff-level Python code reviews when you can answer every item below from memory:
 
-If you can do all of the above without consulting docs, you're a pro Python developer.
-
-## Final Words
-
-Python's readability is deceptive — it makes advanced code *look* simple, which is exactly why so many of its real gotchas (mutable defaults, `is` vs `==`, the GIL, decorator/descriptor interactions, `pickle`'s trust assumptions) surprise experienced developers coming from other languages, and even Python developers who never pushed past the basics.
-
-Build things. Break things on purpose. Read the standard library. Profile before you optimize. Run `mypy --strict` on your own code and see how much it catches. Read a security advisory for a package you use and understand *why* the fix was necessary, not just that a new version exists.
-
-Welcome to being a Python developer.
-
-🐍
+| Concept | The Pro Mental Model |
+| :--- | :--- |
+| `def f(x, items=[])` | `f.__defaults__` is evaluated **once** at `def` execution time; every default call mutates the exact same list object. |
+| `0.1 + 0.2 == 0.3` | `False` — IEEE-754 binary64 cannot represent base-10 tenths exactly; use `math.isclose()` for science or `Decimal("0.1")` for money. |
+| `__getattr__` vs `__getattribute__` | `__getattr__` runs **only** after normal lookup fails; `__getattribute__` intercepts **every** dot access (and recurses infinitely if you skip `object.__getattribute__`). |
+| `asyncio` vs `threading` vs `multiprocessing` | `asyncio`: high-concurrency cooperative I/O; `threading`: blocking I/O or C extensions releasing the GIL; `multiprocessing` (or free-threaded 3.13t+): CPU-bound Python bytecode. |
+| `a is b` on integers | `is` compares memory addresses (`id(a) == id(b)`). CPython interns `-5..256`, making `256 is 256` accidentally `True` while `1000 is 1000` can be `False`. Always compare values with `==`. |
+| `pickle.loads(untrusted)` | Arbitrary remote code execution — `__reduce__` instructs the unpickler to invoke any callable (`os.system`, `subprocess.Popen`) during deserialization. |
+| `Generic[T]` vs `Protocol` | `Generic[T]` parameterizes a nominal class hierarchy; `Protocol` defines structural subtyping (static duck typing) with zero inheritance coupling. |
+| `tottime` vs `cumtime` in `cProfile` | `tottime` is CPU time spent inside the function's own frame excluding callees; `cumtime` includes time spent waiting inside every function it called. |
 
 ## 💡 Tips & Tricks
 
-**Workflow** · Use a temporary directory and compare the output of two identical imports.
+- **Safety**: Pass `strict=True` to `zip()` whenever pairing column headers, parallel arrays, or batch results so silent truncation raises `ValueError` at the boundary.
+- **Operations**: Write files atomically in CLI and backend projects — write to a sibling `tempfile.NamedTemporaryFile(delete=False)` in the same directory, `flush()` + `os.fsync()`, then `os.replace()` onto the target path.
+- **Workflow**: Scaffold every project with `uv init`, lock dependencies in `uv.lock`, and wire `ruff check`, `mypy --strict`, and `pytest` before writing feature code.
+- **Testing**: Pair example-based `pytest` unit tests with `hypothesis` property-based tests on parsers and serializers (`decode(encode(x)) == x`) to uncover edge cases you never thought to write by hand.
+- **Performance**: Measure both wall time (`time.perf_counter_ns()`) and peak heap (`tracemalloc.get_traced_memory()`) before optimizing — speeding up a loop 2x while multiplying memory 20x will crash your worker in production.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Boundary** · A truncated row can shift the remaining fields. Validate column counts before writing any records.
+- **Data Integrity**: `bool` is a subclass of `int` in Python (`isinstance(True, int)` is `True` and `True + True == 2`). Any custom validator or JSON parser checking `isinstance(val, int)` **must** reject `isinstance(val, bool)` first.
+- **Concurrency**: Unbounded queues (`asyncio.Queue()` with default `maxsize=0`) shift backpressure straight into RAM — under a traffic spike, producers outrun consumers until the OS OOM-killer terminates your process.
+- **Timekeeping**: Never measure timeouts, benchmarks, or scheduler intervals with `time.time()` or `datetime.now()` — NTP clock adjustments can jump backward and stall your loop; always use `time.monotonic()` or `time.perf_counter()`.
+- **Exceptions**: Catching bare `except:` or `except Exception:` around async tasks without care swallows `KeyboardInterrupt` / `SystemExit` (for bare `except:`) and hides programming bugs; catch the narrowest domain exception and chain with `raise ... from err`.
+- **Iterators**: Accepting `Iterable[T]` vs `Sequence[T]` changes whether you can loop twice — if a caller passes a generator to a function that iterates twice (e.g., once for count, once for sum), the second loop silently sees zero items.
+
+## 🔍 Spot the Bug
+
+A teammate wrote a helper to compute the percentage share of each metric in a streaming report. Why does this silently return `[]` when passed a generator expression, even though unit tests with `[10, 20, 30]` passed?
+
+::code-wrapper{language="python"}
+```python
+from collections.abc import Iterable
+
+def shares(values: Iterable[float]) -> list[float]:
+    total = sum(values)
+    if total == 0:
+        return []
+    return [round(v / total * 100, 1) for v in values]
+
+print(shares(x * 10 for x in range(1, 4)))
+```
+::
+
+<details>
+<summary>Answer</summary>
+
+`x * 10 for x in range(1, 4)` is a single-pass **generator iterator**, not a `list`. `sum(values)` consumes every element until `StopIteration`, leaving `values` permanently exhausted. When the list comprehension `[... for v in values]` runs next, it iterates zero times and returns `[]`!
+
+**Fix**: Materialize single-pass iterables once at the top (`nums = list(values)`) if the algorithm requires two passes, or narrow the parameter type to `Sequence[float]` if callers must provide a reusable collection.
+
+</details>

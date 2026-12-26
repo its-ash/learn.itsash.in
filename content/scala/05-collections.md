@@ -7,7 +7,9 @@ tags: ["collections"]
 
 # 05 — Collections: Persistent Data Structures & Fusion
 
-**Practice goal** · Count repeated events before deduplication.
+Beginners hearing "immutable collections" often worry that adding one element copies a million-element list in memory. Scala solves this with **persistent data structures and structural sharing**: updating an immutable `Vector` or `Map` copies only a tiny root-to-leaf tree path (3–5 small nodes) while safely sharing 99.9% of existing memory across threads without locks. Pairing the right collection layout with lazy `.view` or `Iterator` fusion gives you functional safety at near-mutable throughput.
+
+**Practice goal** · Pick the optimal collection for your access pattern and fuse multi-step pipelines so large workloads run in a single pass.
 
 ## Quick prediction
 
@@ -22,270 +24,167 @@ println(List(1, 1, 2).toSet.size)
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 2. Set conversion loses multiplicity.
+Prints `2`. Converting to a `Set` deduplicates elements via structural `hashCode` and `equals`, discarding multiplicity. If you need counts before deduplicating, aggregate first with `.groupMapReduce(identity)(_ => 1)(_ + _)`.
 
 </details>
 
-## Immutable Collections — Persistent Data Structures
+## Persistent Data Structures & Structural Sharing
+
+By default (`scala.collection.immutable`), "modifying" a collection returns a new collection header sharing unmodified nodes with the original:
+
+- **`List[A]`**: Singly-linked cons (`::`) cells. Prepending (`x :: xs`) and taking `head`/`tail` are exact **O(1)** (1 new cell pointing to `xs`). Random indexing `xs(i)` and appending `xs :+ x` walk the whole chain in **O(n)**.
+- **`Vector[A]`**: 32-way Relaxed Radix Balanced (RRB) tree where leaves hold 32-element arrays. Random access, append, prepend, and `updated(i, v)` all take **O(log₃₂ n)** ("effectively O(1)"—at most 4 hops for 1,000,000 items!).
+- **`Map[K, V]` / `Set[A]`**: Compressed 32-way Hash Array Mapped Trie (CHAMP tree), giving **O(log₃₂ n)** lookup, insertion, and removal with compact cache locality.
 
 ::code-wrapper{language="scala"}
 ```scala
-// Scala's immutable collections are PERSISTENT — structural sharing, not copy-on-write.
-// "Updating" returns a new collection that shares most structure with the old one.
+val v1 = Vector(10, 20, 30)
+val v2 = v1.updated(1, 99) :+ 40          // Shares unmodified nodes; v1 stays Vector(10, 20, 30)
 
-// List: singly-linked list. Cons (:: ) is O(1). Everything else is O(n).
-val list = List(1, 2, 3)                   // → 3 cons cells (::), each points to next
-0 :: list                                  // O(1) — new cons cell pointing to old list head
-list :+ 4                                  // O(n) — must traverse entire list to append
-list(2)                                    // O(n) — must traverse to index 2
-list.reverse                               // O(n) — full traversal + new cons cells
-
-// Vector: persistent indexed sequence. Backed by RRB-trees (Relaxed Radix Balanced).
-// O(log₃₂ n) for random access, prepend, append, update — effectively O(1) for < 10⁶ elements.
-val vec = Vector(1, 2, 3, 4, 5)
-vec(0)                                     // → ~O(1) (log₃₂ 5 = 1 level)
-vec :+ 6                                   // O(log n) — new tree node sharing most leaves
-0 +: vec                                   // O(log n) — new tree node
-vec.updated(2, 99)                         // O(log n) — copy one path, share rest
-
-// Map: persistent HashTrie or Vector. O(log n) lookup/update.
-val m = Map("a" -> 1, "b" -> 2, "c" -> 3)  // → HashTrieMap with hash-based tree
-m("a")                                     // O(effective O(1)) — hash + trie descent
-m + ("d" -> 4)                             // O(log n) — shared structure with new entry
-m - "a"                                    // O(log n) — new trie without key "a"
-
-// Set: same backing as Map (HashSet / HashTrieSet)
-val s = Set(1, 2, 3)
-s + 4                                      // O(log n) — shared structure
-s & Set(2, 3, 4)                           // intersection — O(n) but shares structure
+val m1 = Map("api" -> 1, "db" -> 2)
+val m2 = m1.updatedWith("api")(_.map(_ + 1)) // Map("api" -> 2, "db" -> 2)
 ```
 ::
 
-## Vector Internals — RRB-Tree Structure
+## Complexity Cheat Sheet
+
+| Collection | Index `c(i)` | Head / Tail | Prepend `+:` | Append `:+` | Update | Best Default For |
+|---|---|---|---|---|---|---|
+| `Vector` | eC (~O(1)) | eC | eC | eC | eC | General-purpose immutable sequences |
+| `List` | O(n) | **O(1)** | **O(1)** | O(n) | O(n) | Recursive `head :: tail` pattern matching |
+| `HashMap` / `Set` | eC (by key) | — | — | eC (`+`) | eC | Key-value lookups & membership tests |
+| `ArrayBuffer` *(mut)* | **O(1)** | O(1) / O(n) | O(n) | **O(1)** amort | **O(1)** | Local mutable builders inside a method |
+| `ArrayDeque` *(mut)* | **O(1)** | **O(1)** | **O(1)** amort | **O(1)** amort | **O(1)** | Local FIFO queues & sliding windows |
+| `Array` *(mut)* | **O(1)** | O(1) / O(n) | — | — | **O(1)** | Unboxed primitive (`Int`, `Double`) math |
+
+*(eC = effectively constant **O(log₃₂ n)**, ≤ 5 pointer hops up to 33 million items.)*
+
+### Trap: Appending to `List` in a Loop (`O(n²)`)
+
+Appending (`:+`) to a singly-linked `List` copies every preceding cons cell on every step, turning a 50,000-element loop into 1.25 billion pointer copies:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Vector is a 32-ary tree (branching factor = 32).
-// Depth 1: up to 32 elements. Depth 2: up to 1024. Depth 3: up to 32768.
-// Each leaf is an Array[AnyRef] of up to 32 elements.
+// ❌ Naive: list :+ i is O(n) per step -> O(n^2) total catastrophe!
+def buildSlow(n: Int): List[Int] =
+  (1 to n).foldLeft(List.empty[Int])((acc, i) => acc :+ i)
 
-// Indexed access: vec(i) descends the tree by extracting 5-bit chunks of the index:
-//   level 2: (i >>> 10) & 0x1F  → which level-1 node
-//   level 1: (i >>> 5)  & 0x1F  → which leaf node
-//   level 0:  i         & 0x1F  → which element in leaf
-
-// Update (updated): copies ONLY the path from root to the modified leaf (~3 nodes for 32K elements).
-// The other 31 sibling leaves are shared. This is "path copying" — O(log₃₂ n) new nodes.
-
-// ❌ ANTI-PATTERN: building a Vector with :+ in a loop — O(n log n) total
-var v = Vector.empty[Int]
-for i <- 1 to 10000 do v = v :+ i          // each :+ is O(log n), total O(n log n) + allocations
-
-// ✅ CORRECT: build with List cons or Array, then convert
-val built = (1 to 10000).foldLeft(Vector.empty[Int])((acc, i) => acc :+ i)  // still O(n log n)
-// Better: use a builder (mutable, then freeze)
-val builder = Vector.newBuilder[Int]
-for i <- 1 to 10000 do builder += i
-val fast = builder.result()                // O(n) — single tree construction
+// ✅ Pro: Vector.newBuilder (or List prepend + .reverse) runs in strict O(n)
+def buildFast(n: Int): Vector[Int] =
+  val b = Vector.newBuilder[Int]; b.sizeHint(n)
+  var i = 1; while i <= n do { b += i; i += 1 }
+  b.result()
 ```
 ::
 
-## Lazy Views & Fusion — Avoid Intermediate Collections
+## Lazy `.view` & `Iterator` Fusion
+
+Strict collection calls (`xs.map(f).filter(p).take(k)`) materialize a brand-new full collection after **every single step**. Calling `.view` switches to a lazy pipeline that fuses transformations element-by-element and stops immediately once `.take(k)` is satisfied:
 
 ::code-wrapper{language="scala"}
 ```scala
-// ❌ ANTI-PATTERN: chained strict ops create N intermediate collections
-val result = (1 to 1000000).toList
-  .map(_ * 2)                              // allocates List of 1M
-  .filter(_ > 1000)                        // allocates List of ~999K
-  .map(_ / 2)                              // allocates List of ~999K
-  .take(10)                                // allocates List of 10
-// Total: 3 full list traversals + 3 intermediate collections of ~1M elements each
+// ❌ Naive: allocates two 1,000,000-element Vectors just to keep 5 items!
+val wasteful = (1 to 1_000_000).toVector.map(_ * 3).filter(_ % 2 == 0).take(5)
 
-// ✅ CORRECT: .view makes operations lazy — single pass, no intermediates
-val result2 = (1 to 1000000).view
-  .map(_ * 2)                              // lazy — no allocation yet
-  .filter(_ > 1000)                        // lazy — no allocation yet
-  .map(_ / 2)                              // lazy — no allocation yet
-  .take(10)                                // lazy — stops after 10 elements found
-  .to(Vector)                              // force: evaluates ONLY until 10 elements found
-// Total: ~20 elements evaluated (10 passed filter × 2 for filter ratio), 1 final Vector
-
-// .view returns a SeqView — a lazy wrapper that defers all transformations.
-// .to(Vector) / .toList / .size forces evaluation.
-// .foreach / .foldLeft also forces evaluation.
-
-// ⚠️ Views are NOT memoized — re-forcing re-evaluates.
-val view = (1 to 10).view.map { x => println(s"eval $x"); x * 2 }
-view.take(3).to(Vector)                    // prints eval 1, eval 2, eval 3
-view.take(3).to(Vector)                    // prints eval 1, eval 2, eval 3 AGAIN
+// ✅ Pro: .view fuses steps lazily; inspects only 10 numbers and allocates ONE 5-item Vector!
+val fused = (1 to 1_000_000).view.map(_ * 3).filter(_ % 2 == 0).take(5).toVector
 ```
 ::
 
-## Collection Performance Cheat Sheet
-
-::code-wrapper{language="text"}
-```text
-Collection       Access    Head/Tail   Append   Prepend   Update    Memory
-─────────────────────────────────────────────────────────────────────────────
-List             O(n)      O(1)        O(n)     O(1)      O(n)      1 cons/elem
-Vector           O(log₃₂n) O(log n)   O(log n) O(log n)  O(log n)  tree nodes
-ArrayBuffer(m)   O(1)      O(1)        O(1) am  O(n)      O(1)      contiguous
-Array(m)         O(1)      O(1)        —        —         O(1)      primitive
-HashMap          O(log n)  —           O(log n) —         O(log n)  trie nodes
-HashSet          O(log n)  —           O(log n) —         O(log n)  trie nodes
-ListMap          O(n)      —           O(1)     —         O(n)      cons per entry
-```
-::
-
-## Real-World: Streaming Log Aggregation
+For multi-gigabyte files or network streams, use `Iterator` wrapped in `Using.resource` so lines stream in **O(1) memory** and file descriptors always close:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Production pattern: process multi-GB log files without loading into memory
-import scala.util.Using
 import scala.io.Source
+import scala.util.Using
 
-def aggregateErrors(path: String): Map[String, Int] =
-  Using.resource(Source.fromFile(path)) { src =>
-    src.getLines()                         // Iterator[String] — lazy, line-by-line
-      .filter(_.contains("ERROR"))         // lazy — Iterator.filter
-      .map(line => line.substring(0, 20))  // lazy — Iterator.map
-      .foldLeft(Map.empty[String, Int]) { (acc, ts) =>
-        acc.updatedWith(ts)(_.map(_ + 1).orElse(Some(1)))  // O(log n) per update
-      }
-  }
-// Memory: O(unique timestamps) — NOT O(file size). Iterator is the key.
+def countErrors(path: String): Int =
+  Using.resource(Source.fromFile(path)): src =>
+    src.getLines().count(_.contains("ERROR")) // Lazy Iterator: holds 1 line in RAM at a time
 ```
 ::
 
-## Grouping & Aggregation
+## Single-Pass Grouping & Partitioning
+
+Scala's standard library includes fused combinators (`groupMap`, `groupMapReduce`, `partitionMap`) that eliminate multi-pass intermediate maps:
 
 ::code-wrapper{language="scala"}
 ```scala
-final case class Order(customerId: Long, productId: Long, amount: Double)
+case class Order(user: String, cents: Long)
+val orders = List(Order("u1", 500), Order("u2", -10), Order("u1", 300))
 
-val orders: List[Order] = loadOrders()     // e.g., 1M orders
+// ❌ Naive: 2 passes + allocates intermediate List[Order] per user
+val slowTotals = orders.groupBy(_.user).view.mapValues(_.map(_.cents).sum).toMap
 
-// groupMapReduce — single-pass grouping + reduction (Scala 2.13+)
-val byCustomer: Map[Long, Double] =
-  orders.groupMapReduce(_.customerId)(_.amount)(_ + _)
-// → Map[customerId → totalAmount], one traversal, one Map
-
-// ❌ ANTI-PATTERN: groupBy then mapValues then sum — 3 passes + intermediate Map
-val slow = orders.groupBy(_.customerId)          // pass 1: build Map of Lists
-  .view.mapValues(_.map(_.amount).sum).toMap     // pass 2+3: sum each list
-
-// groupMap — group + transform values in one pass
-val byProduct: Map[Long, List[Order]] =
-  orders.groupMap(_.productId)(identity)   // no reduction, just group
-
-// partitionMap — split into Left/Right in one pass
-val (valid, invalid) = orders.partitionMap { o =>
-  if o.amount > 0 then Right(o) else Left(s"invalid amount: ${o.amount}")
-}
+// ✅ Pro: single pass, accumulates totals directly in place!
+val totals: Map[String, Long] = orders.groupMapReduce(_.user)(_.cents)(_ + _)
 ```
 ::
 
-## Mutable Collections — When and How
+Use `partitionMap` to validate and split successes from errors in a single traversal:
 
 ::code-wrapper{language="scala"}
 ```scala
-import scala.collection.mutable
-
-// ArrayBuffer: growable array. O(1) append (amortized), O(1) random access.
-// Backed by a Java ArrayList-like structure. Doubles capacity when full.
-val buf = mutable.ArrayBuffer.empty[Int]
-for i <- 1 to 10000 do buf += i            // O(1) amortized — occasional resize copies
-val arr = buf.toArray                       // O(n) copy to primitive int[] (if buf is ArrayBuffer[Int])
-
-// ❌ ANTI-PATTERN: returning mutable collections from APIs
-def getUsers: mutable.Map[Long, User] = mutable.Map(...)  // caller can mutate internal state!
-// ✅ CORRECT: convert to immutable before returning
-def getUsers: Map[Long, User] = mutable.Map(...).toMap    // defensive copy, caller can't mutate
-
-// ArrayStack / ArrayDeque: O(1) prepend AND append (ring buffer)
-val deque = mutable.ArrayDeque.empty[Int]
-deque.append(1)                            // O(1)
-deque.prepend(0)                           // O(1) — unlike ArrayBuffer's O(n) prepend
-
-// HashMap (mutable): O(1) average, O(n) worst-case (hash collision)
-val cache = mutable.HashMap.empty[String, Array[Byte]]
-cache.put("key1", data)                    // O(1) average
-cache.getOrElseUpdate("key2", compute())   // O(1) — compute only if missing (atomic)
+val (errors, valid) = orders.partitionMap: o =>
+  Either.cond(o.cents > 0, o, s"Bad order for ${o.user}")
 ```
 ::
 
-## Zipping, Folding, and Scanning
+## Local Mutability with Immutable Boundaries
+
+Pro Scala engineers are pragmatic: mutating a local `ArrayBuffer` or `mutable.HashMap` *inside* a pure function is completely thread-safe and ultra-fast, provided you freeze it before returning:
 
 ::code-wrapper{language="scala"}
 ```scala
-// foldLeft vs foldRight — evaluation order matters for non-associative ops
-List(1, 2, 3).foldLeft(0)(_ - _)            // → ((0 - 1) - 2) - 3 = -6  (left-to-right)
-List(1, 2, 3).foldRight(0)(_ - _)           // → 1 - (2 - (3 - 0)) = 2   (right-to-left)
-// foldRight is NOT tail-recursive on List → stack overflow on long lists!
-// Use foldLeft for linear folds. Use reduceLeftOption for empty-safe reduction.
-
-// scanLeft — running accumulation (prefix sums)
-List(1, 2, 3, 4).scanLeft(0)(_ + _)         // → List(0, 1, 3, 6, 10) — includes initial
-
-// zipAll — pad shorter collection with default
-List(1, 2, 3).zipAll(List("a", "b"), 0, "?")  // → List((1,"a"), (2,"b"), (3,"?"))
-
-// zipWithIndex — pair each element with its index (O(n), no random access needed)
-"hello".zipWithIndex                       // → Vector(('h',0), ('e',1), ('l',2), ('l',3), ('o',4))
-
-// ❌ ANTI-PATTERN: using .zipWithIndex then .map for indexed transformation
-// ✅ CORRECT: use .indices.map or .zipWithIndex in a single pass
+def dedupPreserveOrder[A](xs: Iterable[A]): Vector[A] =
+  val seen = scala.collection.mutable.HashSet.empty[A]
+  val out  = Vector.newBuilder[A]
+  for x <- xs if seen.add(x) do out += x
+  out.result()                            // Callers receive an immutable Vector!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**`.iterator` for memory-bounded processing**: Any collection can produce an `Iterator` — lazy, one-pass, O(1) memory. Use for streaming or large datasets.
-
-::code-wrapper{language="scala"}
-```scala
-// Stream a 10GB file line-by-line — constant memory
-io.Source.fromFile("huge.log").getLines()
-  .filter(_.contains("ERROR"))
-  .foreach(println)                        // never holds more than 1 line in memory
-```
-::
-
-**`Vector` is the default immutable choice**: Unless you specifically need O(1) prepend (List) or sorted access (TreeMap), use Vector. It's the most balanced persistent collection.
-
-**`.updatedWith` for conditional Map updates**: Atomic check-and-update in one call.
-
-::code-wrapper{language="scala"}
-```scala
-cache.updatedWith(key)(_.map(_ + 1).orElse(Some(1)))  // increment or initialize to 1
-```
-::
+- **Performance**: Default to `Vector` for indexed sequences and reserve `List` specifically for stack-like prepend (`::`) and recursive `case h :: t =>` destructuring.
+- **Safety**: Never call `xs.head`, `xs.last`, `xs.reduce`, or `map(key)` on untrusted runtime data—they throw `NoSuchElementException` / `UnsupportedOperationException` when empty. Use `headOption`, `lastOption`, `reduceOption`, and `map.get(key)`.
+- **Performance**: Prefer `xs.nonEmpty` or `xs.lengthCompare(10) > 0` over `xs.size > 10` on `List` or `LazyList`—`.size` walks the entire linked list (`O(n)`), whereas `lengthCompare(10)` stops after 11 nodes!
+- **Idiom**: Always prefer `foldLeft` over `foldRight` on strict sequences—`foldLeft` runs in a tight constant-stack loop, whereas non-specialized `foldRight` can recurse across stack frames.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`List` `reverse` is O(n) and non-lazy**: `list.reverse.reverse` is O(2n) — not free. Don't use `reverse` to "work around" the prepend-only nature of List in hot paths.
+- **Trap**: `Iterator` is **single-use and stateful**! Calling a terminal operation like `.size`, `.count(...)`, or `.foreach(...)` consumes the `Iterator`, leaving subsequent `.map` or `.toList` calls silently empty:
 
-**`Range` overflow**: `(1 to Int.MaxValue)` can cause arithmetic overflow in the Range implementation. Use `1.until(Int.MaxValue)` or iterate with a `while` loop for extreme ranges.
+::code-wrapper{language="scala"}
+```scala
+val it = Iterator(1, 2, 3)
+val count = it.size                       // 3 — drains the iterator!
+val items = it.toList                     // Nil (empty!)
+```
+::
 
-**`Map.apply` throws on missing key**: `map("missing")` throws `NoSuchElementException`. Use `map.get("missing")` (returns `Option`) or `map.getOrElse("missing", default)`.
+- **Trap**: `.view` and `.view.mapValues` are **not memoized**—every time you iterate or look up keys on an unforced view, the transformation function runs all over again! Always materialize the end of a view pipeline with `.toVector` or `.toMap`.
+- **Safety**: Passing a mutable object (or `Array[Byte]`) as a `Map` key or `Set` element corrupts hash lookups—`Array` uses reference identity (`Object.hashCode`), so `Set(Array(1)).contains(Array(1))` is **`false`**! Wrap byte arrays in `Vector[Byte]` or an immutable `ByteString`.
+- **Memory**: `LazyList` memoizes every computed element reachable from a head reference. Holding a `val all = LazyList.from(1)` variable while traversing millions of items pins the entire stream in heap memory (`OutOfMemoryError`). Use `def` or `Iterator` when you don't need memoization.
 
-**`view` + side effects = confusion**: View operations are re-evaluated on each force. If the pipeline has side effects (logging, counters), they fire N times for N forces.
+## 🔍 Spot the Bug
 
-**`Array` is invariant**: `Array[Int]` is NOT a subtype of `Array[Any]` (unlike Java's array covariance). This prevents `ArrayStoreException` at the type level — a deliberate Scala fix.
+Why does `processBatch` return an empty `List()` in production even when the input stream contains thousands of valid user IDs?
 
-## 🧠 Quick Quiz
-
-Why does `Vector(1,2,3).map(_ * 2).map(_ + 1)` allocate fewer objects than `List(1,2,3).map(_ * 2).map(_ + 1)`?
+::code-wrapper{language="scala"}
+```scala
+def processBatch(lines: Iterator[String]): List[Long] =
+  val valid = lines.flatMap(_.trim.toLongOption)
+  println(s"Processing ${valid.size} valid IDs")
+  valid.toList
+```
+::
 
 <details>
 <summary>Answer</summary>
 
-- **List**: Each `map` traverses the list and creates new cons cells. `map(_ * 2)` → 3 `::` cells. `map(_ + 1)` → 3 more `::` cells. Total: 6 cons cells + 2 intermediate `List` objects.
-- **Vector**: Each `map` builds a new RRB-tree. For a 3-element Vector (1 level), `map(_ * 2)` copies 1 leaf node + 1 root node. `map(_ + 1)` copies another 1 leaf + 1 root. Total: 4 nodes (2 leaves + 2 roots). But the tree structure means the root is a new object pointing to a new leaf.
+`valid` is an `Iterator[Long]`, which can only be traversed **once**. Calling `valid.size` inside `println` consumes the entire iterator to count its elements, leaving `valid` completely exhausted so `valid.toList` always returns `Nil`!
 
-For **small collections** (n < 32), both are O(n) allocations. For **large collections** (n = 1M), Vector's `map` copies only the leaf level (~31K leaves for 1M elements) while keeping the tree structure. List's `map` copies all 1M cons cells.
+Materialize the collection first (`val valid = lines.flatMap(_.trim.toLongOption).toList`) if it fits in memory, or count elements inside a single `foldLeft` pass while streaming.
 
-The real win: **Vector + `.view`** — zero intermediate collections, single-pass evaluation.
 </details>

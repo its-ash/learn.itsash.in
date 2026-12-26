@@ -7,6 +7,8 @@ tags: ["async", "await"]
 
 # 23 — Async/Await
 
+OS threads cost megabytes of stack memory and kernel context switches—fine for 16 CPU cores, terrible for 50,000 idle network sockets. `async`/`await` lets a handful of worker threads multiplex tens of thousands of I/O-bound tasks cooperatively. Under the hood, `rustc` compiles every `async fn` into a zero-allocation state-machine struct implementing `Future`: nothing runs until an executor (like **Tokio**) polls it, and every `.await` is a yield point where the thread can switch to another ready task.
+
 **Practice goal** · Show when an async block actually starts.
 
 ## Quick prediction
@@ -22,257 +24,133 @@ let work = async { println!("sent") };
 <details>
 <summary>Check your reasoning</summary>
 
-Prints nothing until polled. Await work inside an async context.
+Prints **nothing**. Unlike JavaScript Promises or Go goroutines, Rust futures are **100% lazy**—constructing an `async` block or calling an `async fn` merely builds an inert state-machine value that does zero work until `.await`ed or polled.
 
 </details>
 
-`async` lets one thread juggle many tasks that spend most of their time **waiting** (network, disk, timers). While one task waits, another runs.
+## Runtime Setup & Lazy Futures
 
-Rust's standard library defines `async`/`.await` and the `Future` trait, but **not** a runtime to run them. Most projects use **Tokio**:
+Rust's standard library provides the `Future` trait, while an external runtime like **Tokio** provides the event loop (epoll/kqueue/IOCP) and thread pool:
 
-::code-wrapper{language="toml" filename="Cargo.toml"}
+::code-wrapper{language="toml"}
 ```toml
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 ```
 ::
 
-## First Program
+`#[tokio::main]` wraps `async fn main()` in a blocking runtime entry point:
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::time::Duration;
-use tokio::time::sleep;
 
-async fn work(name: &str, ms: u64) -> String {
-    sleep(Duration::from_millis(ms)).await;   // pause THIS task, let others run
-    format!("{name} done")
+async fn fetch(id: u32) -> String {
+    tokio::time::sleep(Duration::from_millis(50)).await; // yields worker thread!
+    format!("item-{id}")
 }
-
-#[tokio::main]                                // starts the runtime
-async fn main() {
-    let msg = work("a", 100).await;
-    println!("{msg}");
-}
-```
-::
-
-**Tricky**: without a runtime, `main` can't be `async`:
-
-::code-wrapper{language="rust"}
-```rust
-// async fn main() {}
-// error[E0752]: `main` function is not allowed to be `async`
-// → add #[tokio::main]
-```
-::
-
-**Tricky**: `.await` only works inside `async` code:
-
-::code-wrapper{language="rust"}
-```rust
-// fn f() { let x = async { 1 }.await; }
-// error[E0728]: `await` is only allowed inside `async` functions and blocks
-```
-::
-
-## Futures Are Lazy
-
-**Tricky**: calling an `async fn` does **nothing** until you `.await` it:
-
-::code-wrapper{language="rust"}
-```rust
-async fn save() { println!("saved"); }
 
 #[tokio::main]
 async fn main() {
-    save();          // warning: unused implementer of `Future` that must be used
-                     // note: futures do nothing unless you `.await` or poll them
-    save().await;    // prints "saved"
+    let _unused = fetch(1);      // lazy: does NOTHING (compiler warns #[must_use])
+    println!("{}", fetch(2).await); // runs and prints "item-2"
 }
 ```
 ::
 
-## Sequential vs Concurrent
+## Sequential `.await` vs `join!` vs `tokio::spawn`
 
-**Tricky**: two `.await`s in a row run **one after the other**:
+**❌ Naive**: Two `.await`s in sequence run one *after* the other (`50ms + 50ms = 100ms`).
+
+**✅ Pro**: Use `tokio::join!` (or `try_join!`) to poll fixed futures concurrently on the same task, or `tokio::spawn` / `JoinSet` to schedule independent background tasks across worker threads:
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::time::{Duration, Instant};
-use tokio::time::sleep;
+let (a, b) = tokio::join!(fetch(1), fetch(2)); // overlaps: ~50ms total!
 
-async fn work(ms: u64) { sleep(Duration::from_millis(ms)).await; }
-
-#[tokio::main]
-async fn main() {
-    let t = Instant::now();
-    work(200).await;
-    work(200).await;
-    println!("sequential: {:?}", t.elapsed());   // ~400ms
-
-    let t = Instant::now();
-    tokio::join!(work(200), work(200));          // both wait at the same time
-    println!("join!: {:?}", t.elapsed());        // ~200ms
-}
+let handle = tokio::spawn(async { 40 + 2 });   // independent multi-thread task
+assert_eq!(handle.await.unwrap(), 42);
 ```
 ::
 
-`join!` runs futures concurrently on the **current** task. `tokio::spawn` starts an independent task:
+## Rule #1: Never Block an Async Worker Thread
+
+Calling `std::thread::sleep`, synchronous `std::fs`, or a 200ms CPU hash loop inside `async` **parks or monopolizes the Tokio OS thread**, starving every other concurrent socket scheduled on that core!
+
+Offload CPU-heavy or blocking synchronous libraries to Tokio's dedicated blocking pool with `spawn_blocking`:
 
 ::code-wrapper{language="rust"}
 ```rust
-#[tokio::main]
-async fn main() {
-    let handle = tokio::spawn(async {
-        40 + 2
-    });
-    let result = handle.await.unwrap();   // JoinHandle → Result<T, JoinError>
-    println!("{result}");                 // 42
-
-    let bad = tokio::spawn(async { panic!("task boom") });
-    println!("{}", bad.await.is_err());   // true — the panic stays inside the task
-}
+let digest = tokio::task::spawn_blocking(|| {
+    (0..5_000_000u64).fold(0u64, u64::wrapping_add) // safe off the async pool
+}).await.unwrap();
 ```
 ::
 
-## Never Block Inside `async`
+## Timeouts & Drop-Based Cancellation
 
-**Tricky**: `std::thread::sleep` (or any blocking call) freezes the whole thread — other tasks can't run:
-
-::code-wrapper{language="rust"}
-```rust
-use std::time::{Duration, Instant};
-
-#[tokio::main]
-async fn main() {
-    let t = Instant::now();
-    tokio::join!(
-        async { std::thread::sleep(Duration::from_millis(200)) },   // BLOCKS
-        async { std::thread::sleep(Duration::from_millis(200)) },
-    );
-    println!("{:?}", t.elapsed());   // ~400ms — no overlap at all
-}
-```
-::
-
-Use the async versions (`tokio::time::sleep`, `tokio::fs`, `reqwest`…), or move blocking work off the async threads:
-
-::code-wrapper{language="rust"}
-```rust
-#[tokio::main]
-async fn main() {
-    let sum = tokio::task::spawn_blocking(|| (0..10_000_000u64).sum::<u64>())
-        .await
-        .unwrap();
-    println!("{sum}");
-}
-```
-::
-
-## Timeouts
+Because futures are plain Rust structs, **cancelling a future is just dropping it**. `tokio::time::timeout` drops the inner future at its current `.await` point if the deadline expires:
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
-#[tokio::main]
-async fn main() {
-    let slow = async { sleep(Duration::from_secs(5)).await; "done" };
-    match timeout(Duration::from_millis(50), slow).await {
-        Ok(v) => println!("{v}"),
-        Err(_) => println!("timed out"),     // printed — and `slow` is cancelled (dropped)
-    }
-}
+let res = timeout(Duration::from_millis(20), sleep(Duration::from_secs(5))).await;
+assert!(res.is_err()); // Err(Elapsed) — the 5s sleep was cancelled & dropped!
 ```
 ::
 
-## Spawned Tasks Must Be `Send`
+## Why `MutexGuard` Cannot Cross `.await`
 
-`tokio::spawn` may move a task between threads, so everything held **across an `.await`** must be thread-safe.
-
-**Tricky**: an `Rc`, or a `std::sync::MutexGuard`, alive across `.await` is rejected:
+`tokio::spawn` requires futures to be `Send` because a task suspended at `.await` on Thread 1 might resume on Thread 2. `std::sync::MutexGuard` is `!Send` (OS locks must unlock on the thread that locked them):
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::sync::{Arc, Mutex};
-
-async fn other() {}
-
-#[tokio::main]
-async fn main() {
-    let m = Arc::new(Mutex::new(0));
-    tokio::spawn(async move {
-        let g = m.lock().unwrap();
-        other().await;              // g is still alive here
-        println!("{g}");
-    });
-    // error: future cannot be sent between threads safely
-    // note: future is not `Send` as this value is used across an await
-}
+let state = std::sync::Arc::new(std::sync::Mutex::new(0));
+tokio::spawn(async move {
+    let next = {
+        let mut g = state.lock().unwrap();
+        *g += 1;
+        *g
+    }; // ✅ `MutexGuard` dropped BEFORE `.await` — future stays `Send`!
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    next
+});
 ```
 ::
 
-Fix: finish with the guard before awaiting:
-
-::code-wrapper{language="rust"}
-```rust
-use std::sync::{Arc, Mutex};
-
-async fn other() {}
-
-#[tokio::main]
-async fn main() {
-    let m = Arc::new(Mutex::new(0));
-    let task = tokio::spawn(async move {
-        let value = {
-            let g = m.lock().unwrap();
-            *g + 1
-        };                          // guard dropped here
-        other().await;
-        value
-    });
-    println!("{}", task.await.unwrap());   // 1
-}
-```
-::
-
-(If you truly must hold a lock across `.await`, use `tokio::sync::Mutex`.)
+Only reach for `tokio::sync::Mutex` in the rare case where you genuinely must hold a lock *across* an asynchronous I/O `.await`.
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — `tokio::join!` for a fixed set of futures; `JoinSet` or `futures::future::join_all` for many.
-- **Idiom** — `tokio::select!` to race futures (first one wins, the rest are dropped).
-- **Performance** — `spawn_blocking` for CPU-heavy or blocking code.
-- **Idiom** — keep `std::sync::Mutex` guards out of `.await` points.
-- **Debug** — a task that "never finishes" often has a blocking call or a forgotten `.await`.
+- **Idiom**: Manage dynamic fan-out tasks with `tokio::task::JoinSet`—if the parent task errors or times out, dropping `JoinSet` automatically aborts all in-flight children (no orphaned background tasks!).
+- **Safety**: Wrap every outbound network call in `tokio::time::timeout`; unbounded `.await`s leak tasks on blackholed TCP connections.
+- **Performance**: Prefer `std::sync::Mutex` (scoped tightly with `{ ... }` before `.await`) over `tokio::sync::Mutex` for fast in-memory state updates.
+- **Idiom**: Use native `async fn` in traits (stabilized in Rust 1.75+) for static generics; only reach for `#[async_trait]` when you specifically need `dyn Trait` boxing.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Lazy** — an un-awaited future does nothing (the compiler warns).
-- **Sequential** — `a.await; b.await;` runs one after the other; use `join!` to overlap.
-- **Blocking** — `std::thread::sleep`, `std::fs`, heavy loops inside async freeze other tasks.
-- **Send** — `Rc`/`RefCell`/`MutexGuard` held across `.await` make a task non-`Send`.
-- **Cancellation** — `timeout` and `select!` drop the losing future mid-way; code after its last `.await` never runs.
-- **Runtime** — when `main` ends, unfinished spawned tasks are dropped.
+- **Detached `tokio::spawn` leaks on cancellation**: Dropping a `JoinHandle` does **not** cancel a spawned task—it keeps running detached in the background unless you call `handle.abort()` or use `JoinSet`.
+- **Cancel safety in `tokio::select!`**: When one branch of `select!` wins, losing branches are dropped mid-flight. Partially read buffers inside non-cancel-safe futures are lost unless hoisted outside the `select!` loop.
+- **Deadlocking `std::sync::Mutex` in `join!`**: Even inside a single-threaded runtime, holding a `std::sync::MutexGuard` across `.await` when another sibling branch tries to lock the same mutex deadlocks the executor thread.
+- **Runtime shutdown**: When `async fn main` returns, Tokio immediately drops unawaited background tasks at their next `.await` point.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+This endpoint fetches 10 user profiles cleanly, yet takes **1,000 ms** instead of **100 ms**. Why, and how does a pro fix it safely?
 
 ::code-wrapper{language="rust"}
 ```rust
 async fn fetch_user(id: u32) -> String {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    format!("user {id}")
+    format!("user-{id}")
 }
 
-#[tokio::main]
-async fn main() {
-    let mut users = Vec::new();
-    for id in 0..10 {
-        users.push(fetch_user(id).await);
-    }
-    println!("{}", users.len());
+async fn load_all() -> Vec<String> {
+    let mut out = Vec::new();
+    for id in 0..10 { out.push(fetch_user(id).await); }
+    out
 }
 ```
 ::
@@ -280,28 +158,18 @@ async fn main() {
 <details>
 <summary>Answer</summary>
 
-Correct output, but it takes ~1 second instead of ~100ms: each `.await` finishes before the next request starts.
+Putting `.await` *inside* the `for` loop serializes every request—request `1` doesn't even start until request `0` finishes (`10 × 100ms = 1000ms`).
 
-Run them concurrently:
+Spawn into a `tokio::task::JoinSet` so all 10 requests fly concurrently (~100ms total) and auto-abort if `load_all()` itself is cancelled by a timeout:
 
 ::code-wrapper{language="rust"}
 ```rust
-#[tokio::main]
-async fn main() {
+async fn load_all() -> Vec<String> {
     let mut set = tokio::task::JoinSet::new();
-    for id in 0..10 {
-        set.spawn(fetch_user(id));
-    }
-    let users = set.join_all().await;   // ~100ms total (order not guaranteed)
-    println!("{}", users.len());
+    for id in 0..10 { set.spawn(fetch_user(id)); }
+    set.join_all().await
 }
 ```
 ::
 
 </details>
-
-## Summary
-
-`async fn` returns a lazy future; `.await` runs it inside a runtime like Tokio. Use `join!`/`spawn` for real concurrency, never block inside async code, and don't hold non-`Send` values (like a `MutexGuard`) across `.await`.
-
-Next: Macros.

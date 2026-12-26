@@ -7,141 +7,139 @@ tags: ["filters", "blend", "modes", "masking"]
 
 # 14 — Filters, Blend Modes & Masking: Compositing Pipeline
 
+Filters, blend modes, and masks bring GPU fragment-shader pipelines straight into CSS—letting you cast alpha-hugging shadows around irregular SVGs, frost live scrolling content behind translucent headers, blend duotone photography, and feather overflowing lists without opaque gradient overlay hacks. Under the hood, the compositor renders the target subtree into an **offscreen texture buffer**, runs pixel math (`filter`, `backdrop-filter`, `mix-blend-mode`, or `mask-image`), and composites the result back into the parent layer. Because offscreen buffers seal descendants together, every single one of these properties spawns a stacking context—and nested `backdrop-filter` traps are one of the trickiest production bugs in modern UI.
+
 **Practice goal** · Dim a photograph while keeping its caption fully opaque.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+What happens to the white `.caption` text placed *inside* `.hero` here?
 
 ::code-wrapper{language="css"}
 ```css
-.avatar { filter: opacity(0.5); }
+.hero { filter: brightness(0.5); }
+.hero .caption { color: #ffffff; }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Fades the whole rendered group including its label. Use an alpha background to keep text opaque.
+`.caption` turns dull medium gray (`#808080`)! `filter` applies to the **entire rendered group**—parent background, borders, *and every descendant*—after they paint together into one offscreen texture. To dim only the photo while keeping `.caption` crisp white, apply `filter: brightness(0.5)` strictly to a sibling `<img class="hero__bg">` (or overlay a dark gradient scrim inside `background`).
 
 </details>
 
-`filter` applies Photoshop-like effects to an element. `backdrop-filter` filters the content *behind* an element (glassmorphism). `mix-blend-mode` blends an element with its backdrop. All three create stacking contexts — that's the trap.
+## `filter` Pipeline & `drop-shadow()` vs `box-shadow`
 
-## `filter` — graphical effects
+Chained `filter` functions execute **left-to-right** on the rendered pixel buffer (`grayscale(1) contrast(1.2)`). Most striking is `filter: drop-shadow()`, which traces the element's **actual non-transparent alpha contour** rather than its rectangular CSS layout box:
+
+| Feature | `box-shadow` | `filter: drop-shadow()` |
+| :--- | :--- | :--- |
+| **Geometry** | Rectangular border-box only | True **alpha pixel silhouette** (transparent PNGs, SVGs, `clip-path` polygons, CSS tooltip triangles!) |
+| **Supports `inset` & `spread`?** | Yes (`inset`, 4th `<spread>` length) | **No** (`offset-x offset-y blur color` only—4th length is a syntax error!) |
+| **Side Effects** | Pure paint decoration | Spawns a **stacking context** + fixed-position containing block |
 
 ::code-wrapper{language="css"}
 ```css
-.img { filter: blur(5px); }
-.img { filter: brightness(1.5); }    /* 0=black, 1=normal, 2=2x bright */
-.img { filter: contrast(2); }
-.img { filter: grayscale(1); }       /* 0=color, 1=gray */
-.img { filter: hue-rotate(90deg); }  /* theming without re-exporting assets */
-.img { filter: invert(1); }
-.img { filter: saturate(2); }
-.img { filter: sepia(1); }
-.img { filter: drop-shadow(4px 4px 10px rgba(0,0,0,0.5));  /* follows the ALPHA SHAPE, not the box */
-.img { filter: grayscale(1) blur(2px) brightness(1.2); }  /* chained: left to right */
+/* Casts a unified contour shadow around BOTH the tooltip box AND its ::after CSS triangle! */
+.tooltip { filter: drop-shadow(0 6px 16px rgb(15 23 42 / 0.18)); }
 ```
 ::
 
-## `drop-shadow` vs `box-shadow` — shape vs box
+## `backdrop-filter`: Frosted Glass & Accessibility Fallback
+
+`backdrop-filter` samples pixels **behind** an element's box, runs the filter shader (`blur()`, `saturate()`), and paints the element's own translucent `background` over top. Two rules govern clean frosted glass:
+
+1. **Surface alpha must stay low (`0.55–0.75` light / `0.45–0.65` dark)**—an opaque `0.95` background hides the blur completely, wasting GPU frame budget for nothing.
+2. **Respect `prefers-reduced-transparency: reduce`**—vision-impaired users enable OS Reduce Transparency because busy blurred text behind a navbar makes foreground links unreadable.
+
+### ❌ Naive: Near-Opaque Surface With No Transparency Fallback
 
 ::code-wrapper{language="css"}
 ```css
-/* drop-shadow follows the element's alpha shape (PNG transparency, clip-path, SVG). */
-/* box-shadow is always the rectangular box. */
-.icon-png { filter: drop-shadow(2px 2px 4px rgba(0,0,0,0.5)); }  /* shadow follows the icon shape */
-.icon-png { box-shadow: 2px 2px 4px rgba(0,0,0,0.5); }          /* shadow on the rectangular box */
-/* drop-shadow has NO spread (unlike box-shadow): only offset-x offset-y blur color. */
-```
-::
-
-## `backdrop-filter` — glassmorphism
-
-::code-wrapper{language="css"}
-```css
-.glass {
-  background: rgba(255, 255, 255, 0.2);   /* MUST be translucent — the blur shows THROUGH the background */
-  -webkit-backdrop-filter: blur(10px);    /* Safari needs -webkit- */
-  backdrop-filter: blur(10px);           /* standard */
-  border: 1px solid rgba(255, 255, 255, 0.3);
+.glass-nav {
+  background: rgb(255 255 255 / 0.92); /* ❌ hides blur while still paying GPU sampling cost! */
+  backdrop-filter: blur(16px);
 }
-/* ⚠️ Needs content BEHIND the element to blur — a solid background shows no effect. */
-/* ⚠️ Expensive: samples + filters the backdrop each frame. Use on small areas, don't animate. */
 ```
 ::
 
-### Anti-pattern: opaque background hides the blur
+### ✅ Pro: Tinted Translucent Surface + `prefers-reduced-transparency` Gate
 
 ::code-wrapper{language="css"}
 ```css
-/* ❌ 80% opaque → only 20% of backdrop shows → blur barely visible. Looks like a solid panel. */
-.glass { background: rgba(255, 255, 255, 0.8); backdrop-filter: blur(10px); }
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ 20% opaque → 80% of backdrop shows → blur visible. Plus content behind to blur. */
-.glass { background: rgba(255, 255, 255, 0.2); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
-```
-::
-
-## Blend Modes
-
-::code-wrapper{language="css"}
-```css
-/* mix-blend-mode: blends element with the BACKDROP (content behind it, not siblings/children). */
-.overlay { mix-blend-mode: multiply; }   /* multiply darkens; screen lightens; overlay = contrast */
-/* ⚠️ mix-blend-mode creates a stacking context (like opacity<1). */
-/* difference: inverts based on backdrop → text against white becomes black, against black becomes white */
-.adaptive-text { mix-blend-mode: difference; color: white; }  /* guaranteed contrast on any backdrop */
-
-/* background-blend-mode: blends an element's OWN background layers (not the backdrop). */
-.box { background: url("texture.png"), linear-gradient(to right, red, blue); background-blend-mode: overlay; }
-```
-::
-
-## Masking — `mask` for soft alpha fades
-
-::code-wrapper{language="css"}
-```css
-/* mask uses an image's alpha (or luminance) to control visibility — soft edges, gradients. */
-/* clip-path can only HARD-clip; mask can SOFT-fade. */
-.fade-bottom {
-  -webkit-mask: linear-gradient(to bottom, black, transparent);  /* Safari */
-  mask: linear-gradient(to bottom, black, transparent);          /* standard */
+.glass-nav {
+  background: oklch(0.98 0.005 250 / 0.68);
+  -webkit-backdrop-filter: blur(12px) saturate(1.4);
+  backdrop-filter: blur(12px) saturate(1.4);
+  border-block-end: 1px solid oklch(0.2 0 0 / 0.08);
 }
-/* mask-mode: alpha (default) uses alpha channel; luminance uses brightness (white=visible, black=hidden). */
+@media (prefers-reduced-transparency: reduce) {
+  .glass-nav { background: oklch(0.98 0.005 250); backdrop-filter: none; -webkit-backdrop-filter: none; }
+}
 ```
 ::
+
+**Why**: Pairing moderate `blur(12px)` with `saturate(1.4)` keeps underlying colors vibrant instead of muddy gray, while `@media (prefers-reduced-transparency: reduce)` drops GPU sampling and switches to a crisp 100% opaque surface when requested.
+
+## Blend Modes (`mix-blend-mode` vs `background-blend-mode`)
+
+- **`mix-blend-mode`** blends the **entire element** with ancestor layers painted beneath it (stopped by the nearest ancestor with `isolation: isolate`!).
+- **`background-blend-mode`** blends an element's **own multiple `background` layers** together in complete isolation from the rest of the page.
+
+| Blend Mode | Pixel Math Intuition | Common Design-System Pattern |
+| :--- | :--- | :--- |
+| **`multiply`** | Darkens (`white = transparent`, `black = black`) | Knock out white backgrounds on dark product logos/line-art |
+| **`screen`** | Lightens (`black = transparent`, `white = white`) | Composite glowing light leaks or particles on black assets |
+| **`overlay`** | Boosts contrast (multiplies darks, screens lights) | Duotone brand tinting over grayscale photography |
+| **`difference`** | `\|A - B\|` (white inverts backdrop; black does nothing) | High-craft editorial cursor/headline inverting across B&W media |
+
+::code-wrapper{language="css"}
+```css
+.blend-scope  { isolation: isolate; } /* prevents child mix-blend-mode from bleeding into page canvas */
+.logo-on-tint { mix-blend-mode: multiply; }
+```
+::
+
+## `mask-image`: True Alpha Feathering Over Any Backdrop
+
+Beginners often fake a "fade-out horizontal scroll strip" by placing a `linear-gradient(to right, transparent, white)` `::after` overlay on top—which breaks the moment the card sits on a dark theme, gradient, or textured canvas! `mask-image` multiplies the element's **own alpha channel**, fading content cleanly to true transparency regardless of what sits behind it.
+
+::code-wrapper{language="css"}
+```css
+.tag-scroller {
+  overflow-x: auto;
+  /* Opaque in center, smoothly feathers 24px at both left and right edges over ANY theme! */
+  mask-image: linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent);
+}
+```
+::
+
+In alpha masking (`mask-mode: alpha`, the default), the RGB color of the mask (`black`, `red`, `#fff`) doesn't matter—only its **alpha channel** (`1` = visible, `0` = invisible)!
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: `drop-shadow` (not `box-shadow`) for non-rectangular elements — PNG icons, SVGs, `clip-path`-ed shapes. The shadow follows the alpha shape. `box-shadow` is always rectangular.
-- **Idiom**: `mask` with `linear-gradient` for soft fade-outs — `mask: linear-gradient(to bottom, black, transparent)` fades to transparent. `clip-path` can only hard-clip.
-- **Idiom**: `mix-blend-mode: difference` for guaranteed-contrast text on variable backgrounds — text against white → black, against black → white.
-- **Idiom**: `filter: hue-rotate()` for theming assets without re-exporting — shift a colored icon's hue to match a theme. Combine with `saturate()`/`brightness()` for fuller control.
-- **Idiom**: `backdrop-filter` sparingly (expensive) and only on small translucent surfaces with content behind to blur.
+- **Idiom**: Use `mask-image: linear-gradient(...)` instead of solid-color `::after` gradient overlays for faded scroll edges and truncated card previews—it works automatically across light mode, dark mode, and image backdrops with zero color tokens.
+- **Idiom**: Wrap `mix-blend-mode` compositions inside an `isolation: isolate` parent container so blending stops cleanly at the component boundary instead of reacting unpredictably with page backgrounds.
+- **Idiom**: When clipping a shape with `clip-path: polygon(...)`, wrap it in a parent with `filter: drop-shadow(...)` if you want a shadow! Applying `filter: drop-shadow()` on the *same* element *before* `clip-path` is clipped away (`clip-path` runs after `filter` on the same element).
+- **Performance**: Keep `backdrop-filter` blur radii modest (`8px–16px`) and never animate `blur()` radius continuously on scroll—huge blur kernels sample hundreds of neighbor texels per pixel and tank mobile battery and frame rates.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`filter` creates a stacking context**: like `opacity < 1` and `transform`, `filter` traps children's z-index. A filtered parent's children can't escape its context.
-- **`backdrop-filter` needs a translucent background**: opaque (0.8) hides the blur. Use 0.1–0.3. And needs content *behind* to blur.
-- **`backdrop-filter` is expensive**: samples + filters the backdrop each frame. Don't animate it, don't use on large areas.
-- **`mix-blend-mode` blends with the backdrop, not siblings/children**: it blends with content *behind* the element (ancestors, earlier siblings in the same context).
-- **`mix-blend-mode: difference` against mid-gray (128,128,128)**: inverts to the same gray → text disappears on mid-gray backdrops.
-- **`-webkit-mask` vs `mask`**: older Safari only supports `-webkit-mask` with limited syntax. Include both for cross-browser; test in Safari.
-- **`drop-shadow` has no spread**: only `offset-x offset-y blur color`. `box-shadow` has spread; `drop-shadow` doesn't.
+- **Nested `backdrop-filter` failure (the Backdrop Root trap!)**: If a parent `.header` has `backdrop-filter: blur(10px)` (or `filter` / `opacity < 1`), it forms a **Backdrop Root**. Any child `.dropdown` placed *inside* `.header` with its own `backdrop-filter: blur(12px)` **cannot see or blur the page behind `.header`**—it renders completely unblurred! Move popovers/dropdowns outside filtered parents (or use HTML `popover` / `<dialog>`).
+- **Adding a 4th spread length to `drop-shadow()` breaks the entire `filter`**: Writing `filter: drop-shadow(0 4px 12px -2px black)` is invalid CSS because `drop-shadow()` does not accept a spread parameter; the browser silently discards the whole `filter` declaration.
+- **`clip-path` clips `filter` on the same node**: On a single element, CSS applies `filter` *first* and `clip-path` *second*, slicing off `drop-shadow()`! Put `clip-path` on the child and `filter: drop-shadow(...)` on its wrapper.
+- **`mix-blend-mode: difference` vanishes on mid-gray**: White (`255`) differenced against `#808080` (`128`) produces `127` (`#7f7f7f`)—zero contrast (`1:1`), making white `difference` text completely unreadable over mid-tone photos.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does `.badge` cast **no shadow at all**, even though `clip-path` renders the hexagon properly?
 
 ::code-wrapper{language="css"}
 ```css
-.glass {
-	background: rgba(255, 255, 255, 0.8);
-	backdrop-filter: blur(10px);
+.badge {
+  clip-path: polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%);
+  filter: drop-shadow(0 8px 16px rgb(0 0 0 / 0.35));
 }
 ```
 ::
@@ -149,6 +147,6 @@ Fades the whole rendered group including its label. Use an alpha background to k
 <details>
 <summary>Answer</summary>
 
-The background is 80% opaque → only 20% of the backdrop shows through → the blur is barely visible. The card looks like a solid white panel, not frosted glass. Fix: `background: rgba(255, 255, 255, 0.2)` (translucent) so the blurred backdrop is visible. Also ensure there's colorful/textured content *behind* the card to blur — `backdrop-filter` blurs what shows *through* the background, and a solid backdrop shows no effect. Include `-webkit-backdrop-filter` for Safari.
+In the CSS compositing order on a **single element**, `filter` executes **before** `clip-path`! So `drop-shadow()` paints a shadow outside `.badge`'s unclipped box first, and then `clip-path` crops the element right along the `0%–100%` hexagon boundary—slicing off every pixel of shadow outside the polygon! Wrap `.badge` in a parent `<div class="badge-shadow">` and put `filter: drop-shadow(...)` on the wrapper while keeping `clip-path` on the inner `.badge`.
 
 </details>

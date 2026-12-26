@@ -7,6 +7,8 @@ tags: ["ffi"]
 
 # 26 — FFI (Calling C, and Being Called From C)
 
+Rust thrives because it drops directly into existing C, C++, Python, Swift, and kernel ecosystems with zero runtime bridge or garbage-collector pause. **FFI** (Foreign Function Interface) speaks the platform's native C ABI (`extern "C"`), letting Rust call C libraries and export C-callable shared objects (`cdylib`) or static archives (`staticlib`). Under the hood, `rustc` cannot verify foreign headers, struct layouts, allocator ownership, or unwinding frames across the boundary—so every FFI seam demands explicit ABI layout (`#[repr(C)]`), matching allocators, and panic containment.
+
 **Practice goal** · Reject a string with an embedded zero before calling C.
 
 ## Quick prediction
@@ -22,231 +24,149 @@ println!("{}", std::ffi::CString::new(b"a\0b".to_vec()).is_err());
 <details>
 <summary>Check your reasoning</summary>
 
-Prints true. An interior zero would terminate a C string early.
+Prints `true`. C strings have no length field—they end at the very first `\0` byte. Allowing an interior NUL would silently truncate `"a\0b"` to `"a"` inside C (a classic path-injection vulnerability), so `CString::new` rejects it with `Err(NulError)`.
 
 </details>
 
-**FFI** (Foreign Function Interface) connects Rust with C — and anything that speaks the C ABI (C++, Python, Swift, Go…). The compiler can't check the other side, so every FFI call is `unsafe`.
+## Calling C Functions (Edition 2024 `unsafe extern`)
 
-## Calling a C Function
+In Rust Edition 2024, `extern` blocks themselves must be marked `unsafe extern "C"` because declaring a mismatched C signature causes UB even before you call it:
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::ffi::c_int;
 
-unsafe extern "C" {                  // edition 2024: extern blocks must be marked `unsafe`
-    fn abs(x: c_int) -> c_int;       // from the C standard library
+unsafe extern "C" {
+    fn abs(x: c_int) -> c_int; // linked automatically from libc
 }
 
-fn main() {
-    let v = unsafe { abs(-5) };      // calling it is unsafe: you vouch the signature is right
-    println!("{v}");                 // 5
-}
+// SAFETY: `abs` matches libc's `int abs(int)` and accepts any non-MIN c_int.
+let out = unsafe { abs(-42) };
+assert_eq!(out, 42);
 ```
 ::
 
-**Tricky**: the old syntax no longer compiles in edition 2024:
+## Portable C Types (`core::ffi` / `std::ffi`)
 
-::code-wrapper{language="rust"}
-```rust
-// extern "C" { fn abs(x: i32) -> i32; }
-// error: extern blocks must be unsafe
-```
-::
+Never hardcode `i64` for C's `long` or `i8` for `char`—their widths and signedness vary across Linux, Windows, and ARM!
 
-**Tricky**: Rust trusts your declaration completely. Declare `abs` as taking an `f64` and it still compiles — and produces garbage at run time. Always copy signatures from the real header (or generate them with `bindgen`).
+| C Type | Rust `std::ffi` Alias | Portability Trap |
+|---|---|---|
+| `int` | `c_int` | Usually `i32` on modern targets |
+| `long` | `c_long` | **32-bit** on 64-bit Windows (`LLP64`), **64-bit** on 64-bit Linux/macOS (`LP64`)! |
+| `char` | `c_char` | **`u8`** (unsigned) on ARM64 Linux, **`i8`** (signed) on x86_64 Linux/macOS! |
+| `size_t` | `usize` | Pointer-sized unsigned integer |
+| `void*` | `*mut c_void` | Opaque untyped pointer |
 
-## C Types
+## Strings Across the Boundary (`CString` & `CStr`)
 
-Use the `std::ffi` aliases instead of guessing sizes:
-
-| C | Rust |
-|---|---|
-| `int` | `c_int` (usually `i32`) |
-| `long` | `c_long` (32 **or** 64 bits depending on OS!) |
-| `char` | `c_char` (`i8` or `u8` depending on platform) |
-| `double` | `f64` / `c_double` |
-| `char*` | `*const c_char` |
-| `void*` | `*mut c_void` |
-
-## Strings: `CString` and `CStr`
-
-C strings end with a `\0` byte; Rust strings don't. Convert at the boundary:
+Rust `&str` is `(ptr, len)` UTF-8 with **no** trailing `\0`. Convert owned Rust text to C with `CString`, and borrow C pointers in Rust with `CStr`:
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::ffi::{CStr, CString, c_char};
+unsafe extern "C" { fn strlen(s: *const c_char) -> usize; }
 
-unsafe extern "C" {
-    fn strlen(s: *const c_char) -> usize;
-}
-
-fn main() {
-    let s = CString::new("héllo").unwrap();       // Rust → C: adds the trailing \0
-    let n = unsafe { strlen(s.as_ptr()) };
-    println!("{n}");                              // 6 — bytes, like Rust's len()
-
-    let back: &CStr = s.as_c_str();               // C → Rust
-    println!("{:?}", back.to_str());              // Ok("héllo")
-}
+let c_str = CString::new("héllo")?;           // appends '\0', checks no inner '\0'
+let bytes = unsafe { strlen(c_str.as_ptr()) }; // 6 UTF-8 bytes
+let borrowed: &CStr = c_str.as_c_str();
+assert_eq!(borrowed.to_str()?, "héllo");
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 ::
 
-**Tricky**: a `\0` inside the text is an error, not a silent truncation:
+### The Dangling `CString::as_ptr()` Trap
+
+**❌ Naive**: Chaining `.as_ptr()` onto a temporary `CString` frees the heap buffer at the semicolon, handing C a **dangling pointer** (`dangling_pointers_from_temporaries`):
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::ffi::CString;
-
-fn main() {
-    println!("{:?}", CString::new("a\0b"));   // Err(NulError(1, [97, 0, 98]))
-}
+// ❌ UB: temporary CString drops at `;` — `ptr` points to freed heap memory!
+// let ptr = std::ffi::CString::new("hi").unwrap().as_ptr();
 ```
 ::
 
-Handle it — never `.unwrap()` on user input.
-
-**Tricky**: a pointer to a temporary `CString` dangles immediately:
+**✅ Pro**: Bind the `CString` to a named local variable that outlives the entire C call:
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::ffi::CString;
-
-fn main() {
-    // let p = CString::new("hi").unwrap().as_ptr();
-    // warning: this creates a dangling pointer because temporary `CString` is dropped at end of statement
-
-    let owned = CString::new("hi").unwrap();     // keep the CString alive in a variable
-    let p = owned.as_ptr();                      // p is valid while `owned` lives
-    let _ = p;
-}
+let owned = std::ffi::CString::new("hi").unwrap();
+let ptr = owned.as_ptr(); // valid for as long as `owned` stays in scope
 ```
 ::
 
-## Structs Across the Boundary
+## Struct Layout & Exporting Rust to C
 
-::code-wrapper{language="rust"}
-```rust
-#[repr(C)]                       // REQUIRED: C-compatible field order and padding
-pub struct Point {
-    x: f64,
-    y: f64,
-}
-```
-::
-
-Without `#[repr(C)]`, Rust may reorder fields (chapter 11) and C would read the wrong bytes.
-
-## Exposing Rust to C
+Default Rust structs reorder fields to minimize padding. Add `#[repr(C)]` to lock C-compatible field layout, and use Edition 2024's `#[unsafe(no_mangle)]` + `extern "C"` to export symbols in a `crate-type = ["cdylib"]` library:
 
 ::code-wrapper{language="rust"}
 ```rust
 #[repr(C)]
-pub struct Point { x: f64, y: f64 }
+pub struct Point { pub x: f64, pub y: f64 }
 
-#[unsafe(no_mangle)]                         // edition 2024 spelling; keeps the symbol name `point_len`
-pub extern "C" fn point_len(p: Point) -> f64 {
-    (p.x * p.x + p.y * p.y).sqrt()
+#[unsafe(no_mangle)]
+pub extern "C" fn point_norm(p: Point) -> f64 {
+    p.x.hypot(p.y)
 }
 ```
 ::
 
-::code-wrapper{language="toml" filename="Cargo.toml"}
-```toml
-[lib]
-crate-type = ["cdylib"]     # build a .so / .dylib / .dll that C can load
-```
-::
+## Allocator Ownership & Stopping Panics at the Border
 
-**Tricky**: `#[no_mangle]` without `unsafe(...)` is an error in edition 2024: `error: unsafe attribute used without unsafe`.
-
-## Who Frees the Memory?
-
-Memory must be freed by the **same** allocator that created it. Give C a matching "free" function:
+Memory allocated by Rust **must** be freed by Rust (never pass a `Box` pointer to C's `free()`, or C `malloc` memory to `Box::from_raw`!). Pair `Box::into_raw` with an explicit Rust `free` function:
 
 ::code-wrapper{language="rust"}
 ```rust
 #[unsafe(no_mangle)]
-pub extern "C" fn counter_new() -> *mut u32 {
-    Box::into_raw(Box::new(0))              // hand ownership to C
+pub extern "C" fn ctx_new() -> *mut u64 {
+    Box::into_raw(Box::new(0))
 }
 
 /// # Safety
-/// `p` must come from `counter_new` and must not be used afterwards.
+/// `p` must be null or returned by `ctx_new` and freed at most once.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn counter_free(p: *mut u32) {
-    if !p.is_null() {
-        drop(unsafe { Box::from_raw(p) });  // take ownership back, then free
-    }
+pub unsafe extern "C" fn ctx_free(p: *mut u64) {
+    if !p.is_null() { drop(unsafe { Box::from_raw(p) }); }
 }
 ```
 ::
 
-Calling C's `free()` on a Rust `Box` (or Rust's drop on C's `malloc` memory) is undefined behavior.
-
-## Panics Must Not Cross Into C
-
-**Tricky**: a panic inside an `extern "C"` function **aborts the whole process** — even `catch_unwind` around the call can't stop it:
+Unwinding a Rust `panic!` across `extern "C"` into C frames is impossible (`extern "C"` aborts the process on unwind). Catch unexpected panics at the FFI boundary and return a C status code:
 
 ::code-wrapper{language="rust"}
 ```rust
 #[unsafe(no_mangle)]
-pub extern "C" fn boom() {
-    panic!("ffi panic");
-    // → "panic in a function that cannot unwind" → process aborts
-}
-```
-::
-
-Catch panics **inside** the exported function and return an error code:
-
-::code-wrapper{language="rust"}
-```rust
-use std::ffi::c_int;
-
-#[unsafe(no_mangle)]
-pub extern "C" fn safe_entry(x: c_int) -> c_int {
-    match std::panic::catch_unwind(|| risky(x)) {
-        Ok(v) => v,
-        Err(_) => -1,                 // tell C something went wrong
-    }
-}
-
-fn risky(x: c_int) -> c_int {
-    if x < 0 { panic!("negative"); }
-    x * 2
+pub extern "C" fn safe_double(x: std::ffi::c_int) -> std::ffi::c_int {
+    std::panic::catch_unwind(|| x.checked_mul(2).expect("overflow"))
+        .unwrap_or(-1)
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Tooling** — `bindgen` generates Rust declarations from C headers; `cbindgen` generates C headers from Rust.
-- **Idiom** — wrap every C function in a small safe Rust function and keep the `unsafe` there.
-- **Idiom** — always pair an exported "create" function with an exported "free" function.
-- **Portability** — use `c_long`, `c_char` etc., never hard-code `i64` for C `long`.
-- **Debug** — link errors ("undefined symbol") mean the library isn't linked or the name is mangled.
+- **Idiom**: Automate FFI headers instead of hand-typing signatures—use `bindgen` (C `.h` → Rust) or `cbindgen` (Rust → C `.h`), as a single wrong type parameter compiles cleanly and corrupts the stack at runtime.
+- **Idiom**: Wrap raw `unsafe extern "C"` bindings in a thin `*-sys` crate and build a safe, idiomatic RAII Rust wrapper (`Drop` calling `ctx_free`) on top.
+- **Performance**: Use `c"literal"` (C-string literals, built into Rust since 1.77) to pass static `&\0`-terminated `&CStr` constants (`c"rb".as_ptr()`) with **zero** heap allocation!
+- **Portability**: Test FFI wrappers on both Linux/macOS (`LP64`) and Windows (`LLP64`), or use `std::ffi::c_*` aliases consistently.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Edition 2024** — `extern` blocks need `unsafe extern`, and `no_mangle` needs `#[unsafe(no_mangle)]`.
-- **Signatures** — a wrong declaration compiles fine and fails at run time.
-- **Strings** — interior `\0` makes `CString::new` fail; `.as_ptr()` on a temporary dangles.
-- **Layout** — structs shared with C need `#[repr(C)]`.
-- **Memory** — free with the allocator that allocated.
-- **Panics** — a panic escaping an `extern "C"` function aborts the process.
+- **Edition 2024 syntax**: Bare `extern "C" { ... }` and bare `#[no_mangle]` fail to compile in Edition 2024—write `unsafe extern "C" { ... }` and `#[unsafe(no_mangle)]`.
+- **Rust enums vs C enums**: Rich Rust enums (`Option<u32>`, `Result`) are **not** C-compatible—only `Option<extern "C" fn(...)>` and `Option<NonNull<T>>` (or `&T`/`Box<T>`) have guaranteed null-pointer layout optimization across FFI!
+- **Cross-allocator UB**: Freeing Rust `CString::into_raw` or `Box::into_raw` pointers with C's `free()` corrupts the heap when Rust uses jemalloc/mimalloc or Windows uses separate CRT heaps.
+- **Panics abort in `extern "C"`**: Even with `catch_unwind` on the caller side, an uncaught panic reaching an `extern "C"` boundary immediately aborts the entire process (`panic = "abort"` behavior at ABI boundary).
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Two critical FFI bugs hide in these 4 lines. What goes wrong when `print_user` runs?
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::ffi::{CString, c_char};
+unsafe extern "C" { fn puts(s: *const c_char) -> i32; }
 
-unsafe extern "C" {
-    fn puts(s: *const c_char) -> i32;
-}
-
-fn print_name(name: &str) {
+pub fn print_user(name: &str) {
     let ptr = CString::new(name).unwrap().as_ptr();
     unsafe { puts(ptr); }
 }
@@ -256,25 +176,20 @@ fn print_name(name: &str) {
 <details>
 <summary>Answer</summary>
 
-Two bugs:
+1. **Use-after-free (UB)**: `CString::new(name).unwrap()` creates an un-bound temporary `CString` that is **dropped at the semicolon** on the `let ptr = ...;` line! `puts(ptr)` reads freed heap memory.
+2. **DoS panic on NUL input**: `.unwrap()` crashes the thread if user input `name` contains `\0`.
 
-1. `CString::new(name).unwrap()` is a temporary dropped at the end of the `let` line, so `ptr` dangles — `puts` reads freed memory (the compiler warns: "this creates a dangling pointer").
-2. `.unwrap()` panics if `name` contains `\0`.
+Keep `CString` bound to a variable across `puts` and return `Result`:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn print_name(name: &str) -> Result<(), std::ffi::NulError> {
-    let c = CString::new(name)?;       // keep it alive, handle the error
-    unsafe { puts(c.as_ptr()); }
+pub fn print_user(name: &str) -> Result<(), std::ffi::NulError> {
+    let c_name = CString::new(name)?; // lives until end of function!
+    // SAFETY: `c_name` is alive and NUL-terminated for the duration of `puts`.
+    unsafe { puts(c_name.as_ptr()); }
     Ok(())
 }
 ```
 ::
 
 </details>
-
-## Summary
-
-FFI calls are `unsafe` because the compiler can't see the other side. Declare signatures with `std::ffi` types, convert strings with `CString`/`CStr`, use `#[repr(C)]` for shared structs, free memory on the side that allocated it, and never let a panic reach C.
-
-Next: Attributes & `cfg`.

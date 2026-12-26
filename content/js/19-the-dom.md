@@ -7,7 +7,9 @@ tags: ["the", "dom"]
 
 # 19 — DOM Internals: Selection, Mutation & Live Collections
 
-**Practice goal** · Compare a field after user input with its original HTML attribute.
+JavaScript lives inside V8's heap, while the DOM lives across a C++ bindings bridge inside the browser's rendering engine (Blink, WebKit, or Gecko). Every property read or mutation crosses that bridge and can force the engine to recalculate styles and layout geometry synchronously. A pro understands live vs static node collections, batches reads before writes to eliminate layout thrashing, and observes structural mutations asynchronously without blocking 60fps frames.
+
+**Practice goal** · Compare an input field's live user state with its original HTML attribute.
 
 ## Quick prediction
 
@@ -15,14 +17,14 @@ What happens here, and why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-console.log(document.createElement('input').getAttribute('value'))
+console.log(document.createElement("input").getAttribute("value"));
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints null. The missing attribute differs from the live value property, which starts empty.
+Prints `null`. HTML **attributes** reflect initial serialized markup (which wasn't set here, hence `null`), whereas the live DOM **property** (`input.value`) holds the current runtime string (`""`).
 
 </details>
 
@@ -31,333 +33,218 @@ Prints null. The missing attribute differs from the live value property, which s
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const field = document.createElement('input'); field.value = 'edited'; console.log(field.defaultValue, field.value)
+const field = document.createElement("input");
+field.setAttribute("value", "initial");
+field.value = "edited";
+console.log(field.defaultValue, field.value); // "initial" "edited"
 ```
 ::
 
-The default remains empty while the current value is edited.
+`field.defaultValue` mirrors the `value` HTML attribute (`"initial"`), while `field.value` tracks live edits (`"edited"`).
 
 </details>
 
-## DOM Selection Methods
+## DOM Selection: Static Snapshots vs Live Collections
+
+DOM query APIs look interchangeable at a glance, but they differ critically in whether the returned collection mutates underneath your feet as the document changes.
+
+| API | Return Type | Live or Static? | Engine Lookup Cost |
+|---|---|---|---|
+| `getElementById(id)` | `Element \| null` | Single node | `O(1)` hash-table lookup |
+| `querySelector(css)` | `Element \| null` | Single node | Depth-first CSS match, stops at first |
+| `querySelectorAll(css)` | `NodeList` | **Static snapshot** | Full subtree scan + array allocation |
+| `getElementsByClassName(cls)` | `HTMLCollection` | **Live view** | Lazy C++ view updated on DOM mutation |
+| `getElementsByTagName(tag)` | `HTMLCollection` | **Live view** | Lazy C++ view updated on DOM mutation |
+
+Mutating the DOM while looping forward over a **live** `HTMLCollection` causes infinite loops or skipped elements because `.length` and indices update on every append or removal:
+
+**❌ Naive — Infinite Loop on a Live `HTMLCollection`**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Selection methods (ranked by specificity and performance) ──
-
-// getElementById: fastest, returns a single element (or null)
-const el = document.getElementById("header");  // O(1) — hashed lookup by ID
-// Only works for IDs. Returns the first match (IDs should be unique).
-
-// querySelector: CSS selector, returns first match (or null)
-const first = document.querySelector(".item");          // first .item
-const nested = document.querySelector(".container > .item:first-child");
-const complex = document.querySelector('[data-role="admin"]:not(.disabled)');
-
-// querySelectorAll: returns a STATIC NodeList (not live — doesn't update)
-const items = document.querySelectorAll(".item");  // NodeList (array-like, has forEach)
-items.forEach(item => console.log(item.textContent));
-// ⚠️ This is a SNAPSHOT — if you add a new .item later, this NodeList doesn't update.
-
-// getElementsByClassName / getElementsByTagName: return LIVE HTMLCollection
-const liveItems = document.getElementsByClassName("item");  // HTMLCollection (LIVE)
-const allDivs = document.getElementsByTagName("div");     // HTMLCollection (LIVE)
-// ⚠️ LIVE collection: if you add/remove elements, the collection updates automatically.
-// This can cause bugs in loops (adding elements extends the loop → infinite loop).
+const divs = document.getElementsByTagName("div"); // LIVE HTMLCollection!
+for (let i = 0; i < divs.length; i++) {
+  document.body.appendChild(document.createElement("div")); // divs.length grows forever!
+}
 ```
 ::
 
+**✅ Pro Fix — Snapshot First with `querySelectorAll` or Spread**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Live collection loop trap ──
-const divs = document.getElementsByTagName("div");
-// ❌ NAIVE — modifying the DOM while iterating a live collection
-// for (let i = 0; i < divs.length; i++) {
-//     document.body.appendChild(document.createElement("div"));  // adds to DOM → divs.length grows
-// }  // infinite loop! (divs.length keeps increasing)
-// ✅ FIX: cache the length first, or use a static copy
-for (let i = 0, len = divs.length; i < len; i++) { ... }
-// Or: const staticCopy = [...document.getElementsByTagName("div")];
+for (const div of document.querySelectorAll("div")) {
+  document.body.appendChild(document.createElement("div")); // static snapshot: terminates cleanly
+}
 ```
 ::
 
-## Anti-Pattern: Repeated Layout Thrashing (Reflow)
+**Why**: `querySelectorAll` materializes a frozen `NodeList` before iteration starts, whereas `getElementsByTagName` points to a live Blink collection invalidated and re-evaluated on every `appendChild`.
+
+## Eliminating Layout Thrashing (Forced Synchronous Reflow)
+
+Browsers queue style changes and normally compute layout once per frame right before paint. However, reading a geometric property like `offsetWidth`, `scrollTop`, or `getBoundingClientRect()` while styles are dirty **forces the browser to flush layout synchronously right inside your JS loop**.
+
+**❌ Naive — Interleaved Read/Write Forces `N` Synchronous Reflows**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ❌ NAIVE — reading and writing layout alternately (forces reflow each time)
-const items = document.querySelectorAll(".item");
-items.forEach(item => {
-    const width = item.offsetWidth;   // READ: forces layout calculation (reflow)
-    item.style.width = width + 10 + "px";  // WRITE: invalidates layout
-    // Next iteration: offsetWidth reads again → another reflow!
+for (const card of document.querySelectorAll(".card")) {
+  const w = card.offsetWidth;        // READ: forces synchronous layout!
+  card.style.width = `${w + 16}px`;  // WRITE: dirties layout for the very next read!
+}
+```
+::
+
+**✅ Pro Fix — Batch All Reads First, Then Batch All Writes**
+
+::code-wrapper{language="javascript"}
+```javascript
+const cards = [...document.querySelectorAll(".card")];
+const widths = cards.map((c) => c.offsetWidth); // 1 layout pass for all reads
+requestAnimationFrame(() => {
+  cards.forEach((c, i) => { c.style.width = `${widths[i] + 16}px`; }); // 1 write pass
 });
-// N elements → N reflows (very expensive — each reflow recalculates the whole page layout)
+```
+::
 
-// ✅ CORRECT — batch reads first, then batch writes (minimize reflows)
-const items = document.querySelectorAll(".item");
-// Phase 1: read all layout values
-const widths = [...items].map(item => item.offsetWidth);  // all reads at once (1 reflow)
-// Phase 2: write all styles
-items.forEach((item, i) => {
-    item.style.width = widths[i] + 10 + "px";  // all writes at once (1 reflow)
-});
-// Total: 2 reflows (instead of 2*N) — much faster.
+**Why**: Grouping all geometric reads upfront executes against a clean layout tree in a single pass, and deferring writes into `requestAnimationFrame` coalesces every style mutation into the upcoming frame's single layout cycle.
 
-// ✅ BEST — use requestAnimationFrame for DOM writes
-function batchDOMUpdates(updates) {
-    // Collect all updates, apply them in a single frame
-    requestAnimationFrame(() => {
-        for (const [el, style] of updates) {
-            Object.assign(el.style, style);
-        }
-    });
+## Batch Insertion with `DocumentFragment`
+
+Appending 1,000 nodes directly to a live `<ul>` crosses the DOM bridge and dirties the live tree 1,000 times. Building them inside an off-tree `DocumentFragment` (or calling `ul.append(...nodes)`) attaches everything in one atomic commit.
+
+**❌ Naive — Appending to the Live Tree Inside a Loop**
+
+::code-wrapper{language="javascript"}
+```javascript
+const list = document.querySelector("#feed");
+for (let i = 0; i < 500; i++) {
+  const li = document.createElement("li");
+  li.textContent = `Row ${i}`;
+  list.appendChild(li); // 500 live tree mutations & MutationObserver records
 }
 ```
 ::
 
-## DocumentFragment: Batch DOM Insertion
+**✅ Pro Fix — Stage Off-Tree in a `DocumentFragment`**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ❌ NAIVE — appending elements one at a time (N reflows for N elements)
-for (let i = 0; i < 1000; i++) {
-    const li = document.createElement("li");
-    li.textContent = `Item ${i}`;
-    document.querySelector("ul").appendChild(li);  // each append triggers a reflow
+const frag = document.createDocumentFragment();
+for (let i = 0; i < 500; i++) {
+  const li = Object.assign(document.createElement("li"), { textContent: `Row ${i}` });
+  frag.appendChild(li); // off-tree: zero layout invalidation
 }
-// 1000 appends → 1000 reflows (very slow)
-
-// ✅ CORRECT — use DocumentFragment (batch all insertions, 1 reflow)
-const fragment = document.createDocumentFragment();  // lightweight container (no DOM node)
-for (let i = 0; i < 1000; i++) {
-    const li = document.createElement("li");
-    li.textContent = `Item ${i}`;
-    fragment.appendChild(li);  // append to fragment (no reflow — fragment isn't in the DOM)
-}
-document.querySelector("ul").appendChild(fragment);  // 1 append → 1 reflow (all 1000 items inserted at once)
-
-// ✅ ALSO CORRECT — build a string and use innerHTML (1 reflow, but no event listeners on innerHTML)
-const html = Array.from({ length: 1000 }, (_, i) => `<li>Item ${i}</li>`).join("");
-document.querySelector("ul").innerHTML = html;  // 1 reflow (but XSS risk if data is untrusted!)
-// ⚠️ innerHTML with user data = XSS vulnerability. Sanitize or use textContent / DOM methods.
+document.querySelector("#feed").appendChild(frag); // 1 atomic live insertion
 ```
 ::
 
-## DOM Traversal
+**Why**: `DocumentFragment` is a lightweight parentless container; appending it moves all its children into the target element in one C++ pointer splice and empties the fragment.
+
+## Element-Safe Tree Traversal
+
+Raw node properties (`childNodes`, `firstChild`, `nextSibling`) include invisible whitespace text nodes (`"\n  "`) and HTML comments. Always prefer **Element-only** traversal properties when navigating UI structure:
+
+| Raw Node API (Includes Text & Comments) | Element-Only API (Skips Whitespace/Comments) |
+|---|---|
+| `el.childNodes` (`NodeList`) | `el.children` (`HTMLCollection`) |
+| `el.firstChild` / `el.lastChild` | `el.firstElementChild` / `el.lastElementChild` |
+| `el.nextSibling` / `el.previousSibling` | `el.nextElementSibling` / `el.previousElementSibling` |
+| `el.parentNode` | `el.parentElement` |
+
+For upward searches and containment checks, `closest()`, `matches()`, and `contains()` run natively inside the browser's C++ selector engine:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const el = document.querySelector(".container");
-
-// ── Tree traversal ──
-el.parentNode;           // direct parent (or null)
-el.parentElement;        // parent if it's an element (or null if parent is not element)
-el.childNodes;           // NodeList of ALL children (including text nodes, comments)
-el.children;            // HTMLCollection of ELEMENT children only (no text/comment nodes)
-el.firstChild;          // first child (including text nodes — might be a whitespace text node)
-el.firstElementChild;   // first ELEMENT child (skips text/comment nodes)
-el.lastElementChild;    // last element child
-el.nextElementSibling;  // next sibling element
-el.previousElementSibling;  // previous sibling element
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── closest: traverse UP the tree (find nearest ancestor matching selector) ──
-const button = document.querySelector("button");
-const row = button.closest("tr");  // nearest ancestor <tr> (or null)
-const form = button.closest("form");
-
-// ── matches: check if element matches a CSS selector ──
-if (el.matches(".active")) { ... }
-if (el.matches("[data-action='delete']")) { ... }
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── contains: check if an element is a descendant ──
-if (parentEl.contains(childEl)) { ... }  // true if childEl is inside parentEl (or is parentEl)
-// Useful for click-outside detection:
 document.addEventListener("click", (e) => {
-    if (!dropdown.contains(e.target)) dropdown.close();
+  if (!dropdown.contains(e.target)) dropdown.classList.remove("open"); // click-outside close
+  const row = e.target.closest("tr[data-id]"); // walk up to nearest matching <tr>
+  if (row?.matches(".selectable")) selectRow(row.dataset.id);
 });
 ```
 ::
 
-## MutationObserver: Watching DOM Changes
+## Async Observers: `MutationObserver` & `IntersectionObserver`
+
+Instead of polling the DOM with timers or measuring scroll offsets on every pixel, modern observer APIs deliver batched records asynchronously.
+
+`MutationObserver` queues structural or attribute edits and delivers them as a microtask batch before the next paint:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── MutationObserver: watch for DOM mutations (efficient, async) ──
-const observer = new MutationObserver((mutations, obs) => {
-    // mutations: array of MutationRecord (what changed)
-    for (const mutation of mutations) {
-        if (mutation.type === "childList") {
-            console.log("children changed");
-            console.log("added:", mutation.addedNodes);    // NodeList of added nodes
-            console.log("removed:", mutation.removedNodes); // NodeList of removed nodes
-        }
-        if (mutation.type === "attributes") {
-            console.log("attribute changed:", mutation.attributeName);
-            console.log("old value:", mutation.oldValue);
-        }
-        if (mutation.type === "characterData") {
-            console.log("text content changed");
-        }
-    }
+const mo = new MutationObserver((records) => {
+  for (const r of records) {
+    if (r.type === "attributes") console.log(r.attributeName, "was", r.oldValue);
+  }
 });
-
-// Start observing (with options)
-observer.observe(document.body, {
-    childList: true,      // watch for added/removed children
-    subtree: true,        // watch all descendants (not just direct children)
-    attributes: true,     // watch attribute changes
-    attributeOldValue: true,  // record old attribute values
-    characterData: true,  // watch text content changes
-    characterDataOldValue: true,
-});
-
-// Stop observing (when done — prevents memory leaks)
-// observer.disconnect();
+mo.observe(panel, { attributes: true, attributeOldValue: true, childList: true });
+// Always call mo.disconnect() on teardown to avoid retaining detached DOM subtrees!
 ```
 ::
 
+`IntersectionObserver` offloads viewport visibility math off your scroll loop—ideal for lazy-loading images or infinite-scroll sentinels:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Use case: infinite scroll (observe last element visibility) ──
-const sentinel = document.querySelector(".scroll-sentinel");
-const scrollObserver = new IntersectionObserver((entries) => {
-    if (entries[0].isIntersecting) {
-        loadMoreContent();  // load next page when sentinel is visible
-    }
-}, { rootMargin: "100px" });  // trigger 100px before sentinel enters viewport
-scrollObserver.observe(sentinel);
+const io = new IntersectionObserver(
+  ([entry]) => { if (entry.isIntersecting) loadNextPage(); },
+  { rootMargin: "200px" } // prefetch 200px before sentinel enters viewport
+);
+io.observe(document.querySelector("#scroll-sentinel"));
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── data-* attributes for metadata ──
-const el = document.querySelector("[data-user-id]");
-el.dataset.userId;   // "123" (camelCase: data-user-id → dataset.userId)
-el.dataset.role;     // "admin"
-el.dataset.customKey = "value";  // sets data-custom-key
-
-// ── classList API (no manual string manipulation) ──
-el.classList.add("active", "visible");      // add multiple classes
-el.classList.remove("hidden");              // remove
-el.classList.toggle("active");              // toggle (add if absent, remove if present)
-el.classList.toggle("active", condition);  // toggle based on condition
-el.classList.replace("old", "new");         // replace
-el.classList.contains("active");            // check
-```
-::
+- **Safety**: Always assign untrusted user strings to `el.textContent` instead of `el.innerHTML`—`textContent` skips the HTML parser entirely (faster) and neutralizes `<script>` / `onerror=` XSS vectors automatically.
+- **Idiom**: Pass the second boolean force argument to `classList.toggle(name, shouldHave)` instead of writing `if/else` branches around `add()` and `remove()`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Create and configure elements in one step ──
-function createElement(tag, props = {}, ...children) {
-    const el = document.createElement(tag);
-    for (const [key, value] of Object.entries(props)) {
-        if (key === "class") el.className = value;
-        else if (key === "style") Object.assign(el.style, value);
-        else if (key.startsWith("on") && typeof value === "function") {
-            el.addEventListener(key.slice(2).toLowerCase(), value);
-        } else if (key in el) el[key] = value;
-        else el.setAttribute(key, value);
-    }
-    for (const child of children) {
-        el.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
-    }
-    return el;
-}
-const div = createElement("div", { class: "card", onClick: handler }, "Hello");
+button.classList.toggle("is-loading", isFetching); // adds when true, removes when false
 ```
 ::
+
+- **Idiom**: Hyphenated `data-*` attributes automatically map to camelCase keys on `el.dataset`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Avoid layout thrashing with getBoundingClientRect ──
-const rect = el.getBoundingClientRect();  // READ (1 reflow)
-// Now you have: rect.top, rect.left, rect.width, rect.height, rect.bottom, rect.right
-// Use these cached values — don't read them again after DOM modifications.
-
-// ── Shadow DOM for style encapsulation ──
-const host = document.querySelector("#host");
-const shadow = host.attachShadow({ mode: "open" });
-shadow.innerHTML = `
-    <style>:host { display: block; padding: 10px; } p { color: red; }</style>
-    <p>Shadow content</p>
-`;
-// Styles in shadow DOM don't leak out, page styles don't leak in (encapsulation)
+// <div data-user-id="42"></div>
+console.log(el.dataset.userId); // "42" (always a string!)
 ```
 ::
+
+- **Encapsulation**: Use Shadow DOM (`host.attachShadow({ mode: "open" })`) when building embeddable widgets so global page CSS cannot bleed into your component styles (and vice versa).
+- **Performance**: Use `el.replaceChildren(...newNodes)` to clear and repopulate a container in a single call without invoking the HTML parser via `el.innerHTML = ""`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Live collections update automatically (can cause loop bugs) ──
-const divs = document.getElementsByTagName("div");
-for (let i = 0; i < divs.length; i++) {
-    document.body.appendChild(document.createElement("div"));  // divs.length grows → infinite loop
-}
-// Fix: cache length, or use a static copy ([...divs] or querySelectorAll).
-```
-::
+- **Gotcha**: Formatting whitespace in HTML creates real `Text` nodes, so `div.firstChild` often returns `Text("\n  ")` instead of your first child tag!
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── querySelectorAll returns a STATIC NodeList (not live) ──
-const items = document.querySelectorAll(".item");
-document.body.appendChild(document.createElement("div")).className = "item";
-items.length;  // unchanged (static snapshot — doesn't reflect new .item)
-
-// ── firstChild includes text nodes (whitespace) ──
-// <div>\n  <span>text</span>\n</div>
-// div.firstChild is a text node (the "\n  " whitespace), NOT the span
-// Use firstElementChild for elements only.
+const box = document.createElement("div");
+box.innerHTML = "\n  <span>Hi</span>";
+console.log(box.firstChild.nodeName, box.firstElementChild.nodeName); // "#text" "SPAN"
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── innerHTML is XSS-prone with user data ──
-// ❌ el.innerHTML = `<div>${userInput}</div>`;  // XSS if userInput has <script>
-// ✅ el.textContent = userInput;  // safe (escaped automatically)
-// ✅ el.innerHTML = `<div>${escapeHtml(userInput)}</div>`;  // escape manually
+- **Gotcha**: Boolean HTML attributes like `disabled` or `checked` turn truthy by mere presence—even `setAttribute("disabled", "false")` **disables** the button! Toggle the boolean DOM property (`btn.disabled = false`) or use `toggleAttribute("disabled", false)`.
+- **Performance**: `el.innerText` is **layout-aware** (it checks CSS `display: none` and line breaks, triggering synchronous reflow!), whereas `el.textContent` reads raw character data straight from the DOM tree with zero layout cost.
+- **Gotcha**: `document.getElementById("#header")` returns `null`—do not pass a leading `#` (that syntax belongs to `querySelector("#header")`).
 
-// ── offsetWidth/offsetHeight force reflow (layout calculation) ──
-// Reading offsetWidth after a style change forces the browser to recalculate layout.
-// Batch reads: const w = el.offsetWidth (read once, use multiple times).
-```
-::
+## 🔍 Spot the Bug
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── textContent vs innerHTML ──
-el.textContent = "<b>not bold</b>";  // displays literally (escaped)
-el.innerHTML = "<b>bold</b>";        // parses HTML (renders as bold)
-// Use textContent for plain text (safe). Use innerHTML only for trusted HTML.
-```
-::
-
-## 🧠 Quick Quiz
-
-What's wrong with this code?
+Why does this cleanup loop fail to remove consecutive active items?
 
 ::code-wrapper{language="javascript"}
 ```javascript
 const items = document.getElementsByClassName("item");
 for (let i = 0; i < items.length; i++) {
-    if (items[i].dataset.active === "true") {
-        items[i].remove();
-    }
+  if (items[i].dataset.active === "true") {
+    items[i].remove();
+  }
 }
 ```
 ::
@@ -365,34 +252,16 @@ for (let i = 0; i < items.length; i++) {
 <details>
 <summary>Answer</summary>
 
-`getElementsByClassName` returns a **live** `HTMLCollection`. When you `remove()` an element, the collection **shrinks immediately**. This causes the loop to skip elements:
+`getElementsByClassName` returns a **live** `HTMLCollection`. When `items[0].remove()` runs, the collection shrinks immediately and what was at index `1` shifts down to index `0`. Then the loop increments `i` to `1`, **skipping** that shifted element completely!
 
-- Iteration 0: `i=0`, remove `items[0]` → collection shrinks, `items[0]` is now the former `items[1]`
-- Iteration 1: `i=1`, but `items[1]` is now the former `items[2]` (former `items[1]` moved to index 0)
-- The former `items[1]` is **never checked** — skipped!
-
-**Fix**: iterate backwards (removing from the end doesn't shift indices):
+Fix it by iterating over a static snapshot (`querySelectorAll` or `[...items]`), or by looping backwards from `items.length - 1` down to `0`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const items = document.getElementsByClassName("item");
-for (let i = items.length - 1; i >= 0; i--) {
-    if (items[i].dataset.active === "true") {
-        items[i].remove();
-    }
+for (const item of document.querySelectorAll('.item[data-active="true"]')) {
+  item.remove();
 }
 ```
 ::
-
-Or use a static copy:
-
-::code-wrapper{language="javascript"}
-```javascript
-const items = [...document.getElementsByClassName("item")];  // static array
-items.forEach(item => { if (item.dataset.active === "true") item.remove(); });
-```
-::
-
-**The lesson**: live collections (`getElementsBy*`) update in real-time. Removing elements during forward iteration causes index shifting and skipped elements. Iterate backwards or use a static copy.
 
 </details>

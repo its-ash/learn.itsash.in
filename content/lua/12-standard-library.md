@@ -7,6 +7,8 @@ tags: ["standard", "library"]
 
 # 12 — Standard Library Deep-Dive
 
+Lua keeps its standard library tiny so the entire VM fits inside game engines, routers, and databases in under 300 KB. Instead of sprawling standard packages, you get nine focused C-backed tables (`math`, `string`, `table`, `io`, `os`, `debug`, `coroutine`, `utf8`, `package`) where every function maps closely to an ANSI C call or direct VM primitive. A pro pictures each module not as black-box magic, but as thin, high-speed hooks into IEEE 754 floats, 64-bit signed integers, C `strftime`, and Lua's internal call stack.
+
 **Practice goal** · Compare integer parts of positive and negative fractions.
 
 ## Quick prediction
@@ -22,441 +24,199 @@ print(math.floor(-1.2), math.modf(-1.2))
 <details>
 <summary>Check your reasoning</summary>
 
-Starts with -2 and -1. Floor rounds down while modf truncates toward zero.
+Prints `-2` and `-1` (plus `-0.2` if captured, though `math.modf` as the last call in `print` prints `-1   -0.2`! Specifically: `-2   -1   -0.2`). `math.floor` rounds toward $-\infty$, while `math.modf` truncates toward zero and returns both the integer and fractional parts.
 
 </details>
 
-Lua's standard library is deliberately small: `math`, `string`, `table`, `io`, `os`, `debug`, `coroutine`, `utf8`, `package`. Each is a single table of functions. No `array`, `json`, `re`, or `datetime` modules — those are external (luarocks). This chapter covers the non-obvious behaviors and production patterns for each library.
+## `math` — Integers, Floats & Wrapping
 
-## `math` — Numbers & Randomness
+Since Lua 5.3, numbers have two internal subtypes: 64-bit signed `integer` and IEEE 754 `float`. Exceeding `math.maxinteger` silently wraps via two's-complement arithmetic instead of raising an error, and floats lose integer precision past $2^{53}$.
 
 ::code-wrapper{language="lua"}
 ```lua
--- Integer/float inspection (5.3+)
-math.type(42)        -- "integer"
-math.type(42.0)      -- "float"
-math.type("42")     -- nil (not a number)
-
--- Integer limits (5.3+)
-math.maxinteger     -- 9223372036854775807 (2^63 - 1)
-math.mininteger     -- -9223372036854775808 (-2^63)
-math.maxinteger + 1 -- math.mininteger (WRAPS — no overflow error)
-math.tointeger(3.0)  -- 3 (converts float to int if representable)
-math.tointeger(3.5)  -- nil (not an integer value)
-math.tointeger(1e30) -- nil (too large for int64)
-
--- Rounding
-math.floor(3.7)      -- 3 (toward -inf)
-math.ceil(3.2)       -- 4 (toward +inf)
-math.floor(-3.7)     -- -4 (toward -inf, NOT -3 like C truncation)
-math.ceil(-3.2)      -- -3 (toward +inf)
-
--- Precision: math.maxinteger is exact; floats lose precision beyond 2^53
-math.maxinteger == math.maxinteger + 0.0  -- false (float can't represent maxint)
-
--- Constants
-math.pi              -- 3.1415926535898
-math.huge            -- inf (IEEE 754 positive infinity)
-math.abs(-5)         -- 5
-math.sqrt(16)        -- 4.0
-math.exp(1)          -- 2.7182818284590 (e^1)
-math.log(10)         -- 2.3025850929940 (natural log)
-math.log(100, 10)    -- 2.0 (log base 10)
-math.fmod(10, 3)     -- 1.0 (float modulo, truncates toward zero)
-10 % 3              -- 1 (integer modulo, follows sign of dividend)
-math.fmod(-10, 3)   -- -1.0 (truncation: -10/3 = -3.33, trunc = -3, rem = -1)
--10 % 3             -- 2 (Lua modulo: follows sign of divisor, -10 = -4*3 + 2)
+print(math.type(42), math.type(42.0))         -- "integer"   "float"
+print(math.maxinteger + 1 == math.mininteger) -- true (silent two's-complement wrap!)
+print(math.maxinteger == math.maxinteger + 0.0) -- false (float loses precision > 2^53)
+print(math.tointeger(3.0), math.tointeger(3.5)) -- 3   nil
 ```
 ::
 
-### `math.random` & Seeding
+### Modulo (`%`) vs `math.fmod` & `NaN`
+
+Lua's `%` operator follows mathematical floor division (sign matches the divisor), whereas `math.fmod` truncates toward zero (sign matches the dividend). Meanwhile, `0 / 0` yields IEEE `NaN`, the only value in Lua unequal to itself.
 
 ::code-wrapper{language="lua"}
 ```lua
--- math.random(): float [0, 1)
--- math.random(n): integer [1, n]
--- math.random(m, n): integer [m, n]
+print(-10 % 3, math.fmod(-10, 3)) -- 2   -1
+local nan = 0 / 0
+print(nan == nan, nan ~= nan)     -- false   true (idiomatic NaN check)
+```
+::
 
-math.random()       -- 0.5 (pseudo-random float)
-math.random(10)     -- 7 (integer 1-10)
-math.random(5, 15)  -- 11 (integer 5-15)
+### `math.random` & Proper Seeding
 
--- SEEDING: math.randomseed(seed)
--- CRITICAL: without a seed, every program run produces the SAME sequence
--- BAD: math.randomseed(1) — deterministic, same every run
--- BAD: math.randomseed(0) — math.random(1, 10) may return the same value repeatedly
--- GOOD: seed with high-resolution time + os.time for entropy
-math.randomseed(os.time())
--- BETTER (5.4+): math.randomseed(x, y) — two seeds for better distribution
-math.randomseed(os.time(), os.clock() * 1e6)
--- BEST: use a crypto library for security-sensitive randomness (luarocks install openssl)
+Calling `math.randomseed(os.time())` inside a tight loop resets the PRNG to the exact same second, producing identical outputs.
 
--- Production: secure random without external deps (if /dev/urandom is available)
-local function secure_random(bytes)
-  local f = io.open("/dev/urandom", "rb")
-  if not f then return nil end
-  local data = f:read(bytes)
-  f:close()
-  return data
-end
-local seed_data = secure_random(8)  -- 8 bytes from /dev/urandom
-if seed_data then
-  local seed = 0
-  for i = 1, #seed_data do
-    seed = seed * 256 + seed_data:byte(i)
-  end
-  math.randomseed(seed)
+**❌ Naive — Reseeding per call**:
+
+::code-wrapper{language="lua"}
+```lua
+local function roll_bad()
+  math.randomseed(os.time()) -- resets state every call within the same second!
+  return math.random(1, 100)
 end
 ```
 ::
 
-### `math` utility functions
+**✅ Pro — Seed once at startup (Lua 5.4 auto-seeds or takes two 64-bit seeds)**:
 
 ::code-wrapper{language="lua"}
 ```lua
-math.max(3, 7, 1)   -- 7 (variadic)
-math.min(3, 7, 1)   -- 1
-math.huge           -- inf
--math.huge          -- -inf
-math.abs(math.huge) -- inf
-
--- modf: separate integer and fractional parts
-local int, frac = math.modf(3.14)  -- 3, 0.14
-local int2, frac2 = math.modf(-3.14) -- -3, -0.14
-
--- IEEE 754 edge cases:
-1 / 0     -- inf (NOT an error — IEEE 754)
--1 / 0    -- -inf
-0 / 0     -- -nan (or nan)
-math.huge - math.huge  -- -nan (indeterminate)
-1e308 * 10  -- inf (overflow to infinity)
-1e-308 * 0.001 -- 0 (underflow to zero)
--- NaN comparison: NaN ~= NaN is true (the only value where x ~= x)
-local nan = 0/0
-print(nan == nan)  -- false (NaN is never equal to anything, including itself)
-print(nan ~= nan)  -- true (this is the NaN check pattern)
+-- Seed ONCE at process startup using wall time + CPU clock ticks
+math.randomseed(os.time(), math.floor(os.clock() * 1e6))
+print(math.random(), math.random(1, 6)) -- [0,1) float, [1,6] integer
 ```
 ::
 
-## `os` — Time, Date, Environment
+For cryptographic tokens, never use `math.random`; read `/dev/urandom` or bind OpenSSL.
+
+## `os` — Time, Date & DST-Safe Arithmetic
+
+| Function | Clock Type | Common Production Use |
+|---|---|---|
+| `os.time(tbl?)` | Wall-clock epoch seconds | Timestamps, expiration checks |
+| `os.date(fmt, t?)` | Formatted string or `*t` table | `"!%Y-%m-%dT%H:%M:%SZ"` (`!` forces UTC) |
+| `os.clock()` | Process CPU seconds (float) | Micro-benchmarking CPU loops |
+| `os.execute(cmd)` | Subshell status (`ok, why, code`) | Scripting (avoid untrusted input!) |
+
+Adding `86400` seconds to a midnight timestamp can land on the same day or skip a day across Daylight Saving Time transitions. Normalize calendar math to `hour = 12` (noon):
 
 ::code-wrapper{language="lua"}
 ```lua
--- os.time(table?): epoch seconds (UTC). Table optional (defaults to now).
-os.time()  -- 1710460800 (seconds since 1970-01-01 00:00:00 UTC)
-os.time({year=2024, month=1, day=15, hour=0})  -- epoch for that date
-os.time({year=2024, month=1, day=15})  -- epoch for midnight 2024-01-15
+local function add_days(y, m, d, days)
+  local noon = os.time({ year = y, month = m, day = d, hour = 12 })
+  return os.date("*t", noon + days * 86400)
+end
 
--- os.date(format, time?): formatted date string
-os.date("%Y-%m-%d %H:%M:%S")  -- "2024-01-15 13:55:36" (local time)
-os.date("!%Y-%m-%d")          -- "2024-01-15" (UTC — ! prefix)
-os.date("%A", os.time())      -- "Monday" (full weekday name, localized)
-os.date("*t", os.time())      -- table: {year=2024, month=1, day=15, hour=13, ...}
-os.date("!*t")                -- UTC table
-
--- os.clock(): CPU time (seconds) used by the program — for benchmarking
-local start = os.clock()
--- ... work ...
-local elapsed = os.clock() - start  -- CPU time, NOT wall clock
-
--- os.difftime(t2, t1): difference in seconds (handles platform differences)
-local diff = os.difftime(os.time(), start_time)
-
--- os.getenv(name): environment variable (or nil)
-print(os.getenv("HOME"))  -- "/home/user" (or nil if not set)
-
--- os.execute(command): run shell command, return status
--- Lua 5.4+: returns true/nil, "exit"/"signal", exit_code
-local ok, reason, code = os.execute("ls -la")
-print(ok, reason, code)  -- true "exit" 0 (success)
-
--- os.exit(code, close): exit the program
-os.exit(1)  -- exit with code 1
--- In 5.4: os.exit(1, true) — close all <close> variables before exiting
+local next_wk = add_days(2026, 3, 8, 7) -- safe across spring DST jump
+print(os.date("!%Y-%m-%d", os.time(next_wk)))
 ```
 ::
 
-### Date math
+## `table` — Bulk Moves, Nil-Safe Packing & Strict Sorting
+
+`table.insert` and `table.remove` shift trailing elements in $O(n)$. For block shifts or cloning slices in C speed, use `table.move`. When capturing varargs that might contain `nil`, use `table.pack` so `.n` records the true argument count:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Add days to a date: os.time + seconds, then os.date
-local function add_days(date_table, days)
-  local epoch = os.time(date_table)
-  local new_epoch = epoch + days * 24 * 60 * 60  -- seconds per day
-  return os.date("*t", new_epoch)  -- back to table
-end
+local a = { 10, 20, 30, 40, 50 }
+table.move(a, 2, 4, 1) -- shifts a[2..4] to index 1: {20, 30, 40, 40, 50}
 
-local today = os.date("*t")
-local next_week = add_days(today, 7)
-print(next_week.year, next_week.month, next_week.day)
-
--- Days between two dates:
-local function days_between(t1, t2)
-  return math.floor(os.difftime(os.time(t2), os.time(t1)) / (24 * 60 * 60))
-end
-print(days_between({year=2024, month=1, day=1}, {year=2024, month=12, day=31}))  -- 365
-
--- Edge case: daylight saving time transitions
--- Adding 24*60*60 seconds doesn't always move forward 1 calendar day across DST
--- For date math, normalize to noon (avoids midnight DST issues):
-local function safe_add_days(year, month, day, days)
-  local t = {year=year, month=month, day=day, hour=12}  -- noon avoids DST edge
-  local epoch = os.time(t)
-  return os.date("*t", epoch + days * 24 * 60 * 60)
-end
+local args = table.pack("id", nil, "paid") -- { "id", nil, "paid", n = 3 }
+print(table.unpack(args, 1, args.n))       -- id   nil   paid
 ```
 ::
 
-## `table` — Operations & Internals
+### `table.sort` Requires Strict `<`
+
+`table.sort` sorts in-place (and is stable starting in Lua 5.4). Your comparator **must** return `true` only when `a` strictly precedes `b`.
+
+**❌ Naive — Using `<=` breaks Quicksort invariants**:
 
 ::code-wrapper{language="lua"}
 ```lua
--- table.insert(t, [pos,] value): insert at pos (default: end), shifts elements right
-local t = {1, 2, 4, 5}
-table.insert(t, 3, 3)  -- insert 3 at index 3: {1, 2, 3, 4, 5}
--- O(n) — shifts all elements after pos
-
--- table.remove(t, [pos]): remove and return element at pos (default: end)
-local v = table.remove(t, 3)  -- returns 3; t = {1, 2, 4, 5}
--- O(n) — shifts elements left
-
--- table.move(src, f, e, t, [dest]): move src[f..e] to dest starting at t
--- In-place if dest omitted (operates on src)
-local a = {1, 2, 3, 4, 5}
-table.move(a, 2, 4, 1)  -- a = {2, 3, 4, 4, 5} (moved src[2..4] to position 1)
--- For overlapping ranges, Lua handles the direction correctly
-
--- table.concat(t, sep, i, j): join array part with separator
-table.concat({1, 2, 3}, ", ")      -- "1, 2, 3"
-table.concat({1, 2, 3}, "-", 2, 3) -- "2-3" (from index 2 to 3)
--- Elements MUST be strings or numbers (errors on tables/functions/nils)
-table.concat({1, nil, 3}, ",")    -- ERROR: invalid value (nil) at index 2
-
--- table.pack/unpack (5.2+)
-local packed = table.pack(1, nil, 3)  -- {1, nil, 3, n = 3} (preserves nils via .n)
-local a, b, c = table.unpack(packed, 1, packed.n)  -- 1, nil, 3 (use .n for range)
-
--- table.unpack: convert table to multiple values
-local function sum(a, b, c) return a + b + c end
-local args = {1, 2, 3}
-print(sum(table.unpack(args)))  -- 6
+-- WRONG: returns true for both comp(x, x), risking out-of-bounds read or error!
+table.sort(users, function(a, b) return a.age <= b.age end)
 ```
 ::
 
-### `table.sort` — Custom Comparators
+**✅ Pro — Strict weak ordering with tie-breaker**:
 
 ::code-wrapper{language="lua"}
 ```lua
--- table.sort(t, comp?): in-place sort of array part (1..n)
--- comp(a, b): must return true if a should come BEFORE b (strict less-than)
--- CRITICAL: comp must be a STRICT weak ordering (not <=, which causes undefined behavior)
--- Sort is unstable (pre-5.4); 5.4+ is stable.
-
-local data = {{name="C", age=30}, {name="A", age=25}, {name="B", age=25}}
-
--- Single key sort:
-table.sort(data, function(a, b) return a.age < b.age end)
--- {A(25), B(25), C(30)} or {B(25), A(25), C(30)} (unstable if pre-5.4)
-
--- Multi-key: sort by age, then name (stable sort in reverse priority order)
-table.sort(data, function(a, b) return a.name < b.name end)  -- secondary: name
-table.sort(data, function(a, b) return a.age < b.age end)    -- primary: age (stable)
--- Result: A(25), B(25), C(30) (age primary, name secondary — preserved by stability)
-
--- ANTI-PATTERN: using <= in comparator (undefined behavior)
--- table.sort(t, function(a, b) return a <= b end)  -- WRONG: must be strict <
--- This can cause: infinite loop, wrong order, or crash in some implementations
-```
-::
-
-## `string` — Format & Patterns
-
-::code-wrapper{language="lua"}
-```lua
--- string.format (C printf compatible):
--- %s string, %d integer, %f float, %e scientific, %g compact, %x/%X hex
--- %o octal, %c char, %q Lua-quoted string
--- %5d width 5 (right-pad), %-5d left-pad, %05d zero-pad
--- %.2f 2 decimals, %10.2f width 10, 2 decimals
-
-string.format("%d", 42)          -- "42"
-string.format("%05d", 42)        -- "00042"
-string.format("%.2f", 3.14159)   -- "3.14"
-string.format("%e", 123456)      -- "1.234560e+05"
-string.format("%g", 0.0001)      -- "0.0001"
-string.format("%g", 100000)      -- "100000"
-string.format("%x", 255)         -- "ff"
-string.format("%X", 255)         -- "FF"
-string.format("%o", 8)           -- "10"
-string.format("%c", 65)          -- "A" (char from code)
-string.format("%q", 'he"llo')    -- '"he\\"llo"' (Lua-safe quoted)
-
--- %q: the only format that handles ALL Lua string edge cases
--- Escapes control chars, quotes, backslashes — output is valid Lua source
-local s = "tab\there\nnewline"
-local encoded = string.format("%q", s)  -- '"tab\\there\\nnewline"'
--- load("return " .. encoded)() == s  -- true (round-trips perfectly)
-
--- string.pack/unpack (5.3+): binary packing/unpacking (struct.pack equivalent)
-local packed = string.pack(">I2", 300)  -- big-endian 2-byte int: "\x01\x2C"
-local val = string.unpack(">I2", packed)  -- 300
--- Format: > big-endian, < little-endian, I2 2-byte int, s string, b byte, f float
-```
-::
-
-## `debug` — Introspection & Profiling
-
-::code-wrapper{language="lua"}
-```lua
--- debug.getinfo(level, what): get info about a stack frame
-local info = debug.getinfo(1, "Slnu")
--- info.source    — "@script.lua" (or "stdin", or "=[C]" for C functions)
--- info.short_src — "script.lua" (abbreviated)
--- info.currentline — current line in that frame
--- info.linedefined — first line of the function
--- info.lastlinedefined — last line
--- info.what      — "Lua", "C", "main"
--- info.name      — function name (may be nil for anonymous)
--- info.namewhat  — "global", "local", "method", "field", "upvalue", ""
--- info.nups      — number of upvalues
--- info.isvararg  — true if function is vararg (with "u" flag)
-
--- debug.getlocal(level, index): get local variable by index in a frame
-local function dump_frame(level)
-  level = level or 1
-  local i = 1
-  while true do
-    local name, value = debug.getlocal(level, i)
-    if not name then break end
-    print(string.format("  [%d] %s = %s", i, name, tostring(value)))
-    i = i + 1
-  end
-end
-
--- debug.setlocal(level, index, value): SET a local variable (powerful debugging)
--- debug.getupvalue(fn, index) / debug.setupvalue(fn, index, value): upvalue access
-
--- debug.traceback(msg, level): stack trace string
-print(debug.traceback("here", 2))  -- skip this function and the caller
-
--- debug.sethook(callback, events, count?): execution hooks
--- Events: "c" call, "r" return, "l" line, "c" + count = every N instructions
-local function profile(fn)
-  local counts = {}
-  debug.sethook(function(event, line)
-    local info = debug.getinfo(2, "Sl")
-    local key = info.source .. ":" .. line
-    counts[key] = (counts[key] or 0) + 1
-  end, "l")
-  fn()
-  debug.sethook()  -- remove hook
-  return counts
-end
-
--- Production: simple line profiler
-local function simple_profiler(fn)
-  local start = os.clock()
-  local ok, result = pcall(fn)
-  local elapsed = os.clock() - start
-  if not ok then error(result, 2) end
-  return result, elapsed  -- return result + CPU time
-end
-```
-::
-
-## `package` — Module System Internals
-
-::code-wrapper{language="lua"}
-```lua
--- package.loaded: cache of loaded modules (table name → module value)
-print(package.loaded.string)  -- the string library table
-package.loaded["my_module"] = nil  -- evict (force reload on next require)
-
--- package.preload: programmatic module registration (checked before filesystem)
-package.preload["injected"] = function()
-  return {hello = function() return "injected" end}
-end
-require("injected").hello()  -- "injected" (no file needed)
-
--- package.searchers (5.2+): ordered list of loader functions
--- Each: function(name) → loader_fn | error_string | nil
--- Default: [preload, path searcher, cpath searcher, all-in-one]
-
--- Add a custom searcher (insert at position 1 to check first):
-table.insert(package.searchers, 1, function(name)
-  local source = my_embedded_modules[name]  -- your custom source map
-  if not source then return nil end  -- not found, try next searcher
-  local fn, err = load(source, name, "t")
-  if not fn then return err end
-  return fn
+table.sort(users, function(a, b)
+  if a.age ~= b.age then return a.age < b.age end
+  return a.name < b.name -- deterministic tie-breaker
 end)
+```
+::
 
--- package.searchpath(name, path, sep, rep): find a file on a path
-local found = package.searchpath("mymod.utils", package.path)
--- Returns "/path/to/mymod/utils.lua" or nil + "tried paths" error
+## `string.format("%q")` & Binary Packing
+
+`string.format` mirrors C `printf`, plus `%q` which escapes quotes, newlines, and control bytes into valid Lua literal syntax. Since Lua 5.3, `string.pack` and `string.unpack` parse binary network protocols without C bindings:
+
+::code-wrapper{language="lua"}
+```lua
+local safe = string.format("%q", 'line1\n"quoted"')
+local pkt = string.pack(">I2I4", 8080, 1048576) -- big-endian uint16 + uint32
+local port, size = string.unpack(">I2I4", pkt)
+print(port, size) -- 8080   1048576
+```
+::
+
+## `debug` & `package` — Introspection and Custom Searchers
+
+`debug.getinfo` and `debug.sethook` inspect stack frames and trace line execution, though hooks add heavy per-instruction overhead and should stay disabled in hot production traffic:
+
+::code-wrapper{language="lua"}
+```lua
+local function caller_loc()
+  local info = debug.getinfo(2, "Sl")
+  return info and (info.short_src .. ":" .. info.currentline) or "?"
+end
+print(debug.traceback("checkpoint at " .. caller_loc(), 1))
+```
+::
+
+When `require("mod")` runs, Lua checks `package.loaded["mod"]`, then walks `package.searchers` (starting with `package.preload`). You can inject virtual or embedded modules cleanly via `package.preload`:
+
+::code-wrapper{language="lua"}
+```lua
+package.preload["virtual.cfg"] = function()
+  return { env = "prod", retries = 3 }
+end
+print(require("virtual.cfg").env) -- "prod" (no disk lookup!)
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**`os.clock()` for CPU benchmarking, `os.time()` for wall clock**: `os.clock()` measures process CPU time (more precise for benchmarks); `os.time()` measures wall clock (affected by other processes).
-
-::code-wrapper{language="lua"}
-```lua
-local start = os.clock()
-for i = 1, 1000000 do end  -- CPU-bound
-print(string.format("%.4fs CPU", os.clock() - start))
-```
-::
-
-**`math.randomseed(os.time())` once at startup**: Forgetting to seed gives the same sequence every run — a common bug.
-
-**`string.format("%q", x)` for safe serialization**: The only format that handles all Lua string edge cases (embedded nulls, control chars, quotes).
-
-**`debug.sethook` for coverage testing**: Hook on "l" (line) events to record which lines were executed.
+- **Benchmarking**: Use `os.clock()` for CPU micro-benchmarks and `os.time()` (or C high-res timers) for wall-clock elapsed time; `os.clock()` ignores time spent sleeping on I/O.
+- **Serialization**: Use `string.format("%q", str)` whenever generating Lua source or log strings with arbitrary user bytes—it safely escapes control characters and quotes.
+- **Binary Protocols**: `string.unpack` returns the next unread byte index as its final return value, letting you parse packet streams without slicing substrings.
+- **Hot Reload**: Set `package.loaded["my_mod"] = nil` to force the next `require("my_mod")` to reload from disk, updating existing references intentionally afterward.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`math.floor`/`math.ceil` on very large floats lose precision**: `math.floor(1e20)` may not give the expected integer due to float representation.
+- **Silent Integer Overflow**: `math.maxinteger + 1` wraps to `math.mininteger` without throwing an error. Guard financial or counter math before adding large offsets.
+- **`table.concat` Rejects `nil` and Booleans**: `table.concat({"a", nil, "b"}, ",")` throws an immediate runtime error if `#t` spans across the `nil` slot. Convert elements via `tostring` first.
+- **`string.format("%s", nil)` Errors in Lua 5.1/LuaJIT**: Lua 5.3+ auto-calls `tostring` for `%s`, but LuaJIT throws `bad argument #2 (string expected, got nil)`. Pass `tostring(v)` explicitly for portable code.
+- **Locale-Dependent `os.date`**: Specifiers like `%A` or `%c` change output based on the host C locale. Always use explicit numeric formats like `"!%Y-%m-%dT%H:%M:%SZ"` for machine data.
 
-**`os.time()` returns seconds, not milliseconds**: For sub-second timing, use `os.clock()` (CPU time) or a high-resolution timer from `luasocket` (`socket.gettime()`).
+## 🔍 Spot the Bug
 
-**`table.sort` comparator must be strict `<`**: Using `<=` causes undefined behavior (potential infinite loop or crash).
-
-::code-wrapper{language="lua"}
-```lua
--- BAD: <= in comparator
-table.sort(t, function(a, b) return a <= b end)  -- UNDEFINED BEHAVIOR
--- If a == b, comp returns true for BOTH (a,b) and (b,a) — violates strict ordering
-
--- GOOD: strict <
-table.sort(t, function(a, b) return a < b end)
-```
-::
-
-**`string.format` `%s` with nil errors**: Unlike `print`, format doesn't auto-tostring nil.
-
-## 🧠 Spot the Bug
+Why does this test intermittently crash with `invalid order function for sorting` in Lua 5.4?
 
 ::code-wrapper{language="lua"}
 ```lua
-math.randomseed(42)
-local a = math.random(1, 100)
-math.randomseed(42)
-local b = math.random(1, 100)
-print(a, b)
-print(a == b)
+local scores = { 40, 10, 40, 20, 40, 30 }
+table.sort(scores, function(a, b)
+  return a >= b
+end)
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Prints the same number twice, and `true` for `a == b`.
+The comparator uses `a >= b` instead of strict `a > b`. When comparing equal elements (`40 >= 40`), the comparator claims `a` must come strictly before `b` **and** `b` must come strictly before `a`. This violates strict weak ordering, causing partition indices to run past array bounds or trigger Lua 5.4's `invalid order function for sorting` runtime guard.
 
-`math.randomseed(42)` resets the PRNG to the same state. Two calls with the same seed produce the same sequence. This is why you seed ONCE at startup (with `os.time()` or entropy), not before every random call.
+Fix: change `>=` to `>`:
 
-The bug in production: seeding before each call makes your "random" numbers fully predictable and repeating. Fix: seed once at program start, never again.
+::code-wrapper{language="lua"}
+```lua
+table.sort(scores, function(a, b) return a > b end)
+```
+::
 
 </details>

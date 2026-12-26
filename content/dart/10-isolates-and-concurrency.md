@@ -7,6 +7,8 @@ tags: ["isolates", "concurrency"]
 
 # Dart — Isolates, Actor Model & Zero-Copy Transfer
 
+When you parse a 20MB JSON response or resize a photo on Dart's main thread, your UI freezes and drops frames because Dart runs a single-threaded event loop per isolate. Unlike Java or C++ threads that share memory and fight over locks, Dart uses the **Actor Model**: every **Isolate** gets its own private memory heap and OS thread, communicating strictly by passing messages over ports. A pro pictures an isolate boundary as a zero-shared-state firewall where closures are deep-copied by default and large byte buffers move in $O(1)$ time via ownership transfer.
+
 **Practice goal** · Return the worker result without mutating captured state.
 
 ## Quick prediction
@@ -22,418 +24,218 @@ final ids = [1]; await Isolate.run(() => ids.add(2)); print(ids);
 <details>
 <summary>Check your reasoning</summary>
 
-Prints [1] with dart:isolate. The worker changes its own copy. Return the updated list.
+Prints `[1]`. `Isolate.run` deep-copies the captured `ids` list into the worker isolate's separate heap, so `ids.add(2)` mutates the worker's private copy and returns `void`. Return `[...ids, 2]` from the worker instead.
 
 </details>
 
 ## The Actor Model — No Shared Memory
 
-::code-wrapper{language="dart"}
-```dart
-// Dart has NO shared-memory threads. Isolates are independent workers:
-// - Each isolate has its own memory heap (no shared mutable state).
-// - Communication is via message passing (ports).
-// - No data races — no locks, no mutexes, no atomics.
-//
-// This is the Erlang/Akka actor model, not the Java/C++ threading model.
-```
-::
+In Dart, isolates never share mutable objects, so data races, mutexes, and deadlocks over shared memory do not exist. Everything crossing an isolate boundary is either **deep-copied** (serialized into the target heap) or **transferred** (pointer ownership moved, invalidating the sender's reference).
+
+| Feature | Shared-Memory Threads (Java / C++) | Dart Isolates (Actor Model) |
+| :--- | :--- | :--- |
+| **Memory Heap** | Single shared heap across all threads | Isolated private heap per isolate |
+| **Synchronization** | Locks, mutexes, atomics (data race risk) | Lock-free message passing via `SendPort` |
+| **Garbage Collection** | Stop-the-world pauses across threads | Independent GC per isolate (no UI pause from worker GC) |
+| **Closure Captures** | Shared references to mutable state | Deep-copied at spawn/send time |
+
+**❌ Naive — Mutating a captured variable inside an isolate**
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── Isolate.run: one-shot computation in a separate isolate ──
-// Spawns an isolate, runs the function, sends the result back, kills the isolate.
-// The closure and its captured values are DEEP-COPIED to the new isolate.
-
-Future<int> heavySum() async {
-  return Isolate.run(() {
-    // This runs on a separate OS thread with its own heap.
-    // No access to the main isolate's memory — everything is copied.
-    var sum = 0;
-    for (var i = 0; i < 1000000000; i++) sum += i;
-    return sum;  // result is deep-copied back to the main isolate
-  });
-}
-
-// Capturing values — they're COPIED (deep copy), not shared:
-Future<void> processFile(String path) async {
-  final result = await Isolate.run(() {
-    // `path` was copied — modifying it here doesn't affect the original.
-    final content = File(path).readAsStringSync();
-    return content.toUpperCase();
-  });
-  print(result);
-}
+var total = 0;
+await Isolate.run(() {
+  for (var i = 0; i < 1000000; i++) total += i; // mutates worker's copy!
+});
+print(total); // 0
 ```
 ::
+
+**✅ Pro Fix — Compute locally and return the immutable result**
+
+::code-wrapper{language="dart"}
+```dart
+final total = await Isolate.run(() {
+  var sum = 0;
+  for (var i = 0; i < 1000000; i++) sum += i;
+  return sum; // copied back across the port on exit
+});
+```
+::
+
+**Why:** The Dart VM clones captured variables onto the worker isolate's heap when spawning; mutations inside the closure never write back to the caller's heap, whereas the return value is sent back over an internal `SendPort` before the isolate terminates.
 
 ## `Isolate.run` vs `Isolate.spawn`
 
+Choose `Isolate.run` for one-shot heavy tasks and `Isolate.spawn` when you need a long-lived background actor that processes a stream of messages without paying the ~20–50ms spawn cost per task.
+
+**One-shot CPU work with `Isolate.run`**
+
 ::code-wrapper{language="dart"}
 ```dart
-import 'dart:isolate';
-
-// ── Isolate.run: one-shot, fire-and-forget, returns a Future. ──
-// Best for: one-off CPU-heavy work (JSON parsing, compression, sorting).
-// The isolate is automatically killed after the function returns.
-
-Future<Map<String, dynamic>> parseHugeJson(String json) async {
-  return Isolate.run(() => jsonDecode(json) as Map<String, dynamic>);
+Future<Map<String, dynamic>> parseHugeJson(String raw) {
+  return Isolate.run(() => jsonDecode(raw) as Map<String, dynamic>);
 }
 ```
 ::
 
+`Isolate.run` spawns a worker, executes the closure, forwards any uncaught error or return value to the returned `Future`, and kills the isolate immediately.
+
+**Long-lived bidirectional actor with `Isolate.spawn`**
+
+First, define a top-level or static entry point that sends its own `SendPort` back to the main isolate so two-way messaging can begin:
+
 ::code-wrapper{language="dart"}
 ```dart
-// ── Isolate.spawn: long-running, bidirectional communication. ──
-// Best for: worker pools, event-driven workers, persistent background tasks.
-// You manage the lifecycle (spawn, communicate, kill).
-
-void workerEntryPoint(SendPort mainSendPort) {
-  // Set up a receive port for messages from the main isolate.
-  final receivePort = ReceivePort();
-  mainSendPort.send(receivePort.sendPort);  // send our port back
-
-  receivePort.listen((message) {
-    // Process messages from the main isolate.
-    final result = _process(message);
-    mainSendPort.send(result);  // send result back
+void jsonWorker(SendPort mainPort) {
+  final inbox = ReceivePort();
+  mainPort.send(inbox.sendPort); // handshake: give main our address
+  inbox.listen((msg) {
+    final (int id, String raw) = msg as (int, String);
+    mainPort.send((id, jsonDecode(raw)));
   });
 }
+```
+::
 
-Future<void> main() async {
-  final mainReceivePort = ReceivePort();
-  await Isolate.spawn(workerEntryPoint, mainReceivePort.sendPort);
+Next, spawn the worker once on the main isolate, await the handshake `SendPort`, and multiplex requests by tagging each message with a correlation ID:
 
-  // Get the worker's send port (first message from the worker).
-  final workerSendPort = await mainReceivePort.first as SendPort;
+::code-wrapper{language="dart"}
+```dart
+final replies = ReceivePort();
+final worker = await Isolate.spawn(jsonWorker, replies.sendPort, debugName: 'json-actor');
+final stream = replies.asBroadcastStream();
+final workerPort = await stream.first as SendPort;
 
-  // Now we can send messages to the worker:
-  final responsePort = ReceivePort();
-  workerSendPort.send('task-1');
-  // ... manage communication
+workerPort.send((1, '{"ok":true}'));
+final (_, decoded) = await stream.firstWhere((m) => (m as (int, dynamic)).$1 == 1) as (int, dynamic);
+```
+::
+
+When shutting down a persistent worker, always close your `ReceivePort` and terminate the isolate so an open port does not keep the Dart process alive:
+
+::code-wrapper{language="dart"}
+```dart
+replies.close();
+worker.kill(priority: Isolate.immediate);
+```
+::
+
+## `TransferableTypedData` — Zero-Copy Buffer Transfer
+
+Sending a 50MB `Uint8List` directly to an isolate deep-copies all 50MB ($O(n)$ time and $2\times$ peak RAM). `TransferableTypedData` detaches the underlying C++ backing store and hands ownership to the receiving isolate in $O(1)$ time.
+
+**❌ Naive — Deep-copying a large byte buffer across heaps**
+
+::code-wrapper{language="dart"}
+```dart
+Future<int> hashBytesBad(Uint8List pixels) {
+  return Isolate.run(() => pixels.fold(0, (h, b) => (h * 31 + b) & 0x7fffffff));
 }
 ```
 ::
 
-## Bidirectional Communication — Production Pattern
+**✅ Pro Fix — Zero-copy transfer via `TransferableTypedData`**
 
 ::code-wrapper{language="dart"}
 ```dart
-import 'dart:isolate';
-import 'dart:async';
-
-// A reusable worker that accepts tasks and returns results.
-class IsolateWorker {
-  late final Isolate _isolate;
-  late final SendPort _sendPort;
-  final _receivePort = ReceivePort();
-  final _pending = <int, Completer>{};
-  int _taskId = 0;
-
-  Future<void> start() async {
-    final ready = ReceivePort();
-    _isolate = await Isolate.spawn(
-      _entry,
-      (ready.sendPort, _receivePort.sendPort),
-      debugName: 'isolate-worker',
-    );
-    _sendPort = await ready.first as SendPort;
-
-    // Route responses to the correct completer.
-    _receivePort.listen((message) {
-      if (message is _Response) {
-        final completer = _pending.remove(message.taskId);
-        if (message.error != null) {
-          completer?.completeError(message.error!);
-        } else {
-          completer?.complete(message.result);
-        }
-      }
-    });
-  }
-
-  Future<T> execute<T>(String task, dynamic payload) {
-    final id = _taskId++;
-    final completer = Completer<T>();
-    _pending[id] = completer;
-    _sendPort.send(_Request(id, task, payload));
-    return completer.future;
-  }
-
-  void dispose() {
-    _isolate.kill(priority: Isolate.immediate);
-    _receivePort.close();
-  }
-
-  static void _entry((SendPort, SendPort) ports) {
-    final (readyPort, mainPort) = ports;
-    final receivePort = ReceivePort();
-    readyPort.send(receivePort.sendPort);
-
-    receivePort.listen((message) {
-      if (message is _Request) {
-        try {
-          final result = _dispatchTask(message.task, message.payload);
-          mainPort.send(_Response(message.taskId, result, null));
-        } catch (e) {
-          mainPort.send(_Response(message.taskId, null, e.toString()));
-        }
-      }
-    });
-  }
-
-  static dynamic _dispatchTask(String task, dynamic payload) {
-    return switch (task) {
-      'sort' => (payload as List).cast<int>()..sort(),
-      'parse' => jsonDecode(payload as String),
-      'hash' => payload.hashCode,  // placeholder for real work
-      _ => throw UnimplementedError('Unknown task: $task'),
-    };
-  }
-}
-
-class _Request {
-  final int taskId;
-  final String task;
-  final dynamic payload;
-  const _Request(this.taskId, this.task, this.payload);
-}
-
-class _Response {
-  final int taskId;
-  final dynamic result;
-  final String? error;
-  const _Response(this.taskId, this.result, this.error);
-}
-```
-::
-
-## TransferableTypedData — Zero-Copy Transfer
-
-::code-wrapper{language="dart"}
-```dart
-import 'dart:isolate';
-import 'dart:typed_data';
-
-// By default, messages between isolates are DEEP-COPIED (full serialization).
-// For large byte buffers (Uint8List), this is O(n) in memory and time.
-// TransferableTypedData transfers ownership — zero copy, O(1).
-
-// ❌ Anti-pattern: sending a large Uint8List directly — it's deep-copied.
-Future<Uint8List> processImageBad(Uint8List pixels) async {
-  return Isolate.run(() {
-    // `pixels` was deep-copied to this isolate — 2x memory usage.
-    return _transformPixels(pixels);
+Future<Uint8List> invertPixels(Uint8List pixels) async {
+  final payload = TransferableTypedData.fromList([pixels]);
+  final reply = await Isolate.run(() {
+    final buf = payload.materialize().asUint8List(); // O(1) ownership move
+    for (var i = 0; i < buf.length; i++) buf[i] = 255 - buf[i];
+    return TransferableTypedData.fromList([buf]); // O(1) move back
   });
-}
-
-// ✓ Correct: TransferableTypedData — zero-copy transfer.
-Future<Uint8List> processImageGood(Uint8List pixels) async {
-  // Wrap for transfer to the isolate:
-  final transferable = TransferableTypedData.fromList([pixels]);
-  final result = await Isolate.run(() {
-    // Materialize in the worker — the data is moved, not copied.
-    final data = transferable.materialize().asUint8List();
-    return _transformPixels(data);
-  });
-  // The result is copied back (small result, acceptable).
-  // For large results, wrap in TransferableTypedData again.
-  return result;
-}
-
-Uint8List _transformPixels(Uint8List pixels) {
-  // ... image processing
-  return pixels;
+  return reply.materialize().asUint8List();
 }
 ```
 ::
 
-## Worker Pool — Reusing Isolates
-
-::code-wrapper{language="dart"}
-```dart
-import 'dart:isolate';
-import 'dart:async';
-
-// Spawning an isolate costs ~50ms. For many small tasks, spawn once and reuse.
-class WorkerPool {
-  final int _size;
-  final List<_Worker> _workers = [];
-  final _idle = <_Worker>[];
-  final _queue = <_Task>[];
-
-  WorkerPool(this._size);
-
-  Future<void> start() async {
-    for (var i = 0; i < _size; i++) {
-      final worker = await _Worker.spawn('worker-$i');
-      _workers.add(worker);
-      _idle.add(worker);
-    }
-    _processQueue();
-  }
-
-  Future<T> submit<T>(dynamic Function() task) {
-    final completer = Completer<T>();
-    _queue.add(_Task(task, completer));
-    _processQueue();
-    return completer.future;
-  }
-
-  void _processQueue() {
-    while (_idle.isNotEmpty && _queue.isNotEmpty) {
-      final worker = _idle.removeLast();
-      final task = _queue.removeAt(0);
-      worker.execute(task).then((_) => _idle.add(worker));
-    }
-  }
-
-  void dispose() {
-    for (var w in _workers) w.dispose();
-  }
-}
-
-class _Task {
-  final dynamic Function() fn;
-  final Completer completer;
-  _Task(this.fn, this.completer);
-}
-
-class _Worker {
-  final Isolate isolate;
-  final SendPort sendPort;
-  final ReceivePort receivePort;
-
-  _Worker(this.isolate, this.sendPort, this.receivePort);
-
-  static Future<_Worker> spawn(String debugName) async {
-    final receivePort = ReceivePort();
-    final isolate = await Isolate.spawn(
-      _entry,
-      receivePort.sendPort,
-      debugName: debugName,
-    );
-    final sendPort = await receivePort.first as SendPort;
-    return _Worker(isolate, sendPort, receivePort);
-  }
-
-  Future<dynamic> execute(_Task task) async {
-    sendPort.send(task.fn);
-    final result = await receivePort.first;
-    task.completer.complete(result);
-    return result;
-  }
-
-  void dispose() {
-    isolate.kill();
-    receivePort.close();
-  }
-
-  static void _entry(SendPort mainPort) {
-    final receivePort = ReceivePort();
-    mainPort.send(receivePort.sendPort);
-    receivePort.listen((fn) {
-      final result = (fn as dynamic Function())();
-      mainPort.send(result);
-    });
-  }
-}
-```
-::
+**Why:** `TransferableTypedData` transfers pointer ownership of the external typed-data buffer inside the VM without copying bytes, and immediately marks it consumed so `materialize()` can only be called once.
 
 ## When to Use Isolates (and When Not To)
 
+Async `Future`s and `Isolate`s solve completely different bottlenecks: `async`/`await` yields during **I/O waits** on a single thread, whereas isolates add **parallel CPU cores**.
+
+| Workload | Example | Right Tool | Why |
+| :--- | :--- | :--- | :--- |
+| **Network / Disk I/O** | HTTP `get`, `File.readAsString`, DB query | `async` / `await` on main isolate | OS kernel handles I/O asynchronously; isolate spawn + copy only adds latency |
+| **Single Heavy CPU Task (>16ms)** | 10MB JSON parse, crypto hash, image resize | `Isolate.run` | Prevents blocking the 60/120fps frame budget on the main event loop |
+| **High-Frequency CPU Tasks** | Live camera frame filtering, audio chunks | Persistent `Isolate.spawn` pool | Amortizes the ~20–50ms isolate startup cost across thousands of messages |
+
+**❌ Naive — Wrapping non-blocking async I/O in `Isolate.run`**
+
 ::code-wrapper{language="dart"}
 ```dart
-// ── USE isolates for: CPU-heavy work that blocks the event loop ──
-// If a computation takes >16ms (one frame at 60fps), it drops frames.
-// Parsing large JSON, compression, image processing, sorting large datasets.
-
-// ✓ CPU-heavy: parse a 10MB JSON string.
-final data = await Isolate.run(() => jsonDecode(hugeJsonString));
-
-// ✓ CPU-heavy: compress an image.
-final compressed = await Isolate.run(() => compressImage(rawPixels));
-
-// ── DON'T use isolates for: I/O-bound work ──
-// I/O (file, network, timers) is async — the event loop handles concurrency.
-// Offloading I/O to an isolate adds ~50ms spawn overhead + copy overhead.
-
-// ❌ I/O-bound: reading a file (async, event loop handles it).
-final content = await File(path).readAsString();  // ✓ on main isolate
-
-// ❌ I/O-bound: HTTP request (async, event loop handles it).
-final response = await http.get(Uri.parse(url));  // ✓ on main isolate
-
-// ── Rule of thumb: ──
-// - If it's CPU-bound and takes >16ms → Isolate.run.
-// - If it's I/O-bound → await on the main isolate (event loop handles it).
-// - If it's many small CPU tasks → worker pool (reuse isolates).
+final body = await Isolate.run(() => http.read(Uri.parse(url))); // pointless spawn + copy!
 ```
 ::
+
+**✅ Pro Fix — Await I/O on main; isolate only the CPU-bound parse**
+
+::code-wrapper{language="dart"}
+```dart
+final raw = await http.read(Uri.parse(url)); // non-blocking I/O on main loop
+final data = await Isolate.run(() => jsonDecode(raw)); // CPU parse on worker core
+```
+::
+
+**Why:** `http.read` suspends without occupying the CPU while the OS socket waits for packets, whereas `jsonDecode` burns pure CPU cycles that would otherwise stall UI rendering and timer callbacks.
 
 ## 💡 Tips & Tricks
 
-- **Performance**: `TransferableTypedData` for large byte buffers between isolates — zero-copy transfer (O(1)) instead of deep copy (O(n)). Use for images, audio buffers, large arrays. The original buffer is invalidated after transfer.
-- **Idiom**: `Isolate.run` for one-shot CPU-heavy work — `await Isolate.run(() => heavyTask())` offloads to a separate isolate. Simpler than `Isolate.spawn` for fire-and-forget. The isolate is auto-killed after the function returns.
-- **Idiom**: worker pool for many small tasks — spawning an isolate costs ~50ms. For many tasks, spawn N isolates once and reuse (send messages). Use `package:worker_manager` or build a pool.
-- **Idiom**: keep isolate entry functions top-level or static — closures sent to isolates must be sendable (copied). Top-level functions and static methods are safely sendable. Avoid capturing non-sendable objects.
-- **Idiom**: `debugName` for isolates — `Isolate.spawn(entry, msg, debugName: 'image-worker')` names the isolate for DevTools. Helps identify isolates in the profiler/debugger.
-
-## ⚠️ Edge Cases & Gotchas
-
-- **Spawn overhead (~50ms)**: for small tasks, the overhead exceeds the benefit. Use a worker pool (spawn once, reuse) for many small tasks. `Isolate.run` is for one-shot heavy work.
-- **Messages are deep-copied**: sending a large object to an isolate copies it (memory + time). Use `TransferableTypedData` for large byte buffers (zero-copy). After transfer, the original is invalidated.
-- **Isolates don't share memory**: no shared mutable state. All communication is message passing. This is a feature (no races) but requires a different design (pass data, not share).
-- **Web doesn't support isolates**: `Isolate.run` throws or runs on the main thread on web. The web is single-threaded. Use Web Workers (via JS interop) for parallelism on web.
-- **Closures must capture sendable values**: a function sent to an isolate can capture variables, but they must be sendable (copied). Capturing a non-sendable object (e.g., a file handle) fails.
-- **Errors propagate from `Isolate.run`**: a thrown error in `Isolate.run` is caught by the `await`er. For `Isolate.spawn`, handle errors via `onError` port or `errorsAreFatal`.
-- **`ReceivePort` must be closed**: a `ReceivePort` keeps the isolate alive. Close it (`receivePort.close()`) when done, or the isolate won't exit (resource leak).
-- **`Isolate.kill()` doesn't run finalizers**: forcibly kills the isolate. Use for cleanup, but prefer graceful shutdown (send a "stop" message, close ports) for clean resource release.
-- **`Isolate.run` copies the closure and captures**: the function and its captured variables are deep-copied to the new isolate. Mutations in the isolate don't affect the original.
-- **No `dart:mirrors` in isolates (AOT)**: runtime reflection is unsupported in AOT-compiled isolates. Use code generation instead.
-
-## 🧠 Spot the Bug
-
-A developer offloads file reading to an isolate, but it's slower than reading on the main thread:
+- **Performance**: Wrap both outbound and inbound `Uint8List` payloads in `TransferableTypedData` when moving megabytes of image, audio, or file bytes so neither direction triggers an $O(n)$ heap copy.
+- **Idiom**: Use Dart 3 records like `(taskId, payload)` as message envelopes over `SendPort` instead of writing boilerplate `_Request` and `_Response` wrapper classes.
+- **Safety**: Keep closures passed to `Isolate.run` small and top-level or static where possible — accidentally referencing `this` inside an instance method forces the VM to copy the entire enclosing `this` object graph (or fail if `this` holds a socket/controller).
 
 ::code-wrapper{language="dart"}
 ```dart
-Future<String> readFile(String path) async {
-  return Isolate.run(() => File(path).readAsStringSync());
-}
+// Extract primitive fields locally before Isolate.run so `this` isn't captured!
+final raw = this.rawPayload;
+final parsed = await Isolate.run(() => jsonDecode(raw));
 ```
 ::
 
-Why is this slower?
+- **Debug**: Always pass `debugName: 'audio-worker'` to `Isolate.spawn` and `Isolate.run(..., debugName: 'json-parse')` so CPU flame charts and memory heaps are labeled clearly in Dart DevTools.
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Gotcha — Unsendable captured objects crash at runtime**: Native resources like open `Socket`, `HttpClient`, `ReceivePort`, or `StreamController` instances cannot cross heaps and throw `ArgumentError: Illegal argument in isolate message` when captured by an isolate closure.
+- **Gotcha — Open `ReceivePort` leaks keep the CLI/app alive**: The Dart VM will not exit `main()` as long as any non-daemon `ReceivePort` remains open; always call `receivePort.close()` in a `finally` block.
+- **Gotcha — Web targets have no Dart VM isolates**: Compiling to JS or Wasm runs on the browser's single-threaded main loop where `Isolate.spawn` throws `UnsupportedError`; guard cross-platform packages or offload browser parallelism to Web Workers via `dart:js_interop`.
+- **Gotcha — Double-materializing `TransferableTypedData` throws**: Calling `.materialize()` a second time on the same `TransferableTypedData` throws an `ArgumentError` because buffer ownership has already been detached.
+- **Gotcha — `Isolate.kill()` skips `finally` blocks**: Forcibly killing a worker halts execution without running pending async cleanups or Dart `finally` blocks; send a graceful `'shutdown'` message over the `SendPort` when the worker manages temp files or FFI pointers.
+
+## 🔍 Spot the Bug
+
+This method inside `AuthController` looks harmless, yet calling `hashPassword('s3cr3t')` crashes at runtime with `Illegal argument in isolate message: object is unsendable`. Why?
+
+::code-wrapper{language="dart"}
+```dart
+class AuthController {
+  final StreamController<String> _events = StreamController.broadcast();
+  final int _rounds = 12;
+
+  Future<int> hashPassword(String password) {
+    return Isolate.run(() => password.hashCode ^ _rounds);
+  }
+}
+```
+::
 
 <details>
 <summary>Answer</summary>
 
-File reading is **I/O-bound**, not CPU-bound. `File.readAsStringSync()` blocks the thread waiting for the disk — but `File.readAsString()` (async) yields to the event loop while waiting, allowing other work to proceed.
+Reading `_rounds` inside the closure implicitly captures `this` (`this._rounds`). When `Isolate.run` deep-copies the closure across the isolate boundary, it tries to copy the entire `AuthController` instance — including `_events` (`StreamController`), which is tied to the main isolate and **unsendable**.
 
-Offloading I/O to an isolate adds:
-1. **~50ms spawn overhead** (creating the isolate).
-2. **Message copy overhead** (the result string is deep-copied back to the main isolate).
-3. **No concurrency benefit** — the main isolate could have awaited the I/O directly.
-
-The fix — do async I/O on the main isolate:
+Copy the primitive field into a local variable *before* `Isolate.run` so `this` is never captured:
 
 ::code-wrapper{language="dart"}
 ```dart
-Future<String> readFile(String path) async {
-  return File(path).readAsString();  // async, event loop handles concurrency
+Future<int> hashPassword(String password) {
+  final rounds = _rounds; // local int — `this` is no longer captured
+  return Isolate.run(() => password.hashCode ^ rounds);
 }
-```
-::
-
-Use isolates for **CPU-heavy** work (parsing, compression, image processing) that blocks the event loop. For I/O, `await` on the main isolate — the event loop handles concurrency while the I/O is in progress.
-
-::code-wrapper{language="dart"}
-```dart
-// ✓ Correct isolate use — CPU-heavy JSON parsing:
-final data = await Isolate.run(() => jsonDecode(hugeJsonString));
 ```
 ::
 

@@ -7,7 +7,9 @@ tags: ["control", "flow"]
 
 # Dart — Control Flow, Exhaustiveness & Pattern Matching
 
-**Practice goal** · Handle zero and invalid input in different branches.
+In Dart 3, control flow upgraded from C-style procedural branching into an algebraic, **compiler-verified pattern engine**. When you match over a `sealed` class hierarchy, `enum`, or tuple record using a `switch` expression, the analyzer constructs a mathematical space of every possible value shape and refuses to compile if a single case goes unhandled. Mastering exhaustive `switch` expressions, `if-case` destructuring, `when` guards, and per-iteration loop bindings turns fragile runtime type casts into compile-time proofs.
+
+**Practice goal** · Distinguish valid `0` from malformed `null` input using `if-case` patterns, and enforce exhaustive branching over sealed states without a wildcard `_`.
 
 ## Quick prediction
 
@@ -15,301 +17,233 @@ What happens here, and why?
 
 ::code-wrapper{language="dart"}
 ```dart
-if (int.tryParse('0') case final int n) print(n);
+if (int.tryParse('0') case final int n) {
+  print('Parsed: $n');
+}
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints zero. A type pattern rejects null while accepting zero.
+Prints `Parsed: 0`. Unlike JavaScript where `if (0)` is falsy, Dart's `case final int n` pattern matches **any** non-null `int` (including `0`), binds it to an immutable `n`, and cleanly rejects `null` when `tryParse` fails.
 
 </details>
 
-## Exhaustive Switches — The Compiler Safety Net
+## Exhaustive `switch` Expressions & Sealed Hierarchies
+
+A `sealed` class cannot be extended or implemented outside its defining library, allowing the compiler to know **every possible subtype** at compile time:
 
 ::code-wrapper{language="dart"}
 ```dart
-// Dart 3 exhaustive switches: if you handle all subtypes of a sealed type,
-// the compiler ENFORCES completeness — no `default` needed, and adding a
-// new subtype causes a compile error at every non-exhaustive switch.
-
-sealed class Result<T> {
-  const Result();
+sealed class AuthState { const AuthState(); }
+final class SignedOut extends AuthState { const SignedOut(); }
+final class SignedIn extends AuthState {
+  final String userId;
+  const SignedIn(this.userId);
 }
-
-class Success<T> extends Result<T> {
-  final T value;
-  const Success(this.value);
+final class Locked extends AuthState {
+  final Duration retryAfter;
+  const Locked(this.retryAfter);
 }
-
-class Failure<T> extends Result<T> {
-  final String error;
-  const Failure(this.error);
-}
-
-class Loading<T> extends Result<T> {
-  const Loading();
-}
-
-// Exhaustive — all three subtypes handled. No `default` needed.
-String describe<T>(Result<T> r) => switch (r) {
-  Success(:final value) => 'OK: $value',  // destructuring pattern: extracts .value
-  Failure(:final error) => 'ERR: $error',
-  Loading() => 'Loading...',
-};
-
-// If you later add `class Idle<T> extends Result<T> {}`, every switch like the
-// above becomes a COMPILE ERROR: "Idle is not handled." This is the safety net —
-// you can't forget a case.
 ```
 ::
 
-### The `default` Trap
+Match over `AuthState` with a **`switch` expression** (uses `=>`, requires no `break`, and produces a value directly):
 
 ::code-wrapper{language="dart"}
 ```dart
-enum Status { pending, active, completed }
-
-// ❌ Anti-pattern: using `default` in an enum switch.
-String labelBad(Status s) => switch (s) {
-  Status.pending => 'Pending',
-  Status.active => 'Active',
-  _ => 'Completed',  // wildcard catches everything else — including FUTURE values
-};
-
-// If `Status.cancelled` is added later, `_` silently catches it and returns
-// 'Completed' — a silent semantic bug. The compiler can't warn you.
-
-// ✓ Correct: handle every case explicitly, no wildcard.
-String labelGood(Status s) => switch (s) {
-  Status.pending => 'Pending',
-  Status.active => 'Active',
-  Status.completed => 'Completed',
-  // Adding Status.cancelled here → compile error: non-exhaustive switch.
-  // The compiler FORCES you to handle the new case.
+String bannerText(AuthState state) => switch (state) {
+  SignedOut() => 'Please sign in',
+  SignedIn(:final userId) => 'Welcome back, $userId',
+  Locked(:final retryAfter) => 'Retry in ${retryAfter.inSeconds}s',
 };
 ```
 ::
 
-## Pattern Matching — Destructuring & Guards
+### The Wildcard (`_` / `default`) Anti-Pattern
+
+Adding a fallback `_ =>` or `default:` arm on an `enum` or `sealed` type silently disables your best refactoring safety net.
+
+**❌ Naive — Adding `_ =>` "just in case" on an enum:**
 
 ::code-wrapper{language="dart"}
 ```dart
-// Dart 3 patterns: destructuring, type matching, guard clauses (`when`).
+enum OrderStatus { pending, paid, shipped, refunded }
 
-// Record destructuring in switch:
-(int x, int y) point = (3, 4);
-String quadrant = switch (point) {
-  (0, 0) => 'origin',
-  (int x, 0) when x > 0 => 'positive x-axis',
-  (int x, 0) => 'negative x-axis',
-  (0, int y) => 'y-axis',
-  (int x, int y) when x > 0 && y > 0 => 'Q1',
-  (int x, int y) when x < 0 && y > 0 => 'Q2',
-  (int x, int y) when x < 0 && y < 0 => 'Q3',
-  _ => 'Q4',
+bool canCancel(OrderStatus s) => switch (s) {
+  OrderStatus.pending || OrderStatus.paid => true,
+  _ => false, // Silently swallows newly added `OrderStatus.onHold`!
 };
+```
+::
 
-// Type + destructuring patterns:
-sealed class Shape {}
-class Circle extends Shape { final double r; Circle(this.r); }
-class Rectangle extends Shape { final double w, h; Rectangle(this.w, this.h); }
-class Triangle extends Shape { final double a, b, c; Triangle(this.a, this.b, this.c); }
+**✅ Pro Fix — Enumerate every state explicitly so new variants fail to compile until reviewed:**
 
-double area(Shape s) => switch (s) {
-  Circle(:final r) => 3.14159 * r * r,
-  Rectangle(:final w, :final h) => w * h,
-  Triangle(:final a, :final b, :final c) {
-    final semi = (a + b + c) / 2;
-    return (semi * (semi - a) * (semi - b) * (semi - c)).abs();
-  }
+::code-wrapper{language="dart"}
+```dart
+bool canCancel(OrderStatus s) => switch (s) {
+  OrderStatus.pending || OrderStatus.paid => true,
+  OrderStatus.shipped || OrderStatus.refunded => false,
 };
+```
+::
 
-// `if` with patterns (Dart 3):
-void handleShape(Shape s) {
-  if (s case Circle(:final r) when r > 100) {
-    print('Large circle: $r');
-  } else if (s case Rectangle(:final w, :final h) when w == h) {
-    print('Square: ${w}x${h}');
+**Why**: Without `_`, adding `OrderStatus.onHold` immediately flags every `switch` across your codebase at compile time instead of silently misrouting orders in production.
+
+## Destructuring Patterns, Relational Arms & `when` Guards
+
+Dart 3 patterns let you match **shape**, **type**, **constant ranges**, and **arbitrary boolean guards (`when`)** simultaneously without nested `if` pyramids.
+
+### Record, Relational & Logical-OR Patterns
+
+::code-wrapper{language="dart"}
+```dart
+String classifyHttp((int status, int retryCount) res) => switch (res) {
+  (200 || 201, _) => 'ok',
+  (429, < 3) => 'rate-limited: retry',
+  (>= 500 && < 600, final tries) when tries < 2 => 'server-err: retry #${tries + 1}',
+  (final code, _) => 'fatal: $code',
+};
+```
+::
+
+Notice the difference between a pattern and a `when` guard: if a `when` guard evaluates to `false`, execution **does not throw** — it cleanly continues testing the remaining arms below it!
+
+### Validating Untrusted JSON Maps Without `dynamic` Crashes
+
+Map and list patterns validate structure and types in a single `if-case` check — zero manual `containsKey` or `as` casts needed:
+
+**❌ Naive — Chaining unsafe `as` casts on decoded JSON:**
+
+::code-wrapper{language="dart"}
+```dart
+void handleEvent(Map<String, Object?> json) {
+  final x = (json['coords'] as List)[0] as int; // Crashes if missing, null, or double!
+  print(x);
+}
+```
+::
+
+**✅ Pro Fix — Match exact schema shape with a Map + List pattern:**
+
+::code-wrapper{language="dart"}
+```dart
+void handleEvent(Object? json) {
+  if (json case {'type': 'move', 'coords': [final int x, final int y, ...]}) {
+    print('Valid move to ($x, $y)');
+  } else {
+    throw const FormatException('Malformed move payload');
   }
 }
+```
+::
 
-// Map pattern (destructuring by key):
-switch (json) {
-  case {'type': 'point', 'x': int x, 'y': int y}:
-    print('Point at ($x, $y)');
-  case {'type': 'circle', 'radius': double r}:
-    print('Circle radius $r');
-  case {'type': String type}:
-    print('Unknown type: $type');
+**Why**: The pattern checks that `json` is a `Map`, `'type'` equals `'move'`, and `'coords'` is a `List` starting with at least two `int` elements (`...` ignores trailing elements) before binding `x` and `y`.
+
+## Loop Semantics: Closure Capture & `for-in` vs `.forEach()`
+
+Unlike JavaScript's `for (let i = 0; ...)` only in subtle ways, **Dart actually creates a fresh loop variable binding per iteration** in standard `for (var i = 0; ...)` loops! However, mutating an *outer* variable inside a loop or misusing `.forEach()` still trips engineers up.
+
+| Construct | Supports `break` / `continue`? | Supports `await` Inside Body? | Allocation Overhead |
+|---|---|---|---|
+| `for (final x in items)` | **Yes** | **Yes** (awaits sequentially!) | Zero closure allocation |
+| `items.forEach((x) { ... })` | **No** (`return` only skips one call) | **Danger!** Fires unawaited futures! | Allocates closure object |
+
+**❌ Naive — Using `.forEach` with `async` callbacks (fire-and-forget race condition!):**
+
+::code-wrapper{language="dart"}
+```dart
+Future<void> saveAll(List<String> ids) async {
+  ids.forEach((id) async => await persist(id)); // Returns BEFORE any persist() finishes!
 }
 ```
 ::
 
-## Switch Expressions vs Statements
+**✅ Pro Fix — Use `for-in` for sequential `await` (or `Future.wait` for parallel):**
 
 ::code-wrapper{language="dart"}
 ```dart
-// Switch EXPRESSION — returns a value, no `break`, arms are `=>`:
-final status = switch (code) {
-  200 || 201 => 'success',  // OR pattern: multiple values, one arm
-  400 => 'bad request',
-  401 || 403 => 'auth error',
-  404 => 'not found',
-  >= 500 => 'server error',  // relational pattern: >= 500
-  _ => 'unknown',
-};
-
-// Switch STATEMENT — for side effects, `break` required (no implicit fallthrough):
-void handle(int code) {
-  switch (code) {
-    case 200:
-    case 201:  // empty case falls through to next (only for empty cases)
-      print('Success');
-      break;
-    case 404:
-      print('Not found');
-      break;
-    default:
-      print('Unknown');
+Future<void> saveAll(List<String> ids) async {
+  for (final id in ids) {
+    await persist(id); // Properly awaits each item in order & allows break/continue
   }
 }
-
-// ❌ Anti-pattern: forgetting `break` in a switch statement.
-// switch (x) { case 1: print('one'); case 2: print('two'); }  // ✗ compile error
-// Dart requires break/return/throw/continue after each non-empty case body.
-// Only EMPTY cases (no body) fall through to the next.
 ```
 ::
 
-## Loop Semantics — Capture & `forEach` Trap
+**Why**: `Iterable.forEach` has signature `void forEach(void Function(E) action)` — it ignores the `Future` returned by your `async` callback and returns immediately while your async tasks race in the background!
+
+### Destructuring Directly in `for-in` Loops
+
+Combine patterns with `for-in` to unpack `MapEntry` objects or record lists cleanly:
 
 ::code-wrapper{language="dart"}
 ```dart
-// Dart's `for` loop variable is a SINGLE variable reassigned each iteration
-// (like JS `var`, NOT like JS `let` or Rust). Closures capture it by reference.
-
-// ❌ Anti-pattern: closures in a loop all capture the same variable.
-var callbacks = <int Function()>[];
-for (var i = 0; i < 3; i++) {
-  callbacks.add(() => i);
+final latencies = {'auth': 12, 'db': 48};
+for (final MapEntry(:key, :value) in latencies.entries) {
+  print('$key took ${value}ms');
 }
-print(callbacks.map((f) => f()).toList());  // [3, 3, 3] — all see final value of i
-
-// ✓ Correct: capture per-iteration in a `final` local.
-var callbacksFixed = <int Function()>[];
-for (var i = 0; i < 3; i++) {
-  final captured = i;  // fresh per iteration, immutable
-  callbacksFixed.add(() => captured);
-}
-print(callbacksFixed.map((f) => f()).toList());  // [0, 1, 2]
-
-// `forEach` is a METHOD, not a loop — `continue`/`break` don't work inside it.
-// ❌ Anti-pattern: using `continue` in `forEach`.
-[1, 2, 3].forEach((x) {
-  // if (x == 2) continue;  // ✗ compile error — no continue in a callback
-  if (x == 2) return;  // ✓ `return` skips this callback invocation (like continue)
-  print(x);  // 1, 3
-});
-
-// ✓ For `continue`/`break` semantics, use a real loop:
-for (var x in [1, 2, 3]) {
-  if (x == 2) continue;
-  print(x);  // 1, 3
-}
-```
-::
-
-## `assert` — Debug-Only Invariants
-
-::code-wrapper{language="dart"}
-```dart
-// assert() runs ONLY in debug (JIT/VM). In AOT (release), it's completely stripped.
-// Use for development-time invariants — conditions that indicate a bug if false.
-
-void transfer(Account from, Account to, int amount) {
-  assert(amount > 0, 'Transfer amount must be positive');
-  assert(from.balance >= amount, 'Insufficient funds — caller should check first');
-  // These assertions catch programming errors during development.
-  // In release, they vanish — zero overhead. But the checks are NOT runtime validation.
-
-  // For user-facing validation, use explicit checks:
-  if (amount <= 0) throw ArgumentError('Amount must be positive: $amount');
-  if (from.balance < amount) throw StateError('Insufficient funds');
-
-  from.debit(amount);
-  to.credit(amount);
-}
-
-// assert with a lambda body for expensive checks (only evaluated in debug):
-assert(() {
-  _validateInvariants();  // complex check — stripped in release
-  return true;
-}());
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: remove `default`/`_` from switches over sealed types and enums — let the compiler enforce exhaustiveness. Adding a new case causes a compile error at every switch, forcing you to handle it. This is Dart 3's most powerful refactoring safety net.
-- **Idiom**: use switch expressions for value mapping — `switch (x) { 200 => 'OK', _ => 'ERR' }` is concise and returns a value. Use for status code mapping, enum-to-string, result unwrapping. Prefer over `if-else` chains for multi-way dispatch.
-- **Idiom**: use patterns for destructuring — `case Success(:final value)` extracts `.value` directly in the switch arm. Eliminates explicit casts and field access. Combines type checking + extraction in one expression.
-- **Idiom**: use guard clauses (`when`) for additional conditions — `case (int x, int y) when x > 0 && y > 0` adds a boolean predicate to a pattern. Use for sub-case filtering without nested `if`.
-- **Debug**: `assert(() { _validateInvariants(); return true; }())` — the lambda body is fully stripped in AOT (including side effects). Use for expensive debug-only validation that must not run in production.
+- **Idiom**: Prefer `switch` **expressions** over `switch` statements whenever every branch computes a value — they guarantee definite return, forbid accidental fallthrough, and compose inside `=>` arrows and Flutter widget trees.
+- **Safety**: Omit `_` / `default` on every `enum`, `bool`, `(bool, bool)` record, and `sealed` hierarchy so the compiler enforces 100% branch coverage as your domain evolves.
+- **Idiom**: Use `if (json case {'id': final String id, 'active': final bool active})` at API boundaries to parse and type-check JSON payloads without `dynamic` errors.
+- **Clarity**: Follow Effective Dart's `avoid_function_literals_in_foreach_calls` lint — prefer `for (final item in items)` over `items.forEach(...)` unless passing an existing function tear-off like `items.forEach(print)`.
+- **Performance**: Wrap expensive debug-only loop invariants in `assert(() { ...; return true; }())` so the entire check is zero-cost in AOT release builds.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Conditions must be `bool`**: `if (x)` where `x` is `int`, `String`, `List`, or `null` is a compile error. Dart has no truthy/falsy. Compare explicitly: `if (x != null)`, `if (list.isNotEmpty)`.
-- **`switch` doesn't fall through by default**: each non-empty case must end with `break`/`return`/`throw`/`continue`. Only empty cases (no body) fall through. Forgetting the terminator is a compile error (unlike C/Java).
-- **`default`/`_` defeats exhaustiveness**: adding `_` to a switch over a sealed type makes it non-exhaustive-checked — new subtypes are silently caught by the wildcard. Remove `_` for sealed types and enums.
-- **`assert` is stripped in AOT**: the entire expression (including side effects) vanishes in release. Never put business logic, side effects, or runtime validation in `assert`.
-- **`for` loop variable is shared across iterations**: closures capturing `i` see the final value. Use `final captured = i;` inside the loop body for per-iteration capture.
-- **`forEach` doesn't support `continue`/`break`**: it's a method taking a callback. Use `return` to skip (like `continue`), but there's no `break` equivalent. Use a real `for` loop for control flow.
-- **`for-in` on `Map` iterates keys**: `for (var k in map)` iterates keys (a `Map` is `Iterable` of keys). Use `for (var entry in map.entries)` for key-value pairs.
-- **Labeled `break` is rarely idiomatic**: `outer: for (...) { for (...) { break outer; } }` works but signals overly complex control flow. Extract to a function and use `return`.
-- **`do-while` runs at least once**: the body executes before the condition check. Use for read-then-check patterns (e.g., prompt → validate → repeat).
-
-## 🧠 Spot the Bug
-
-A team adds `Status.cancelled` to their enum. The UI silently shows "Completed" for cancelled orders:
+- **Gotcha (`case constant` vs Variable Capture Trap!)**: In `switch (x) { case expected: ... }`, if `expected` is **not** a `const`, Dart 3 treats bare `case expected:` as a **new variable pattern binding named `expected`** that matches *everything* and shadows your outer variable! Always mark matched constants `const`, or write `case == expected:` (relational equality pattern) to compare against a runtime variable!
 
 ::code-wrapper{language="dart"}
 ```dart
-enum Status { pending, active, completed, cancelled }
-
-String label(Status s) => switch (s) {
-  Status.pending => 'Pending',
-  Status.active => 'Active',
-  _ => 'Completed',  // catches both completed AND cancelled
+String checkPin(int input, int savedPin) => switch (input) {
+  == savedPin => 'Unlocked!', // ✓ Compares against runtime `savedPin`!
+  _ => 'Denied',              // (`case savedPin =>` would bind a new var and unlock ANY pin!)
 };
 ```
 ::
 
-Why is this a silent bug, and how to prevent it permanently?
+- **Gotcha (`.forEach` Ignores `async`)**: Passing an `async` closure to `.forEach(...)` silently drops the returned `Future`s, causing unhandled exceptions and premature function completion.
+- **Gotcha (Guard `when` Does Not Contribute to Exhaustiveness)**: If all arms of a `switch` over `bool` have `when` guards, the compiler treats them as potentially false and demands an unguarded fallback arm.
+- **Gotcha (No Non-Empty Fallthrough in `switch` Statements)**: Unlike C or JS, non-empty `case` blocks in Dart `switch` statements never fall through implicitly; use logical-OR patterns (`case 200 || 201:`) instead of stacked `case` labels.
+- **Gotcha (`Map` Is Not Directly `Iterable`)**: You cannot write `for (final x in myMap)`. Iterate `myMap.entries` (with `MapEntry(:key, :value)`), `myMap.keys`, or `myMap.values`.
+
+## 🔍 Spot the Bug
+
+A security engineer writes a token verifier using Dart 3 `switch` expression syntax to match an incoming header against a runtime `expectedToken`:
+
+::code-wrapper{language="dart"}
+```dart
+bool isAuthorized(String? incomingHeader, String expectedToken) =>
+    switch (incomingHeader) {
+      expectedToken => true,
+      _ => false,
+    };
+```
+::
+
+What catastrophic security bug happens at runtime for **every** request (even `null`), and what 2-character fix resolves it?
 
 <details>
 <summary>Answer</summary>
 
-The `_` (wildcard) catches every unhandled case — including the newly added `Status.cancelled`. It returns `'Completed'` for cancelled orders, which is semantically wrong. The wildcard makes the switch non-exhaustive-checked, so the compiler can't flag the missing case.
+Because `expectedToken` is a runtime parameter (not a `const`), `expectedToken => true` is parsed as an **untyped variable declaration pattern** (`var expectedToken`)! It matches **every possible value of `incomingHeader` — including `'hacker'` and `null`** — shadows the parameter `expectedToken`, and returns `true` 100% of the time! (Notice the Dart analyzer also warns about an unreachable `_ => false` arm and an unused `expectedToken` parameter!)
 
-The fix — remove `_`, handle every case explicitly:
+**Pro Fix** — Prefix with the relational equality operator `==` so Dart compares `incomingHeader == expectedToken`:
 
 ::code-wrapper{language="dart"}
 ```dart
-enum Status { pending, active, completed, cancelled }
-
-String label(Status s) => switch (s) {
-  Status.pending => 'Pending',
-  Status.active => 'Active',
-  Status.completed => 'Completed',
-  Status.cancelled => 'Cancelled',
-};
+bool isAuthorized(String? incomingHeader, String expectedToken) =>
+    switch (incomingHeader) {
+      == expectedToken => true,
+      _ => false,
+    };
 ```
 ::
-
-Now if `Status.shipped` is added later, this switch becomes a **compile error**: "The switch expression does not exhaustively cover all possible cases." The compiler forces you to handle `shipped` — no silent bugs.
-
-The rule: **never use `_` or `default` in switches over enums or sealed types.** Let exhaustiveness checking be your safety net. The wildcard is acceptable for open types (int, String) where you can't enumerate all cases.
 
 </details>

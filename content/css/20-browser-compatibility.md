@@ -7,145 +7,139 @@ tags: ["browser", "compatibility"]
 
 # 20 — Browser Compatibility: Prefixes, @supports & Progressive Enhancement
 
-**Practice goal** · Disable grid and check the reading order.
+Your users do not run your latest development build of Chrome — they open your app inside locked corporate browsers, budget Android WebViews, and two-year-old iOS Safari releases tied to OS updates. Fortunately, the CSS parser has a superpower built into its grammar: **forgiving error recovery**, where any unrecognized property, value, or `@supports` block is cleanly discarded without crashing the stylesheet. A pro builds resilient layers from the bottom up — shipping a rock-solid baseline first, detecting capabilities with `@supports` (never fragile User-Agent strings), and delegating the few remaining vendor prefixes to `browserslist` tooling.
+
+**Practice goal** · Layer modern CSS enhancements over an accessible baseline that never hides content when unsupported.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+In an older browser that understands `oklch()` **neither** in declarations nor in `@supports`, what background color does `.badge` render with?
 
 ::code-wrapper{language="css"}
 ```css
-@supports (display: grid) { .list { display: grid; } }
+.badge {
+  background: #2563eb;
+  background: oklch(0.55 0.2 255);
+}
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Checks declaration support. Supply a usable default layout outside the condition.
+**`#2563eb`!** During CSS parsing, the engine evaluates declarations top-to-bottom and keeps the **last valid, supported declaration**. When an older parser hits `oklch(...)` and doesn't recognize the color function, it drops that single line and keeps `background: #2563eb`.
 
 </details>
 
-Vendor prefixes are mostly obsolete. The production approach: Autoprefixer (driven by `browserslist`) adds the few remaining prefixes; `@supports` for feature detection; fallbacks before new properties. Safari (WebKit) is the laggard — test it specifically.
+## Progressive Declaration Fallbacks
 
-## Vendor Prefixes — let tooling handle them
+For single-property upgrades (like `dvh` viewport units or `oklch()` colors), stack the universal fallback immediately *before* the modern value:
+
+::code-wrapper{language="css"}
+```css
+.hero {
+  min-block-size: 100vh;  /* fallback for legacy WebViews */
+  min-block-size: 100dvh; /* accounts for dynamic mobile URL bars when supported */
+}
+```
+::
+
+## `@supports` — Multi-Property & Selector Detection
+
+When an enhancement spans **multiple coupled declarations** (where partial application would break contrast or layout!), wrap the entire upgrade inside `@supports`:
+
+::code-wrapper{language="css"}
+```css
+/* Baseline: opaque readable card everywhere */
+.glass-header { background: oklch(0.98 0 0 / 0.96); }
+
+/* Upgrade ONLY if blur is actually supported */
+@supports ((-webkit-backdrop-filter: blur(12px)) or (backdrop-filter: blur(12px))) {
+  .glass-header {
+    background: oklch(0.98 0 0 / 0.65);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+}
+```
+::
+
+You can also test whether the engine's selector parser understands newer pseudo-classes using `selector(...)`:
+
+::code-wrapper{language="css"}
+```css
+@supports selector(:has(> img)) {
+  .card:has(> img) { padding-block-start: 0; }
+}
+```
+::
+
+## Automated Vendor Prefixes via `browserslist`
+
+Never hand-author obsolete `-moz-` or `-ms-` prefixes across your source code. Declare your audience support floor once in `package.json` and let Lightning CSS or PostCSS Autoprefixer emit only the exact prefixes required today:
 
 ::code-wrapper{language="json"}
 ```json
 {
-  "browserslist": ["last 2 versions", "> 1%", "not dead"]
+  "browserslist": ["baseline widely available", "not dead"]
 }
 ```
 ::
 
-::code-wrapper{language="css"}
-```css
-/* Don't hand-write prefixes. Autoprefixer reads browserslist and adds only what's needed. */
-/* The few properties still needing -webkit- for Safari (2024): */
-.glass {
-  -webkit-backdrop-filter: blur(10px);  /* Safari */
-  backdrop-filter: blur(10px);          /* standard */
-}
-.gradient-text {
-  -webkit-background-clip: text;        /* Safari */
-  background-clip: text;
-  -webkit-text-fill-color: transparent; /* Safari */
-  color: transparent;
-}
-```
-::
+Even in modern browsers, a small handful of visual properties still require `-webkit-` in certain WebKit/Blink versions if you write raw unbundled CSS:
 
-## `@supports` — feature detection (not UA sniffing)
+| Property | Prefix Status | Ordering Rule |
+| :--- | :--- | :--- |
+| `backdrop-filter` | `-webkit-backdrop-filter` needed on older Safari | Prefixed *first*, standard *last* |
+| `background-clip: text` | `-webkit-background-clip: text` still required in Safari | Prefixed *first*, standard *last* |
+| `mask-image` | Unprefixed since Baseline 2024; `-webkit-mask-image` for older iOS | Prefixed *first*, standard *last* |
+| `user-select: none` | `-webkit-user-select: none` required on Safari/iOS | Prefixed *first*, standard *last* |
+
+## Forgiving Selector Lists: `:is()` vs Comma Lists
+
+A single unknown selector inside a normal comma-separated list **invalidates the entire rule**, whereas `:is()` and `:where()` parse forgivingly:
+
+**❌ Naive — Unknown vendor pseudo-element kills the whole rule in other engines**:
 
 ::code-wrapper{language="css"}
 ```css
-/* Fallback for ALL browsers (including those without @support) */
-.card { display: flex; flex-direction: column; }
-
-/* Enhanced if grid is supported. IE doesn't support @supports → gets the fallback. */
-@supports (display: grid) {
-  .card { display: grid; grid-template-columns: 1fr 2fr; }
-}
-
-/* Negation: browsers WITHOUT the feature */
-@supports not (display: grid) { .card { display: block; } }
-
-/* Selector support detection */
-@supports selector(:has(> *)) { .card:has(img) { padding-block-start: 0; } }
-
-/* Combine with and/or */
-@supports (display: grid) and (gap: 1rem) { .grid { display: grid; gap: 1rem; } }
+/* Firefox drops BOTH selectors if it rejects the -webkit- pseudo-class! */
+.btn:focus-visible, .btn:-webkit-any-link:focus { outline: 2px solid blue; }
 ```
 ::
 
-## Property Fallbacks — fallback BEFORE the new property
+**✅ Pro — Split vendor-specific pseudo-elements or wrap inside forgiving `:is()`**:
 
 ::code-wrapper{language="css"}
 ```css
-.box {
-  width: 300px;          /* fallback — applies if the next line is unsupported */
-  display: block;         /* fallback */
-  display: grid;          /* enhanced — if unsupported, ignored, fallback stays */
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-}
-/* The cascade: the last SUPPORTED value wins. Unsupported values are ignored, not errors. */
-```
-::
-
-## The Safari Laggard Trap
-
-### Anti-pattern: missing -webkit- prefix breaks Safari
-
-::code-wrapper{language="css"}
-```css
-/* ❌ backdrop-filter without -webkit- → Safari (versions needing the prefix) shows no blur. */
-.glass { background: rgba(255,255,255,0.2); backdrop-filter: blur(10px); }
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ Include -webkit- (before standard, so the standard wins when supported). Or use Autoprefixer. */
-.glass { background: rgba(255,255,255,0.2); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
-```
-::
-
-::code-wrapper{language="text"}
-```text
-Safari is often the laggard for newer CSS:
-  :has()          → Safari 15.4 (Chrome 105)
-  container queries → Safari 16 (Chrome 105)
-  subgrid         → Safari 16 (Chrome 117)
-  backdrop-filter → needs -webkit- in older Safari
-  background-clip:text → needs -webkit- in Safari
-Always check Safari support specifically on caniuse.com.
+.btn:is(:focus-visible, :-webkit-any-link:focus) { outline: 2px solid blue; }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: Autoprefixer with `browserslist` (not hand-written prefixes) — configure your target (`last 2 versions, > 1%, not dead`) and let it add/remove prefixes. Hand-writing is error-prone and leaves obsolete ones.
-- **Idiom**: `@supports` for progressive enhancement — fallback for all, enhanced if supported. Better than UA sniffing (fragile). IE doesn't support `@supports` → gets the fallback (outside `@supports`).
-- **Idiom**: fallbacks *before* new properties — `width: 300px; display: grid;`. If `grid` is unsupported, the browser ignores it and uses the earlier value. The cascade's "last supported value wins" handles fallbacks.
-- **Idiom**: check [caniuse.com](https://caniuse.com) before using a newer feature — shows support across browsers with version numbers and known issues.
-- **Idiom**: test in Safari (WebKit) — Chrome (Blink) and Safari (WebKit) differ. Safari is the laggard for newer CSS. Test both for cross-engine correctness.
+- **Portability**: Target Web Platform **Baseline** ("Newly available" vs "Widely available — 30 months across Chrome, Edge, Firefox, and Safari") when deciding whether a feature needs an `@supports` fallback.
+- **Safety**: Always test on real WebKit (macOS Safari / iOS Simulator) — every browser on iOS outside regional EU engines uses WebKit, and iOS Safari updates are coupled to major iOS OS versions.
+- **Idiom**: Combine `@supports` with `@media (prefers-reduced-transparency: no-preference)` when shipping translucent glass surfaces so both older browsers and low-vision users get crisp, high-contrast backgrounds.
+- **Clarity**: Put the `-webkit-` prefixed property *before* the unprefixed standard property so browsers supporting both always execute the standardized spec behavior.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Prefixes are mostly obsolete**: don't add `-webkit-`/`-moz-` to everything — it clutters and some prefixed versions have bugs. Use Autoprefixer with a current `browserslist`.
-- **`@supports` isn't supported in IE**: IE gets the CSS *outside* `@supports` (the fallback), and the `@supports (display: grid)` block is ignored — usually what you want.
-- **Prefixed and unprefixed can differ**: `-webkit-background-clip: text` and `background-clip: text` can have slightly different behavior in older WebKit. Test both.
-- **Feature detection isn't bug detection**: `@supports (gap: 1rem)` checks if the browser *claims* support, not if it works correctly. Some features have partial/buggy support (gap in flexbox was buggy in early Chrome).
-- **Forking by `@supports` can bloat CSS**: too many `@supports` branches make the CSS large. Use for major enhancements (grid vs flex), not every property.
-- **`browserslist` affects Autoprefixer output**: `last 2 versions` adds few prefixes; `> 1%` adds more for popular older browsers. Choose your target realistically.
+- **The `var()` Fallback Trap**: CSS custom properties are substituted at **computed-value time**, *after* parse-time fallback elimination! In `background: blue; background: oklch(var(--c));`, the parser sees `var(--c)` as syntactically valid and **throws away `background: blue`**. If `oklch()` later fails at runtime, `background` resets to `transparent` (`unset`), NOT `blue`! Always guard `var()`-driven modern functions inside `@supports`.
+- **`@supports not (...)` Operator Precedence**: `@supports` requires explicit parentheses around every condition and prohibits mixing bare `and` / `or` without grouping: write `@supports (not (display: subgrid))` or `@supports ((a: 1) and ((b: 2) or (c: 3)))` — missing outer parens silently invalidates the entire `@supports` block!
+- **Claimed Support ≠ Bug-Free Support**: `@supports (gap: 1rem)` only tests whether the CSS parser recognizes the property+value pair (which matched Grid `gap` in older Safari long before Flexbox `gap` worked!). Verify behavioral quirks on MDN / Can I Use.
+- **Never Gate Core Content Visibility Behind New Motion APIs**: Setting `.card { opacity: 0; animation-timeline: view(); }` leaves `.card` permanently invisible (`opacity: 0`) in browsers without scroll-driven animations! Gate the `opacity: 0` inside `@supports (animation-timeline: view())`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+An engineer wanted white text over a dark blue fallback `#1e3a8a`, upgrading to `color-mix()` using a CSS variable in modern browsers. Why does the button turn **completely invisible** (white text on a transparent background) in a legacy browser that doesn't support `color-mix()`?
 
 ::code-wrapper{language="css"}
 ```css
-.glass {
-	background: rgba(255, 255, 255, 0.2);
-	backdrop-filter: blur(10px);
+.cta-btn {
+  color: white;
+  background: #1e3a8a;
+  background: color-mix(in oklch, var(--brand) 85%, black);
 }
 ```
 ::
@@ -153,6 +147,6 @@ Always check Safari support specifically on caniuse.com.
 <details>
 <summary>Answer</summary>
 
-Safari (older versions, and some current contexts) requires `-webkit-backdrop-filter`. Without it, Safari ignores the unprefixed `backdrop-filter` → no blur, just a translucent panel. Fix: include the `-webkit-` prefix before the standard (so the standard wins when supported), or use Autoprefixer with a `browserslist` that includes Safari. Some features (backdrop-filter, background-clip: text, mask) still need `-webkit-` in Safari even today.
+Because the second `background` declaration contains `var(--brand)`, the CSS parser cannot validate `color-mix(...)` at parse time — it assumes any declaration containing `var()` might become valid after variable substitution and **discards `background: #1e3a8a`**! At computed-value time, the legacy engine substitutes `--brand`, fails to evaluate `color-mix()`, and marks `background` as **invalid at computed-value time (IACVT)**, falling back to `initial` (`transparent`). Fix: wrap the `color-mix()` override inside `@supports (background: color-mix(in oklch, blue, black)) { ... }`.
 
 </details>

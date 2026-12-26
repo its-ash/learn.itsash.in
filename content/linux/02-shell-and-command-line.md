@@ -7,11 +7,13 @@ tags: ["shell", "command", "line"]
 
 # 02 — The Shell & Command Line
 
-**Practice goal** · Print a literal dollar sign beside an expanded path.
+The shell (`bash` on most Linux servers) is not just a window where you type program names — it is a live programming engine that parses quotes, expands variables and globs, wires up file descriptors (`0`, `1`, `2`), and spawns concurrent pipelines *before* your target command ever sees a single argument. Most catastrophic Linux bugs happen because someone misunderstood what the shell expanded or redirected before invoking the binary. A pro always pictures the exact argument array and file-descriptor table the shell hands to the kernel.
+
+**Practice goal** · Control quoting, left-to-right descriptor redirection, and pipeline exit codes without silent failures.
 
 ## Quick prediction
 
-What happens here, and why?
+What exact two lines does this command print, and why?
 
 ::code-wrapper{language="bash"}
 ```bash
@@ -22,361 +24,233 @@ printf '<%s>\n' "$HOME" '$HOME'
 <details>
 <summary>Check your reasoning</summary>
 
-Expands only the double-quoted variable. Single quotes preserve the dollar sign.
+It prints your expanded home directory on line 1 (e.g. `</home/alice>`) and literal `<$HOME>` on line 2. **Double quotes** allow variable (`$VAR`) and command (`$(cmd)`) expansion while preventing word splitting and globbing; **single quotes** preserve every character literally until the closing `'`.
 
 </details>
 
-The shell reads commands, interprets them, and runs programs. On Linux, the default is **Bash** (GNU Bourne Again Shell). This chapter covers the shell as a production interface — redirection mechanics, pipeline concurrency, process lifecycle, and the gotchas that cause silent failures in scripts.
+## Words, Options, and the `--` End-of-Options Guard
 
-## The Prompt
+Before running a command, the shell splits unquoted input on whitespace (`$IFS`), expands globs (`*.log`), and passes the resulting array of strings to the program. By POSIX convention, arguments starting with `-` are parsed as flags — which creates a trap when a filename itself begins with `-`.
 
-The default Bash prompt: `user@host:~$`.
-
-- `$` — regular user prompt.
-- `#` — root prompt (you're running as root).
-- `~` — shorthand for your home directory (`$HOME`).
-
-Customize via `PS1`:
+❌ **Naive**: `rm` thinks `-weird.txt` is a set of `-w -e -i ...` flags and errors out:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: production-grade PS1 with exit-code awareness
-# — shows red prompt when last command failed, includes git branch, no color in pipes
-export PS1='\[\033[0;32m\]\u@\h\[\033[0m\]:\[\033[0;34m\]\w\[\033[0m\]'
-# \u=user, \h=host, \w=cwd (with ~ for home)
-# \[...\] wraps non-printing chars (colors) so readline tracks cursor correctly
-
-# Exit-code-aware prompt (append to PS1):
-PROMPT_COMMAND='__rc=$?; if [ $__rc -ne 0 ]; then PS1="${PS1%\\$} [\$?]\\$ "; fi'
+rm -weird.txt
 ```
 ::
 
-## Commands, Arguments, Options
-
-A command line is split into **words** by whitespace:
+✅ **Pro**: Pass `--` to tell the command "option parsing is finished; everything after `--` is a positional filename":
 
 ::code-wrapper{language="bash"}
 ```bash
-$ ls -la /etc
-  └┘ └┘ └─┘
-   │  │   └ argument (the directory to list)
-   │  └ options (-l long, -a all — combined)
-   └ command (program name)
+rm -- -weird.txt
+grep -- '-v' app.log    # Search for literal "-v" instead of inverting grep!
 ```
 ::
 
-### `--` Ends Options
+## File Descriptors & Redirection Order
 
-`--` tells the shell "everything after this is an argument, not an option." Essential for filenames starting with `-`:
+Every Linux process starts with three numbered open streams inherited from the shell:
+
+| FD | Name | Default Target | Purpose |
+|---|---|---|---|
+| `0` | `stdin` | Terminal keyboard / pipe | Input stream |
+| `1` | `stdout` | Terminal screen | Normal data output |
+| `2` | `stderr` | Terminal screen | Diagnostics and error messages |
+
+Common redirections wire those numbered descriptors to files:
 
 ::code-wrapper{language="bash"}
 ```bash
-rm -- -weirdfile          # remove a file named "-weirdfile"
-touch -- --strangefile    # create a file named "--strangefile"
-grep -- pattern --file    # search for "pattern" in a file named "--file"
+cmd > out.log            # FD 1 (stdout) → overwrite out.log
+cmd >> out.log           # FD 1 (stdout) → append to out.log
+cmd 2> err.log           # FD 2 (stderr) → overwrite err.log
+cmd > all.log 2>&1       # FD 1 AND FD 2 → all.log (POSIX portable)
+cmd &> all.log           # Bash shorthand for > all.log 2>&1
 ```
 ::
 
-Without `--`, `rm -weirdfile` treats `-w`, `-e`, etc. as options and fails.
+### ❌ Naive vs ✅ Pro: Left-to-Right Redirection Order
 
-## Redirection
+The shell evaluates redirections strictly **left to right**, and `2>&1` means *"point FD 2 at whatever FD 1 points to right now."*
 
-Every process has standard streams:
-
-| Stream | Number | Default |
-|---|---|---|
-| `stdin` | 0 | keyboard |
-| `stdout` | 1 | terminal |
-| `stderr` | 2 | terminal |
-
-### Redirect Output
+❌ **Naive**: `2>&1` points `stderr` at the terminal *first*, and only afterwards does `>/dev/null` silence `stdout` — so errors still spam your screen!
 
 ::code-wrapper{language="bash"}
 ```bash
-command > file           # stdout → file (overwrite)
-command >> file          # stdout → file (append)
-command 2> file          # stderr → file (overwrite)
-command 2>&1             # stderr → stdout (same destination)
-command > file 2>&1      # both stdout and stderr → file
-command &> file          # both → file (Bash 4+ shorthand)
-command > /dev/null 2>&1 # discard all output
-command 2> /dev/null     # discard only errors
+tar -czf /tmp/etc.tgz /etc 2>&1 > /dev/null
 ```
 ::
 
-### Caveat & Anti-Pattern: Redirection Order Matters
+✅ **Pro**: Point `stdout` at `/dev/null` first, then clone that target onto `stderr` with `2>&1`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: stderr goes to terminal, stdout goes to /dev/null
-# — redirections are processed LEFT to RIGHT
-# 2>&1 first: point stderr at where stdout CURRENTLY points (terminal)
-# > /dev/null second: point stdout at /dev/null
-# Result: stderr → terminal, stdout → /dev/null (wrong if you wanted to discard errors)
-tar -czf /backup/etc.tar.gz /etc 2>&1 > /dev/null
-
-# PRODUCTION: redirect stdout BEFORE 2>&1
-# > /dev/null first: stdout → /dev/null
-# 2>&1 second: stderr → wherever stdout now points (/dev/null)
-# Result: both → /dev/null (correct)
-tar -czf /backup/etc.tar.gz /etc > /dev/null 2>&1
-# Or use the Bash 4+ shorthand:
-tar -czf /backup/etc.tar.gz /etc &> /dev/null
+tar -czf /tmp/etc.tgz /etc > /dev/null 2>&1
 ```
 ::
 
-The rule: **redirect stdout before `2>&1`**, because `2>&1` duplicates stdout's *current* target.
+### Writing to Root-Owned Files (`sudo tee`)
 
-### Here-Documents and Here-Strings
+Redirection (`>`) is opened by **your current non-root shell** *before* `sudo` runs.
+
+❌ **Naive**: Fails with `Permission denied` because your unprivileged shell tries to open `/etc/app.conf`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: generate a config file with variable interpolation
-# — here-doc with unquoted delimiter allows expansion; quoted prevents it
-cat <<EOF > /tmp/config.conf
-host = $HOSTNAME                    # expanded (unquoted EOF)
-port = 8080
-user = ${USER}
+sudo echo "port=8080" > /etc/app.conf
+```
+::
+
+✅ **Pro**: Pipe into `sudo tee`, which opens the file as `root`:
+
+::code-wrapper{language="bash"}
+```bash
+printf 'port=8080\n' | sudo tee /etc/app.conf > /dev/null
+```
+::
+
+### Here-Documents (`<<EOF` vs `<<'EOF'`)
+
+Unquoted `<<EOF` expands `$VARS` and `$(cmds)` inside the block; single-quoted `<<'EOF'` writes every `$` literally (essential when generating scripts or nginx configs containing `$uri`):
+
+::code-wrapper{language="bash"}
+```bash
+cat <<'EOF' > /tmp/nginx-snippet.conf
+location /health { return 200 "$hostname ok\n"; }
 EOF
-
-# Prevent expansion (literal content):
-cat <<'EOF' > /tmp/no-expand.conf
-home = $HOME                        # literal $HOME (quoted 'EOF')
-EOF
-
-# Here-string: feed a string into stdin
-grep "root" <<< "root:x:0:0:root:/root:/bin/bash"
 ```
 ::
 
-## Pipes
+## Concurrent Pipelines & The Hidden Exit-Code Trap
 
-A pipe (`|`) connects one command's `stdout` to another's `stdin`. Each command in a pipeline runs **concurrently** (a separate process):
+A pipe (`cmd1 | cmd2`) connects `cmd1`'s `stdout` to `cmd2`'s `stdin` via an in-memory kernel buffer, starting **both processes simultaneously**. By default, Bash sets `$?` to the exit code of the **last command only**, silently hiding crashes earlier in the pipe!
+
+❌ **Naive**: `mysqldump` fails with wrong credentials, `gzip` compresses 0 bytes and exits `0`, and your backup script reports success:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: frequency-count the top 10 IPs in an access log
-# — each stage runs concurrently; data streams through the pipe
-awk '{print $1}' /var/log/nginx/access.log | sort | uniq -c | sort -rn | head -10
+mysqldump prod_db | gzip > backup.sql.gz
+echo "Exit status: $?"   # Prints 0 even when mysqldump failed!
 ```
 ::
 
-### Edge Case: Pipelines Hide Intermediate Failures
+✅ **Pro**: Enable `pipefail` so the pipeline returns the rightmost non-zero exit code (or inspect `${PIPESTATUS[@]}`):
 
 ::code-wrapper{language="bash"}
 ```bash
-# NAIVE: if grep finds no match, it exits 1 — but the pipeline exits 0 (wc's status)
-grep "error" /var/log/syslog | wc -l
-# echo $? → 0 (wc succeeded, even if grep found nothing)
-
-# PRODUCTION: set -o pipefail makes the pipeline exit on ANY stage failure
 set -o pipefail
-grep "error" /var/log/syslog | wc -l
-# echo $? → 1 (grep failed, pipeline fails)
-
-# Or check PIPESTATUS array (Bash):
-grep "error" /var/log/syslog | wc -l
-echo "grep exit: ${PIPESTATUS[0]}"  # 1 if no match
-echo "wc exit:   ${PIPESTATUS[1]}"  # 0
+mysqldump prod_db | gzip > backup.sql.gz || echo "Backup failed!" >&2
 ```
 ::
 
-### `tee` — Split a Stream
+## Variables, Environment Inheritance, and `PATH`
 
-`tee` writes stdin to a file *and* passes it to stdout — like a T-junction:
+A plain assignment `FOO=bar` stays local to the current shell process. Child processes (scripts or binaries you invoke) only inherit variables marked with `export`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: capture output to a file AND pipe to grep simultaneously
-# — tee needs sudo when writing to root-owned paths (the redirect itself runs as you)
-dmesg | tee dmesg-full.log | grep -i error > dmesg-errors.log
-
-# Writing to a root-owned file via redirect fails (redirect runs as YOU, not root):
-# NAIVE: sudo echo "config" > /etc/myapp.conf    → Permission denied (the > is yours)
-# PRODUCTION:
-echo "config" | sudo tee /etc/myapp.conf > /dev/null
+API_PORT=9000                  # Shell-local only
+export API_PORT                # Exported to child processes
+API_HOST=127.0.0.1 ./server    # Exported ONLY for this single command invocation
 ```
 ::
 
-## Job Control
+When you type a command name without a slash (like `ls`), Bash resolves it in strict order: **aliases → shell functions → shell builtins → hashed `$PATH` cache → `$PATH` directories left-to-right**. Use `type -a` to reveal all matches and shadows:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: parallel background jobs with wait + exit-code capture
-# — launch 3 jobs, wait for all, report failures
-set -e
-job1 & pid1=$!
-job2 & pid2=$!
-job3 & pid3=$!
-
-# Wait for each and check exit codes
-wait $pid1 || echo "job1 failed with $?"
-wait $pid2 || echo "job2 failed with $?"
-wait $pid3 || echo "job3 failed with $?"
-
-# Disown to survive logout:
-long-task & disown
-# Or use nohup (immune to SIGHUP):
-nohup long-task > task.log 2>&1 &
-# Best: tmux/screen (reattachable)
+type -a ls python3   # Shows alias, function, builtin, and every binary on $PATH
+hash -r              # Clear Bash's cached binary paths after moving an executable
 ```
 ::
 
-## Command Substitution
+## Exit Codes, `$?`, and Background Job Waits
 
-`$(...)` runs a command and inserts its output:
+Every process exits with an integer from `0` (success) to `255` (`126` = not executable, `127` = command not found, `128 + N` = killed by signal `N`, so `137` means killed by `SIGKILL` / OOM killer!).
+
+Launch concurrent work with `&`, capture child PIDs via `$!`, and collect individual exit statuses with `wait`:
 
 ::code-wrapper{language="bash"}
 ```bash
-echo "Today is $(date +%A)"
-cd "$(dirname "$(realpath script.sh)")"   # go to script's directory (nested $())
-files=$(ls /etc/*.conf)                    # capture output in a variable
-kill $(pidof nginx)                        # kill all nginx PIDs
+task_a & pid_a=$!
+task_b & pid_b=$!
+wait "$pid_a" || echo "task_a failed ($?)" >&2
+wait "$pid_b" || echo "task_b failed ($?)" >&2
 ```
 ::
 
-Prefer `$(...)` over backticks `` `...` `` — backticks can't nest cleanly and are deprecated.
+## Essential File Discovery & Streaming Archives
 
-## Environment Variables
+Use `find ... -exec ... +` to pass batches of matched files directly as arguments without breaking on spaces or newlines in filenames:
 
 ::code-wrapper{language="bash"}
 ```bash
-FOO="bar"              # shell variable (not exported — children don't see it)
-export FOO             # now exported → child processes inherit it
-export BAR="baz"       # set and export in one step
-env                    # show all environment variables
-printenv PATH          # show one variable
-unset FOO              # delete a variable
+find /var/log -type f -name '*.log' -mtime -1 -exec grep -H 'ERROR' {} +
 ```
 ::
 
-### `PATH` — How Commands Are Found
+Stream compressed `tar` archives directly across SSH pipes so you never need double the disk space for a temporary `.tar.gz` file:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: understand the shell's command resolution order
-# 1. Shell builtins (cd, echo, export) — checked first
-# 2. Functions and aliases — checked next
-# 3. Hash table (cached path lookups) — checked next
-# 4. $PATH directories — searched left to right
-
-type ls            # shows: alias, builtin, function, or binary path
-which ls           # /usr/bin/ls — full path of the first match (external only)
-hash               # shell's cache of command → path mappings
-hash -r            # clear the hash cache (if you install a new binary in a higher-priority dir)
-
-# Anti-Pattern: putting . (current dir) in PATH
-# export PATH=.:$PATH   → if someone puts a malicious `ls` in /tmp, you run it
-# Never put . in PATH (historical Unix vulnerability)
-```
-::
-
-## Exit Status
-
-Every command returns an **exit status** (0–255) to the shell:
-- `0` — success.
-- non-zero — failure (the specific code is command-specific; 1, 2, 126, 127 are common).
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: idiomatic conditional execution with && and ||
-mkdir -p /tmp/work && cd /tmp/work      # cd only if mkdir succeeds
-test -f /etc/passwd && echo "exists" || echo "missing"
-ping -c1 -W1 8.8.8.8 >/dev/null && echo "up" || echo "down"
-
-# Edge case: $? is overwritten by the NEXT command
-# NAIVE:
-cmd; echo "status: $?"; ls       # by the time you check, ls may have reset $?
-# PRODUCTION:
-cmd; status=$?; echo "status: $status"; ls
-```
-::
-
-## `find` — Locating Files
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: find + exec with null-delimited safety
-# — handles filenames with spaces, newlines, and quotes
-find /var/log -type f -name "*.log" -print0 | xargs -0 grep "error"
-
-# Prefer -exec {} + (batches files into fewer invocations, null-safe):
-find /var/log -type f -name "*.log" -exec grep "error" {} +
-
-# Time-based search (modified in last 24h):
-find /tmp -mtime -1
-# Size-based (larger than 100 MB):
-find / -size +100M -type f 2>/dev/null
-# Permission-based (setuid root — security audit):
-find / -perm -4000 -type f 2>/dev/null
-```
-::
-
-## `tar` — Archives
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: stream a tar over SSH (no intermediate file)
-# — pipe through SSH, extract on the remote side
-tar -czf - /etc | ssh backup-server "tar -xzf - -C /backup"
-
-# Exclude patterns:
-tar --exclude="*.log" --exclude="node_modules" -czf app.tar.gz /app
-
-# Edge Case: tar strips leading / by default (safety feature)
-# tar -czf backup.tar.gz /etc → stores "etc/..." (no leading /)
-# This prevents extracting to / on a different machine and overwriting system files
+tar -czf - /etc 2>/dev/null | ssh backup-host 'cat > /backups/etc-$(date +%F).tgz'
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `mkdir -p` (create parent dirs, no error if exists) — `mkdir -p /a/b/c` creates the whole chain.
-- **Idiom**: use `tail -F` (capital) instead of `tail -f` for log watching — `-F` handles log rotation (re-opens if the file is moved/recreated). `-f` stops following if the file is moved.
-- **Idiom**: use `head -n 20` / `tail -n 20` to peek at large files — never `cat` a 10 GB log. `less` for interactive paging (press `q` to quit, `/` to search).
-- **Performance**: `find ... -exec {} +` is faster than `-exec {} \;` — `+` batches files into fewer command invocations. `xargs -0` is also fast and safe with `-print0`.
-- **Debug**: `set -x` in a script prints each command before running it — shows how the shell expands variables and globs. `set +x` turns it off.
+- **Idiom**: Always watch rotating logs with `tail -F /var/log/app.log` (capital `-F`), not `tail -f`. Lowercase `-f` follows the open file descriptor and goes silent when `logrotate` renames the file; `-F` tracks the filename and reopens the new log automatically.
+- **Safety**: Start every Bash automation script with `set -euo pipefail` so unhandled command errors (`-e`), misspelled/unset variables (`-u`), and broken pipeline stages (`pipefail`) halt execution immediately.
+- **Performance**: Prefer `find ... -exec cmd {} +` over `-exec cmd {} \;`. Ending with `+` packs thousands of paths into a handful of process invocations (like `xargs`), whereas `\;` spawns a brand-new process per file.
+- **Idiom**: Prefer `$(...)` over legacy backticks `` `...` `` for command substitution — `$(...)` nests cleanly without backslash-escaping headaches.
+- **Debug**: Trace exact variable and glob expansion on a misbehaving command by running `(set -x; your_command_here)` in a subshell so `-x` turns off automatically afterward.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`rm -rf /` is real**: a typo like `rm -rf $VAR/*` with `VAR` unset expands to `rm -rf /*`. Always `set -u` (error on unset variables) in scripts. GNU `rm` has `--preserve-root` (default) that refuses `rm -rf /`, but `/*` bypasses it.
-- **`cp` silently overwrites**: `cp bigfile existing` replaces `existing` with no warning. Use `cp -n` (no-clobber) or `cp -i` (interactive) for safety. `cp -a` preserves attributes and is the go-to for backups.
-- **`mv` across filesystems is a copy + delete**: within one filesystem, `mv` is instant (just renames the inode entry). Across filesystems (e.g., `/home` → `/mnt/usb`), `mv` copies then deletes — slow for large files, and it fails mid-way if out of space.
-- **Globs don't match hidden files by default**: `ls *` doesn't show `.bashrc`. Use `ls -a` or `ls .*` explicitly. `.*` also matches `.` and `..` (dangerous with `rm`); use `rm .[^.]*` to avoid them.
-- **Pipelines run concurrently, not sequentially**: `cmd1 | cmd2` starts both at once — `cmd2` can process `cmd1`'s output as it streams. This is why `yes | head -10` works without `yes` running forever (head closes the pipe, yes gets SIGPIPE).
-- **`$?` is overwritten by the next command**: `cmd; echo "status: $?"; ls` — by the time you check, `ls` may have reset `$?`. Capture immediately: `cmd; status=$?; ...`.
+- **Safety**: Never put `.` (the current working directory) inside `$PATH`. If `.` is first in `$PATH` and you `cd /tmp` and run `ls`, an attacker's `/tmp/ls` trojan executes with your privileges.
+- **Safety**: `rm -rf $BUILD_DIR/*` becomes `rm -rf /*` if `BUILD_DIR` is unset! Always quote expansions and guard destructive paths with `${BUILD_DIR:?BUILD_DIR is required}/*`, which aborts immediately if unset or empty.
+- **Debug**: `$?` is overwritten by *every* command — including `echo` or `[`. If you need to log and check an exit code, save it immediately: `run_job; rc=$?`.
+- **Idiom**: `*` does not match dotfiles (like `.env`), while `.*` on older shells can match `..` (parent directory!). Match hidden files safely in Bash with `shopt -s dotglob` or `.[^.]*`.
+- **Operations**: Pipelines run in **subshells** — `cat list.txt | while read -r x; do count=$((count+1)); done` leaves `$count` unchanged in the parent shell! Redirect into the loop instead: `while read -r x; do ...; done < list.txt`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A sysadmin wants to back up `/etc` to a file and discard errors, but this command does nothing useful:
+An engineer writes a deployment helper to check if a service failed to start, log the error code, and exit with that same code:
 
 ::code-wrapper{language="bash"}
 ```bash
-tar -czf /backup/etc.tar.gz /etc 2>&1 > /dev/null
+systemctl start myapp
+if [ $? -ne 0 ]; then
+  echo "ERROR: myapp failed with exit code $?" >&2
+  exit $?
+fi
 ```
 ::
 
-What's wrong, and how do you fix it?
+When `systemctl start myapp` fails with exit code `5`, what does the script actually print and what exit code does it return?
 
 <details>
 <summary>Answer</summary>
 
-**Order of redirections matters.** Redirections are processed **left to right**:
+It prints `ERROR: myapp failed with exit code 0` and exits with **`0` (success)**!
 
-1. `2>&1` — point `stderr` at where `stdout` *currently* points (the terminal).
-2. `> /dev/null` — point `stdout` at `/dev/null`.
+`$?` always holds the exit status of the **most recently executed command**:
+1. `[ $? -ne 0 ]` evaluates `5 -ne 0` (true), so `[` itself succeeds with exit code `0` — overwriting `$?`!
+2. `echo ... $?` prints `0`, and `echo` also exits `0`.
+3. `exit $?` exits `0`, hiding the outage from CI/CD.
 
-So `stderr` ends up at the terminal (it was redirected *before* `stdout` changed), and `stdout` goes to `/dev/null`. The result: you see errors on the terminal, and the archive's normal output (none, but the principle) is discarded. The archive is still created — but the intent was to discard *errors*, and that failed.
-
-To discard both stdout and stderr (or just stderr), the correct order is:
+**Fix**: Capture `$?` into a variable immediately on failure:
 
 ::code-wrapper{language="bash"}
 ```bash
-tar -czf /backup/etc.tar.gz /etc > /dev/null 2>&1   # both → /dev/null
-tar -czf /backup/etc.tar.gz /etc 2> /dev/null       # only stderr → /dev/null
-tar -czf /backup/etc.tar.gz /etc &> /dev/null       # Bash 4+ shorthand for both
+systemctl start myapp || {
+  rc=$?
+  printf 'ERROR: myapp failed with exit code %d\n' "$rc" >&2
+  exit "$rc"
+}
 ```
 ::
 
-The rule: **redirect stdout before `2>&1`**, because `2>&1` duplicates stdout's *current* target. `&> file` (Bash 4+) does both in one shot and is clearest.
 </details>

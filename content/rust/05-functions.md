@@ -7,11 +7,13 @@ tags: ["functions"]
 
 # 05 — Functions
 
-**Practice goal** · Return a calculation as a tail expression.
+Rust is an **expression-oriented** language: almost every block `{ ... }`, `if`, and `match` evaluates directly to a value, and a function returns its final expression without needing a `return` keyword. At function boundaries, Rust intentionally forbids implicit type inference, default arguments, and function overloading so every signature (`fn parse(s: &str) -> Result<u16, ParseError>`) serves as a self-contained contract that neither changes silently when you edit the body nor surprises callers with hidden moves.
+
+**Practice goal** · Write clean tail-expression functions, choose borrow vs value parameters, and avoid the closure-`return` trap.
 
 ## Quick prediction
 
-What happens here, and why?
+What does `total()` return, and what happens if you add `;` right after `5`?
 
 ::code-wrapper{language="rust"}
 ```rust
@@ -22,232 +24,163 @@ fn total() -> i32 { 5 }
 <details>
 <summary>Check your reasoning</summary>
 
-Returns 5. Adding a semicolon turns the tail into a statement and leaves unit.
+Returns `5`. Without a trailing semicolon, `5` is the block's **tail expression**. Adding `;` (`{ 5; }`) discards the value and turns the block's result into `()` (unit), failing to compile with `expected i32, found ()`.
 
 </details>
 
-## Defining Functions
+## Signatures, Statements & Tail Expressions
+
+Every parameter type and non-`()` return type must be written explicitly:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn add(a: i32, b: i32) -> i32 {
-    a + b              // no semicolon → this is the return value
+    a + b // tail expression (no semicolon!) -> returned
 }
 
-fn greet(name: &str) {          // no `->` means it returns `()` (unit)
-    println!("hi {name}");
-}
-
-fn main() {
-    println!("{}", add(2, 3));  // 5
-    greet("Ada");
+fn log_msg(msg: &str) { // omitted `->` means `-> ()`
+    println!("[INFO] {msg}");
 }
 ```
 ::
 
-- Parameter types are **required** — Rust never infers them for `fn`.
-- There are **no default arguments** and **no overloading**. Use different names or `Option` parameters.
-
-## Expressions vs Statements — the Semicolon Matters
-
-**Tricky**: adding `;` to the last line turns the value into a statement that returns `()`:
-
-::code-wrapper{language="rust"}
-```rust
-fn square(x: i32) -> i32 {
-    x * x;          // error[E0308]: mismatched types — expected `i32`, found `()`
-}                   // help: remove this semicolon to return this value
-```
-::
-
-Blocks are expressions too:
+Any `{ ... }` block is itself an expression you can assign to a variable — watch what a trailing `;` does inside the block:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let y = { let x = 3; x + 1 };    // 4
-    let z = { let x = 3; x + 1; };   // () — the semicolon threw the value away
-    println!("{y} {z:?}");           // 4 ()
-
-    let size = if y > 2 { "big" } else { "small" };   // `if` returns a value
-    println!("{size}");              // big
-}
-```
-::
-
-Both branches of an `if` expression must have the same type:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let n = 5;
-    // let x = if n > 0 { 1 } else { "zero" };   // error[E0308]: `if` and `else` have incompatible types
-}
-```
-::
-
-## Early `return`
-
-::code-wrapper{language="rust"}
-```rust
-fn classify(n: i32) -> &'static str {
-    if n < 0 {
-        return "negative";
-    }
-    if n == 0 {
-        return "zero";
-    }
-    "positive"
-}
-
-fn main() {
-    println!("{} {} {}", classify(-1), classify(0), classify(9));
-}
-```
-::
-
-**Tricky**: `return` inside a closure returns from the **closure**, not the outer function:
-
-::code-wrapper{language="rust"}
-```rust
-fn has_even(v: &[i32]) -> bool {
-    v.iter().for_each(|&x| {
-        if x % 2 == 0 {
-            return;          // leaves only this closure call; the loop keeps going
-        }
-    });
-    false                    // always reached!
-}
-
-fn has_even_fixed(v: &[i32]) -> bool {
-    v.iter().any(|&x| x % 2 == 0)
-}
-
-fn main() {
-    println!("{} {}", has_even(&[1, 2]), has_even_fixed(&[1, 2]));   // false true
-}
-```
-::
-
-## Passing Arguments: Move vs Copy vs Borrow
-
-::code-wrapper{language="rust"}
-```rust
-fn takes_string(s: String) -> usize { s.len() }   // takes ownership
-fn borrows_str(s: &str) -> usize { s.len() }      // only looks
-fn takes_number(n: i32) -> i32 { n + 1 }          // i32 is Copy
-
-fn main() {
-    let n = 5;
-    takes_number(n);
-    println!("{n}");            // fine — n was copied
-
-    let s = String::from("hi");
-    borrows_str(&s);
-    println!("{s}");            // fine — only borrowed
-
-    takes_string(s);
-    // println!("{s}");         // error[E0382]: borrow of moved value: `s`
-}
-```
-::
-
-**Idiom**: accept `&str` instead of `&String`, and `&[T]` instead of `&Vec<T>` — they work for more callers.
-
-## Nested Functions Cannot Capture
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let n = 5;
-    // fn inner() -> i32 { n }    // error[E0434]: can't capture dynamic environment in a fn item
-    let inner = || n;            // a closure CAN capture
-    println!("{}", inner());     // 5
-}
-```
-::
-
-## Functions That Never Return: `-> !`
-
-::code-wrapper{language="rust"}
-```rust
-fn fail(msg: &str) -> ! {
-    eprintln!("fatal: {msg}");
-    std::process::exit(1);
-}
-
-fn main() {
-    let port: u16 = match "8080".parse() {
-        Ok(p) => p,
-        Err(_) => fail("bad port"),   // `!` fits any type, so the match still has type u16
+    let port = {
+        let base = 8000;
+        base + 80       // evaluates to 8080
     };
-    println!("{port}");
+    let empty = { 1 + 1; }; // semicolon throws `2` away -> evaluates to `()`
+    println!("{port} {empty:?}"); // 8080 ()
 }
 ```
 ::
 
-`panic!`, `loop {}` with no `break`, and `std::process::exit` all have type `!`.
+## Early `return` & The Closure `return` Trap
 
-## Functions as Values
+Use explicit `return` only for **early exits** (guard clauses); leave the final happy-path value as a clean tail expression:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn double(x: i32) -> i32 { x * 2 }
-
-fn apply(f: fn(i32) -> i32, v: i32) -> i32 { f(v) }
-
-fn main() {
-    println!("{}", apply(double, 5));            // 10
-    let v: Vec<i32> = vec![1, 2, 3].into_iter().map(double).collect();
-    println!("{v:?}");                           // [2, 4, 6]
+fn classify_ms(ms: u32) -> &'static str {
+    if ms == 0 {
+        return "instant";
+    }
+    if ms < 100 { "fast" } else { "slow" }
 }
 ```
 ::
 
-## Recursion
+**❌ Naive**: Using `.for_each(|x| { return ...; })` thinking `return` exits the outer function! In Rust, `return` inside a closure **only exits that single closure invocation**:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn factorial(n: u64) -> u64 {
-    if n <= 1 { 1 } else { n * factorial(n - 1) }
-}
-
-fn main() {
-    println!("{}", factorial(20));   // 2432902008176640000
-    // factorial(21) overflows u64 → panic in debug, wrong value in release
-    // very deep recursion (e.g. 1_000_000 levels) → stack overflow, the process aborts
+fn contains_zero_buggy(nums: &[i32]) -> bool {
+    nums.iter().for_each(|&x| {
+        if x == 0 { return; } // exits ONLY this closure call!
+    });
+    false // ALWAYS returns false!
 }
 ```
 ::
 
-Rust does not guarantee tail-call optimization. For deep or unbounded depth, use a loop.
+**✅ Pro**: Use iterator short-circuit methods (`any`, `all`, `find`, `try_for_each`) or a standard `for` loop when you want early function return:
+
+::code-wrapper{language="rust"}
+```rust
+fn contains_zero(nums: &[i32]) -> bool {
+    nums.iter().any(|&x| x == 0)
+}
+```
+::
+
+## Choosing Parameter Types: Borrow vs Take Ownership
+
+Passing a non-`Copy` value (`String`, `Vec<T>`) by value **moves** ownership into the function, consuming the caller's variable. When a function only reads data, accept borrowed views (`&str`, `&[T]`) instead of `&String` or `&Vec<T>`:
+
+::code-wrapper{language="rust"}
+```rust
+fn word_count(text: &str) -> usize { // accepts &str, &String, string literals, slices!
+    text.split_whitespace().count()
+}
+
+fn main() {
+    let owned = String::from("rust is fast");
+    println!("{} {}", word_count(&owned), word_count("hi there"));
+    println!("still mine: {owned}"); // `owned` was only borrowed, not moved!
+}
+```
+::
+
+## Diverging Functions (`-> !`)
+
+The **never type** `!` marks a function that never returns control to its caller (it panics, exits the process, or loops forever). Because `!` never produces a value, the type checker allows it to coerce into **any** expected branch type:
+
+::code-wrapper{language="rust"}
+```rust
+fn abort_startup(reason: &str) -> ! {
+    eprintln!("FATAL: {reason}");
+    std::process::exit(1)
+}
+
+fn load_port(raw: &str) -> u16 {
+    match raw.parse() {
+        Ok(p) => p,                 // arm produces u16
+        Err(_) => abort_startup(raw), // `!` satisfies u16!
+    }
+}
+```
+::
+
+## Function Pointers vs Closures
+
+Nested `fn` items cannot capture local variables from their enclosing function — use a closure (`|x| ...`) when capturing state, and accept `impl Fn(...)` in higher-order functions so callers can pass either a plain `fn` or a capturing closure:
+
+::code-wrapper{language="rust"}
+```rust
+fn apply_twice(x: i32, f: impl Fn(i32) -> i32) -> i32 {
+    f(f(x))
+}
+
+fn double(n: i32) -> i32 { n * 2 }
+
+fn main() {
+    let offset = 3;
+    println!("{}", apply_twice(5, double));          // 20 (fn item)
+    println!("{}", apply_twice(5, |n| n + offset));  // 11 (capturing closure)
+}
+```
+::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — return early for error cases; keep the "happy path" as the final expression.
-- **Debug** — `#[track_caller]` on a helper makes its panics point at the caller's line.
-- **Idiom** — destructure in parameters: `fn dist((x, y): (f64, f64)) -> f64`.
-- **Lint** — `clippy::too_many_arguments` warns at 7+ parameters; group them in a struct.
-- **Idiom** — `impl Fn(i32) -> i32` accepts both functions and closures; `fn(i32) -> i32` accepts only non-capturing ones.
+- **Safety**: Mark pure functions or builders whose return value should never be silently ignored with `#[must_use]` so unused results trigger a compiler warning.
+- **Debug**: Put `#[track_caller]` on small assertion or unwrap helpers so panic stack traces report the **caller's** file and line number instead of the helper's body.
+- **Idiom**: Destructure tuples or newtypes right in the signature: `fn area((w, h): (u32, u32)) -> u32 { w * h }`.
+- **API Design**: Since Rust has no default or keyword arguments, use an explicit options struct with `Default` or the Builder pattern once a function exceeds 3–4 parameters.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Semicolon** — `x + 1;` as the last line returns `()`, not `x + 1`.
-- **Closures** — `return` in a closure (e.g. inside `for_each`) does not exit the outer function.
-- **No defaults** — `fn f(x: i32 = 0)` is a syntax error. Use `Option<i32>` or a builder.
-- **Nested fn** — inner `fn` items cannot see the outer function's local variables.
-- **Recursion** — no guaranteed tail calls; deep recursion overflows the stack and aborts.
-- **Moves** — passing a `String` by value moves it; the caller can no longer use it.
+- **Trailing Semicolon**: Ending a `-> T` function with `expr;` is Rust's #1 newcomer compile error (`expected T, found ()`). Remove the `;`.
+- **Closure `return`**: `return` inside `|...| { ... }` returns from the closure, never from the enclosing `fn`.
+- **No Guaranteed Tail-Call Optimization (TCO)**: Deep recursion (`1_000_000` frames) will overflow the thread stack and abort the process even in `--release`. Rewrite unbounded recursion as an explicit loop + `Vec` stack.
+- **Nested `fn` Scope**: Defining `fn helper() {}` inside `main()` hides `helper`, but `helper` **cannot** read local variables of `main()` (`error[E0434]`).
+- **`&String` Parameter Anti-Pattern**: Accepting `s: &String` forces callers holding a `"literal"` or `&str` slice to heap-allocate a brand-new `String` just to call your function! Always accept `&str`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does `validate_token` fail to compile, and what single character fixes it?
 
 ::code-wrapper{language="rust"}
 ```rust
-fn is_valid(input: &str) -> bool {
-    if input.is_empty() {
+pub fn validate_token(tok: &str) -> bool {
+    if tok.len() < 16 {
         return false;
     }
-    input.chars().all(|c| c.is_ascii_alphanumeric());
+    tok.bytes().all(|b| b.is_ascii_hexdigit());
 }
 ```
 ::
@@ -255,48 +188,19 @@ fn is_valid(input: &str) -> bool {
 <details>
 <summary>Answer</summary>
 
-The last line ends with `;`, so the function body ends with `()` instead of the `bool`. It does not compile:
+The trailing `;` on the last line turns the `bool` result of `.all(...)` into a discarded statement, leaving the function returning `()` instead of `bool` (`error[E0308]: mismatched types — expected bool, found ()`).
 
-::code-wrapper{language="bash"}
-```bash
-error[E0308]: mismatched types
-  expected `bool`, found `()`
-  help: remove this semicolon to return this value
-```
-::
-
-Remove the semicolon. The compiler's `help:` line tells you exactly that — always read the whole error.
-
-</details>
-
-## 🧠 Quick Quiz
+Remove the final semicolon:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn f(x: i32) -> i32 {
-    let y = {
-        let x = x * 2;
-        x + 1
-    };
-    if y > 10 { return y; }
-    y * 100
-}
-
-fn main() {
-    println!("{} {}", f(3), f(5));
+pub fn validate_token(tok: &str) -> bool {
+    if tok.len() < 16 {
+        return false;
+    }
+    tok.bytes().all(|b| b.is_ascii_hexdigit())
 }
 ```
 ::
 
-<details>
-<summary>Answer</summary>
-
-`700 11`. For `f(3)`: `y = 7`, not `> 10`, so `7 * 100 = 700`. For `f(5)`: `y = 11`, returned early.
-
 </details>
-
-## Summary
-
-Functions need typed parameters, have no defaults or overloading, and return their last expression. Watch the trailing semicolon, and remember `return` inside a closure only leaves the closure.
-
-Next: Control Flow.

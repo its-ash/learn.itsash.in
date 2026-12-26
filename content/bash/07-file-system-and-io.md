@@ -7,7 +7,9 @@ tags: ["file", "system", "io"]
 
 # 07 — File System, Redirection Internals & Safe I/O Patterns
 
-**Practice goal** · Count records with and without the final newline.
+Every I/O bug in shell automation — leaked stderr, corrupted config files, symlink privilege escalation, or deployment scripts exploding on filenames with spaces — comes down to how the Unix kernel manages **file descriptors** and **directory entries**. Under the hood, a pro does not picture `>` or `2>&1` as magic text routing; they picture an indexed pointer table (`fd 0`, `fd 1`, `fd 2`, ...) mutated strictly left-to-right before `execve()`, paired with atomic filesystem syscalls (`O_EXCL` via `mktemp` and `rename()` via `mv`).
+
+**Practice goal** · Route arbitrary file descriptors accurately, process hostile filenames without word-splitting, and write crash-safe files atomically.
 
 ## Quick prediction
 
@@ -22,595 +24,214 @@ printf '%s' final | wc -l
 <details>
 <summary>Check your reasoning</summary>
 
-Counts zero newlines. Use awk 'END {print NR}' to count an unterminated record.
+Prints `0`. `wc -l` counts **newline characters (`\n`)**, not logical records! Because `printf '%s' final` omits a trailing newline, `wc -l` sees zero `\n` bytes. Use `awk 'END {print NR}'` or ensure `read` loops guard against missing final newlines (`while IFS= read -r line || [[ -n $line ]]`).
 
 </details>
 
-## File Descriptor Mechanics
+## File Descriptors & Left-to-Right Redirection
+
+Every Unix process starts with three open file descriptor slots in its kernel table: **`0` (stdin)**, **`1` (stdout)**, and **`2` (stderr)**. When Bash parses redirections, it copies **where the target FD currently points**, working strictly **left to right**.
+
+**❌ Naive — `stderr` still leaks onto the terminal:**
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Every process has 3 standard file descriptors (fds) ──
-# fd 0 = stdin  (input)
-# fd 1 = stdout (output)
-# fd 2 = stderr (errors)
-# Additional fds (3-9) can be opened manually for advanced patterns.
-
-# ── Redirection operators ──
-cmd > file           # fd 1 (stdout) → file (truncate)
-cmd >> file          # fd 1 → file (append)
-cmd 2> file          # fd 2 (stderr) → file
-cmd 2>> file         # fd 2 → file (append)
-cmd &> file          # fd 1 + fd 2 → file (Bash shorthand)
-cmd > file 2>&1     # fd 1 → file, then fd 2 → fd 1 (both to file)
-cmd 2>&1 > file     # ⚠️ fd 2 → fd 1 (old stdout = terminal), then fd 1 → file. stderr stays on terminal!
-cmd > /dev/null 2>&1  # discard stdout and stderr
-cmd < file           # fd 0 (stdin) ← file
-cmd <> file          # fd 0 ← file (open for read AND write — bidirectional)
-cmd >&-              # close fd 1 (stdout)
-cmd 2>&-             # close fd 2 (stderr)
+./deploy.sh 2>&1 > deploy.log
+# 1. `2>&1` points fd 2 at fd 1's CURRENT target (the terminal)
+# 2. `> deploy.log` points fd 1 at deploy.log (fd 2 stays on the terminal!)
 ```
 ::
 
+**✅ Pro — redirect `stdout` first, then copy `fd 1` into `fd 2` (or use `&>`):**
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Opening custom fds ──
-exec 3> /tmp/log.txt   # open fd 3 for writing to /tmp/log.txt (persists in the shell)
-echo "log line" >&3    # write to fd 3
-exec 3>&-              # close fd 3 (good practice — fd leak prevention)
-
-exec 4< input.txt      # open fd 4 for reading from input.txt
-read -r line <&4      # read from fd 4
-exec 4<&-              # close fd 4
+./deploy.sh > deploy.log 2>&1    # POSIX: fd 1 → deploy.log, then fd 2 → fd 1 (deploy.log)
+./deploy.sh &> deploy.log        # Bash shorthand for > deploy.log 2>&1
 ```
 ::
 
+You can also open custom descriptors (`3`–`9` or auto-allocated `{fd}`) with `exec` to keep persistent log streams open without re-opening files on every `echo`:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Save and restore stdout ──
-exec 5>&1              # save current stdout to fd 5
-exec > /tmp/output.txt # redirect stdout to file
-echo "goes to file"
-exec 1>&5 5>&-         # restore stdout from fd 5, close fd 5
-echo "goes to terminal"
+exec {log_fd}>> /tmp/audit.log   # Bash 4.1+: kernel picks a free FD >= 10 into $log_fd
+printf 'started pid=%d\n' "$$" >&"$log_fd"
+exec {log_fd}>&-                 # close the FD cleanly when finished
 ```
 ::
 
-## Anti-Pattern: Redirection Order Matters
+Wait — what about pipes? **Bash sets up the `|` pipe before evaluating per-command redirections.** That is why `cmd 2>&1 >/dev/null | grep ERR` pipes *only* `stderr` into `grep`: `fd 1` first points to the pipe, `2>&1` points `stderr` to the pipe, and `>/dev/null` silences `stdout`!
+
+## Heredocs (`<<`) and Herestrings (`<<<`)
+
+Heredocs feed multi-line blocks directly to a command's `stdin`. Leave the delimiter unquoted (`<<EOF`) when you want `$VAR` and `$(cmd)` expanded, or **quote the delimiter (`<<'EOF'`)** when emitting literal scripts, SQL, or nginx configs containing `$`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Redirections are processed LEFT-TO-RIGHT ──
-
-# ❌ WRONG — stderr stays on terminal
-cmd 2>&1 > output.txt
-# Step 1: 2>&1 → fd 2 points to where fd 1 CURRENTLY points (terminal)
-# Step 2: > output.txt → fd 1 points to output.txt
-# Result: stdout → file, stderr → terminal (NOT what you wanted!)
-
-# ✅ CORRECT — stdout first, then stderr follows
-cmd > output.txt 2>&1
-# Step 1: > output.txt → fd 1 points to output.txt
-# Step 2: 2>&1 → fd 2 points to where fd 1 CURRENTLY points (output.txt)
-# Result: both stdout and stderr → output.txt ✓
-
-# ✅ CORRECT — Bash shorthand
-cmd &> output.txt     # both → output.txt (cleaner, but Bash-only, not POSIX)
-cmd &>> output.txt    # both → output.txt (append)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Piping stderr only ──
-cmd 2>&1 >/dev/null | grep "error"
-# 2>&1: stderr → old stdout (which will be the pipe, after the pipe is set up... no, wait)
-# >/dev/null: stdout → /dev/null
-# The pipe `|` connects cmd's stdout to grep's stdin.
-# 2>&1 makes stderr go to stdout, but stdout is redirected to /dev/null AFTER 2>&1.
-# Actually: the pipe is set up first (stdout → pipe), then 2>&1 → stderr goes to the pipe,
-# then >/dev/null → stdout goes to /dev/null (but stderr still goes to the pipe).
-# Result: only stderr reaches grep, stdout is discarded. ✓
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Swap stdout and stderr ──
-cmd 3>&1 1>&2 2>&3 3>&-
-# 3>&1: save old stdout to fd 3
-# 1>&2: stdout → old stderr
-# 2>&3: stderr → old stdout (from fd 3)
-# 3>&-: close fd 3
-# Result: stdout and stderr are swapped.
-```
-::
-
-## Heredocs and Herestrings: Internals
-
-::code-wrapper{language="bash"}
-```bash
-# ── Heredoc: multi-line stdin ──
-cat <<EOF
-Line 1: $USER          # variable expansion (unquoted delimiter)
-Line 2: $(date)
-EOF
-
-# ── Quoted delimiter: no expansion ──
-cat <<'EOF'
-$USER is literal       # no expansion — printed as-is
-$(date) too
-EOF
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Strip leading tabs (NOT spaces) with <<- ──
-cat <<-EOF
-		Indented line      # tabs stripped, spaces preserved
-		$USER              # expansion works (unquoted)
-EOF
-# ⚠️ <<- strips TABS only. Configure editor to use tabs for heredoc indentation.
-# Spaces are NOT stripped — the heredoc will include leading spaces.
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Heredoc to a variable ──
-config=$(cat <<EOF
-host=localhost
-port=8080
-EOF
-)
-echo "$config"
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Heredoc to a file ──
-cat <<EOF > config.txt
-host=localhost
-port=8080
-EOF
-
-# ── Herestring: single string as stdin ──
-read -r line <<< "hello world"     # line="hello world" (single string)
-awk '{print $1}' <<< "hello world"  # hello (single string as stdin)
-grep "pattern" <<< "$input_string"  # search in a variable
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Heredoc with command substitution ──
-cat <<EOF
-Date: $(date)
-User: $USER
-Home: $HOME
-Files: $(ls | wc -l)
-EOF
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Heredoc as a function body (write a file from a script) ──
-write_config() {
-    cat <<EOF > "$1"
-# Generated by $0 on $(date -Iseconds)
-host=${2:-localhost}
-port=${3:-8080}
-EOF
+cat <<'EOF' > /tmp/proxy.conf
+location / {
+    proxy_set_header Host $host;   # literal $host preserved because 'EOF' is quoted!
 }
-write_config config.txt "prod.example.com" 9090
+EOF
 ```
 ::
 
-## `find`: The Complete Reference
+For single-line strings, a **herestring (`<<< "$var"`)** feeds `stdin` directly without forking an `echo "$var" | ...` pipeline subshell:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Basic search ──
-find . -name "*.py"               # by name (case-sensitive)
-find . -iname "*.py"              # case-insensitive
-find . -type f                    # files only
-find . -type d                    # directories only
-find . -type l                    # symlinks only
-find . -type f -name "*.py"       # combine: files AND name matches
+IFS=':' read -r user _ uid _ <<< "root:x:0:0:System:/root:/bin/sh"
+printf 'user=%s uid=%s\n' "$user" "$uid"
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── By time ──
-find . -mtime -7                  # modified in last 7 days
-find . -mtime +30                 # modified more than 30 days ago
-find . -mmin -60                  # modified in last 60 minutes
-find . -mmin +60                  # modified more than 60 min ago
-find . -newer reference.txt       # newer than reference file
-find . -newermt "2024-01-01"     # newer than specific date
-find . -newermt "2024-01-01" ! -newermt "2024-02-01"  # between two dates
-```
-::
+## `find` & Null-Delimited Filename Safety
+
+On Unix/Linux, a legal filename can contain **any byte except `/` and the null byte `\0`** — meaning spaces, tabs, `*`, leading `-`, and even literal `\n` newlines are completely valid inside filenames!
+
+**❌ Naive — splits on spaces, expands globs, and breaks on newlines:**
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── By size ──
-find . -size +10M                 # larger than 10MB
-find . -size -1k                  # smaller than 1KB
-find . -size +100M -size -1G     # between 100MB and 1GB
-find . -empty                     # empty files and dirs
-
-# ── By permissions ──
-find . -perm 644                  # exactly 644
-find . -perm -644                 # AT LEAST 644 (has rw-r--r--)
-find . -perm /644                 # ANY of 644 bits set (r for user OR w for group OR r for other)
-find . -perm -u+x                # executable by user
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Boolean operators ──
-find . -name "*.py" -o -name "*.sh"          # OR (match .py OR .sh)
-find . -name "*.py" -a -type f               # AND (default, but explicit with -a)
-find . -not -name "*.py"                     # NOT (files not ending in .py)
-find . \( -name "*.py" -o -name "*.sh" \) -type f  # group with parentheses (escape!)
-
-# ── Actions: -exec vs -delete ──
-find . -name "*.tmp" -delete              # delete matching files (fast, no subprocess)
-find . -name "*.tmp" -exec rm {} \;       # run rm for EACH file (one subprocess per file)
-find . -name "*.tmp" -exec rm {} +         # run rm with ALL files at once (batch — faster)
-find . -name "*.log" -exec gzip {} +       # gzip all .log files (batch)
-find . -name "*.py" -exec wc -l {} +      # count lines in all .py files (batch — single wc call)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── -exec ... \; vs -exec ... + ──
-# \; — runs command ONCE PER FILE (one subprocess per file — slow for many files)
-# +  — runs command ONCE with ALL files as args (batch — fast, like xargs)
-# Use + when the command accepts multiple file args (rm, chmod, grep, wc).
-# Use \; when the command takes one file at a time (or when order matters).
-
-# ── -exec with shell features ──
-# -exec runs a command directly, NOT through a shell — no pipes, no redirection.
-# For shell features, use `bash -c`:
-find . -name "*.py" -exec bash -c 'echo "$1: $(wc -l < "$1") lines"' _ {} \;
-# _ is $0 (unused), {} becomes $1
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── -execdir (safer than -exec) ──
-find . -name "*.log" -execdir rm {} \;
-# -execdir runs the command from the directory containing the file (CWD changes).
-# Safer: avoids race conditions where {} could be a path with special chars.
-```
-::
-
-## Anti-Pattern: `find` Without Null-Delimiter
-
-::code-wrapper{language="bash"}
-```bash
-# ❌ NAIVE — breaks on filenames with spaces, newlines, or special chars
-for file in $(find . -name "*.txt"); do
-    cp "$file" /backup/
+for f in $(find . -name '*.log'); do
+    gzip "$f"   # "app 2026.log" splits into "app" and "2026.log"!
 done
-# $(find ...) captures all output as one string, word-splits on spaces.
-# "my file.txt" becomes "my" and "file.txt" — two iterations, both wrong.
+```
+::
 
-# ❌ ALSO BAD — find | xargs (without -0)
-find . -name "*.txt" | xargs cp -t /backup/
-# xargs splits on whitespace too — same problem.
+**✅ Pro — use `find -exec ... +` for batches, or `-print0` + `read -r -d ''` in Bash:**
 
-# ✅ CORRECT — null-delimited (handles ALL filenames, including newlines)
+::code-wrapper{language="bash"}
+```bash
+# Option 1: Let find batch arguments directly like xargs (fastest, zero shell loop):
+find . -type f -name '*.log' -mtime +7 -exec gzip {} +
+
+# Option 2: Null-delimited loop when Bash logic needs variables per file:
 while IFS= read -r -d '' file; do
-    # -d '' = read until null byte
-    # -print0 = separate filenames with null bytes
-    # This is the ONLY safe way to handle arbitrary filenames
-    cp "$file" /backup/
-done < <(find . -name "*.txt" -print0)
-
-# ✅ CORRECT (xargs) — null-delimited
-find . -name "*.txt" -print0 | xargs -0 cp -t /backup/
-
-# ✅ CORRECT (exec batch) — no need for null delimiters, find handles it
-find . -name "*.txt" -exec cp {} /backup/ +
+    printf 'Archiving: %s\n' "$file"
+done < <(find . -type f -name '*.log' -print0)
 ```
 ::
 
+**Why**: `-exec cmd {} \;` forks one process *per file* (slow), whereas `-exec cmd {} +` packs thousands of paths into a single `execve` batch safely. When you need in-shell variables, `-print0` paired with `IFS= read -r -d ''` splits exclusively on `\0` bytes, making every legal Unix filename 100% immune to word-splitting.
+
+### Useful `find` Filters at a Glance
+
+| Filter | Example | Meaning |
+| :--- | :--- | :--- |
+| **Type & Name** | `-type f \( -name '*.sh' -o -name '*.py' \)` | Regular files matching `.sh` OR `.py` (parentheses must be escaped!) |
+| **Time & Size** | `-mmin -60 -size +10M` | Modified within last 60 minutes AND larger than 10 MiB |
+| **Prune Dirs** | `-name node_modules -prune -o -type f -print` | Skip descending into `node_modules` entirely (huge speedup) |
+| **Safe Delete** | `-type f -name '*.tmp' -delete` | Unlinks directly without spawning `rm` (`-delete` must come **last**!) |
+
+## Permissions, `umask`, and `chmod`
+
+Unix permissions map three scopes (**Owner / Group / Other**) to three bits (**`r=4`, `w=2`, `x=1`**), plus three high-order mode bits (**`4000` setuid, `2000` setgid, `1000` sticky**). Remember that directories require the **execute (`x`) bit** to traverse/`cd` into them, while regular data files should not be executable.
+
+**❌ Naive — `chmod -R 755` marks every text and config file executable:**
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Why null bytes are the only safe delimiter ──
-# Filenames can contain ANY byte EXCEPT null (\x00):
-#   - spaces:  "my file.txt"
-#   - newlines: "my\nfile.txt"  (yes, this is legal on Unix)
-#   - dashes:  "-file.txt" (looks like an option flag)
-#   - stars:   "*.txt"
-# Null bytes (\x00) are the ONLY character not allowed in filenames.
-# So -print0 + read -d '' is the only universally safe approach.
+chmod -R 755 ./build_output   # BAD: .json, .css, and .env files become executable!
 ```
 ::
 
-## Permissions: Octal and Symbolic
+**✅ Pro — use uppercase `X` (execute only on directories or already-executable files) and `umask`:**
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Octal notation: each digit = owner, group, other ──
-# 7 = rwx (4+2+1)    6 = rw- (4+2)    5 = r-x (4+1)    4 = r-- (4)    0 = ---
-chmod 755 file    # rwxr-xr-x (owner: rwx, group: r-x, other: r-x)
-chmod 644 file    # rw-r--r-- (typical file)
-chmod 600 file    # rw------- (private file, e.g. SSH keys)
-chmod 700 dir     # rwx------ (private directory)
-chmod 755 dir     # rwxr-xr-x (typical directory — needs execute to enter)
-chmod 777 file    # rwxrwxrwx (EVERYONE can read/write/exec — usually a mistake)
+chmod -R u=rwX,go=rX ./build_output   # dirs get 755, plain files get 644 automatically!
+umask 077                             # new secrets/files created by this script default to 600/700
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── Symbolic notation: who + action + what ──
-# who:  u (user/owner), g (group), o (other), a (all — default)
-# action: + (add), - (remove), = (set exactly)
-# what:  r (read), w (write), x (execute), X (execute if dir or already exec), s (setuid/setgid), t (sticky)
-chmod u+x file        # add execute for owner
-chmod g-w file        # remove write for group
-chmod a+r file        # add read for all (same as +r)
-chmod u=rwx,go=rx file  # set explicitly: owner rwx, group+other rx
-chmod +x file         # add execute for all (default who = a)
-chmod u+s file        # setuid bit (run as owner — dangerous, use sparingly)
-chmod g+s dir         # setgid bit (new files inherit group — shared dirs)
-chmod +t dir          # sticky bit (only owner can delete files — /tmp uses this)
-```
-::
+## Race-Free Temp Files, Atomic Writes & Locking
+
+Never hardcode predictable paths in `/tmp` like `/tmp/deploy.$$`! Because `/tmp` is world-writable (`1777`), a local attacker can pre-create a symlink `/tmp/deploy.1234 -> ~/.ssh/authorized_keys`, tricking your script into overwriting sensitive files. Always allocate temp paths atomically via **`mktemp`** (`O_CREAT | O_EXCL`):
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Recursive ──
-chmod -R 755 dir     # recursive (dirs AND files get 755 — usually wrong for files!)
-# Best practice: separate dirs (need execute) from files (don't need execute):
-find dir -type d -exec chmod 755 {} +    # dirs: rwxr-xr-x
-find dir -type f -exec chmod 644 {} +    # files: rw-r--r--
-
-# ── Special permissions ──
-# 4000 = setuid (chmod u+s)  — runs executable as the file's owner
-# 2000 = setgid (chmod g+s)  — runs as group / new files inherit group
-# 1000 = sticky  (chmod +t)  — only file owner can delete (used on /tmp)
-chmod 4755 /usr/bin/sudo    # setuid root (rwsr-xr-x — the 's' replaces 'x')
-chmod 2755 shared_dir       # setgid (rwxr-sr-x — 's' in group execute position)
-chmod 1777 /tmp             # sticky (rwxrwxrwt — 't' in other execute position)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── umask: default permission mask ──
-umask   # current umask (e.g. 022)
-umask 022   # files created with 644 (666 - 022), dirs with 755 (777 - 022)
-umask 077   # files: 600, dirs: 700 (more restrictive — private)
-umask 000   # files: 666, dirs: 777 (least restrictive — dangerous)
-```
-::
-
-## `mktemp`: Race-Free Temp Files
-
-::code-wrapper{language="bash"}
-```bash
-# ── mktemp creates unique temp files/dirs atomically (race-free) ──
-tmpfile=$(mktemp)           # creates a file in $TMPDIR (or /tmp)
-tmpdir=$(mktemp -d)         # creates a directory (for multiple temp files)
-trap 'rm -f "$tmpfile"; rm -rf "$tmpdir"' EXIT  # cleanup on any exit
-
-# ── Why not /tmp/myscript.$$? ──
-# $$ is the shell PID — predictable (attacker can pre-create a symlink).
-# mktemp uses random names + atomic creation (O_CREAT|O_EXCL) — race-free.
-
-# ── Custom template (GNU mktemp) ──
-tmpfile=$(mktemp /tmp/myapp.XXXXXX)    # XXXXXX is replaced with random chars
-tmpdir=$(mktemp -d /tmp/myapp.XXXXXX)
-
-# ── Custom template (BSD/macOS mktemp) ──
-tmpfile=$(mktemp /tmp/myapp.XXXXXX)    # same syntax on BSD
-
-# ── Temp file in a specific directory ──
-tmpfile=$(mktemp -p "$SCRIPT_DIR/tmp")  # create in a specific directory
-
-# ── Use $TMPDIR if available (respects user's preference) ──
-echo "${TMPDIR:-/tmp}"   # TMPDIR on macOS: /var/folders/...; Linux: often unset, fallback /tmp
-```
-::
-
-## Anti-Pattern: Predictable Temp File Names
-
-::code-wrapper{language="bash"}
-```bash
-# ❌ DANGEROUS — predictable name, symlink attack risk
-tmpfile="/tmp/myapp.$$"   # $$ is the PID — attacker can guess it
-touch "$tmpfile"           # if attacker pre-created a symlink /tmp/myapp.1234 → /etc/passwd,
-#                          your script overwrites /etc/passwd! (symlink attack)
-
-# ❌ ALSO DANGEROUS — race condition
-tmpfile="/tmp/myapp_$(date +%s).tmp"
-echo "data" > "$tmpfile"   # window between generating name and creating file
-
-# ✅ CORRECT — mktemp (atomic, race-free, unpredictable)
-tmpfile=$(mktemp)          # atomically created with O_CREAT|O_EXCL — no race
+tmpfile=$(mktemp)
 trap 'rm -f "$tmpfile"' EXIT
 ```
 ::
 
-## Disk Usage and File Inspection
+To update a live configuration or state file without risking half-written truncation on power loss or `SIGKILL`, create the temp file **in the same directory** (same filesystem mount) and atomically `mv` it over the target:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── du: disk usage ──
-du -sh dir               # total size (human-readable: 1.2G)
-du -sh *                 # size of each item in current dir
-du -sh * | sort -rh      # largest first
-du -sh --max-depth=1 .   # size of immediate subdirs (GNU du)
-du -d 1 -h .             # same on BSD/macOS du
-du -ah dir               # all files (not just dirs)
-du -ch file1 file2 | tail -1  # total of multiple files (-c: grand total)
-du -sh --exclude=node_modules .  # exclude directories (GNU du)
+write_atomic() {
+    local target=$1 tmp
+    tmp=$(mktemp "${target}.tmp.XXXXXX")
+    cat > "$tmp" && mv -f "$tmp" "$target"   # POSIX rename() on same mount is atomic!
+}
+printf 'version=2.4.0\n' | write_atomic ./release.conf
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── df: disk space ──
-df -h                    # human-readable sizes
-df -h /                  # space on root filesystem
-df -h .                  # space on current filesystem
-df -i                    # inode usage (can run out of inodes before space!)
-
-# ── stat: file metadata ──
-stat file.txt            # full metadata: size, perms, owner, timestamps, inode
-stat -c '%s' file.txt    # size in bytes (GNU)
-stat -f '%z' file.txt    # size in bytes (BSD/macOS)
-stat -c '%y' file.txt    # last modification time (GNU)
-stat -c '%a' file.txt    # octal permissions (GNU)
-stat -f '%A' file.txt    # octal permissions (BSD/macOS)
-```
-::
+To prevent two cron jobs from overlapping, acquire an exclusive lock using `flock` on Linux, or an atomic `mkdir` lock on portable POSIX/macOS systems:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── file: detect file type ──
-file file.txt            # "ASCII text"
-file image.png           # "PNG image data, 1920 x 1080, ..."
-file --mime-type file   # MIME type: "text/plain"
-file -b file.txt         # brief (no filename in output)
+lockdir="${TMPDIR:-/tmp}/backup.lock"
+mkdir "$lockdir" 2>/dev/null || { echo "Backup already running" >&2; exit 1; }
+trap 'rmdir "$lockdir"' EXIT
 ```
 ::
 
 ## 💡 Tips & Tricks
 
+- **Safety**: Guard every `rm -rf` variable expansion with `${var:?}` so an unset or empty variable aborts immediately instead of evaluating `rm -rf /` or `rm -rf ""`:
 ::code-wrapper{language="bash"}
 ```bash
-# ── Atomic file writes (crash-safe) ──
-# Write to a temp file, then rename (rename is atomic on most filesystems):
-tmpfile=$(mktemp "$file.XXXXXX")
-echo "content" > "$tmpfile"
-mv "$tmpfile" "$file"    # atomic rename — readers never see a partial write
-# If the script crashes during echo, the original file is intact (temp file is orphaned).
+rm -rf "${BUILD_DIR:?BUILD_DIR must be set}/"*
 ```
 ::
-
+- **Operations**: When a server throws `"No space left on device"` even though `df -h` shows 40% free space, check **`df -i`** — millions of tiny cache files can exhaust filesystem **inodes** long before bytes run out!
+- **Portability**: `stat` flags diverge wildly between Linux (`stat -c '%s' file`) and macOS (`stat -f '%z' file`). For portable byte size in pure POSIX, use `wc -c < "$file"`.
+- **Idiom**: Read a file line-by-line without stripping leading/trailing whitespace, mangling backslashes, or dropping an unterminated final line:
 ::code-wrapper{language="bash"}
 ```bash
-# ── Lock file to prevent concurrent execution ──
-lockfile=$(mktemp /tmp/myapp.lock.XXXXXX)
-exec 9> "$lockfile"        # open fd 9 for writing
-if ! flock -n 9; then     # try to acquire exclusive lock (non-blocking)
-    echo "another instance is running" >&2
-    exit 1
-fi
-# Lock is held until fd 9 is closed (script exits or exec 9>&-)
-# flock is Linux-only; macOS: brew install flock or use mkdir for locking
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── mkdir-based locking (portable, no flock needed) ──
-lockdir="/tmp/myapp.lock"
-mkdir "$lockdir" 2>/dev/null || { echo "already running" >&2; exit 1; }
-trap 'rmdir "$lockdir" 2>/dev/null' EXIT
-# mkdir is atomic — only one process can create the dir (race-free)
-
-# ── Copy with progress (rsync) ──
-rsync -ah --progress src/ dest/   # -a archive, -h human-readable, --progress
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Safe rm with a trash function ──
-trash() {
-    local trash_dir="${TRASH:-$HOME/.trash}"
-    mkdir -p "$trash_dir"
-    for f in "$@"; do
-        mv "$f" "$trash_dir/"  # move instead of delete
-    done
-}
+while IFS= read -r line || [[ -n $line ]]; do
+    printf 'row: %s\n' "$line"
+done < data.txt
 ```
 ::
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="bash"}
-```bash
-# ── `rm -rf $var` with empty $var is catastrophic ──
-# rm -rf "$var" with var="" → rm -rf "" (no-op, safe with quotes)
-# rm -rf $var with var="" → rm -rf (no arg!) → deletes CWD!
-# Always quote: rm -rf "$var"  AND  check: [[ -n "$var" ]] || die "empty path"
+- **Catastrophic Trap (`find -delete` ordering)**: `find` evaluates predicates left-to-right as short-circuit `AND` expressions! Writing `find . -delete -name '*.tmp'` **deletes every single file in `.` first** before `-name '*.tmp'` is ever checked. Always put `-delete` at the very end, and test with `-print` first!
+- **Gotcha (Cross-filesystem `mv` is NOT atomic)**: `tmp=$(mktemp)` creates a file in `/tmp` (often a `tmpfs` RAM disk). Moving `/tmp/foo` onto `/var/app/config` crosses mount boundaries, forcing `mv` to fall back to a non-atomic `copy + unlink`. Always pass `"${target}.tmp.XXXXXX"` to `mktemp` so both paths live on the target directory's filesystem!
+- **Gotcha (`<<-EOF` strips Tabs ONLY)**: Indented heredocs (`<<-EOF`) only strip leading `\t` tab characters — if your editor converts tabs to spaces, the closing `EOF` won't match and Bash throws `warning: here-document delimited by end-of-file`.
+- **Gotcha (Relative symlinks)**: `ln -s ../shared/app.env /srv/releases/v2/app.env` resolves `../shared/app.env` **relative to `/srv/releases/v2/`** (the link's parent directory), *not* relative to your current working directory! Use `ln -sr` (GNU) or absolute paths to avoid dangling links.
 
-# ── `cp`/`mv` overwrite without warning ──
-cp src dst    # silently overwrites dst!
-# Use: cp -i (interactive) or cp -n (no overwrite)
-# Or check: [[ ! -e "$dst" ]] || { echo "exists"; exit 1; }
-```
-::
+## 🔍 Spot the Bug
+
+Why does this log-rotation check silently swallow errors to the terminal while writing nothing useful to `cron.log`?
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── macOS `cp`/`mv` differ from GNU ──
-# BSD cp doesn't have --backup. BSD mv has different -i behavior.
-# Install GNU coreutils: brew install coreutils → gcp, gmv, etc.
+#!/usr/bin/env bash
+set -euo pipefail
 
-# ── `ln -s` relative symlinks ──
-ln -s target link          # if target is relative, it's relative to the LINK's dir, not CWD
-ln -s /absolute/path link  # absolute target — always works
-ln -s ../file.txt link     # relative target — resolves relative to link's location
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── `find` default action is -print (even with -exec) ──
-find . -name "*.txt" -exec echo {} \;   # ALSO prints each filename (default -print)
-find . -name "*.txt" -exec echo {} \; -print  # explicit (same)
-find . -name "*.txt" -exec echo {} \; -not -print  # no — can't negate default
-# To suppress: find . -name "*.txt" -exec echo {} \; | grep -v '^\.\/'  (or just don't worry)
-
-# ── `du` on sparse files reports apparent size, not disk usage ──
-# A 100GB sparse file that uses 0 blocks: du reports 0 (actual), du --apparent-size reports 100G
-```
-::
-
-## 🧠 Quick Quiz
-
-What goes wrong here?
-
-::code-wrapper{language="bash"}
-```bash
-set -e
-find . -name "*.tmp" -exec rm {} \;
-echo "cleaned up"
+rotate_logs 2>&1 > /var/log/cron.log
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-If `find` finds no `.tmp` files, `find` exits 0 (success — it ran, just found nothing). So `set -e` is fine.
+Redirections execute **left to right**:
+1. `2>&1` duplicates `fd 1`'s *current* destination (cron's stdout / terminal) into `fd 2` (stderr).
+2. `> /var/log/cron.log` redirects `fd 1` (stdout) to `/var/log/cron.log`, leaving `fd 2` (stderr) pointing at the old stdout!
 
-**But**: if `rm` fails on ANY file (permissions, file busy, etc.), `rm` returns non-zero. With `-exec ... \;`, `find` returns the non-zero exit status of the last `rm`. With `set -e`, the script exits — "cleaned up" is NOT printed.
-
-This might be what you want (fail fast), but if you want to continue even if some files can't be deleted:
+**Fix**: Redirect `stdout` to the file *first*, then point `stderr` to `fd 1` (or use Bash's `&>`):
 
 ::code-wrapper{language="bash"}
 ```bash
-find . -name "*.tmp" -exec rm -f {} \; || true   # -f: no error if file missing, || true: don't fail script
+rotate_logs > /var/log/cron.log 2>&1
 ```
 ::
-
-**The lesson**: `find -exec cmd {} \;` propagates `cmd`'s exit status. With `set -e`, a single `rm` failure kills the script. Use `-f` (force) or `|| true` if you want best-effort cleanup.
 
 </details>

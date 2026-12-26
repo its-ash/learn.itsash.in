@@ -7,488 +7,258 @@ tags: ["functions"]
 
 # 05 — Functions
 
-**Practice goal** · Trace two deferred changes to one result.
+Functions in Go are first-class citizens designed around explicit data flow: errors come back right alongside return values on the stack instead of unwinding hidden exception tables, closures capture outer variables by live reference, and `defer` pins cleanup right next to resource acquisition. Under the hood, modern Go compiles common `defer` calls into zero-allocation inline bitmasks ("open-coded defers") costing barely ~1 nanosecond, while escape analysis promotes closure-captured variables seamlessly from the stack to the heap when they outlive their frame.
+
+**Practice goal** · Use `(value, error)` and named return values cleanly, design extensible constructors with variadic functional options, trace closure reference capture, and avoid `defer` loop leaks.
 
 ## Quick prediction
 
-What happens here, and why?
+What value does `fee(5)` return to its caller?
 
 ::code-wrapper{language="go"}
 ```go
-func fee(n int) (v int) { defer func(){ v++ }(); return n }
+func fee(n int) (v int) {
+	defer func() { v++ }()
+	return n
+}
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Returns 6 for 5. Deferred code can change a named result after assignment.
+It returns **`6`**! In Go, `return n` is a two-step operation: first it assigns `n` (`5`) into the named return slot `v`, and second it executes any deferred functions *before* handing control back to the caller. Because the deferred closure increments `v` directly, the caller receives `6`.
 
 </details>
 
-## Declaration Forms and Return Patterns
+## Multiple Returns & Named Return Values
+
+Returning `(T, error)` is the heartbeat of Go APIs — callers immediately check `if err != nil` before touching the result:
 
 ::code-wrapper{language="go"}
 ```go
-// ┌─────────────────────────────────────────────────────────────────────┐
-// │ Form                    │ Use Case                                 │
-// │ ─────────────────────── │ ──────────────────────────────────────── │
-// │ func f(a, b int) int    │ simple function                          │
-// │ func f(a, b int)(int,error) │ Go's (value, error) convention       │
-// │ func f()(q, r int)      │ named returns (defer modification)       │
-// │ func f(a int, opts ...Opt) T │ variadic (builder/options pattern) │
-// │ func f() func() int     │ returning a closure (stateful function) │
-// │ var f func(int)int = ... │ function as a value                     │
-// └─────────────────────────────────────────────────────────────────────┘
-
-// Multiple returns — Go's primary error-handling mechanism:
-func fetchUser(id int64) (*User, error) {
-	if id <= 0 {
-		return nil, fmt.Errorf("fetchUser: invalid id %d", id)
+func parseHostPort(addr string) (string, int, error) {
+	host, rawPort, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0, fmt.Errorf("split %q: %w", addr, err)
 	}
-	return &User{ID: id}, nil
-}
-
-// Named returns — pre-declared, zero-initialized, can be modified by defer:
-func divide(a, b int) (result int, err error) {
-	if b == 0 {
-		err = errors.New("divide by zero")
-		return  // naked return — returns (result=0, err=error)
-	}
-	result = a / b
-	return  // returns (result=quotient, err=nil)
+	port, err := strconv.Atoi(rawPort)
+	return host, port, err
 }
 ```
 ::
 
-### Named returns — the real use case
+### When Named Returns Shine (and When They Hurt)
+
+**❌ Naive Beginner Habit** — Using "naked" `return` statements with named returns in multi-branch functions:
 
 ::code-wrapper{language="go"}
 ```go
-// ❌ ANTI-PATTERN: naked returns in long functions (unreadable)
-func process(data []byte) (result []byte, err error) {
-	// ... 50 lines of code ...
-	result = transform(data)
-	// ... 30 more lines ...
-	return  // ← what does this return? reader must scan entire function
+func computeQuota(tier string) (limit int, ok bool) {
+	if tier == "pro" {
+		limit, ok = 1000, true
+		return // reader must hunt upward to figure out what variables are returned!
+	}
+	return
 }
+```
+::
 
-// ✅ CORRECT: named returns for defer-based error decoration and timing:
-func timedOperation(ctx context.Context) (result int, err error) {
-	start := time.Now()
+**✅ Pro Fix** — Reserve named return parameters for documentation clarity or **modifying a return error inside `defer`** (like transaction rollback or `Close()` error checking), and still write explicit `return` operands:
+
+::code-wrapper{language="go"}
+```go
+func writeAtomically(path string, data []byte) (err error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
 	defer func() {
-		// Log the duration and decorate the error on the way out:
-		elapsed := time.Since(start)
-		if err != nil {
-			err = fmt.Errorf("timedOperation (took %v): %w", elapsed, err)
-		}
-		log.Printf("timedOperation took %v", elapsed)
+		err = errors.Join(err, f.Close()) // captures disk-flush errors from Close()!
 	}()
-
-	// ... actual work ...
-	result = 42
-	return result, nil
-}
-
-// ✅ Panic recovery via deferred named return:
-func safeExec(fn func() error) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("recovered from panic: %v", r)
-		}
-	}()
-	return fn()
+	_, err = f.Write(data)
+	return err
 }
 ```
 ::
 
-## Variadic Functions — The Options Pattern
+**Why**: Ignoring `f.Close()` on a writable file silently drops write-buffer flush errors on NFS/cloud volumes; naming `(err error)` lets `defer` merge any `Close()` failure into the returned error without losing the original write error.
+
+## Variadic Functions & the Functional Options Pattern
+
+A variadic parameter (`...T`, valid only in the final parameter slot) arrives inside the function as a regular slice `[]T`. Callers can pass comma-separated items (`sum(1, 2, 3)`) or unpack an existing slice with `...` (`sum(nums...)`).
+
+Production Go libraries combine variadic parameters with first-class function types to build clean, backward-compatible constructors — the **Functional Options Pattern**:
 
 ::code-wrapper{language="go"}
 ```go
-// Variadic: `...T` becomes a `[]T` inside the function. Must be last param.
+type Option func(*Server)
 
-func sum(nums ...int) int {
-	total := 0
-	for _, n := range nums {
-		total += n
-	}
-	return total
-}
-// sum(1, 2, 3) → 6
-// nums := []int{1, 2, 3}; sum(nums...) → 6  (spread a slice)
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── Production pattern: functional options ───
-type Server struct {
-	addr    string
-	port    int
-	tls     bool
-	timeout time.Duration
-}
-
-type Option func(*Server)  // function type that mutates the server config
-
-func WithPort(p int) Option {
-	return func(s *Server) { s.port = p }
-}
-func WithTLS(cfg *tls.Config) Option {
-	return func(s *Server) { s.tls = true }
-}
 func WithTimeout(d time.Duration) Option {
 	return func(s *Server) { s.timeout = d }
 }
 
 func NewServer(addr string, opts ...Option) *Server {
-	s := &Server{
-		addr:    addr,
-		port:    8080,           // sensible default
-		timeout: 30 * time.Second,
-	}
+	s := &Server{addr: addr, timeout: 30 * time.Second} // safe defaults first
 	for _, opt := range opts {
-		opt(s)  // apply each option
+		opt(s)
 	}
 	return s
 }
-
-// Usage — readable, extensible, zero config structs:
-srv := NewServer(":8080",
-	WithPort(9090),
-	WithTimeout(10*time.Second),
-	WithTLS(tlsConfig),
-)
 ```
 ::
 
-## Closures — Capture Semantics
+Callers pay zero ceremony when defaults suffice (`NewServer(":8080")`) and get self-documenting overrides when needed (`NewServer(":8080", WithTimeout(5*time.Second))`).
+
+## First-Class Functions & Closure Capture Semantics
+
+Functions are ordinary values: you can store them in struct fields, pass them as strategies, or return closures that retain private state across calls. Crucially, **Go closures capture outer variables by reference (shared pointer to the variable), not by value snapshot**:
 
 ::code-wrapper{language="go"}
 ```go
-// Closures capture variables BY REFERENCE (not by value).
-// The captured variable outlives the function that declared it —
-// it's moved to the heap (escape analysis detects this).
-
-func counter() func() int {
-	n := 0                    // captured by the closure below
+func newSequence(start int) func() int {
+	n := start // escapes to the heap because the returned closure outlives newSequence
 	return func() int {
-		n++                  // modifies the SAME n across calls
+		n++
 		return n
 	}
 }
-// c := counter(); c() → 1; c() → 2; c() → 3
-// Each call to counter() creates a NEW n (independent counters).
 ```
 ::
 
-::code-wrapper{language="go"}
-```go
-// ─── Generator pattern ───
-func fibonacci() func() int {
-	a, b := 0, 1
-	return func() int {
-		a, b = b, a+b
-		return a
-	}
-}
-// f := fibonacci(); f() → 1; f() → 1; f() → 2; f() → 3; f() → 5
-```
-::
+Because closures hold a live reference to the variable itself, mutations made *after* creating a closure are visible when the closure later runs:
 
 ::code-wrapper{language="go"}
 ```go
-// ─── The loop variable capture trap (pre-Go 1.22) ───
-func captureTrap() {
-	var fns []func()
-	for i := 0; i < 3; i++ {
-		fns = append(fns, func() { fmt.Println(i) })  // captures i by reference
-	}
-	for _, f := range fns {
-		f()
-	}
-	// Go 1.21: 3 3 3  (all see the final i=3 — single variable reused)
-	// Go 1.22+: 0 1 2 (each iteration has its own i — spec change)
-}
-
-// ✅ Pre-1.22 fix (still safe on 1.22+):
-func captureFixed() {
-	var fns []func()
-	for i := 0; i < 3; i++ {
-		i := i  // shadow — creates a new i per iteration
-		fns = append(fns, func() { fmt.Println(i) })
-	}
-	// 0 1 2 on all versions
-}
-```
-::
-
-## Functions as Values and Types
-
-::code-wrapper{language="go"}
-```go
-// Function types are first-class — assignable, passable, returnable.
-// A function type is spelled: func(paramTypes) returnTypes
-
-type Mapper[T, U any] func(T) U  // generic function type (Go 1.18+)
-
-// Higher-order: function that takes a function:
-func mapSlice[T, U any](items []T, fn Mapper[T, U]) []U {
-	result := make([]U, len(items))
-	for i, item := range items {
-		result[i] = fn(item)
-	}
-	return result
-}
-
-// Usage:
-doubled := mapSlice([]int{1, 2, 3}, func(x int) int { return x * 2 })
-// [2 4 6]
-
-// Function type as a field — strategy pattern:
-type Processor struct {
-	transform func([]byte) []byte  // injected strategy
-}
-func (p *Processor) Process(data []byte) []byte {
-	return p.transform(data)
-}
-
-// ⚠️ Function types are distinct — no implicit conversion:
-//   func(int) int ≠ func(int64) int (different parameter types)
-//   func() ≠ func() error (different return types)
+status := "starting"
+report := func() string { return status }
+status = "ready"
+fmt.Println(report()) // prints "ready", NOT "starting"!
 ```
 ::
 
 ## `defer` — The Execution Model
 
+Every `defer` statement obeys three ironclad runtime rules:
+
+| Rule | Exact Runtime Behavior |
+|---|---|
+| **1. Function-scoped LIFO** | Deferred calls stack up and unwind Last-In, First-Out when the **surrounding function** returns (or panics) — *not* when an `if` or `for` `{}` block ends! |
+| **2. Immediate argument evaluation** | The function value and its arguments are evaluated **at the moment `defer` executes**, not when the function exits |
+| **3. Open-coded fast path** | Functions with ≤ 8 `defer` statements outside loops compile to a 1-byte stack bitmask (~1 ns overhead, zero heap allocations) |
+
+### Immediate Argument Evaluation vs Closure Evaluation
+
+Compare passing a variable directly into `defer` versus reading it inside a deferred closure:
+
 ::code-wrapper{language="go"}
 ```go
-// defer schedules a function call to run when the enclosing function returns.
-// Key properties:
-//   1. LIFO order (last deferred runs first)
-//   2. Arguments evaluated IMMEDIATELY (at defer time, not run time)
-//   3. Runs on panic (before the program crashes) — but NOT on os.Exit
-//   4. Has a small overhead (~35ns per defer pre-1.14, ~1ns open-coded 1.14+)
-
-func deferOrder() {
-	// LIFO unwind:
-	defer fmt.Println("1")  // runs 4th (last)
-	defer fmt.Println("2")  // runs 3rd
-	defer fmt.Println("3")  // runs 2nd
-	fmt.Println("4")        // runs 1st (immediate)
-	// Output: 4, 3, 2, 1
+func traceTiming() {
+	step := "connect"
+	defer fmt.Println("direct arg:", step)             // evaluates 'step' NOW -> "connect"
+	defer func() { fmt.Println("closure:", step) }()   // reads 'step' AT EXIT -> "done"
+	step = "done"
 }
 ```
 ::
 
-::code-wrapper{language="go"}
-```go
-// ─── Argument evaluation timing ───
-func deferArgEval() {
-	i := 1
-	defer fmt.Println(i)  // prints 1 — i evaluated NOW (at defer time)
-	i = 2
-	defer func() { fmt.Println(i) }()  // prints 2 — i evaluated at RUN time
-	// Output: 2, 1  (LIFO: the closure runs first, then the println(i))
-}
-```
-::
+Because LIFO runs the second `defer` first, `traceTiming()` prints `closure: done` followed by `direct arg: connect`. Watch out for `defer fmt.Println("took", time.Since(start))` — `time.Since(start)` evaluates immediately on line 2 (~0 ns) unless wrapped in `defer func() { ... }()`!
+
+### The `defer`-Inside-a-Loop Resource Leak
+
+**❌ Naive Beginner Bug** — Calling `defer f.Close()` directly inside a `for` loop:
 
 ::code-wrapper{language="go"}
 ```go
-// ─── Resource cleanup (the primary use) ───
-func readFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()  // guaranteed to run on return, early return, OR panic
-	// This is why defer exists — you can't forget to close.
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, err  // f.Close() runs here
-	}
-	return data, nil  // f.Close() runs here
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── defer in reverse order (nested resources) ───
-func nestedResources() error {
-	db, _ := sql.Open("postgres", dsn)
-	defer db.Close()  // runs LAST (opened first, closed last)
-
-	conn, _ := db.Conn(context.Background())
-	defer conn.Close()  // runs FIRST (opened last, closed first)
-
-	rows, _ := conn.QueryContext(context.Background(), "SELECT 1")
-	defer rows.Close()  // runs before conn.Close
-
-	// LIFO ensures rows → conn → db (inner to outer)
-	return nil
-}
-```
-::
-
-### `defer` in loops — the resource leak
-
-::code-wrapper{language="go"}
-```go
-// ❌ ANTI-PATTERN: defer in a loop — resources accumulate until function returns
-func processFilesBad(paths []string) error {
+func scanAllBad(paths []string) error {
 	for _, p := range paths {
 		f, err := os.Open(p)
 		if err != nil {
 			return err
 		}
-		defer f.Close()  // ALL files stay open until processFilesBad returns!
-		// With 10000 files → "too many open files" (EMFILE)
-		if err := process(f); err != nil {
-			return err
-		}
+		defer f.Close() // LEAK: stays open until scanAllBad finishes all 10,000 files!
 	}
 	return nil
 }
+```
+::
 
-// ✅ CORRECT: extract loop body into a function — defer runs per iteration
-func processFilesGood(paths []string) error {
-	for _, p := range paths {
-		if err := processOneFile(p); err != nil {
-			return err
-		}
-	}
-	return nil
-}
+**✅ Pro Fix** — Extract one iteration into a small helper function so `defer f.Close()` fires at the end of **every single file**:
 
-func processOneFile(path string) error {
+::code-wrapper{language="go"}
+```go
+func scanOne(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()  // runs when processOneFile returns — file closed per iteration
-	return process(f)
+	defer f.Close() // closes immediately when scanOne returns!
+	return consume(f)
 }
 ```
 ::
 
-### `defer` performance — open-coded defer
+**Why**: `defer` attaches to the enclosing *function frame*, never to a `for` block. Inside a loop over 10,000 files or HTTP responses, loop-deferred closes pile up on the heap and crash the process with `EMFILE (too many open files)` while disabling the compiler's open-coded defer optimization.
+
+## Panic Recovery Boundaries
+
+`recover()` stops an active panicking stack unwind **only when called directly inside a deferred function**:
 
 ::code-wrapper{language="go"}
 ```go
-// Go 1.14+ "open-coded defer" optimization:
-//   - If a function has ≤8 defers AND none are in loops
-//   - The compiler inlines the defer logic (no runtime deferproc call)
-//   - Cost drops from ~35ns to ~1-2ns per defer
-//
-// This means defer is now effectively free for the common case (a few
-// resource cleanups in a normal function). Don't avoid defer for perf
-// unless profiling shows it's a bottleneck (extremely rare).
-//
-// defer is still expensive when:
-//   - In a loop (accumulates, not open-coded)
-//   - In a function with >8 defers
-//   - The deferred function is dynamic (defer f where f is a variable)
-```
-::
-
-## Anonymous Functions and IIFEs
-
-::code-wrapper{language="go"}
-```go
-// Immediately-invoked function expression (IIFE):
-result := func(x int) int {
-	return x * 2
-}(5)  // 10
-
-// Use case: scoped computation without polluting the outer scope:
-func handler(w http.ResponseWriter, r *http.Request) {
-	// Parse and validate in an IIFE — keeps temp vars local:
-	input, err := func() (string, error) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			return "", err
+func runSafely(job func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("job panicked: %v", r)
 		}
-		return strings.TrimSpace(string(body)), nil
 	}()
-	if err != nil {
-		http.Error(w, err.Error(), 400)
-		return
-	}
-	_ = input
+	return job()
 }
-
-// Goroutine launch — the most common IIFE:
-go func() {
-	defer wg.Done()
-	// concurrent work
-}()
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use the functional options pattern (`WithPort(8080)`, `WithTimeout(...)`) for constructors with many optional parameters — it's more readable than a config struct with many nilable fields, and it's extensible (new options don't break existing callers).
-- **Idiom**: use named returns + `defer` for error decoration, timing, and panic recovery — this is the legitimate use of named returns. Don't use naked returns in long functions for readability.
-- **Performance**: `defer` is nearly free in Go 1.14+ for the open-coded case (≤8 defers, no loops). Don't avoid `defer f.Close()` for performance reasons — the safety is worth the ~1ns.
-- **Idiom**: pair every resource acquisition (`os.Open`, `sql.Open`, `os.Create`, `lock.Lock`) with a `defer` of the corresponding release — this is the #1 defer use case. Defers run in LIFO order, matching nested resource lifetimes.
-- **Safety**: `defer` runs on panic but NOT on `os.Exit` — never call `os.Exit` inside a function with cleanup defers. Return an error to `main` and call `os.Exit` there.
-- **Debug**: `defer` arguments are evaluated at defer time — `defer fmt.Println(i)` captures `i`'s current value. To capture the value at return time, use a closure: `defer func() { fmt.Println(i) }()`.
+- **Safety**: Always check the error *before* registering `defer`: write `resp, err := client.Do(req); if err != nil { return err }; defer resp.Body.Close()`. Putting `defer` before `if err != nil` panics with a nil-pointer dereference whenever `resp` is `nil`!
+- **Idiom**: When an option can fail validation (e.g., negative port or bad regex), define `type Option func(*Config) error` so `NewClient(opts ...Option) (*Client, error)` validates cleanly at startup instead of panicking.
+- **Debug**: Remember the timer rule: `defer recordLatency(time.Now())` works *only* if `recordLatency(start time.Time)` computes `time.Since(start)` *inside* `recordLatency`! Passing `time.Now()` captures the start timestamp eagerly at `defer` time — a classic neat Go idiom.
+- **Performance**: When forwarding a `[]T` slice into a variadic `fn(items...)`, Go passes the existing slice header directly without allocating a new backing array — just remember the callee can mutate elements of `items` unless it copies them!
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`defer` in a loop accumulates**: deferred calls don't run until the function returns — all resources stay open. Extract the loop body into a function.
-- **`defer` doesn't run on `os.Exit`**: `os.Exit(n)` terminates immediately, skipping all defers. Return errors to `main` and exit there.
-- **`defer` argument evaluation timing**: `defer f(i)` captures `i` at defer time; `defer func() { f(i) }()` captures `i` at run time. The difference matters when the variable changes between defer and return.
-- **Naked returns in long functions**: `return` with no values + named returns is opaque in 50+ line functions. Use explicit returns for readability.
-- **Closure capture by reference**: closures capture variables by reference, not by value. A loop variable captured by a closure sees the final value (pre-1.22). Pass as argument or shadow (`i := i`).
-- **`...` spread requires a slice**: `sum(nums...)` works with `nums` = `[]int`; `sum(5...)` is a compile error. The spread is for variadic calls only.
-- **Function types are distinct**: `func(int) int` and `func(int64) int` are different types — no implicit conversion. This matches Go's no-implicit-conversion rule.
-- **Multiple returns must be fully received**: `f, err := os.Open(...)` — both values must be used or explicitly discarded (`_`). `f := os.Open(...)` is a compile error.
-- **Variadic `nil` spread**: `sum(nil...)` where the slice is `[]int(nil)` — works (zero iterations). But `var s []int; sum(s...)` with a nil slice also works (range over nil slice = zero iterations).
-- **`defer` and `recover`**: `recover()` only works inside a deferred function. Calling `recover()` outside defer returns nil even during a panic. This is the only way to catch a panic.
+- **Gotcha (Receiver evaluation in `defer x.Method()`)**: If `Method` has a **value receiver** `(x T)`, `defer x.Method()` copies `x` immediately when `defer` runs; if `Method` has a **pointer receiver** `(x *T)`, `defer x.Method()` copies the pointer immediately and observes later field mutations on `*x`!
+- **Gotcha (`recover()` inside a nested helper fails)**: Calling `defer func() { helperThatCallsRecover() }()` works (one frame deep), whereas `defer recover()` directly (0 frames deep) or two nested calls deep does **not** catch the panic! Always follow the canonical `defer func() { if r := recover(); r != nil { ... } }()` pattern.
+- **Gotcha (Mutating variadic slices aliased by the caller)**: Inside `func logTags(tags ...string)`, `tags` may share backing memory with a slice the caller unpacked via `logTags(myTags...)`. Never sort or overwrite a variadic parameter slice in place without cloning (`slices.Clone(tags)`).
+- **Gotcha (Uncaught goroutine panics crash the whole binary)**: A `defer`/`recover()` in `main()` **cannot** catch a panic thrown inside a child `go func() { ... }()` goroutine — every background goroutine owns an independent call stack and must install its own recovery boundary if running untrusted plugins/jobs.
 
 ## 🧠 Quick Quiz
 
+What integer does `calc()` return? Trace every step carefully!
+
 ::code-wrapper{language="go"}
 ```go
-func f() (result int) {
-	defer func() { result *= 2 }()
-	defer func() { result += 10 }()
+func calc() (res int) {
+	defer func() { res *= 2 }()
+	defer func() { res += 10 }()
 	return 5
 }
 ```
 ::
 
-What does `f()` return?
-::
 <details>
 <summary>Answer</summary>
 
-`f()` returns **20**.
+`calc()` returns **`30`**.
 
-Execution order:
-1. `return 5` sets `result = 5`
-2. Defers run in LIFO order:
-   - First defer (registered second): `result += 10` → `result = 15`
-   - Second defer (registered first): `result *= 2` → `result = 30`
-
-Wait — that gives 30. Let me re-check.
-
-Actually:
-1. `return 5` → `result = 5`, then defers run:
-2. LIFO: the LAST registered defer runs first:
-   - `defer func() { result += 10 }()` was registered second, runs first → `result = 15`
-   - `defer func() { result *= 2 }()` was registered first, runs second → `result = 30`
-
-`f()` returns **30**.
-
-The key insight: `return 5` doesn't immediately return — it assigns 5 to the named return `result`, then deferred functions run (in LIFO order), and THEN the function returns with the modified `result`.
+Step-by-step execution on return:
+1. `return 5` writes `5` into the named return variable `res` (`res = 5`).
+2. Deferred functions execute in **LIFO (Last-In, First-Out)** order:
+   - The second registered defer runs first: `res += 10` turns `5` into **`15`**.
+   - The first registered defer runs next: `res *= 2` turns `15` into **`30`**.
+3. The function exits and hands `30` to the caller.
 
 </details>
 
 ## 📚 What's Next
 
-→ [06 — Control Flow](/go/06-control-flow) — `if`/`for`/`switch`/`select`, Go 1.22 loop scoping, labeled breaks, and the absence of `while`.
+→ [06 — Control Flow](/go/06-control-flow) — scoped `if` initializers, `for range` value-copy traps, fallthrough-free `switch` dispatch, labeled breaks, and Go 1.22 loop variable semantics.

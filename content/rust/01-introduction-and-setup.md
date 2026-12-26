@@ -7,13 +7,13 @@ tags: ["introduction", "setup"]
 
 # 01 — Introduction & Setup
 
-Save `fn main() { println!("{}", 2 + 3); }` in `main.rs`. Run `rustc main.rs`, then start the resulting executable. The braces reserve a place for the computed value. Change the expression and compile again.
+Rust compiles directly to native machine code with zero garbage collector and zero runtime memory overhead. Under the hood, `rustc` enforces memory lifetime and thread-safety rules before emitting LLVM machine instructions — turning C-style crashes (use-after-free, buffer overruns, data races) into clear compile-time errors. Professionals also pay close attention to **build profiles**, because debug and release binaries compile the exact same source code with different runtime checks and optimization passes.
 
-**Practice goal** · Compare debug assertions in two build profiles.
+**Practice goal** · Compare debug assertions and integer overflow behavior across debug and release build profiles.
 
 ## Quick prediction
 
-What happens here, and why?
+What happens here when you run `cargo run` versus `cargo run --release`, and why?
 
 ::code-wrapper{language="rust"}
 ```rust
@@ -24,137 +24,126 @@ println!("{}", cfg!(debug_assertions));
 <details>
 <summary>Check your reasoning</summary>
 
-Usually prints true in a development build. Profiles can override this setting.
+Prints `true` in a development build (`cargo run`) and `false` in a release build (`cargo run --release`). Build profiles control optimization level, debug symbols, and whether `debug_assertions` (including runtime integer overflow panics) are enabled.
 
 </details>
 
-Rust checks memory safety **at compile time**. There is no garbage collector, and most bugs that crash C programs (use-after-free, data races) become compile errors instead.
-
 ## Install the Toolchain
+
+`rustup` manages compiler versions (`stable`, `beta`, `nightly`) and cross-compilation targets, while `cargo` builds, tests, lints, and manages dependencies.
 
 ::code-wrapper{language="bash"}
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-rustc --version     # the compiler
-cargo --version     # build tool + package manager
-rustup update       # update to the newest stable
+rustc --version && cargo --version
+rustup update stable
 ```
 ::
 
-`rustup` manages toolchains (`stable`, `beta`, `nightly`) and cross-compile targets. `cargo` builds, tests and runs your code.
+## Your First Program & Deterministic Cleanup
 
-## Your First Program
+Unlike garbage-collected languages that free memory "sometime later", Rust frees heap memory deterministically at the exact closing brace `}` where its owner goes out of scope.
 
-::code-wrapper{language="rust" filename="main.rs"}
+::code-wrapper{language="rust"}
 ```rust
 fn main() {
     let v = vec![1, 2, 3];
-    println!("{v:?}");   // [1, 2, 3]
-}   // `v` is freed HERE — at the closing brace, not "later" by a GC
+    println!("{v:?}");
+} // `v`'s heap buffer is freed right here
 ```
 ::
+
+Compile and run a standalone file directly with `rustc` (for real projects, you will use `cargo`):
 
 ::code-wrapper{language="bash"}
 ```bash
-rustc main.rs && ./main      # produces ./main (or main.exe)
+rustc main.rs && ./main
 ```
 ::
 
-**Tricky**: the compiler stops many bugs before the program exists:
+If you free a value early and try to read it afterward, the compiler blocks the build before an executable can even be created:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
     let s = String::from("hi");
-    drop(s);              // free it now
-    println!("{s}");      // error[E0382]: borrow of moved value: `s`
+    drop(s);
+    println!("{s}"); // error[E0382]: borrow of moved value: `s`
 }
 ```
 ::
 
-In C this would compile and read freed memory. In Rust it does not compile.
+## Debug vs Release — Same Source, Different Runtime Rules
 
-## Debug vs Release — Same Code, Different Behavior
+Cargo provides two primary build profiles out of the box:
 
-::code-wrapper{language="bash"}
-```bash
-cargo build              # debug: fast compile, slow code, extra checks
-cargo build --release    # release: slow compile, fast code, fewer checks
+| Command | Profile | Compile Speed | Binary Speed | Overflow & `debug_assert!` |
+|---|---|---|---|---|
+| `cargo build` | `dev` (debug) | Fast (`opt-level = 0`) | Unoptimized | Panics immediately |
+| `cargo build --release` | `release` | Slower (`opt-level = 3`) | Native peak speed | Wraps two's-complement / stripped |
+
+If an overflow is visible at **compile time**, `rustc` rejects it in every profile:
+
+::code-wrapper{language="rust"}
+```rust
+fn main() {
+    let x: u8 = 250 + 10; // error: attempt to compute `250_u8 + 10_u8`, which would overflow
+    println!("{x}");
+}
 ```
 ::
 
-**Tricky**: integer overflow behaves differently in the two builds.
+**❌ Naive**: Relying on `+` with runtime inputs and assuming overflow always panics. In `cargo run` this panics; in `cargo run --release` it silently wraps `260` around to `4`!
+
+::code-wrapper{language="rust"}
+```rust
+fn main() {
+    let x: u8 = std::env::args().count() as u8 + 249; // 250 at runtime
+    println!("{}", x + 10); // debug: PANIC | release: prints 4
+}
+```
+::
+
+**✅ Pro**: State your exact overflow contract so debug and release behave identically:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
     let x: u8 = 250;
-    let y = x + 10;       // known at compile time → compile ERROR
-    println!("{y}");
+    println!("{:?}", x.checked_add(10));  // None (detects overflow)
+    println!("{}", x.saturating_add(10)); // 255  (clamps at max)
+    println!("{}", x.wrapping_add(10));   // 4    (explicit modular wrap)
 }
-// error: this arithmetic operation will overflow
-//        attempt to compute `250_u8 + 10_u8`, which would overflow
 ```
 ::
 
-If the value is only known at run time, the compiler cannot see it:
+Similarly, `debug_assert!` is stripped out completely in release builds unless overridden, whereas `assert!` always runs:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    // args().count() is 1 when run with no arguments → x = 250 at run time
-    let x: u8 = std::env::args().count() as u8 + 249;
-    let y = x + 10;
-    println!("{y}");
-}
-// cargo run            → panic: attempt to add with overflow
-// cargo run --release  → prints 4   (260 wraps around to 260 - 256)
-```
-::
-
-If you want one behavior everywhere, say so explicitly:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let x: u8 = 250;
-    println!("{}", x.wrapping_add(10));     // 4        — always wraps
-    println!("{:?}", x.checked_add(10));    // None     — always detects
-    println!("{}", x.saturating_add(10));   // 255      — always clamps
+    let count = 1;
+    debug_assert!(count > 0); // checked in debug, zero cost (removed) in release
+    assert!(count > 0);       // checked in BOTH debug and release
 }
 ```
 ::
 
-`debug_assert!` is also removed in release builds:
+## Pinning Toolchains & Editions
 
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let len = 0;
-    debug_assert!(len > 0, "len must be positive");   // panics in debug only
-    assert!(len > 0, "len must be positive");         // panics in BOTH
-}
-```
-::
+Drop a `rust-toolchain.toml` in your repository root so every developer laptop and CI runner automatically uses the exact same compiler and tools:
 
-## Pin the Toolchain
-
-::code-wrapper{language="toml" filename="rust-toolchain.toml"}
+::code-wrapper{language="toml"}
 ```toml
 [toolchain]
-channel = "1.82.0"
+channel = "1.85.0"
 components = ["rustfmt", "clippy"]
 ```
 ::
 
-With this file in the project, every `cargo` command uses exactly that version — on every machine and in CI.
+An **edition** (`2015`, `2018`, `2021`, `2024`) in `Cargo.toml` opts your crate into newer syntax and safety defaults without splitting the ecosystem — a 2024 crate links seamlessly with 2018 or 2021 dependencies:
 
-## Editions
-
-An **edition** (`2015`, `2018`, `2021`, `2024`) is set per crate in `Cargo.toml`. It changes some syntax rules, not the runtime. A 2015 crate and a 2024 crate link together fine.
-
-::code-wrapper{language="toml" filename="Cargo.toml"}
+::code-wrapper{language="toml"}
 ```toml
 [package]
 name = "hello"
@@ -165,28 +154,28 @@ edition = "2024"
 
 ## 💡 Tips & Tricks
 
-- **Tooling** — `rustup doc --std` opens the standard library docs offline.
-- **Tooling** — `cargo clippy` is a linter that catches hundreds of common mistakes. Run it often.
-- **Tooling** — `cargo fmt` formats code the standard way. No style debates.
-- **Debug** — `cargo build --timings` shows which crates are slow to compile.
-- **Idiom** — commit `rust-toolchain.toml` and `Cargo.lock` for apps so everyone builds the same thing.
+- **Tooling**: Run `rustup doc --std` to open the full standard library documentation offline in your browser.
+- **Safety**: Run `cargo clippy` continuously — it flags hundreds of subtle performance, correctness, and style bugs before code review.
+- **Idiom**: Format every save with `cargo fmt` so diffs stay clean and style debates disappear.
+- **Debug**: Run `cargo build --timings` to generate an HTML waterfall chart showing which crates bottleneck your compile times.
+- **Reproducibility**: Commit `rust-toolchain.toml` and `Cargo.lock` for binary applications so local and CI builds match bit-for-bit.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Overflow** — debug builds panic on overflow; release builds wrap silently. Use `checked_*`, `wrapping_*` or `saturating_*` when it matters.
-- **Overflow** — if both values are constants, overflow is a **compile error**, not a panic.
-- **Assertions** — `debug_assert!` does nothing in release builds.
-- **Portability** — `usize` is 64-bit on most PCs but 32-bit on `wasm32`. `usize::MAX` differs per target.
-- **Cache** — after a toolchain upgrade, strange build errors are often fixed by `cargo clean`.
+- **Safety**: `+`, `-`, and `*` panic on overflow in debug builds but silently wrap in release builds. Always use `checked_*`, `saturating_*`, or `wrapping_*` for untrusted arithmetic.
+- **Compile-time folding**: Constant expressions like `255u8 + 1` fail to compile outright rather than waiting to panic or wrap at runtime.
+- **Side effects in assertions**: Never put stateful work inside `debug_assert!(queue.pop().is_some())` — in `--release`, the entire expression disappears and `pop()` is never called!
+- **Portability**: `usize` is 8 bytes on 64-bit servers (`x86_64`/`aarch64`) but 4 bytes on `wasm32`. Never assume `usize` holds 64-bit timestamps or file offsets on every target.
+- **Build cache**: If a toolchain update produces cryptic linker errors, run `cargo clean` to wipe stale artifacts in `target/`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-CI runs `cargo test`, then ships `cargo build --release`. Tests pass, but production shows wrong totals. Why?
+CI runs `cargo test`, passes green, and deploys `cargo build --release`. In production, a user's balance wraps from `$42,949,672.90` down to `$0.04`. Why didn't tests catch it?
 
 ::code-wrapper{language="rust"}
 ```rust
-fn add_points(total: u32, delta: u32) -> u32 {
-    total + delta
+pub fn credit_cents(balance: u32, deposit: u32) -> u32 {
+    balance + deposit
 }
 ```
 ::
@@ -194,24 +183,18 @@ fn add_points(total: u32, delta: u32) -> u32 {
 <details>
 <summary>Answer</summary>
 
-`cargo test` uses the **debug** profile, where overflow panics. The shipped binary uses **release**, where `total + delta` silently wraps to a small number. The tests never ran the code the way production runs it.
+`cargo test` compiles with the **debug** profile, where `u32` overflow panics (and no test happened to hit `u32::MAX`, `4_294_967_295` cents). Production runs the **release** profile, where `balance + deposit` silently wraps modulo $2^{32}$ without panicking.
 
-Fix: make the behavior explicit so it is the same in every profile:
+Fix: use wider integer types (`u64` or `i64` for minor currency units) **and** return an explicit `Option` or `Result` via `checked_add`:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn add_points(total: u32, delta: u32) -> Option<u32> {
-    total.checked_add(delta)
+pub fn credit_cents(balance: u64, deposit: u64) -> Option<u64> {
+    balance.checked_add(deposit)
 }
 ```
 ::
 
-Or test the release profile too: `cargo test --release`.
+Also run `cargo test --release` in CI for arithmetic-heavy crates.
 
 </details>
-
-## Summary
-
-Rust moves safety checks to compile time. Learn the difference between debug and release builds early — overflow and `debug_assert!` behave differently in each.
-
-Next: Hello World & Cargo.

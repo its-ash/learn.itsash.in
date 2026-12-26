@@ -7,184 +7,155 @@ tags: ["preprocessors", "build", "tools"]
 
 # 21 — Preprocessors & Build Tools: Sass, PostCSS, Vite & CSS Modules
 
-**Practice goal** · Compare development and minified output for a mixed-unit width.
+Now that native CSS ships variables, nesting, `calc()`, and `color-mix()`, why do production apps still run CSS build pipelines? Because **author-time ergonomics** and **delivery optimization** happen at two completely different moments: bundlers like Vite and Lightning CSS hash class names into collision-free CSS Modules, lower bleeding-edge syntax to match your `browserslist`, and tree-shake dead bytes before shipping a single compressed file over the wire. A pro knows the exact boundary between **compile-time constants** (erased before the browser ever sees a byte) and **runtime CSS custom properties** (alive in the DOM cascade).
+
+**Practice goal** · Choose the right build-time vs runtime CSS tool and avoid compile-time scoping traps.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+What happens if a broken minifier or Sass expression strips the spaces around `-` inside `calc(100%-2rem)`?
 
 ::code-wrapper{language="css"}
 ```css
-.box { width: calc(100% - 2rem); }
+.panel-broken { inline-size: calc(100%-2rem); }
+.panel-valid  { inline-size: calc(100% - 2rem); }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Survives native CSS processing. Removing spaces around subtraction can invalidate the expression.
+**`.panel-broken` becomes invalid CSS and is dropped!** Because CSS dimension units can contain hyphens (like custom `--` tokens or vendor units), the CSS tokenizer lexes `100%-2rem` without spaces as a percentage immediately followed by a negative number (`-2rem`) with no operator in between. Whitespace around `+` and `-` inside `calc()` is mandatory in the CSS spec.
 
 </details>
 
-Sass extends CSS with compile-time variables, nesting, mixins, and loops. PostCSS transforms standard CSS with plugins. CSS Modules scope class names per file. The modern pipeline: CSS variables (runtime) + a build tool (Vite) + PostCSS (prefixes/minify). Add Sass only if you need mixins/loops.
+## Modern Tooling Landscape — What Does What?
 
-## Sass (SCSS) — variables, nesting, mixins, loops
+Each tool in a modern frontend stack operates at a distinct stage of the CSS lifecycle:
 
-::code-wrapper{language="scss"}
-```scss
-$primary: #3498db;   // compile-time constant → becomes #3498db in the output. Not runtime.
-$spacing: 1rem;
+| Tool | Lifecycle Stage | Primary Job Today | When You Need It |
+| :--- | :--- | :--- | :--- |
+| **Native Custom Properties** | Browser Runtime | Live theming, `@media` / JS reactivity, DOM inheritance | Always — your primary token layer |
+| **Lightning CSS / PostCSS** | Build Transform | Syntax lowering, `browserslist` prefixing, minification | Every production build (built into Vite) |
+| **CSS Modules** (`.module.css`) | Build Bundler | Hashes `.btn` → `._btn_a8f2c_1` for file-local isolation | Component apps (React / Solid / Preact) |
+| **Sass (`dart-sass`)** | Pre-CSS Compile | `@for` codegen loops, complex `@mixin` AST templates | Legacy codebases or static utility generation |
 
-.card {
-  padding: $spacing;
-  &__title { font-size: 1.5rem; color: $primary; }   // BEM with nesting
-  &--featured { border-color: $primary; }
-}
+## The Compile-Time vs Runtime Variable Trap
 
-@mixin flex-center { display: flex; align-items: center; justify-content: center; }
-.hero { @include flex-center; min-height: 100vh; }
+Sass `$variables` vanish during `npm run build` — they have zero awareness of the DOM, viewport width, or dark-mode toggles.
 
-@function rem($px) { @return $px / 16px * 1rem; }   // build-time function
-.title { font-size: rem(24px); }                   // → 1.5rem
+**❌ Naive — Reassigning a Sass `$variable` inside `@media` or `[data-theme]`**:
 
-@for $i from 1 through 12 { .col-#{$i} { width: ($i / 12) * 100%; } }  // loop → 12 classes
+::code-wrapper{language="css"}
+```css
+/* SCSS input: $accent is lexically scoped to the @media block at build time! */
+/* $accent: blue; @media (width < 48rem) { $accent: red; } .btn { background: $accent; } */
+
+/* Actual compiled CSS sent to the browser — red completely disappeared: */
+.btn { background: blue; }
 ```
 ::
 
-## `@use` (modern) vs `@import` (deprecated)
+**✅ Pro — Runtime CSS custom properties for anything responsive or themeable**:
 
-::code-wrapper{language="scss"}
-```scss
-// _variables.scss
-$primary: #3498db;
-
-// main.scss
-@use 'variables' as *;   // imports $primary into scope. Scoped, loads once.
-// or
-@use 'variables';        // access as variables.$primary (namespaced)
-
-// _index.scss (barrel)
-@forward 'variables';
-@forward 'mixins';
+::code-wrapper{language="css"}
+```css
+:root { --accent: oklch(0.58 0.2 250); }
+@media (width < 48rem) { :root { --accent: oklch(0.6 0.22 25); } }
+.btn { background: var(--accent); }
 ```
 ::
 
-## The Sass-vs-CSS-Variables Trap — compile-time ≠ runtime
+**Why**: Sass evaluates variables lexically on the server during compilation without knowing the user's screen size, so `$accent` outside the `@media` block resolves to `blue` and emits zero media query rules. Native `--accent` lives inside the browser's cascade and updates dynamically on resize or theme switch.
 
-### Anti-pattern: Sass variable in @media can't change
+## Modern Sass Modules: `@use` & `@forward` (Never `@import`)
 
-::code-wrapper{language="scss"}
-```scss
-// ❌ Sass variables are COMPILE-TIME. $primary: red inside @media changes it only within that
-// block's scope. By the time .button is compiled, $primary is blue (the main-scope value).
-$primary: blue;
-@media (max-width: 768px) { $primary: red; }  // scoped to the @media block, doesn't persist
-.button { background: $primary; }  // → background: blue; (no media query, no change)
-```
-::
-
-::code-wrapper{language="scss"}
-```scss
-// ✓ CSS variables are RUNTIME — they respond to @media at runtime.
-:root { --primary: blue; }
-@media (max-width: 768px) { :root { --primary: red; } }
-.button { background: var(--primary); }  // blue desktop, red mobile — at runtime
-```
-::
-
-## PostCSS — the plugin pipeline
+Dart Sass officially deprecated `@import` (and is removing it in Dart Sass 3.0) because it dumped variables into one polluted global namespace and re-executed files on every import. If you maintain SCSS, use explicit namespaced `@use`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// postcss.config.js
-module.exports = {
-  plugins: [
-    require('autoprefixer'),                      // vendor prefixes (browserslist-driven)
-    require('postcss-preset-env')({ stage: 2 }),  // future CSS → today's CSS
-    require('cssnano')({ preset: 'default' }),     // minify
-  ],
-};
-```
-::
-
-## Vite — the modern build tool
-
-::code-wrapper{language="javascript"}
-```javascript
-// vite.config.js — handles CSS/SCSS/PostCSS out of the box.
+// vite.config.js — inject shared SCSS tokens cleanly using modern @use
 export default {
   css: {
+    transformer: 'lightningcss',
     preprocessorOptions: {
-      scss: { additionalData: `@use "variables" as *;` },  // auto-import for every SCSS file
+      scss: { additionalData: '@use "@/styles/tokens" as *;\n' },
     },
   },
 };
 ```
 ::
 
-## CSS Modules — scoped class names
+## CSS Modules — Zero-Runtime Scoped Classes
+
+CSS Modules compile standard `.module.css` files into deterministic hashed class names at build time — giving you strict component encapsulation with **zero JavaScript runtime overhead**:
 
 ::code-wrapper{language="css"}
 ```css
-/* Button.module.css — class names are scoped to this file (compiled to unique names). */
-.btn { padding: 0.5rem 1rem; }
-.primary { background: blue; }
+/* Card.module.css */
+.card { padding: 1.25rem; border-radius: 12px; }
+.card :global(.prose) { line-height: 1.65; } /* opt out of hashing for inner Markdown */
 ```
 ::
 
 ::code-wrapper{language="javascript"}
 ```javascript
-import styles from './Button.module.css';
-<button className={`${styles.btn} ${styles.primary}`}>Click</button>
-// Compiled: class="Button_btn__3a2f1 Button_primary__9b1c4" — no collisions, no BEM needed.
+import styles from './Card.module.css';
+export const Card = ({ children }) => <article className={styles.card}>{children}</article>;
 ```
 ::
 
-## When to Use What
+## PostCSS Pipeline Configuration
 
-::code-wrapper{language="text"}
-```text
-Tool             Use for
-CSS variables     Runtime theming, JS-accessible, @media-responsive
-Sass variables    Build-time math, loops, mixins (compiled away)
-PostCSS           Prefixes, future CSS, minification, Tailwind
-CSS Modules       Scoped component styles (React)
-Tailwind          Utility-first design system
-Vite              Dev server + bundling (modern default)
+When using PostCSS (for Tailwind or custom AST plugins), plugin array order runs **top-to-bottom**:
+
+::code-wrapper{language="javascript"}
+```javascript
+// postcss.config.mjs
+export default {
+  plugins: {
+    '@tailwindcss/postcss': {},
+    autoprefixer: {},
+  },
+};
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: CSS variables for theming (runtime, JS-accessible, @media-responsive) + Sass variables for build-time math/mixins — they're complementary. `--primary` changes at runtime; `$breakpoint` is a compile-time constant for loops.
-- **Idiom**: `@use` (not `@import`) in modern Sass — `@import` is deprecated (pollutes global scope, loads multiple times). `@use` is scoped and loads once. `@forward` re-exports from a barrel.
-- **Idiom**: PostCSS for prefixes + minification (Autoprefixer + cssnano) — configure once, forget. Vite/webpack integrate it.
-- **Idiom**: CSS Modules for scoped component styles in React — `import styles from './X.module.css'` gives locally-scoped names (no collisions, no BEM). For Vue, use `<style scoped>`.
-- **Idiom**: Vite for new projects — handles CSS/SCSS/PostCSS out of the box, native ES modules in dev (instant startup), Rollup for production. Faster and simpler than webpack.
+- **Performance**: Switch Vite's CSS engine to **Lightning CSS** (`css: { transformer: 'lightningcss' }` + `build: { cssMinify: 'lightningcss' }`) for Rust-speed prefixing, modern `oklch()` / nesting lowering, and smaller minified bundles than PostCSS + `cssnano`.
+- **Idiom**: Skip Sass entirely on greenfield projects unless you genuinely generate static class grids via loops — native CSS nesting, `@layer`, `calc()`, and `color-mix()` cover 95% of classic SCSS use cases with faster builds.
+- **Clarity**: In CSS Modules, use camelCase class names (`.cardHeader`) or enable `localsConvention: 'camelCaseOnly'` in Vite so `styles.cardHeader` reads cleanly in JSX without bracket notation (`styles['card-header']`).
+- **Safety**: Bridge Sass build math into CSS custom properties explicitly with `#{...}` interpolation (`--grid-cols: #{$cols};`) because Sass treats custom property values as raw unparsed strings by default.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Sass `@import` is deprecated**: use `@use`/`@forward`. `@import` pollutes the global namespace and loads files multiple times.
-- **Sass variables are compile-time**: `$primary: blue` becomes `blue` in the compiled CSS — can't change at runtime or per media query. Use CSS variables (`--primary`) for runtime theming.
-- **`@use` namespaces by default**: `@use 'variables'` → `variables.$primary`. Use `@use 'variables' as *` for no namespace, or `as v` for a short one.
-- **CSS Modules need a framework**: they work via the bundler (React/Vue/Next.js). A plain `.html` file can't use them (no scoping mechanism).
-- **`@apply` in Tailwind couples CSS to Tailwind**: `@apply mt-4;` makes your CSS dependent on Tailwind's utilities. Use sparingly; prefer composing in JSX/HTML.
-- **webpack loaders execute right-to-left**: `['style-loader', 'css-loader', 'postcss-loader', 'sass-loader']` → sass-loader first (SCSS→CSS), then postcss-loader, then css-loader, then style-loader (inject).
-- **Minification can break dynamic class names**: aggressive minification that removes "unused" CSS can misidentify JS-generated classes. Configure PurgeCSS/Tailwind safelist carefully.
+- **Pure Tag Selectors Leak Out of CSS Modules**: CSS Modules **only** hash class (`.btn`) and ID (`#hero`) names! Writing a bare tag selector like `button { border: 0; }` inside `Modal.module.css` compiles to a **global** `button { border: 0; }` rule that hits every button in your entire app! Always anchor rules to a local class (`.modal button`).
+- **Sass `rgb()` / `min()` / `max()` Collisions**: Older SCSS expressions like `max(100px, $w)` or `hsl($h, 50%, 50%)` can be hijacked by Sass's own built-in functions at compile time instead of emitting native CSS `max(20vw, 12rem)` when units match. Use capital or interpolated CSS functions or pure `.css` files for dynamic math.
+- **Webpack Loader Execution Order Is Reversed**: Unlike PostCSS plugins (top-to-bottom), webpack `use: ['style-loader', 'css-loader', 'postcss-loader', 'sass-loader']` executes **right-to-left** (`sass` → `postcss` → `css` → `style`). Putting `postcss-loader` *after* `sass-loader` crashes when PostCSS chokes on uncompiled SCSS syntax.
+- **Unsafe `cssnano` Optimizations**: Aggressive `cssnano` presets (`preset: 'advanced'`) rewrite `z-index` integers and merge `@keyframes` names across files, breaking stacking order across portals and micro-frontends. Always stick to `preset: 'default'` or Lightning CSS.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-::code-wrapper{language="scss"}
-```scss
-$primary: blue;
-@media (max-width: 768px) { $primary: red; }
-.button { background: $primary; }
+An engineer wrote `Alert.module.css` for a single React notification toast, imported it, and suddenly every `<h2>` heading across the entire marketing website shrunk to `0.875rem`. Why?
+
+::code-wrapper{language="css"}
+```css
+/* Alert.module.css */
+.alert {
+  padding: 0.75rem 1rem;
+  border-radius: 8px;
+}
+h2 {
+  font-size: 0.875rem;
+  margin: 0;
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Sass variables are **compile-time**. `$primary: red` inside the `@media` block changes the variable only within that block's scope. By the time `.button { background: $primary; }` is compiled, `$primary` is `blue` (the main-scope value). The compiled CSS is `background: blue;` with no media query — the red never applies. Sass variables can't change at runtime or per viewport. Fix: use CSS variables — `:root { --primary: blue; }` + `@media (max-width: 768px) { :root { --primary: red; } }` + `background: var(--primary)`. CSS variables are runtime and @media-responsive.
+CSS Modules only hash **class and ID selectors** (`.alert` becomes `._alert_19x2a_1`), leaving bare element selectors like `h2` **100% global** in the bundled stylesheet! As soon as `Alert.module.css` is imported anywhere in the bundle, `h2 { font-size: 0.875rem; }` applies to every `<h2>` on the page. Fix: use a local class (`.title`) or nest/qualify it under a local class (`.alert h2 { ... }`) so the hashed parent class scopes the rule.
 
 </details>

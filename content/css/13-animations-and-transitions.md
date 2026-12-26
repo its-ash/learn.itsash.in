@@ -7,121 +7,127 @@ tags: ["animations", "transitions"]
 
 # 13 — Animations & Transitions: The Compositor Pipeline
 
+Every 60Hz or 120Hz frame gives the browser just `16.6ms` (or `8.3ms`) to walk four rendering stages: **Style → Layout → Paint → Composite**. When you animate geometric layout properties like `width`, `height`, `top`, or `margin`, you force the main CPU thread to recalculate neighbor geometry and re-rasterize pixels on every single tick—dropping frames whenever JavaScript is busy. Pros restrict continuous motion to **compositor-only properties** (`transform`, `translate`, `scale`, `rotate`, `opacity`, `clip-path`) so the GPU slides pre-painted textures smoothly even while the main thread is blocked.
+
 **Practice goal** · Start three loaders at different points in the same cycle.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+At `t = 0s` when the page first renders, where is `.dot-2` in its `2s` pulse cycle?
 
 ::code-wrapper{language="css"}
 ```css
-.badge { animation-delay: -1s; }
+.dot-2 { animation: pulse 2s ease-in-out -1s infinite; }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Starts halfway through a two-second animation. Negative delay advances its timeline.
+**Already 50% (`1s`) through the animation immediately on mount!** A negative `animation-delay` (`-1s`) fast-forwards the animation clock as if it started 1 second prior to page load. Using `-0s`, `-0.33s`, and `-0.66s` across three loading dots staggers them cleanly from frame zero without an awkward initial pause.
 
 </details>
 
-The render pipeline is: style → layout → paint → composite. Animating `transform` and `opacity` skips layout and paint — they're compositor-only (GPU). Animating `width`/`height`/`top`/`left` triggers layout *every frame* → janky. This is the single most important performance rule in CSS.
+## The Render Pipeline Cost Table
 
-## Transitions — smooth property interpolation
+| CSS Property | Pipeline Stages Triggered | Runs Off Main Thread? | Verdict |
+| :--- | :--- | :--- | :--- |
+| `transform` (`translate`, `scale`, `rotate`) | **Composite only** | **Yes (GPU)** | Default for movement & scaling |
+| `opacity` | **Composite only** | **Yes (GPU)** | Default for fades & cross-dissolves |
+| `clip-path`, `filter` | Composite / GPU shader | Mostly (expensive on huge areas) | Great for reveals; avoid huge blurs |
+| `background-color`, `color`, `outline-color` | Paint + Composite | No | Fine for short `<200ms` UI state shifts |
+| `width`, `height`, `top`, `left`, `padding`, `margin` | **Layout + Paint + Composite** | **No (CPU reflow!)** | Avoid; causes scroll/JS jank & CLS |
+
+## Transitions & Physics-Tuned Easing
+
+Never use `transition: all`—it animates unintended properties (like `padding` or `outline-offset` during responsive resize or focus) and wastes style-diff checks. Name explicit properties and tune curves by direction:
+
+- **Entrances / UI responses (`ease-out`)**: Start fast so the click feels immediate, decelerate gently into place (`cubic-bezier(0.16, 1, 0.3, 1)`). Never use `ease-in` on interactive responses—it feels sluggish at the moment of click!
+- **Spring overshoot**: A `y` control point `> 1` (`cubic-bezier(0.34, 1.56, 0.64, 1)`) overshoots 100% slightly before settling back.
+- **Exits**: Make exits ~30% shorter than entrances (`150ms` out vs `220ms` in) so dismissed UI clears out of the user's way briskly.
 
 ::code-wrapper{language="css"}
 ```css
-.button {
-  background: blue;
-  transition: background 0.3s ease, transform 0.2s ease;  /* list SPECIFIC properties */
+.toast {
+  transition:
+    translate 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 180ms ease-out;
 }
-.button:hover { background: darkblue; transform: scale(1.05); }
-/* ⚠️ transition: all is a footgun — animates unexpected properties (background-image, etc.) */
 ```
 ::
 
-## Timing Functions — `cubic-bezier` for overshoot
+## Solving the `height: 0 → auto` Accordion Trap
+
+Historically, `height: 0` to `height: auto` failed to transition because `auto` wasn't an interpolable length, tempting developers to hardcode `max-height: 999px` (which breaks timing because `800px` of invisible dead space eats 80% of the duration!).
+
+### ❌ Naive: Hardcoded `max-height` or `height` Layout Thrash
 
 ::code-wrapper{language="css"}
 ```css
-:root {
-  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);  /* y>1 → overshoots target, settles (bounce) */
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);         /* fast start, slow settle */
+.panel { max-height: 0; overflow: hidden; transition: max-height 400ms ease; }
+.panel.open { max-height: 1000px; } /* ❌ delayed close + per-frame CPU layout reflow */
+```
+::
+
+### ✅ Pro Pattern A: `grid-template-rows: 0fr → 1fr` (Exact Auto Height)
+
+::code-wrapper{language="css"}
+```css
+.accordion { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 240ms ease-out; }
+.accordion.open { grid-template-rows: 1fr; }
+.accordion > .inner { overflow: hidden; } /* required: allows 0fr track minimum to collapse to 0! */
+```
+::
+
+### ✅ Pro Pattern B: Modern `interpolate-size: allow-keywords` (Progressive Enhancement)
+
+::code-wrapper{language="css"}
+```css
+:root { interpolate-size: allow-keywords; } /* enables native height: 0 <-> auto transitions */
+```
+::
+
+**Why**: The `0fr → 1fr` grid wrapper works across all modern evergreen browsers today with exact content timing; just remember `.inner { overflow: hidden }` (without it, `min-height: auto` prevents the `0fr` row from collapsing below content).
+
+## Animating From `display: none` (`@starting-style` & `allow-discrete`)
+
+Previously, toggling a popover or dialog from `display: none` to `display: block` skipped entry transitions because the element had no prior computed style frame, and skipped exit transitions because `display: none` hid it on frame 1. Modern CSS solves both natively:
+
+::code-wrapper{language="css"}
+```css
+dialog {
+  opacity: 0;
+  translate: 0 8px;
+  transition: opacity 200ms ease-out, translate 200ms ease-out,
+              display 200ms allow-discrete, overlay 200ms allow-discrete;
 }
-.modal { transition: transform 0.3s var(--ease-spring); }
-/* steps(n, start|end): discrete steps — sprite animation, loading bars */
-.sprite { transition: background-position 0.5s steps(8, end); }
+dialog[open] {
+  opacity: 1;
+  translate: 0 0;
+  @starting-style { opacity: 0; translate: 0 8px; } /* initial frame when entering from display:none */
+}
 ```
 ::
 
-## The Performance Rule — compositor-only properties
+## `@keyframes`, Fill Modes & `will-change` Discipline
 
-::code-wrapper{language="text"}
-```text
-Property          Cost              Animate?
-transform         Compositor (GPU)  ✅ 60fps
-opacity           Compositor (GPU)  ✅ 60fps
-filter            Compositor (mostly) ✅
-color/bg-color    Paint             ⚠️ OK
-box-shadow        Paint             ⚠️ (use pseudo-element opacity instead)
-width/height      Layout            ❌ expensive
-top/left/margin   Layout            ❌ expensive
-```
-::
-
-### Anti-pattern: animating height triggers layout
+Without `animation-fill-mode: forwards` (or `both`), an element snaps abruptly back to its pre-animation CSS the instant a one-shot `@keyframes` sequence ends:
 
 ::code-wrapper{language="css"}
 ```css
-/* ❌ height triggers layout every frame → janky. And height:auto can't interpolate (auto isn't a length). */
-.menu { height: 0; overflow: hidden; transition: height 0.3s ease; }
-.menu.open { height: 200px; }  /* fixed value — breaks if content changes */
+@keyframes fade-up {
+  from { opacity: 0; translate: 0 12px; }
+  to   { opacity: 1; translate: 0 0; }
+}
+.hero-card { animation: fade-up 280ms cubic-bezier(0.16, 1, 0.3, 1) 80ms both; }
 ```
 ::
 
-::code-wrapper{language="css"}
-```css
-/* ✓ transform: scaleY (compositor-only, GPU, no layout). transform-origin: top anchors it. */
-.menu { transform: scaleY(0); transform-origin: block-start; transition: transform 0.3s ease; }
-.menu.open { transform: scaleY(1); }
+Here `both` applies the `from` keyframe (`opacity: 0`) *during* the `80ms` delay (preventing a flash of visible card before the delay finishes) and retains `to` (`forwards`) afterward.
 
-/* ✓ grid-template-rows: 0fr → 1fr (animates to content height, interpolable, fits any content) */
-.menu-wrap { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.3s ease; }
-.menu-wrap.open { grid-template-rows: 1fr; }
-.menu { overflow: hidden; }  /* clip the collapsing content */
-/* Browser support: grid-template-rows 0fr↔1fr transition: Chrome 107+, Safari 16+, Firefox 66+. */
-```
-::
+## Respecting `prefers-reduced-motion` Without Removing Feedback
 
-## `@keyframes` Animations
-
-::code-wrapper{language="css"}
-```css
-@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
-
-.spinner { animation: spin 1s linear infinite; }
-.pulse { animation: pulse 2s ease-in-out infinite; }
-
-/* animation: name duration timing-function delay iteration-count direction fill-mode play-state */
-/* animation-fill-mode: forwards → retains the END state after the animation (default: none → snaps back) */
-/* negative animation-delay: -1s on a 2s animation starts it at the 1s mark (already halfway) → staggered */
-```
-::
-
-## `will-change` — the GPU hint (use sparingly)
-
-::code-wrapper{language="css"}
-```css
-.modal { will-change: transform, opacity; }  /* hint: promote to a GPU layer NOW */
-.modal.closed { will-change: auto; }          /* remove after → frees GPU memory */
-/* ⚠️ Each will-change element gets a GPU layer (RAM). * { will-change: transform; } = OOM on mobile. */
-/* Add will-change just before the animation, remove after. Never leave it permanently. */
-```
-::
-
-## `prefers-reduced-motion` — mandatory accessibility
+Users with vestibular disorders get physically dizzy from sweeping spatial translations, zooms, and parallax—not from subtle color or opacity state changes. Avoid nuclear `* { transition: none !important }` rules that strip helpful visual confirmation; instead replace spatial motion with a fast, gentle cross-fade:
 
 ::code-wrapper{language="css"}
 ```css
@@ -129,43 +135,45 @@ top/left/margin   Layout            ❌ expensive
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+  .toast, dialog { translate: none !important; transition: opacity 150ms linear; }
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: `cubic-bezier(0.34, 1.56, 0.64, 1)` for overshoot/bounce — the y-value >1 makes the animation go past the target and settle. Playful, spring-like.
-- **Idiom**: `animation-fill-mode: forwards` (or `both`) to retain the end state — without it, the element snaps back to pre-animation state. `both` also applies the start state during the delay.
-- **Idiom**: negative `animation-delay` for staggered animations that appear already in progress — `animation-delay: -1s` on a 2s animation starts it halfway through.
-- **Idiom**: `steps(8)` for sprite-sheet animation — 8 discrete steps cycle through a sprite sheet, the classic CSS sprite technique.
-- **Idiom**: animate `transform`/`opacity` (GPU), never `width`/`height`/`top`/`left` (layout). `transform: translateX()` for position, `scale()` for size.
+- **Performance**: Prefer individual transform properties (`translate`, `scale`, `rotate`) so hover `scale: 1.03` doesn't accidentally overwrite an entry `translate: 0 4px` the way monolithic `transform` shorthands do.
+- **Idiom**: Use `animation-fill-mode: both` whenever pairing a one-shot entrance `@keyframes` with a positive `animation-delay` so the element doesn't flash visible before its delay expires.
+- **Performance**: Treat `will-change: transform` like surgical anesthesia—apply it right before complex interactive drags, never globally (`* { will-change: transform }`), because every promoted layer allocates dedicated GPU VRAM textures and can crash mobile tabs.
+- **Accessibility**: Keep UI transitions crisp (`150ms–260ms`); transitions over `400ms` make power users wait for software instead of software keeping up with their hands.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`transition: all` is a footgun**: animates every property change, including non-interpolable ones (`background-image`). List specific properties.
-- **`transition` doesn't work on `display`**: `display: none → block` can't transition. Use `opacity` + `visibility`, or a transform.
-- **`height: auto` can't transition**: `auto` isn't a length → not interpolable. Use `transform: scaleY()` or `grid-template-rows: 0fr → 1fr`.
-- **`animation-fill-mode: none` (default) snaps back**: after the animation, the element returns to its pre-animation state. Use `forwards` to keep the end state.
-- **`will-change` on too many elements wastes memory**: each gets a GPU layer. Use only for elements about to animate, remove after.
-- **`@keyframes` without `from`/`0%` uses the element's current state**: if you only specify `to { }`, the animation starts from the computed style. Useful for "animate to this state."
-- **`transition` reverses from the current point**: if a property changes and changes back mid-transition, the transition reverses from the current (mid-animation) state, not the start.
+- **`grid-template-rows: 0fr` fails without `.inner { overflow: hidden }`**: Because grid items default to `min-height: auto`, a direct child without `overflow: hidden` (or `min-height: 0`) refuses to collapse below its text height even at `0fr`.
+- **`animation-fill-mode: forwards` overrides normal hover rules!**: In the CSS cascade, active/filled `@keyframes` declarations sit *above* normal author rules—so if an entrance animation ends with `scale: 1` + `forwards`, a later `.card:hover { scale: 1.05 }` is **completely ignored**! Use a `@starting-style` transition for interactive elements instead, or omit `scale` from the `to` keyframe.
+- **`will-change` creates a stacking context**: Adding `will-change: transform` or `will-change: opacity` immediately changes z-index layering and traps `position: fixed` descendants inside that element.
+- **Subpixel blur on odd dimensions**: Scaling or translating text by fractional percentages (`translate: -50% -50%` on a `101px` box) can land glyphs on half-pixels; prefer Flexbox/Grid `place-items: center` for centering crisp text.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does `.btn:hover` **never scale up** after `.btn`'s entrance animation finishes?
 
 ::code-wrapper{language="css"}
 ```css
-.menu { height: 0; overflow: hidden; transition: height 0.3s ease; }
-.menu.open { height: 200px; }
+@keyframes pop-in {
+  from { opacity: 0; transform: scale(0.9); }
+  to   { opacity: 1; transform: scale(1); }
+}
+.btn { animation: pop-in 250ms ease-out forwards; transition: transform 150ms ease-out; }
+.btn:hover { transform: scale(1.06); }
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Animating `height` triggers **layout** every frame — the browser recomputes the layout of `.menu` and all descendants. On mobile (slower CPUs), this drops frames → janky. Also, `height: 200px` is a fixed value — if the content changes, it breaks, and `height: auto` can't transition (auto isn't interpolable). Fix: `transform: scaleY(0)` → `scaleY(1)` (compositor-only, GPU, 60fps) or `grid-template-rows: 0fr → 1fr` (animates to content height, interpolable). The lesson: never animate `width`/`height`/`top`/`left` — use `transform` or `grid-template`.
+In the CSS Cascade origin order, **active animations (including ones persisted by `animation-fill-mode: forwards`) beat all normal author rules**, regardless of selector specificity! Because `pop-in` holds `transform: scale(1)` indefinitely via `forwards`, `.btn:hover { transform: scale(1.06) }` loses the cascade forever. Fix it by replacing `@keyframes` + `forwards` with `@starting-style` + `transition`, by animating the individual `scale` property consistently, or by omitting `transform: scale(1)` from the `to` keyframe so it falls back to the base style once complete.
 
 </details>

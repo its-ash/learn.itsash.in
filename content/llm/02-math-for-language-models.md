@@ -1,423 +1,246 @@
 ---
 title: "02 — Math for Language Models"
-description: "Vectors, matmul shapes, broadcasting, softmax, log-sum-exp, and cross-entropy — the numerical core of every later chapter."
+description: "The exact numerical engine behind every LLM: tensor shapes, matrix multiplications, broadcasting traps, max-shifted softmax, log-sum-exp, cross-entropy loss, and the gradient p - y."
 section: "Foundations"
-tags: ["math", "vectors", "matmul", "softmax", "cross-entropy", "numerics"]
+tags: ["math", "tensors", "matmul", "broadcasting", "softmax", "log-sum-exp", "cross-entropy"]
 ---
 
 # 02 — Math for Language Models
 
-You implement a two-layer net. Training loss prints `nan` on step 3. The weights look ordinary. The bug is a softmax written as `exp(logits) / exp(logits).sum()` on logits whose max is 90. In float32, `exp(90)` overflows to `inf`, `inf/inf` is `nan`, and the rest of the stack is innocent. Language-model math is mostly linear algebra plus a handful of reductions. The reductions are where silent failures live.
+Picture this: you design a clean transformer architecture, launch your first pretraining run, and watch steps 1 and 2 log sensible losses of `10.8` and `10.4`. On step 3, the loss prints `NaN` (Not a Number), every weight turns into `NaN`, and your checkpoint is ruined.
 
-**Practice goal** · Rewrite an unstable softmax + log loss so it stays finite on logits `[1000, 1001, 999]`, and check that the probabilities still sum to 1.
+Nothing was wrong with your data or your architecture diagram. Inside your probability calculation, one raw logit score happened to reach `90.0`. In standard 32-bit floating-point arithmetic (`FP32`), `e^90` exceeds `3.4 × 10^38`, overflowing into `Infinity` (and in 16-bit `FP16`, `e^12` already overflows `65,504`!). Once the numerator and denominator both hit `Infinity`, `Infinity / Infinity` evaluates to `NaN`, poisoning every downstream gradient in milliseconds.
 
-::request-flow{steps="Features/Linear map/Logits/Probabilities" actions="Multiply,Score,Normalize" notes="Represent one token with three features. Keep the feature dimension last so batches use the same operation.|Multiply a row of width 3 by a matrix with 3 rows and 2 columns. Each column describes one candidate.|Two scores such as 2 and 1 can be negative or exceed one. Only their difference matters to softmax.|Subtract the maximum before exponentiating. Dividing by the sum gives about 73% and 27% here."}
+Here is the liberating secret about LLM mathematics: **you do not need exotic calculus to understand transformers**. Ninety-nine percent of an LLM consists of just two operations repeated at massive scale:
+1. **Matrix multiplication** (mixing and projecting features across named tensor axes).
+2. **Numerical reductions** (norms, max-shifted softmax, log-sum-exp, and cross-entropy loss).
+
+Master the exact shapes of the matrices and the numerical stability tricks of the reductions, and every equation in modern AI papers becomes transparent—and every `NaN` crash becomes trivial to diagnose.
+
+::request-flow{steps="Hidden Vector (d)/Unembedding Matmul/Raw Logits (V)/Stable Softmax & Loss" actions="Project (d → V),Shift by Max,Log-Prob Loss" notes="A token's contextual state arrives as a dense row of d features (for example, [1.0, 2.0, -1.0] where d = 3).|Multiplying by a d × V weight matrix scores every vocabulary candidate via dot products, yielding V raw logits.|Raw logits like [1000, 1001, 999] can be negative or huge. Subtracting max (1001) shifts them safely to [-1, 0, -2].|Exponentiating and normalizing produces valid probabilities [0.245, 0.665, 0.090]; -ln(p_gold) yields the exact training loss."}
 ::
 
-## Quick prediction
+## Quick Thought Experiment
 
-What does this print, and why is the second line a trap?
+Suppose you have a horizontal row of 3 numbers: `[1, 2, 3]` (shape `1 × 3`), and a vertical column of 3 numbers: `[10, 20, 30]` stacked top-to-bottom (shape `3 × 1`).
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
-a = np.array([1.0, 2.0, 3.0])
-b = np.array([10.0, 20.0, 30.0])
-print(a + b)
-print(a + np.array([[10.0], [20.0], [30.0]]))
-```
-::
+In tensor libraries used across all LLM frameworks, if you accidentally add a `3`-element row shape to a `3 × 1` column shape—for instance, while trying to add a per-token bias or an attention mask—does the system throw a shape-mismatch error, or does it succeed? If it succeeds, how many numbers are in the result?
 
 <details>
 <summary>Check your reasoning</summary>
 
-First line: `[11. 22. 33.]`. Second line: a `(3, 3)` matrix, not a length-3 vector. `a` has shape `(3,)`. The column has shape `(3, 1)`. Broadcasting stretches both to `(3, 3)`. No error is raised. A bias add that "works" can still be the wrong tensor.
+**It succeeds silently—and produces a `3 × 3` grid of 9 numbers instead of 3!**
+
+Under **broadcasting rules**, tensor engines align dimensions from right to left and stretch any axis of size `1` to match the other tensor. Comparing `(1, 3)` (or `(3,)`) against `(3, 1)`, the engine stretches the row downward 3 times and stretches the column sideways 3 times, producing:
+- Row 1: `[11, 12, 13]`
+- Row 2: `[21, 22, 23]`
+- Row 3: `[31, 32, 33]`
+
+No error or warning is raised. Silent broadcasting mismatches—especially when sequence length *T* happens to equal batch size *B* or head count *H*—are among the nastiest silent quality killers in LLM implementations because training still runs and loss still moves, just on scrambled connections.
 
 </details>
 
-<details>
-<summary>Compare your solution</summary>
+## 1. Named Tensor Axes and Shape Discipline
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
-W = np.ones((2, 3))          # (out, in) if you use x @ W.T later
-x = np.array([1.0, 2.0, 3.0])
-print((x @ W.T).shape)       # (2,)
-print((W @ x).shape)         # (2,)
-print((x @ W).shape)         # error: (3,) @ (2, 3)
-```
-::
-
-`x @ W.T` and `W @ x` both yield `(2,)`. `x @ W` fails because inner dimensions 3 and 2 disagree. Shape errors that do *not* fail are more dangerous than the ones that throw.
-
-</details>
-
-## Vectors, Norms, and Axes
-
-A token embedding is a vector in `R^d`. A batch of them is a matrix. Language models almost never operate on a single unnamed list of numbers; they operate on tensors with named axes: batch `B`, time `T`, channel `d`, vocab `V`.
-
-::code-wrapper{language="python"}
-```python
-import numpy as np
-
-v = np.array([3.0, 4.0])
-print(np.linalg.norm(v))          # 5.0  — L2
-print(np.abs(v).sum())            # 7.0  — L1
-print(v / np.linalg.norm(v))      # unit vector
-```
-::
-
-The L2 norm is `sqrt(sum_i v_i^2)`. Cosine similarity divides by both norms. If you forget the norms, you are computing a dot product, which mixes direction and length. Length often tracks frequency, not meaning. Chapter [06](/llm/06-embeddings-and-representation-geometry) returns to that trap.
-
-**Tricky**: `np.linalg.norm` on a matrix defaults to a matrix norm, not row-wise L2.
-
-::code-wrapper{language="python"}
-```python
-import numpy as np
-X = np.array([[3.0, 4.0], [0.0, 5.0]])
-print(np.linalg.norm(X))                 # Frobenius: sqrt(9+16+0+25) = sqrt(50)
-print(np.linalg.norm(X, axis=1))         # [5. 5.] — per-row L2, what you usually want
-```
-::
+Beginners think of math in terms of isolated numbers or generic matrices *A* and *B*. Staff LLM Engineers think in **named axes**. Almost every tensor flowing through a language model carries a subset of five standard dimensions:
 
-Always pass `axis=` when you mean "per example" or "per token".
+| Symbol | Axis Name | Typical Frontier Size | What One Index Along This Axis Represents |
+|---|---|---|---|
+| **B** | **Batch** | `1` to `4,096` sequences | One independent sequence processed in parallel |
+| **T** (or **S**) | **Time / Sequence** | `512` to `131,072` tokens | One token position from left (`0`) to right (`T - 1`) |
+| **d** (or **D**) | **Hidden / Model Width** | `768` to `8,192` features | The dense feature vector describing a single token's current state |
+| **H** & **d_h** | **Heads & Head Width** | e.g., `H = 64`, `d_h = 128` | Sub-slices of width *d* (`H × d_h = d`) used inside Multi-Head Attention |
+| **V** | **Vocabulary** | `32,000` to `256,000` IDs | One candidate subword token in the tokenizer dictionary |
 
-## Matrix Multiply and Shape Discipline
-
-If `X` is `(B, d_in)` and `W` is `(d_in, d_out)`, then `X @ W` is `(B, d_out)`. Each output row is a linear combination of input features. A linear layer in a transformer is this operation, plus a bias.
+When a token enters a model, it is looked up as a vector of length *d*. Stack *T* tokens in a sentence and *B* sentences in a batch, and your activation tensor has shape **(B, T, d)**—think of *B* spreadsheet pages, each holding *T* rows (one per token in time) and *d* columns (features).
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
-
-B, T, d, V = 2, 4, 8, 11
-h = np.random.randn(B, T, d)     # hidden states
-W = np.random.randn(d, V)        # unembedding
-logits = h @ W                   # (B, T, V) — NumPy matmul broadcasts batch dims
-print(logits.shape)
-```
-::
+### How Matrix Multiplication Reshapes Features
 
-`h @ W` works because the last axis of `h` matches the first axis of `W`. The leading axes ride along. That is convenient and easy to misuse: a weight stored as `(V, d)` needs a transpose.
-
-::code-wrapper{language="python"}
-```python
-# PyTorch nn.Linear stores weight as (out_features, in_features)
-import torch
-import torch.nn as nn
-
-lin = nn.Linear(8, 11, bias=False)
-print(lin.weight.shape)                  # (11, 8)
-h = torch.randn(2, 4, 8)
-print(lin(h).shape)                      # (2, 4, 11) — applies h @ W.T
-print((h @ lin.weight.T).shape)          # same
-```
-::
+Matrix multiplication (`MatMul`) only cares about matching the **inner dimensions**:
+- If an input matrix has shape **(M × K)** and a weight matrix has shape **(K × N)**, their inner size *K* matches and collapses via dot products, yielding output shape **(M × N)**.
+- When your input is a 3D batched tensor **(B, T, d_in)** and you multiply by a weight matrix **(d_in, d_out)**, the leading axes *(B, T)* simply ride along untouched! Every single token across every batch item independently has its `d_in` features remixed into `d_out` features, producing **(B, T, d_out)**.
 
-Write the shapes in a comment the first time you wire a new tensor. After that, assert them.
+Let us verify this with tiny concrete numbers (`T = 2` tokens, `d_in = 3` features, `V = 2` candidate vocabulary tokens):
+- Token 0 hidden vector: `[1, 2, -1]`
+- Token 1 hidden vector: `[0, 3, 2]`
+- Unembedding columns for Vocab Token A (`[2, 0, -1]`) and Vocab Token B (`[-1, 1, 2]`):
+  - **Token 0 score for A**: `(1 × 2) + (2 × 0) + (-1 × -1) = 2 + 0 + 1 = 3`
+  - **Token 0 score for B**: `(1 × -1) + (2 × 1) + (-1 × 2) = -1 + 2 - 2 = -1`
+  - **Token 1 score for A**: `(0 × 2) + (3 × 0) + (2 × -1) = 0 + 0 - 2 = -2`
+  - **Token 1 score for B**: `(0 × -1) + (3 × 1) + (2 × 2) = 0 + 3 + 4 = 7`
 
-## Broadcasting Bugs
+Shape `(2, 3)` multiplied by `(3, 2)` cleanly yielded logits `(2, 2)`: `[[3, -1], [-2, 7]]`. Notice what each logit actually is: **the dot product (alignment) between the token's current hidden vector and that candidate word's column vector**.
 
-Broadcasting aligns shapes from the **right**. Dimensions are compatible if they are equal or one of them is 1.
+## 2. Dot Product vs. L2 Norm vs. Cosine Similarity
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
+Because dot products sit inside every linear layer, unembedding head, and attention score, you must clearly separate **vector length (norm)** from **vector direction (angle)**.
 
-logits = np.zeros((2, 4, 11))    # (B, T, V)
-bias = np.arange(11)             # (V,)
-print((logits + bias).shape)     # (2, 4, 11) — intended
+Take three 2D token vectors:
+- Vector **u** (`"dog"`): `[3, 4]`
+- Vector **v** (`"hound"`, rare word): `[3, 4]` (identical direction, normal length)
+- Vector **w** (`"the"`, ultra-frequent word): `[30, 40]` (identical direction, 10× longer!)
+- Vector **z** (`"database"`, unrelated): `[4, -3]` (perpendicular / 90° angle)
 
-bad = np.arange(4)               # (T,) — wrong axis
-# print((logits + bad).shape)    # ValueError: (2, 4, 11) vs (4,)
-```
-::
+Let us compute their **L2 Norm** (Euclidean length = square root of sum of squared entries), their **Dot Product**, and their **Cosine Similarity** (dot product divided by both lengths):
 
-`(2, 4, 11) + (4,)` aligns `4` with `11` and throws. The silent case is `T == V`: a length-`T` vector then adds cleanly and still hits the wrong axis.
+| Pair Compared | Raw Dot Product (`sum(a_i × b_i)`) | Length of First × Length of Second | Cosine Similarity (`Dot / Lengths`) | What Each Metric Tells You |
+|---|---|---|---|---|
+| **u** (`[3, 4]`) vs **v** (`[3, 4]`) | `(3×3) + (4×4) = 25` | `5 × 5 = 25` | `25 / 25 = +1.00` | Identical direction, moderate dot score |
+| **u** (`[3, 4]`) vs **w** (`[30, 40]`) | `(3×30) + (4×40) = 250` | `5 × 50 = 250` | `250 / 250 = +1.00` | Raw dot product is **10× larger** purely from norm inflation; cosine sees identical angle (`+1.00`) |
+| **u** (`[3, 4]`) vs **z** (`[4, -3]`) | `(3×4) + (4×-3) = 0` | `5 × 5 = 25` | `0 / 25 = 0.00` | Completely orthogonal (unrelated features) |
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
+Why do pros care so deeply about this distinction?
+- **Inside Transformer Attention & Unembedding**: Models use **scaled dot products**, not pure cosine similarity, because allowing a network to vary vector magnitude gives it a built-in knob to express confidence or sharpen attention spikes (though runaway query/key norms in deep layers can destabilize training, motivating **QK-Norm** in modern architectures!).
+- **Inside Embedding Retrieval (RAG)**: If you search document embeddings using raw dot products without normalizing vector lengths to `1.0`, long or high-norm vectors hijack top search results regardless of semantic angle.
 
-scores = np.ones((2, 3, 3))      # (B, T, T) attention scores
-# Want to mask key positions: mask shape should be (B, 1, T) or (1, 1, T)
-mask_wrong = np.array([0.0, 0.0, 1.0])          # (T,)
-mask_right = mask_wrong.reshape(1, 1, 3)        # (1, 1, T)
-print((scores + mask_wrong).shape)             # (2, 3, 3) — looks fine
-print((scores + mask_right).shape)             # (2, 3, 3) — also fine
-# For square scores, (T,) broadcasts over the LAST axis: keys. Lucky.
-# If you meant to mask queries, you needed (T, 1). Same shape success, different semantics.
-```
-::
+## 3. Broadcasting Rules and the Silent Axis Trap
 
-When `T` equals another axis, broadcasting will not save you. Reshape masks explicitly. Chapter [09](/llm/09-attention-from-first-principles) uses this constantly.
+Whenever two tensors do not have identical shapes during elementwise addition or multiplication (like adding a bias vector or masking out future tokens), frameworks apply **Right-Aligned Broadcasting**:
 
-Another classic: mean over the wrong axis.
+1. Write both shapes flush against the **right margin**.
+2. Pad the shorter shape with leading `1`s on the **left**.
+3. Scanning column by column, two sizes are compatible **only if they are equal OR one of them is `1`**.
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
-loss = np.array([[1.0, 2.0, 3.0],
-                 [4.0, 5.0, 6.0]])   # (B=2, T=3)
-print(loss.mean())                   # 3.5 — scalar, usually what you want
-print(loss.mean(axis=0))             # [2.5 3.5 4.5] — mean over batch
-print(loss.mean(axis=1))             # [2. 5.] — mean over time
-```
-::
+Watch how easily a missing `1` causes disaster when sequence length *T* happens to equal another dimension:
 
-If padding makes some positions invalid, a plain `.mean()` averages pad tokens into the loss. Mask first, then sum, then divide by the count of valid tokens.
+| Operation You Wanted | Tensor A Shape | Tensor B Shape (Right-Aligned) | Broadcast Result | Verdict & Consequence |
+|---|---|---|---|---|
+| Add vocab bias to batched logits | `(B=2, T=4, V=50000)` | `(1, 1, V=50000)` from `(50000,)` | `(2, 4, 50000)` | **Safe** — bias applies cleanly across all batch and time slots |
+| Mask out **Key** columns in attention | `(B=2, H=8, T_q=64, T_k=64)` | `(1, 1, 1, 64)` from `(64,)` | `(2, 8, 64, 64)` | **Dangerous Luck** — hits last axis (`T_k`), only works by coincidence |
+| Mask out **Query** rows in attention | `(B=2, H=8, T_q=64, T_k=64)` | `(64,)` (forgot trailing `× 1`!) | `(2, 8, 64, 64)` | **Silent Bug!** Mask hits *Keys* (`T_k`) instead of *Queries* (`T_q`), yet shape matches `64 == 64` without error! |
+| Explicit rank-matched Query mask | `(B=2, H=8, T_q=64, T_k=64)` | `(B=2, 1, T_q=64, 1)` | `(2, 8, 64, 64)` | **Pro Standard** — explicit `1`s lock every axis unambiguously |
 
-## Softmax
+The same precision applies to **reductions** (sums and means). If a batch of 2 sequences of length 4 has 3 real tokens in sequence 1 and 1 padding token at the end (`[valid, valid, valid, PAD]`), taking a naive average over all `2 × 4 = 8` slots divides by `8` instead of the `7` real tokens—silently shrinking gradients whenever a batch contains heavy padding! Always zero out padded losses *and* divide strictly by the count of non-pad tokens.
 
-Softmax maps a vector of logits to a probability distribution:
+## 4. Softmax, Shift-Invariance, and Temperature
 
-`softmax(z)_i = exp(z_i) / sum_j exp(z_j)`
+Once the final layer outputs *V* raw logits—which can range anywhere from `-50` to `+1000`—we need a valid probability distribution where every entry is non-negative and all *V* entries sum to `1.0`. **Softmax** exponentiates each score (`e^z`) and divides by the sum of all exponentiated scores.
 
-It is invariant to adding a constant to every logit: `softmax(z) = softmax(z + c)`. That identity is the numerical fix.
+Why does our opening step-3 `NaN` crash happen, and why does **subtracting the maximum logit** rescue it cleanly without changing a single digit of probability?
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
+Because of an elementary algebra rule: `e^(z - m) = e^z / e^m`. If you subtract any constant *m* from *every* logit in a row, every numerator gets divided by `e^m`, and every term in the denominator sum also gets divided by `e^m`—so the `1 / e^m` factor cancels out identically!
 
-def softmax(z, axis=-1):
-    z = z - np.max(z, axis=axis, keepdims=True)
-    e = np.exp(z)
-    return e / np.sum(e, axis=axis, keepdims=True)
+Let us prove this by hand on extreme logits `[1000, 1001, 999]` that immediately crash naive `FP32` and `FP64` computers:
 
-z = np.array([1000.0, 1001.0, 999.0])
-print(softmax(z))
-print(softmax(z).sum())
-```
-::
+| Candidate Token | Raw Logit (*z*) | Naive `e^z` (Crashes!) | Max-Shifted (`z - 1001`) | Safe `e^(z - 1001)` | Final Probability (`Safe Exp / 1.5032`) |
+|---|---|---|---|---|---|
+| **Token 0** | `1000` | `Infinity` (Overflow!) | `-1` | `e^-1 = 0.3679` | `0.3679 / 1.5032 =` **24.47%** |
+| **Token 1** | `1001` | `Infinity` (Overflow!) | `0` | `e^0  = 1.0000` | `1.0000 / 1.5032 =` **66.52%** |
+| **Token 2** | `999` | `Infinity` (Overflow!) | `-2` | `e^-2 = 0.1353` | `0.1353 / 1.5032 =` **9.00%** |
+| **Row Summary** | Max *m* = `1001` | `Inf / Inf = NaN` | Largest shifted value is **always `0`** | Sum = `1.5032` (between `1` and *V*) | Sum = **100.0%** (Exact!) |
 
-Without the max subtraction, `np.exp(1000)` is `inf` in float64 as well as float32. Subtracting `max(z)` makes the largest exponent `exp(0) = 1`. The distribution is unchanged.
+Notice two deep truths inside that table:
+1. **Only differences between logits matter**: Logits `[1000, 1001, 999]` and logits `[0, 1, -1]` produce the **exact same probabilities** (`24.5%`, `66.5%`, `9.0%`) because their pairwise gaps (`-1`, `0`, `-2`) are identical!
+2. **Temperature (*τ*) scales those gaps**: Dividing logits by temperature *τ* before softmax (`z / τ`) stretches or compresses the gaps.
+   - Take `[0, 1, -1]` at **τ = 0.5** (sharper): gaps double to `[0, 2, -2]`, pushing Token 1 from **66.5%** up to **86.7%**.
+   - Take `[0, 1, -1]` at **τ = 2.0** (flatter): gaps halve to `[0, 0.5, -0.5]`, flattening Token 1 down to **50.6%** so runner-up tokens get sampled more often.
+   - Setting **τ = 0** directly would divide by zero (`NaN`), so production engines branch `temperature == 0` straight to **argmax** (greedy selection without running softmax at all).
 
-**Tricky**: softmax over the wrong axis.
+## 5. Log-Sum-Exp, Cross-Entropy Loss, and the Miracle Gradient `p - y`
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
-logits = np.array([[1.0, 2.0, 3.0],
-                   [1.0, 1.0, 1.0]])  # (T=2, V=3)
-print(softmax(logits, axis=-1).sum(axis=-1))  # [1. 1.] — correct: dist over vocab
-print(softmax(logits, axis=0).sum(axis=-1))  # not a vocab distribution
-```
-::
+Max-shifted softmax prevents **overflow** (`Infinity`), yet a second numerical trap waits one line later during training: **underflow** (`0.0`).
 
-Language-model softmax is over `V`, the last axis. Softmax over `T` is a different algorithm.
+Suppose the model is terribly wrong about a rare target word: its shifted logit is `-120`, while the winning logit is `0`. In 32-bit floating point:
+- If you compute `p = softmax(z)` first, `e^-120` underflows to exact **`0.0`**.
+- Next, cross-entropy loss tries to compute `-ln(p_gold) = -ln(0.0)`, which explodes to **`+Infinity`** (and generates `NaN` gradients!).
 
-Temperature divides logits before softmax: `softmax(z / τ)`. `τ < 1` sharpens; `τ > 1` flattens. `τ → 0` approaches argmax. Do not set `τ = 0` in code; branch to greedy.
+How do modern LLM kernels stay completely immune to underflow even when a logit sits at `-500`? They **never leave log space**—using the **Log-Sum-Exp (LSE)** identity!
 
-## Log-Sum-Exp
+Because `ln(e^z_gold / sum(e^z_j))` algebraically equals `z_gold - ln(sum(e^z_j))`, and factoring out the maximum logit *m* gives:
+- **Log-Sum-Exp(z)** = `m + ln( sum( e^(z_j - m) ) )`
+- **Cross-Entropy Loss for gold token** = `Log-Sum-Exp(z) - z_gold`
 
-Cross-entropy needs `log softmax(z)_i = z_i - log sum_j exp(z_j)`. The log-sum-exp is
+Watch what happens to our catastrophic `-120` logit now (against `[0, -120]` where max `m = 0`):
+- Naive two-step `softmax` then `-ln(p)`: `p_gold = 0.0` → `-ln(0.0) = Infinity` (**Crash!**).
+- Fused `Log-Sum-Exp - z_gold`: `LSE = 0 + ln(e^0 + e^-120) = 0 + ln(1 + 0) = 0`. Then `Loss = 0 - (-120) =` **`120.0`** (Completely finite, smooth, and exact to 7 decimal places!).
 
-`LSE(z) = log sum_j exp(z_j) = m + log sum_j exp(z_j - m)` where `m = max(z)`.
+### How Today's Numerical Primitives Differ
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
+| Numerical Task | Naive Formula (Breaks in LLMs) | Production Fused Primitive (Used Today) | Why Naive Breaks in BF16 / FP16 Training |
+|---|---|---|---|
+| **Probabilities from Logits** | `e^z / sum(e^z)` | **Max-Shifted Softmax**: `e^(z - max) / sum(e^(z - max))` | `e^z` overflows to `Inf` at `z = 11.1` in FP16 and `z = 88.8` in FP32 |
+| **Next-Token Training Loss** | `-ln( softmax(z)[gold] )` | **Fused Cross-Entropy via LSE**: `m + ln(sum(e^(z - m))) - z_gold` | Rare gold probabilities underflow to `0.0`, making `-ln(0.0) = Inf`; also wastes gigabytes materializing full `(B×T×V)` probability tables |
+| **Attention Masking** | Multiply post-softmax probs by `0` and renormalize | **Additive Pre-Softmax Mask**: add large negative fill (`-1e4` in FP16 / `-1e9` in BF16/FP32) before softmax | If an entire row gets masked with `-Inf`, `(-Inf) - (-Inf)` inside max-shift yields `NaN` |
+| **Token Normalization** | Standard LayerNorm (mean center + variance divide in FP16) | **RMSNorm accumulated in FP32** (root-mean-square scale only, cast back to BF16) | Squaring large activations in FP16 overflows variance sums; skipping mean subtraction saves memory bandwidth |
 
-def logsumexp(z, axis=-1):
-    m = np.max(z, axis=axis, keepdims=True)
-    return np.squeeze(m, axis=axis) + np.log(np.sum(np.exp(z - m), axis=axis))
+### The Most Elegant Gradient in Deep Learning: `p - y`
 
-def log_softmax(z):
-    return z - logsumexp(z)
+When we differentiate that fused cross-entropy loss with respect to the raw logit vector *z*, all the logarithms and exponentials collapse into a breathtakingly simple formula:
 
-z = np.array([1000.0, 1001.0, 999.0])
-print(log_softmax(z))
-print(np.exp(log_softmax(z)).sum())
-```
-::
+**Gradient with respect to logits = `p - y`** (Predicted Probability vector minus One-Hot Target vector).
 
-Never compute `log(softmax(z))` by calling softmax and then log. If a probability underflows to 0, `log(0)` is `-inf`. `log_softmax` stays finite for ordinary logits.
+Trace our 4-token example from Chapter 01 where logits `[0.2, -1.0, 2.4, 0.1]` gave probabilities `p = [0.089, 0.027, 0.804, 0.081]`, and suppose the true target word is **ID 2** (`y = [0, 0, 1, 0]`):
 
-## Cross-Entropy, One-Hot, and Class Index
+| Vocab ID | Predicted Prob (*p*) | True Target (*y*) | Gradient `dL / dz = p - y` | What Gradient Descent (`z_new = z - lr × grad`) Does |
+|---|---|---|---|---|
+| **ID 0** | `0.089` | `0` | **`+0.089`** | Pushes wrong logit **down** lightly (proportional to its false probability) |
+| **ID 1** | `0.027` | `0` | **`+0.027`** | Barely touches ID 1 because model already knew it was unlikely |
+| **ID 2 (Gold)** | `0.804` | `1` | **`-0.196`** | Pushes gold logit **up** by `0.196` (the exact probability mass still missing!) |
+| **ID 3** | `0.081` | `0` | **`+0.081`** | Pushes wrong logit **down** lightly |
 
-For a one-hot target `y` and predicted distribution `p`, cross-entropy is `-sum_i y_i log p_i`. Because `y` is one-hot, this collapses to `-log p_gold`. You do not need to materialize the one-hot vector.
+Notice that the four gradients (`+0.089 + 0.027 - 0.196 + 0.081`) sum to **exact zero (`0.000`)**: every bit of upward pull on the true token is balanced across the wrong tokens strictly in proportion to how much probability mass each wrong rival was stealing! If the model were already 99.9% sure of ID 2, `p - y` would shrink near zero (`-0.001`), naturally braking the update. If a noisy distractor had 95% probability while gold had 1%, `p - y` slams the distractor down with `+0.95` and yanks gold up with `-0.99`.
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
+## 6. Floating-Point Formats & Precision Traps (`FP32` vs `FP16` vs `BF16` vs `FP8`)
 
-def nll_from_logits(logits, gold):
-    # logits: (V,), gold: int
-    return float(-log_softmax(logits)[gold])
+Every mathematical formula above assumes real numbers with infinite precision. Real GPUs store numbers in fixed **sign + exponent + mantissa** bit budgets—and choosing the wrong number format for the wrong operation is the fastest way to blow up a training run.
 
-logits = np.array([0.2, -1.0, 2.4, 0.1])
-print(nll_from_logits(logits, 2))
-print(nll_from_logits(logits, 1))
-```
-::
+Think of the **Exponent bits** as controlling **Dynamic Range** (how huge or tiny a number can get before overflowing to `Inf` or underflowing to `0`), and the **Mantissa (fraction) bits** as controlling **Precision** (how many fine decimal digits distinguish `1.000` from `1.001`).
 
-One-hot form is still useful as a check:
+Compare the four floating-point formats used across modern LLM training and serving:
 
-::code-wrapper{language="python"}
-```python
-import numpy as np
+| Format | Total Bits | Bit Split (Sign / Exponent / Mantissa) | Max Finite Value (Overflow Ceiling) | Approximate Decimal Precision | Where Pros Use It in an LLM Stack Today | Classic Failure Mode if Misused |
+|---|---|---|---|---|---|---|
+| **FP32** | 32 bits (4 B) | `1 / 8 / 23` | `~3.4 × 10^38` (`e^88.7`) | ~7.2 decimal digits (`step ≈ 10^-7` near `1.0`) | **Master weights, AdamW `m` & `v` states, Softmax / LSE / RMSNorm reductions, RoPE angles** | Too slow & memory-heavy (`4 bytes` + non-Tensor-Core throughput unless TF32) for main `d × d` weight matmuls |
+| **FP16** | 16 bits (2 B) | `1 / 5 / 10` | **`65,504`** (`e^11.09`!) | ~3.3 decimal digits (`step ≈ 0.001` near `1.0`) | Legacy mixed-precision training (with `GradScaler`); still fine for well-bounded inference engines | **Overflow NaNs!** SwiGLU products, unscaled QK scores, or squared norms `> 65,504` instantly hit `Inf` |
+| **BF16** (Brain Float) | 16 bits (2 B) | `1 / 8 / 7` | **`~3.4 × 10^38`** (Same 8-bit exponent as FP32!) | ~2.4 decimal digits (`step = 0.0078` near `1.0`; **`step = 2.0` at `256.0`!**) | **Universal standard for LLM forward/backward activations & active matmul weights** | **Swallowed updates!** Adding a tiny step `-0.0001` directly onto a BF16 weight `1.00` rounds right back to `1.00` (stalling training without FP32 master weights!) |
+| **FP8 (E4M3 / E5M2)** | 8 bits (1 B) | `1 / 4 / 3` (`E4M3`) or `1 / 5 / 2` (`E5M2`) | **`448`** (`E4M3`) / `57,344` (`E5M2`) | ~1.0–1.2 decimal digits (coarse grid, needs per-tile/per-channel scaling!) | **H100/B200 high-throughput pretraining & serving** (`E4M3` forward weights/acts, `E5M2` backward grads with per-block scaling factors) | Without per-tensor or `1×128` micro-block dynamic scaling (DeepSeek-V3 style), outlier channels clip hard at `448` and ruin loss! |
 
-def one_hot(i, V):
-    y = np.zeros(V)
-    y[i] = 1.0
-    return y
+### Concrete Proof: Why BF16 Weights Freeze Solid Without FP32 Master Copies
 
-logits = np.array([0.2, -1.0, 2.4, 0.1])
-p = softmax(logits)
-y = one_hot(2, 4)
-print(float(-(y * np.log(p)).sum()))
-print(nll_from_logits(logits, 2))     # same value
-```
-::
+Look at `BF16`'s 7-bit mantissa near the number **`1.0`**. Between `1.0` and `2.0`, 7 bits divide the interval into `2^7 = 128` steps, so the smallest representable gap between two adjacent BF16 numbers near `1.0` is `1 / 128 =` **`0.0078125`**.
 
-**Tricky**: `torch.nn.functional.cross_entropy` expects **logits**, not probabilities, and class **indices**, not one-hot, unless you pass probabilities with a different API. Passing softmax outputs into `cross_entropy` applies softmax twice.
+Now watch what happens on a perfectly healthy AdamW training step at learning rate `lr = 0.0003` (`3 × 10^-4`):
+- Current weight value: `w = 1.000000`
+- Computed AdamW update: `Δw = -0.000300`
+- **If you update directly in BF16** (`1.000000 - 0.000300 = 0.999700`): Because `0.000300` is **26× smaller** than half a BF16 grid step (`0.0039`), hardware rounding snaps `0.999700` right back to **`1.000000`**! Across 100,000 steps, the weight **never moves once**!
+- **With an FP32 Master Weight** (`step ≈ 0.00000012` near `1.0`): Every `-0.000300` update accumulates faithfully (`0.9997 → 0.9994 → ...`), and after 13 steps (`0.9961`), when rounded down to BF16 for the fast Tensor Core forward pass, the BF16 weight cleanly clicks down to the next notch (`0.9921875`)!
 
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
+That single calculation connects hardware bit layouts directly back to our `28 GB` FP32 Master Weights line item in Chapter 01—and previews why [Chapter 19](/llm/19-mixed-precision-accumulation-checkpointing) and [Chapter 30](/llm/30-quantization-and-compression) obsess over dynamic range and outlier scaling.
 
-logits = torch.tensor([[0.2, -1.0, 2.4, 0.1]])
-target = torch.tensor([2])
-print(F.cross_entropy(logits, target))
-print(F.cross_entropy(F.softmax(logits, dim=-1), target))  # WRONG — double softmax
-print(F.nll_loss(F.log_softmax(logits, dim=-1), target))   # correct pair
-```
-::
+## 💡 Tips & Tricks
 
-For a batch of sequences, flatten `(B, T, V)` to `(B*T, V)` and `(B, T)` to `(B*T,)`. Set `ignore_index=-100` for prompt or pad positions.
+- **Stay in Log Space Until the Final Millisecond**: Never convert logits into raw probabilities during training loss calculation or beam-search scoring. Sum log-probabilities (which equals multiplying probabilities without ever underflowing to `0.0`), and only exponentiate when an actual random coin flip is needed at sampling time.
+- **Check Initial Untrained Loss Against `ln(V)`**: At step 0 of pretraining, a properly initialized LLM assigns roughly uniform `1 / V` probability to every token, so initial cross-entropy loss **must equal approximately `ln(V)`**! For `V = 50,257`, `ln(50257) ≈ 10.82`; for `V = 128,256`, `ln(128256) ≈ 11.76`. If your step-0 loss is `28.0` or `2.1`, stop immediately—your initialization scale or loss reduction is broken.
+- **Convert Loss to Perplexity (`e^Loss`) for Intuition**: Cross-entropy loss of `2.30` nats sounds abstract, whereas `e^2.30 ≈ 10.0` perplexity has a crystal-clear physical meaning: on average, the model is as uncertain at each token as if rolling a fair **10-sided die** among plausible next words.
+- **Accumulate Reductions in FP32**: Even when weights and matrix multiplications run in fast `BF16` or `FP8`, always compute softmax sums, `Log-Sum-Exp`, and `RMSNorm` squares in **`FP32` registers**. Reductions cost less than 2% of runtime FLOPs yet account for 90% of precision-related instabilities.
+- **Chunked / Fused Cross-Entropy Saves Gigabytes**: For batch `B = 8`, context `T = 8192`, and vocabulary `V = 128,256`, a single FP32 logit tensor `B × T × V` takes `8 × 8192 × 128256 × 4 bytes ≈` **33.6 GB of VRAM**! Modern trainers use fused chunked linear-cross-entropy kernels that project and score small token slices directly into scalar loss without ever materializing the 33.6 GB logit cube.
+- **Explicit Singleton Axes Beat Implicit Broadcasting**: Always reshape 1D or 2D masks to match full 4D attention rank `(B, 1, T_q, T_k)` before adding them to scores. Never leave axis alignment to chance.
 
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
+## ⚠️ Edge Cases & Gotchas
 
-B, T, V = 2, 3, 5
-logits = torch.randn(B, T, V)
-targets = torch.tensor([[1, 2, 3],
-                        [0, 4, -100]])  # last position padded
-loss = F.cross_entropy(logits.reshape(B * T, V), targets.reshape(B * T), ignore_index=-100)
-print(loss.shape)  # scalar mean over the 5 valid positions, not 6
-```
-::
+- **The Double-Softmax Bug**: Standard framework cross-entropy functions expect **raw unnormalized logits**, because they fuse `log_softmax` internally for numerical stability. If an engineer passes `softmax(logits)` probabilities into cross-entropy, softmax runs *twice*—compressing every probability into a narrow band (`1/e` to `e` range), preventing loss from ever approaching zero even when the model is 100% confident!
+- **All-Ignored Batch `NaN`**: When using an ignore marker (like `-100`) to mask user prompts and padding out of SFT loss, standard mean reduction divides total loss by `count(valid_tokens)`. If one packed micro-batch happens to contain a giant system prompt whose assistant answer spilled into the next chunk—leaving **zero valid target tokens**—the loss computes `0.0 / 0 = NaN` and destroys the entire training run on a single edge-case row.
+- **All-Masked Attention Row (`-Inf - (-Inf)`)**: If padding masks plus causal masks accidentally block *every* key position for a padded query token using `-Infinity`, max-shifting that row computes `-Infinity - (-Infinity) = NaN`. Even if you mask that padded token out of the final loss later, `NaN × 0` in IEEE floating-point still equals `NaN` during backward propagation!
+- **Linear Weight Transpose Confusion**: Neural libraries typically store a linear projection from `d_in` to `d_out` with weight memory shape **`(d_out, d_in)`** (for cache-friendly row products during `x @ W^T`), whereas textbook math writes **`(d_in, d_out)`**. Whenever `d_in == d_out` (like square `d × d` attention projections), forgetting a transpose when loading external checkpoints causes zero shape errors while scrambling every feature weight!
+- **Cosine Collapse Near the Zero Vector**: Dividing by `||a|| × ||b|| + 1e-12` protects against division-by-zero crashes, but if a dead layer or zero-initialized adapter outputs vectors of length `1e-15`, the `1e-12` guard dominates and silently reports `0.0` similarity regardless of true direction.
+- **Logit Z-Loss Drift at Extreme Scale**: Because softmax only cares about *differences* (`[1000, 1001]` equals `[0, 1]`), nothing in plain cross-entropy stops all logits in a 70B FP8/BF16 run from slowly drifting upward toward `+500` over trillions of tokens until low-precision rounding degrades differences. Frontier pretraining runs often add a tiny **z-loss penalty** (`10^-4 × (ln Z)^2`) to gently anchor `Log-Sum-Exp` near zero.
 
-Mean reduction divides by the number of non-ignored targets. If every target is ignored, you get `nan`. That happens with an empty batch or a mask that wiped the whole sequence.
+## 🧠 Quick Quiz
 
-## Numerical Overflow and Underflow
+A colleague is debugging a custom fine-tuning evaluation script on a model with vocabulary size `V = 100,000`. They print two numbers on a validation batch where the model already predicts the right next token 99% of the time:
+- Their manual probability check shows the gold token gets `0.99` probability (so true negative log-likelihood should be `-ln(0.99) ≈ 0.010`).
+- Yet their loss function reports a huge loss of **`11.50`**, barely lower than an untrained random model (`ln(100000) = 11.51`)!
 
-float32 max is about `3e38`. `exp(89)` already overflows float32. float16 overflows even earlier. A very negative logit underflows to probability 0, which is usually fine for sampling and fatal if you then take `log(p)`. Stay in log space.
-
-`0 * inf` appears when a mask uses `0 * log(p)` and `p` is 0. Use `ignore_index` or add a large negative number to masked logits *before* softmax, rather than multiplying after.
-
-::code-wrapper{language="python"}
-```python
-import numpy as np
-
-logits = np.array([1.0, 2.0, 3.0])
-mask = np.array([1.0, 1.0, 0.0])          # drop last class
-masked = np.where(mask == 1.0, logits, -1e9)
-print(softmax(masked))                    # last class ~ 0, first two renormalized
-```
-::
-
-Use `-1e9` rather than `-inf` if a later op might compute `inf - inf`. Attention masks in float16 often use a large negative finite value for that reason.
-
-## Dot Product vs Cosine
-
-The dot product `a · b = sum_i a_i b_i` equals `|a| |b| cos θ`. Attention scores are dots (then scaled). Retrieval and embedding eval often want cosine, which removes length.
-
-::code-wrapper{language="python"}
-```python
-import numpy as np
-
-def cosine(a, b):
-    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
-
-a = np.array([1.0, 0.0])
-b = np.array([10.0, 0.0])     # same direction, longer
-c = np.array([0.0, 1.0])      # orthogonal
-print(a @ b, cosine(a, b))    # 10.0 , 1.0
-print(a @ c, cosine(a, c))    # 0.0  , 0.0
-```
-::
-
-If you rank neighbors by raw dot product, frequent tokens with large norms can win even when the angle is worse. If you rank by cosine, a near-zero vector is unstable: the `1e-12` guard dominates. Drop or special-case zero vectors.
-
-**Tricky**: cosine of uncentered embeddings. If every vector shares a large common component, every pair looks similar. Subtract the mean, or use a method that does not assume isotropy. Chapter [06](/llm/06-embeddings-and-representation-geometry) shows this with a tiny table.
-
-## Gradients You Will See Again
-
-Softmax plus NLL has gradient `p - y` with respect to logits, where `y` is one-hot. Gold logit goes up; others go down in proportion to current `p`. A wrong target index produces a dense, wrong gradient. Chapter [03](/llm/03-neural-networks-and-backpropagation) derives this on the graph.
-
-::code-wrapper{language="python"}
-```python
-logits = np.array([0.2, -1.0, 2.4, 0.1])
-p = softmax(logits)
-y = one_hot(2, 4)
-print(p - y)   # dL/dlogits for NLL
-```
-::
-
-This reduction is the training objective in [04](/llm/04-training-loops-loss-and-stability) and [05](/llm/05-language-modeling-and-ngrams). Keep it in log space, keep the mask, keep the axis. See [01](/llm/01-introduction-and-the-llm-stack) for where the loss sits, and [16](/llm/16-gpt-from-scratch) for the same mean inside a trainer.
-
-## Tips & Tricks
-
-- Subtract the max before every `exp`. If a library already does this, still know that it does.
-- Prefer `log_softmax` + gather over `log(softmax)`. Underflow becomes `-inf` after the extra `log`.
-- Assert shapes at module boundaries: `(B, T, d)`, `(B, T, V)`, `(B, T)`.
-- Reshape masks to the rank of the tensor they modify. Do not rely on `T == V` luck.
-- When a loss is `nan`, print `logits.max()`, `logits.min()`, and the count of valid targets before you change the optimizer.
-
-## Edge Cases & Gotchas
-
-- **Broadcast silence.** `(3,) + (3, 1)` is `(3, 3)`. NumPy will not warn.
-- **`nn.Linear` weight layout.** Stored as `(out, in)`. Manual matmul needs `.T`.
-- **Double softmax.** `cross_entropy` already applies log-softmax. Feed logits.
-- **All-ignored batch.** Mean over zero tokens is `nan`. Guard empty masks.
-- **`axis` defaults.** `norm`, `softmax`, and `mean` without `axis` reduce more than you think, or reduce the wrong way.
-- **Temperature 0.** Division by zero. Use argmax.
-- **`-inf` masks.** `(-inf) - (-inf)` is `nan`. Prefer a large negative finite fill if later math can touch both sides.
-- **Zero vectors and cosine.** Division by a near-zero norm invents similarity.
-
-## Quick Quiz
-
-What is wrong here?
-
-::code-wrapper{language="python"}
-```python
-import torch
-import torch.nn.functional as F
-
-logits = torch.tensor([[2.0, 0.5, -1.0]])
-probs = F.softmax(logits, dim=-1)
-target = torch.tensor([0])
-loss = F.cross_entropy(probs, target)
-print(float(loss), float(probs[0, 0]))
-```
-::
+No `NaN` occurred, and the target token index is completely accurate. What exact mathematical mistake did they make when wiring the loss call?
 
 <details>
 <summary>Answer</summary>
 
-`F.cross_entropy` treats its first argument as logits and applies log-softmax internally. `probs` is already a distribution, so the loss is computed on the wrong scores. The printed probability `probs[0, 0]` may look reasonable while `loss` does not equal `-log p_gold`.
+They committed the **Double-Softmax Bug**: they passed **already-softmaxed probabilities** (`[0.99, 0.00001, ...]`) instead of **raw logits** into a cross-entropy function that applies `log_softmax` internally!
 
-::code-wrapper{language="python"}
-```python
-loss = F.cross_entropy(logits, target)
-print(float(loss), float(-torch.log(F.softmax(logits, dim=-1)[0, 0])))
-```
-::
-
-Those two numbers match.
+Trace the exact math of why the reported number equals `11.50`:
+- Once probabilities lie between `0` and `1`, feeding `0.99` for the winning token and `~0.0` for the other `99,999` tokens into a *second* softmax computes `e^0.99 ≈ 2.69` for the winner and `e^0.0 = 1.00` for every single one of the `99,999` losing tokens!
+- The denominator sum becomes `2.69 + 99,999 × 1.00 ≈ 100,001.7`.
+- The doubly-softmaxed "probability" collapses to `2.69 / 100,001.7 ≈ 0.0000269`, and `-ln(0.0000269)` equals **`10.52` to `11.50`**! Because raw probabilities are bounded in `[0, 1]`, a second softmax can never give the winner more than `e^1 / (e^1 + V - 1)` share against a 100k vocabulary. Passing raw unnormalized logits directly into fused cross-entropy restores the true `0.010` loss immediately.
 
 </details>
-
-## Key Takeaways
-
-- Name every axis. Most tensor bugs are shape bugs that broadcasting failed to reject.
-- Softmax and log-sum-exp must subtract the max. Overflow is a math bug, not a hardware mystery.
-- Cross-entropy on a class index is `-log p_gold`. One-hot is optional; double softmax is not.
-- `cross_entropy` wants logits and integer targets. `nll_loss` wants log-probabilities.
-- Dot product mixes length and angle. Cosine removes length and becomes unstable near zero.
-- Stay in log space until you must sample or report a probability.

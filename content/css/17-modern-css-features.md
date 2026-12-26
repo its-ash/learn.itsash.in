@@ -7,200 +7,179 @@ tags: ["modern", "css", "features"]
 
 # 17 — Modern CSS (2023+): Nesting, :has(), Layers, Style Queries & color-mix
 
-**Practice goal** · Include linked images while excluding icons inside nested cards.
+For years, UI engineers needed Sass to nest selectors, JavaScript observers to style a parent card based on child state, and strict naming rules to survive specificity wars. Modern browser engines now solve all of these natively inside the style, cascade, and compositor pipelines. A pro pictures these features as zero-runtime architectural primitives: `@layer` ranks entire stylesheets *before* specificity is even checked, `:has()` queries live DOM subtrees in C++, and `animation-timeline` binds keyframes directly to scroll offsets off the main thread.
+
+**Practice goal** · Style a parent card conditionally based on direct vs nested children and derive runtime theme tokens without JS.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+Which card switches to CSS Grid when the image is wrapped inside an `<a href="...">` tag?
 
 ::code-wrapper{language="css"}
 ```css
-.card:has(> img) { display: grid; }
+.card-a:has(> img) { display: grid; }
+.card-b:has(img)   { display: grid; }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Skips an image inside a link. Remove the child combinator to include nested images.
+Only **`.card-b`** switches to Grid. `:has(> img)` uses a relative direct-child combinator anchored to `.card-a`, so wrapping `<img>` inside `<a>` breaks the direct parent-child link. `.card-b:has(img)` matches any `<img>` descendant at any depth (including inside nested sub-cards, which is why scoping `:has(> a > img, > img)` is often safer).
 
 </details>
 
-CSS post-2023 replaced JavaScript and preprocessor workarounds with native features. Nesting, `:has()` (the parent selector), cascade layers, container style queries, `color-mix()`, and scroll-driven animations are now shipping in all major browsers. This chapter covers the features that change how you architect CSS.
+## Native CSS Nesting
 
-## Native Nesting — `&` is the parent selector
+Native nesting lets you co-locate pseudo-classes, child rules, and `@media` / `@container` queries inside a single component block without a build step:
 
 ::code-wrapper{language="css"}
 ```css
 .card {
   padding: 1rem;
-  & .title { font-size: 1.5rem; }      /* = .card .title (descendant) */
-  & p { line-height: 1.6; }            /* = .card p */
-  &:hover { background: #f0f0f0; }     /* = .card:hover (compound — needs &) */
-  &.active { border-color: red; }      /* = .card.active */
-  @media (min-width: 768px) { & { padding: 2rem; } }  /* nesting @media inside rules */
+  &:hover, &:focus-within { border-color: var(--accent); }
+  & .title { font-weight: 600; }
+  @media (width >= 48rem) { padding: 2rem; }
 }
-/* Without &, a nested selector is a DESCENDANT: .title inside .card = .card .title.
-   Use & for compound selectors (&:hover, &.active, & + .sibling). */
 ```
 ::
 
-## `:has()` — the relational pseudo-class (parent selector)
+Unlike Sass, native `&` behaves like `:is(...)` under the hood — it never concatenates strings like `&-title` to form `.card-title`, and its specificity equals the highest-specificity selector in a comma-separated parent list.
+
+## `:has()` — The Relational Parent & Sibling Selector
+
+`:has()` lets an element inspect its descendants or following siblings, eliminating dozens of JS state-sync classes:
 
 ::code-wrapper{language="css"}
 ```css
-/* Style a card based on its DESCENDANTS — the long-requested "parent selector". */
-.card:has(img) { padding-block-start: 0; }           /* card with an image */
-.form-section:has(.error) { border-color: red; }      /* section containing an error */
-li:has(ul) { font-weight: bold; }                    /* list item that has a nested list */
-.card:not(:has(img)) { padding: 2rem; }               /* card WITHOUT an image */
-h2:has(+ p) { margin-block-end: 0; }                 /* heading directly followed by a paragraph */
-
-/* Specificity: :has() adds its ARGUMENT's specificity. .card:has(.error) = .card + .error = (0,2,0). */
+.field:has(:user-invalid) { border-color: oklch(0.6 0.22 25); }
+.modal-open:has(dialog[open]) { overflow: hidden; }
+h2:has(+ .subtitle) { margin-block-end: 0.25rem; }
 ```
 ::
 
-### Anti-pattern: :has() rule ordering
+**❌ Naive — Shorthand base rule placed *after* a `:has()` property override**:
 
 ::code-wrapper{language="css"}
 ```css
-/* If the :has() rule comes BEFORE the base rule and specificity is equal, source order may bite.
-   Put the :has() override AFTER the base for clarity. */
-.form-section { border: 2px solid #ccc; }              /* base FIRST */
-.form-section:has(.error) { border-color: red; }      /* override AFTER — clear intent */
+.panel:has(.alert) { border-color: red; }
+/* Later in a higher-specificity or equal context: */
+.app .panel { border: 1px solid gray; }
 ```
 ::
 
-## Cascade Layers — `@layer` for precedence control
+**✅ Pro — Base rules first, relational state overrides after**:
 
 ::code-wrapper{language="css"}
 ```css
-@layer reset, base, components, utilities;  /* order declared FIRST → fixes precedence */
-
-@layer reset { * { box-sizing: border-box; margin: 0; } }
-@layer base { body { font-size: 16px; } }
-@layer components { .btn { padding: 0.5rem 1rem; } }
-@layer utilities { .text-center { text-align: center; } }
-
-/* Layer order sets precedence: utilities (last) beats components beats base, REGARDLESS of specificity.
-   A .text-center utility (0,0,1,0) beats .btn .text-center (0,0,2,0) because utilities is a later layer. */
-/* Unlayered rules beat ALL layered rules — the escape hatch. */
+.panel { border: 1px solid gray; }
+.panel:has(.alert) { border-color: oklch(0.6 0.22 25); }
 ```
 ::
 
-## Container Style Queries (2023+)
+**Why**: `:has()` adds the specificity of its most specific argument (`.panel:has(.alert)` is `(0, 2, 0)`), which beats `.panel` `(0, 1, 0)`, *unless* an ancestor-scoped shorthand like `.app .panel` `(0, 2, 0)` appears later and resets `border-color` back to `gray`. Declaring base styles first and state overrides second keeps cascade order aligned with intent.
+
+## Cascade Layers (`@layer`)
+
+`@layer` creates explicit priority buckets evaluated **before** selector specificity. A single-class utility in a later layer beats a triple-class component selector in an earlier layer without `!important`:
 
 ::code-wrapper{language="css"}
 ```css
-/* Query a container's custom PROPERTIES (not just size). A card adapts to its container's --theme. */
-@container style(--theme: dark) {
-  .card { background: #222; color: #eee; }
+@layer reset, base, components, utilities;
+
+@layer components {
+  .card .header .title { margin-block-end: 1.5rem; } /* (0,3,0) */
 }
-/* You can query custom properties, not standard properties (like color). Support: Chrome 111+, Safari 17.4+. */
+@layer utilities {
+  .mb-0 { margin-block-end: 0; } /* (0,1,0) — WINS because utilities > components! */
+}
 ```
 ::
 
-## `color-mix()` — derive shades at runtime
+## `light-dark()`, `color-mix()` & Relative Colors
+
+Modern CSS computes theme palettes and interactive states dynamically in perceptually uniform `oklch` space:
 
 ::code-wrapper{language="css"}
 ```css
 :root {
-  --primary: oklch(0.62 0.18 245);
-  --primary-hover: color-mix(in oklch, var(--primary) 85%, white);   /* lighter shade */
-  --primary-press: color-mix(in oklch, var(--primary) 75%, black);   /* darker shade */
-  /* No preprocessor needed — derive tints/shades from one token, at runtime, cascading. */
+  color-scheme: light dark;
+  --surface: light-dark(oklch(0.99 0 0), oklch(0.18 0.01 255));
+  --brand: oklch(0.62 0.18 245);
+  --brand-tint: color-mix(in oklch, var(--brand) 14%, transparent);
 }
 ```
 ::
 
-## `text-wrap: balance` / `pretty`
+## Container Style Queries, Typography & Native Motion
+
+| Feature | What It Replaces | Engine Mechanism |
+| :--- | :--- | :--- |
+| `@container style(--variant: loud)` | Prop-drilled modifier classes on every child | Queries computed custom property values on an ancestor |
+| `text-wrap: balance` / `pretty` | Manual `<br>` tags & JS widow-fixers | Balances heading line widths (≤6 lines) / avoids paragraph orphans |
+| `animation-timeline: scroll()` | `window.addEventListener('scroll', ...)` | Drives keyframe progress `0%→100%` directly on the compositor thread |
+| `@starting-style` + `allow-discrete` | JS `requestAnimationFrame` mount delays | Defines initial before-change styles when transitioning from `display: none` |
+| `document.startViewTransition()` | Heavy FLIP layout animation libraries | Captures GPU snapshots of old/new DOM states and cross-fades/morphs them |
+
+Here is a zero-JavaScript scroll progress bar running purely on the compositor:
 
 ::code-wrapper{language="css"}
 ```css
-h1, h2 { text-wrap: balance; }  /* even line lengths for headings — no manual <br> */
-p { text-wrap: pretty; }        /* avoid a single word on the last line (orphans) */
-/* Free typography polish. The browser optimizes wrapping. */
-```
-::
-
-## Scroll-Driven Animations (2023+)
-
-::code-wrapper{language="css"}
-```css
-@keyframes progress { from { transform: scaleX(0); } to { transform: scaleX(1); } }
-.progress-bar {
-  animation: progress linear;
-  animation-timeline: scroll(root block);  /* driven by scroll position, no JS */
-  transform-origin: inline-start;
+@keyframes grow-x { from { scale: 0 1; } to { scale: 1 1; } }
+.reading-bar {
+  transform-origin: 0 50%;
+  animation: grow-x linear;
+  animation-timeline: scroll(root block);
 }
-/* A progress bar that fills as you scroll — pure CSS. Support: Chrome 115+, Safari 17.4+. */
 ```
 ::
 
-## View Transitions API
+And a native `<dialog>` that smoothly fades in from `display: none` using `@starting-style`:
 
 ::code-wrapper{language="css"}
 ```css
-::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.3s; }
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-document.startViewTransition(() => { /* DOM update — API captures old/new, animates between them */ });
-```
-::
-
-## `accent-color` — theme native form controls
-
-::code-wrapper{language="css"}
-```css
-input[type="checkbox"], input[type="radio"], input[type="range"] {
-  accent-color: var(--primary);  /* colors the native control — no custom widget needed */
+dialog[open] {
+  opacity: 1;
+  transition: opacity 0.2s ease-out, display 0.2s allow-discrete;
+  @starting-style { opacity: 0; }
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: `:has()` for state-based styling without JS — `.card:has(.error) { border-color: red; }` styles a card based on its contents, no JS class toggling. The "parent selector" finally exists.
-- **Idiom**: `@layer` to control precedence in large codebases — `@layer reset, base, components, utilities;` makes utilities reliably beat components regardless of specificity. The end of `!important` wars.
-- **Idiom**: native nesting (`&`) for component-scoped styles — reduces repetition, keeps related styles together. Use `&` for compound selectors (`&:hover`, `&.active`); without `&` it's a descendant.
-- **Idiom**: `color-mix(in oklch, var(--c) 80%, white)` to derive tints/shades from one token — no preprocessor, cascades, runtime.
-- **Idiom**: `text-wrap: balance` for headings, `pretty` for paragraphs — free typography polish, no JS or manual `<br>`.
+- **Idiom**: Declare your entire `@layer` order on line 1 of your entry stylesheet (`@layer reset, tokens, base, components, utilities;`) so third-party or async CSS chunks can never hijack layer precedence.
+- **Performance**: Scope `:has()` to direct or shallow combinators (`.row:has(> input:checked)`) instead of unbounded universal searches (`body:has(.active)`) so DOM mutations only invalidate a tiny local subtree.
+- **Clarity**: Pair `text-wrap: balance` on `h1`–`h3` with `text-wrap: pretty` on body `<p>` elements for instant editorial polish without touching markup.
+- **Idiom**: Theme native checkboxes, radios, and range sliders in one line with `accent-color: var(--brand)` before reaching for custom ARIA widgets.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`:has()` specificity = its argument's specificity**: `.card:has(.error)` = (0,2,0), `.card:has(#x)` = (0,1,1,0). A `:has()` with an ID inside is ID-strength.
-- **`:has()` can't be nested in itself in all engines**: `:has(:has(...))` has limited support. Avoid deep nesting.
-- **Cascade layer order is set by the FIRST declaration**: `@layer reset, base;` fixes the order. Later `@layer base { }` appends to the existing `base` in its position.
-- **Unlayered rules beat layered rules**: a rule outside any `@layer` wins over all layered rules regardless of specificity. Layer everything or nothing for predictable precedence.
-- **Nesting `&` specificity is the combined selector's**: `& .title` = `.card .title` (0,2,0). `&.active` = `.card.active` (0,2,0).
-- **Container style queries query custom properties only**: `@container style(--theme: dark)` works; `@container style(color: red)` doesn't.
-- **`text-wrap: balance` is for short text** (headings): on long paragraphs, it can look worse. Use `pretty` for paragraphs.
-- **Scroll-driven animations and view transitions are newer** (2023+): provide a JS fallback or accept no animation on older browsers.
+- **Unlayered CSS Wins Everything**: Any normal rule written *outside* an `@layer` block automatically beats **every** normal layered rule, regardless of specificity. Put third-party resets inside `@import url("vendor.css") layer(vendor);` so they don't clobber your layered components.
+- **`!important` Reverses Layer Priority**: Inside `@layer`, `!important` flips the order — `!important` in your **earliest** layer (`reset`) beats `!important` in your **latest** layer (`utilities`). Reserve `!important` strictly for defensive accessibility overrides like `prefers-reduced-motion`.
+- **Native Nesting Specificity (`:is()` Wrapping)**: Nesting `&` inside `#hero, .card { & .title { ... } }` desugars to `:is(#hero, .card) .title`, giving `.card .title` ID-level specificity `(1, 0, 1)`! Keep grouped parent selectors free of stray IDs.
+- **Style Queries Only Read Custom Properties**: `@container style(--tone: danger)` works across modern engines, whereas querying standard CSS properties like `@container style(background: red)` does not match universally.
+- **`text-wrap: balance` Line Cap**: Browsers cap `text-wrap: balance` at ~6 wrapped lines (Chromium) or ~10 lines (Firefox) to protect layout speed; beyond that limit, it silently falls back to normal greedy wrapping.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does `.btn` render with a **gray** background instead of the `.bg-brand` utility's blue background?
 
 ::code-wrapper{language="css"}
 ```css
-.form-section:has(.error) { border-color: red; }
-.form-section { border: 2px solid #ccc; }
+@layer components, utilities;
+
+.btn { background: gray; }
+
+@layer utilities {
+  .bg-brand { background: oklch(0.62 0.18 245); }
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-The `:has()` rule comes *before* the base rule. `.form-section:has(.error)` has specificity (0,2,0) — it beats `.form-section` (0,1,0) by specificity, so it *should* win regardless of order. But the base rule uses the `border` *shorthand*, which resets `border-color` to `#ccc`. If the `:has()` rule only sets `border-color` (not the full shorthand), and the base comes after, the shorthand's `border-color: #ccc` could interfere at equal or higher specificity. The clearer fix: put the base rule first, the `:has()` override after — source order expresses intent even when specificity would win:
-
-::code-wrapper{language="css"}
-```css
-.form-section { border: 2px solid #ccc; }           /* base first */
-.form-section:has(.error) { border-color: red; }   /* override after */
-```
-::
-
-Also verify `:has()` browser support (Chrome 105+, Safari 15.4+, Firefox 121+) and that `.error` is actually a descendant of `.form-section`.
+`.btn` is **unlayered**! In the CSS Cascade specification, unlayered normal styles live in an implicit top-tier bucket that always overrides **all** normal `@layer` blocks — even `utilities`. Because `.btn` sits outside `@layer components { ... }`, `background: gray` beats `@layer utilities`. Wrap `.btn` inside `@layer components { .btn { background: gray; } }` so `utilities` wins as intended.
 
 </details>

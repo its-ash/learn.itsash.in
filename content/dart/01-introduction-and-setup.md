@@ -7,9 +7,9 @@ tags: ["introduction", "setup"]
 
 # Dart — Architecture, Compilation Pipeline & Toolchain
 
-Run `void main() { print(2 + 3); }` in a Dart file. Execution starts in `main`. Replace the numbers with quoted strings to see how the operand types change the meaning of addition.
+When you run a Dart program, you aren't using a one-mode scripting interpreter or a rigid slow-rebuilding C++ compiler — Dart splits compilation through a shared Common Front-End (`CFE`) that emits portable Kernel `.dill` AST binaries. In development, the Dart VM JIT-compiles those kernel deltas in milliseconds for stateful hot reload; in production, an Ahead-of-Time (`AOT`) pipeline runs whole-program Type Flow Analysis (`TFA`) to strip unused classes and emit standalone native machine code or WebAssembly. Mastering where compile-time ends and runtime begins prevents silent production bugs when code moves from debug JIT to stripped AOT binaries.
 
-**Practice goal** · Compare identical and equality for two runtime lists.
+**Practice goal** · Compare `identical()` reference identity against `==` equality for `const` vs runtime lists, and trace what survives AOT compilation.
 
 ## Quick prediction
 
@@ -18,289 +18,215 @@ What happens here, and why?
 ::code-wrapper{language="dart"}
 ```dart
 print(identical(const [1], const [1]));
+print(identical([1], [1]));
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints true. Equal constant objects are canonicalized. Compare two ordinary lists.
+Prints `true`, then `false`. The compiler canonicalizes identical `const` objects into a single shared instance in the read-only snapshot, whereas non-const `[1]` allocates a fresh heap `List` every time it evaluates.
 
 </details>
 
-## Compilation Pipeline Internals
+## Your Entry Point & Compilation Modes
 
-Dart has three execution modes. Understanding the boundary between them is critical for debugging performance and behavioral differences across platforms.
+Every Dart executable begins at a top-level `main` function (`void main()` or `void main(List<String> args)`). From that single entry point, Dart targets three primary execution pipelines:
+
+| Pipeline | How It Runs | Startup & Throughput | Key Behavioral Difference |
+|---|---|---|---|
+| **VM JIT** (`dart run`) | Source → Kernel `.dill` → VM interpreter + optimizing JIT | Slower warm-up, peak adaptive speed, sub-second incremental reload | Evaluates `assert()` statements; supports live VM Service debugging. |
+| **Native AOT** (`dart compile exe`) | Source → Kernel `.dill` → TFA tree-shaking → ARM64/x64 machine code | ~50ms instant cold start, predictable latency, small binary | **Strips all `assert()` bodies**; forbids `dart:mirrors` runtime reflection. |
+| **Web** (`dart2js` / `dart2wasm`) | Source → Kernel `.dill` → optimized JS or WebAssembly GC | Browser-native execution | On JS targets, `int` compiles to IEEE-754 `Number` (53-bit exact integer limit). |
+
+Because AOT completely erases `assert()` calls during tree-shaking, putting side effects inside an assertion is a classic beginner trap.
+
+**❌ Naive — Putting required logic inside `assert()`:**
 
 ::code-wrapper{language="dart"}
 ```dart
-// ── kernel snapshot (AST serialized, no machine code) ──
-// Used by VM JIT: fast startup, interpreted or JIT-compiled at runtime.
-// Pipeline: source → dart:_kernel (front-end) → .dill file
-//
-// ── AOT snapshot (precompiled to machine code) ──
-// Used by Flutter release: no compiler at runtime, fast startup.
-// Pipeline: source → kernel → TFA (tree-shaking) → machine code snapshot
-//
-// ── JIT (development) ──
-// Source changes hot-reloaded via incremental kernel compilation.
-// The VM compiles hot functions with an optimizing compiler (OSR).
-
-// This program behaves differently in JIT vs AOT:
-void main() {
-  // assert() runs in JIT (debug), stripped in AOT (release).
-  // In release, the entire assertion body is dead-code-eliminated.
-  assert(() {
-    print('This print vanishes in AOT — no side effect in release.');
-    return true;
-  }());
-
-  // In JIT, `DateTime.now()` in const context is rejected at compile time.
-  // In AOT, tree-shaking removes unused const symbols entirely.
-  print('Running in ${const String.fromEnvironment('dart.vm.product', defaultValue: false) ? 'AOT' : 'JIT'} mode.');
+void startServer(Map<String, String> env) {
+  assert(env.putIfAbsent('PORT', () => '8080').isNotEmpty);
+  print('Listening on ${env['PORT']}'); // null in AOT release!
 }
 ```
 ::
 
-## SDK Layout & Platform Conditionals
+**✅ Pro Fix — Reserve `assert()` strictly for side-effect-free debug invariants:**
 
 ::code-wrapper{language="dart"}
 ```dart
-// Platform detection at compile time (not runtime) — the compiler
-// resolves these to `true`/`false` and dead-code-eliminates the loser.
-const bool isWeb = bool.fromEnvironment('dart.library.html');
-const bool isIO = bool.fromEnvironment('dart.library.io');
-const bool isVM = !isWeb; // VM includes io
-
-// Anti-pattern: runtime checks for platform in hot paths.
-// ✓ Correct: compile-time conditional imports (zero runtime cost).
-
-// platform.dart — public API
-export 'platform_io.dart'   // native: dart:io available
-    if (dart.library.html) 'platform_web.dart';  // web: dart:html available
+void startServer(Map<String, String> env) {
+  final port = env.putIfAbsent('PORT', () => '8080');
+  assert(int.tryParse(port) != null, 'Invalid debug port: $port');
+  print('Listening on $port');
+}
 ```
 ::
 
-::code-wrapper{language="dart"}
+**Why**: In `dart compile exe` or `flutter build --release`, the AOT compiler eliminates the entire `assert(...)` AST node without evaluating its arguments, while `const bool.fromEnvironment('dart.vm.product')` resolves to `true` at compile time so dead branches disappear cleanly.
+
+## Platform Conditionals & Multi-Target Imports
+
+You cannot import `dart:io` in a browser bundle — even inside an `if (!isWeb)` check — because the compiler resolves all static imports before running a single line of code. Instead, pro Dart packages use **conditional exports/imports** resolved by the front-end compiler at zero runtime cost.
+
+First, expose a clean platform-agnostic barrel (`lib/platform.dart`):
+
+::code-wrapper{language="dart" filename="lib/platform.dart"}
 ```dart
-// platform_io.dart — compiled only on native (VM/AOT)
+export 'src/platform_stub.dart'
+    if (dart.library.io) 'src/platform_io.dart'
+    if (dart.library.js_interop) 'src/platform_web.dart';
+```
+::
+
+Then implement identical function signatures in each target file:
+
+::code-wrapper{language="dart" filename="lib/src/platform_io.dart"}
+```dart
 import 'dart:io';
 
-String get platformName => Platform.operatingSystem; // 'macos', 'linux', etc.
-int get cpuCount => Platform.numberOfProcessors;
-
-// File system access, Process.run, Platform.exit — all available.
-Future<List<int>> readBytesNative(String path) => File(path).readAsBytes();
+String get hostPlatform => Platform.operatingSystem;
+int get logicalCores => Platform.numberOfProcessors;
 ```
 ::
 
-::code-wrapper{language="dart"}
+::code-wrapper{language="dart" filename="lib/src/platform_web.dart"}
 ```dart
-// platform_web.dart — compiled only on web (dart2js / DDC / Wasm)
-// No dart:io. Use dart:html or fetch API.
-import 'dart:html';
-
-String get platformName => 'web';
-int get cpuCount => 1; // web is single-threaded; use Web Workers for parallelism
-
-// No File API — use HttpRequest / fetch for remote resources.
-Future<List<int>> readBytesWeb(String url) async {
-  final response = await HttpRequest.request(url, responseType: 'arraybuffer');
-  return (response.response as ByteBuffer).asUint8List();
-}
+String get hostPlatform => 'web';
+int get logicalCores => 1; // Single isolate on web main thread
 ```
 ::
 
-## `pubspec.yaml` — Production Configuration
+**Why**: The `CFE` checks which core libraries exist on the target (`dart.library.io` on native VM/AOT, `dart.library.js_interop` on JS/Wasm) and compiles *only* the matching file into the kernel snapshot.
 
-::code-wrapper{language="yaml"}
+## Package Configuration (`pubspec.yaml` & `pubspec.lock`)
+
+`pubspec.yaml` defines your SDK floor (which unlocks language features like Dart 3 patterns or macros) and caret version ranges (`^1.2.0` means `>=1.2.0 <2.0.0`):
+
+::code-wrapper{language="yaml" filename="pubspec.yaml"}
 ```yaml
-# pubspec.yaml — the single source of truth for the package graph.
-name: my_service
-description: A production Dart microservice.
-version: 1.2.0
-publish_to: none  # set to 'none' for private apps; omit to publish to pub.dev
+name: order_service
+version: 1.0.0
+publish_to: none # Blocks accidental `dart pub publish` for private apps
 
 environment:
-  sdk: '>=3.4.0 <4.0.0'  # SDK constraint — using Dart 3.4+ features requires this floor
+  sdk: ^3.5.0
 
 dependencies:
-  # ^x.y.z = >=x.y.z <(x+1).0.0 — allows minor/patch, blocks breaking major.
-  http: ^1.2.0
-  shelf: ^1.4.0
-  shelf_router: ^1.1.0
-
-  # Git dependency — for forks or unreleased versions.
-  # my_lib:
-  #   git:
-  #     url: https://github.com/org/my_lib.git
-  #     ref: dev-branch  # or a commit SHA or tag
-
-  # Path dependency — for monorepo local packages.
-  shared_models:
-    path: ../shared_models
+  http: ^1.2.2
+  shelf: ^1.4.2
 
 dev_dependencies:
-  test: ^1.25.0
-  mocktail: ^1.0.0
-  lints: ^4.0.0
-  build_runner: ^2.4.0
+  lints: ^5.0.0
+  test: ^1.25.8
 ```
 ::
 
-### Version Resolution: `pubspec.lock`
+Manage your dependency graph and lockfile with `dart pub`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# pubspec.yaml declares constraints; pubspec.lock pins exact versions.
-# Apps: commit pubspec.lock (reproducible builds).
-# Libraries: omit pubspec.lock (let the consumer resolve).
-
-dart pub get       # resolve + download → writes pubspec.lock
-dart pub upgrade   # re-resolve within constraints → updates lock
-dart pub outdated  # show which deps have newer versions available
+dart pub get                 # Resolves constraints & writes exact versions to pubspec.lock
+dart pub outdated            # Audits upgradable minor/major dependencies
+dart pub deps --style=compact # Inspects transitive dependency bloat
 ```
 ::
 
-## Native Executable Compilation (AOT)
+Commit `pubspec.lock` for **applications and servers** so CI builds the exact same dependency SHA; omit `pubspec.lock` for **reusable libraries** so downstream apps can solve version ranges freely.
 
-::code-wrapper{language="bash"}
-```bash
-# Compile to a standalone native binary — no Dart SDK needed at runtime.
-# Tree-shaken, AOT-compiled, fast cold start. Perfect for Docker / CLI tools.
-dart compile exe bin/server.dart -o bin/server
+## Project Anatomy & Strict Static Analysis
 
-# The binary is platform-specific (macOS binary won't run on Linux).
-# Cross-compile via Docker:
-# docker run --rm -v "$PWD":/app -w /app dart:stable dart compile exe bin/server.dart -o bin/server
+Dart enforces package boundaries by directory convention: entry executables live in `bin/`, public exports sit directly in `lib/<pkg>.dart`, and implementation details belong under `lib/src/` (importing another package's `lib/src/` triggers a linter warning).
 
-# Kernel snapshot (not native — needs VM, but faster than source):
-dart compile kernel bin/server.dart -o bin/server.dill
+Keep `bin/` entry points razor-thin so all logic under `lib/` can be imported by `test/`:
 
-# JIT snapshot (precompiled classes, still needs VM):
-dart compile jit-snapshot bin/server.dart -o bin/server.jit
-```
-::
-
-## Project Structure — Production Layout
-
-::code-wrapper{language="text"}
-```text
-my_service/
-├── bin/
-│   └── server.dart          # entry point — thin, delegates to lib/
-├── lib/
-│   ├── my_service.dart      # public API barrel (exports only public code)
-│   ├── src/                 # convention-private — users should NOT import
-│   │   ├── server.dart      # server bootstrap
-│   │   ├── handlers.dart    # request handlers
-│   │   ├── middleware.dart   # auth, logging, CORS
-│   │   └── models.dart      # internal models
-│   └── my_service.dart      # re-exports public API
-├── test/
-│   ├── unit/
-│   │   └── handlers_test.dart
-│   └── integration/
-│       └── server_test.dart
-├── analysis_options.yaml    # linter rules + analyzer config
-├── pubspec.yaml
-├── pubspec.lock             # commit for apps
-├── Dockerfile
-└── Makefile
-```
-::
-
-::code-wrapper{language="dart"}
+::code-wrapper{language="dart" filename="bin/server.dart"}
 ```dart
-// bin/server.dart — thin entry point, all logic in lib/
-import 'package:my_service/my_service.dart';
+import 'package:order_service/order_service.dart';
 
-void main(List<String> args) async {
-  await runServer(args);  // delegate to lib/src/server.dart
-}
+Future<void> main(List<String> args) async => runOrderServer(args);
 ```
 ::
 
-## `analysis_options.yaml` — Enforcing Standards
+Turn on Dart's strictest type-safety checks on day one via `analysis_options.yaml` so implicit `dynamic` leaks never sneak past code review:
 
-::code-wrapper{language="yaml"}
+::code-wrapper{language="yaml" filename="analysis_options.yaml"}
 ```yaml
-include: package:lints/strict.yaml  # strictest rule set
+include: package:lints/recommended.yaml
 
 analyzer:
-  exclude:
-    - 'build/**'
-    - '**/*.g.dart'        # generated files
-    - '**/*.freezed.dart'  # generated files
+  exclude: ["build/**", "**/*.g.dart"]
   language:
-    strict-casts: true      # no implicit casts (num → int requires explicit `as`)
-    strict-inference: true  # flags `var x;` (no initializer, infers dynamic)
-    strict-raw-types: true  # flags `List` without type args
-
-linter:
-  rules:
-    - avoid_print: false     # allow print in CLI tools
-    - prefer_const_constructors
-    - prefer_final_locals
-    - prefer_final_in_for_each
-    - require_trailing_commas
-    - unawaited_futures       # flags `future();` without await/unawaited()
-    - cancel_subscriptions    # flags StreamSubscription not cancelled
+    strict-casts: true     # Forbids implicit downcasts from dynamic
+    strict-inference: true # Flags untyped variables when inference falls back to dynamic
+    strict-raw-types: true # Flags bare `List` instead of `List<String>`
 ```
 ::
+
+## Compiling Standalone Binaries
+
+When deploying to production containers or distributing CLI utilities, compile straight to an AOT executable:
+
+::code-wrapper{language="bash"}
+```bash
+dart compile exe bin/server.dart -o build/server
+./build/server --port=8080
+```
+::
+
+`dart compile exe` bundles your tree-shaken machine code with a minimal ~5MB Dart runtime (garbage collector + event loop, zero compiler) that boots in tens of milliseconds inside minimal Linux containers. Note that `dart compile exe` compiles for your **host OS/CPU** — build Linux binaries inside a `dart:stable` Docker build stage.
 
 ## 💡 Tips & Tricks
 
-- **Performance**: `dart compile exe` produces a tree-shaken AOT binary — no compiler at runtime, ~50ms cold start. Use for Docker, CLI tools, and serverless. The binary includes the Dart runtime but not the compiler.
-- **Debug**: `dart run --observe bin/server.dart` starts the VM service (debugger protocol, CPU profiling). Connect VS Code or DevTools. `--observe=8181` pins the port.
-- **Idiom**: `const String.fromEnvironment('dart.vm.product')` is a compile-time constant — the compiler resolves it and dead-code-eliminates the unused branch. Use it (not runtime checks) for platform/mode conditionals.
-- **Idiom**: `publish_to: none` in pubspec.yaml for private apps — prevents accidental `dart pub publish` to pub.dev. Remove only when publishing a library.
-- **Tooling**: `dart pub deps --style=compact` shows the dependency tree without long paths. Useful for auditing transitive dependencies.
+- **Performance**: Prefer `dart compile exe` over `dart run` in Docker production containers — you drop image size from ~700MB (full SDK) to ~20MB and slash cold start from seconds to ~50ms.
+- **Idiom**: Use `const bool.fromEnvironment('dart.vm.product')` for compile-time release checks; because it is `const`, TFA completely erases debug-only branches from the AOT binary.
+- **Safety**: Always add `publish_to: none` in `pubspec.yaml` for proprietary apps and services so `dart pub publish` refuses to upload your code.
+- **Debug**: Run `dart run --observe=8181 bin/server.dart` to attach Dart DevTools for live CPU flame charts, heap allocation snapshots, and isolate inspection.
+- **Tooling**: Chain `dart format --output=none --set-exit-if-changed . && dart analyze --fatal-infos` in CI so formatting drift and type warnings fail fast.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`assert` is stripped in AOT**: the entire assertion expression (including side effects) vanishes in release builds. Never put business logic or side effects inside `assert(() { ... }())`.
-- **`int` on web is a JS double**: on native, `int` is 64-bit. On web (dart2js/DDC), `int` is a JS number (IEEE 754 double) — values above 2^53 lose precision. Use `BigInt` for arbitrary-precision integers on web.
-- **`dart:io` is native-only**: importing `dart:io` in a web project fails at compile time. Use conditional imports (`if (dart.library.html)`).
-- **No `dart:mirrors` on web / AOT**: runtime reflection is unsupported in dart2js and AOT. Use code generation (`json_serializable`, `freezed`) instead.
-- **`dart run` vs `dart file.dart`**: `dart run` resolves the package and runs `bin/<package_name>.dart`. `dart file.dart` compiles the file standalone (no package resolution for relative imports).
-- **`pubspec.lock` for libraries**: if you commit `pubspec.lock` for a library, it can conflict with the consumer's resolution. Omit it for published libraries; commit it for apps.
-- **Hot reload doesn't re-run `initState`**: in Flutter, hot reload preserves state (including `State` objects). Changes to `initState` logic require a hot restart (`R`).
-- **SDK constraint floor**: `sdk: '>=3.4.0 <4.0.0'` — using a Dart 3.4 feature (e.g., pattern guards) in a project with `sdk: '>=3.0.0'` fails at analysis. Bump the floor to match feature usage.
+- **Gotcha (`assert` Stripping)**: Everything inside `assert(...)` is dead-code-eliminated in AOT release builds. Never mutate state, send network calls, or validate untrusted user input inside `assert`.
+- **Platform (`dart compile exe` Cross-Compilation)**: Native AOT compilation targets the host OS and architecture (`macOS arm64` cannot directly emit `linux x64`). Use multi-stage Docker builds (`FROM dart:stable AS build`) for Linux server deploys.
+- **Web (`dart.library.html` Deprecation)**: Modern Dart 3.4+ Wasm targets do not expose legacy `dart:html` — branch conditional imports on `if (dart.library.js_interop)` instead so your web code works on both JS and WebAssembly.
+- **Tooling (`dart file.dart` vs `dart run`)**: Running `dart lib/foo.dart` bypasses `bin/` discovery, whereas `dart run` resolves package executables (`bin/<package_name>.dart`) and precompiles faster cached kernel snapshots.
+- **Packaging (`pubspec.lock` in Libraries)**: Committing `pubspec.lock` in a shared library hides breakage when newer minor versions of dependencies release; only lock executables and apps.
+- **SDK Floor Drift**: Using Dart 3.5 syntax (like digit separators or updated type inference) when `pubspec.yaml` still declares `sdk: '>=3.0.0 <4.0.0'` causes immediate analyzer failures even if your installed SDK is 3.7.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A developer ships a server with an assert guarding a critical side effect. In production, the side effect never runs:
+A backend engineer writes an order processor that works locally under `dart run --enable-asserts`, then silently drops audit logs in the Docker AOT production binary:
 
 ::code-wrapper{language="dart"}
 ```dart
-void processOrder(Order order) {
-  assert(_sendNotification(order), 'Notification failed');
-  _commitOrder(order);
+Future<void> processOrder(String orderId) async {
+  assert(await recordAuditLog(orderId), 'Audit log failed for $orderId');
+  await chargeCard(orderId);
 }
 ```
 ::
 
-What happens in the AOT release build?
+Why does this fail in production, and how do you fix it?
 
 <details>
 <summary>Answer</summary>
 
-In AOT (release), `assert` is completely stripped — the expression `_sendNotification(order)` is never evaluated. The notification is silently skipped. Only `_commitOrder` runs.
+Besides `await` not being valid inside `assert` if synchronous, any expression placed inside `assert(...)` is **completely stripped out by the AOT compiler** in release builds (`dart compile exe`). In production, `recordAuditLog(orderId)` is never called at all, while `chargeCard(orderId)` still executes.
 
-The fix — use an explicit check, not `assert`:
+**Fix** — Use explicit runtime control flow (`if` + `throw`) for operational requirements and side effects:
 
 ::code-wrapper{language="dart"}
 ```dart
-void processOrder(Order order) {
-  if (!_sendNotification(order)) {
-    throw StateError('Notification failed for order ${order.id}');
+Future<void> processOrder(String orderId) async {
+  if (!await recordAuditLog(orderId)) {
+    throw StateError('Audit log failed for $orderId');
   }
-  _commitOrder(order);
+  await chargeCard(orderId);
 }
 ```
 ::
 
-`assert` is for development-time invariants (conditions that should never fail if the code is correct). Runtime validation (especially side effects) must use `if`/`throw`. The `assert` body is dead code in release.
+Use `assert` exclusively for internal programmer invariants that have zero side effects.
 
 </details>

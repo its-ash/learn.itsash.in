@@ -7,6 +7,8 @@ tags: ["typescript", "with", "react"]
 
 # 23 — TypeScript with React
 
+In plain JavaScript, an impossible prop combination—like `<Button href="/docs" disabled />` or `<Modal isOpen onClose={undefined} />`—silently slips into production until a user clicks it. TypeScript turns your component APIs into compile-time contracts: the compiler verifies every JSX tree, narrows event targets automatically, and guides teammates with instant autocomplete. Staff engineers don't slap `any` or loose optional bags onto components; they model valid UI states with **discriminated unions**, **generic components**, and built-in `ComponentProps` helpers so illegal UI states cannot even compile.
+
 **Practice goal** · Require a handler only in editable mode.
 
 ## Quick prediction
@@ -15,328 +17,258 @@ What happens in this component or test?
 
 ::code-wrapper{language="typescript"}
 ```typescript
-type Props = { mode: 'read' } | { mode: 'edit'; save: () => void }
+type Props = { mode: 'read' } | { mode: 'edit'; onSave: () => void }
+// Caller renders: <Editor mode="edit" />
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Permits save only after narrowing to edit. A single optional callback would allow invalid editing props.
+TypeScript fails at compile time with *"Property 'onSave' is missing in type '{ mode: \"edit\"; }'"*. Because `Props` is a discriminated union on `mode`, narrowing `mode` to `'edit'` makes `onSave` strictly required, whereas `<Editor mode="read" />` forbids passing `onSave` altogether.
 
 </details>
 
-## Typing Component Props
+## Typing Component Props & `ReactNode`
 
-::code-wrapper{language="tsx" filename="typing_props.tsx"}
-```tsx
-import { type ReactNode, type PropsWithChildren } from 'react'
+Use `interface` (or `type`) for component props and type `children` as `ReactNode`—which accepts elements, strings, numbers, fragments, booleans, and `null`.
 
-// BASIC: interface for props
+**❌ Too Narrow (`JSX.Element`)**:
+
+::code-wrapper{language="typescript"}
+```typescript
+// ❌ Rejects strings (<Badge>New</Badge>) and conditional children ({count > 0 && <Icon />})!
+interface BadBadgeProps { children: React.JSX.Element }
+```
+::
+
+**✅ Pro Fix (`ReactNode`)**:
+
+::code-wrapper{language="typescript"}
+```typescript
+import type { ReactNode } from 'react'
+
 interface ButtonProps {
+  variant?: 'primary' | 'ghost' | 'danger'
+  children: ReactNode
+  onClick?: () => void
+}
+```
+::
+
+## Discriminated Unions Beat Optional Prop Bags
+
+**❌ Naive Bag of Optionals**: Allows invalid combos like `<Alert status="error" />` missing `errorMessage`, or `<Alert status="ok" errorMessage="failed" />`.
+
+::code-wrapper{language="typescript"}
+```typescript
+interface LooseAlertProps {
+  status: 'ok' | 'error'
+  errorMessage?: string
+}
+```
+::
+
+**✅ Pro Discriminated Union**:
+
+::code-wrapper{language="typescript"}
+```typescript
+type AlertProps =
+  | { status: 'ok'; message: string }
+  | { status: 'error'; errorMessage: string; retry: () => void }
+
+function Alert(props: AlertProps) {
+  if (props.status === 'error') {
+    return <div role="alert">{props.errorMessage} <button onClick={props.retry}>Retry</button></div>
+  }
+  return <div>{props.message}</div>
+}
+```
+::
+
+**Why**: Narrowing on `props.status` gives exhaustive type-checking inside the component while preventing callers from omitting required fields for a specific mode.
+
+## Generic Components
+
+When a reusable list, select dropdown, or table works over any item shape `T`, make the component function itself generic so callbacks infer the exact item type without `any`:
+
+::code-wrapper{language="typescript"}
+```typescript
+interface SelectListProps<T> {
+  items: readonly T[]
+  getKey: (item: T) => string | number
+  onSelect: (item: T) => void
+  renderItem: (item: T) => React.ReactNode
+}
+
+export function SelectList<T>({ items, getKey, onSelect, renderItem }: SelectListProps<T>) {
+  return (
+    <ul>
+      {items.map(item => (
+        <li key={getKey(item)} onClick={() => onSelect(item)}>{renderItem(item)}</li>
+      ))}
+    </ul>
+  )
+}
+```
+::
+
+*(Note: In `.tsx` files, if you write a generic arrow function `<T,>(props: Props<T>) => ...`, the trailing comma in `<T,>` is required so the parser doesn't confuse `<T>` with a JSX tag. Regular `function SelectList<T>(...)` needs no comma.)*
+
+## Typing DOM Events
+
+Inline JSX handlers (`onChange={e => ...}`) infer `e` automatically! When extracting named event handlers, parameterize React's SyntheticEvent by the specific HTML element:
+
+| Event | TypeScript Type | `e.currentTarget` Type |
+|---|---|---|
+| Input / Select change | `React.ChangeEvent<HTMLInputElement>` | `HTMLInputElement` (`.value`, `.checked`) |
+| Form submission | `React.FormEvent<HTMLFormElement>` | `HTMLFormElement` (`new FormData(e.currentTarget)`) |
+| Button click | `React.MouseEvent<HTMLButtonElement>` | `HTMLButtonElement` (`.disabled`) |
+| Keyboard press | `React.KeyboardEvent<HTMLInputElement>` | `HTMLInputElement` (`e.key === 'Enter'`) |
+
+::code-wrapper{language="typescript"}
+```typescript
+function LoginForm() {
+  function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const data = new FormData(e.currentTarget) // Always prefer currentTarget over target!
+  }
+  return <form onSubmit={handleSubmit}><button type="submit">Sign In</button></form>
+}
+```
+::
+
+**Why `e.currentTarget` over `e.target`**: `e.target` is typed merely as `EventTarget` (whatever nested `<span>` or `<svg>` was clicked), whereas `e.currentTarget` is strictly typed as the `<form>` or `<button>` element the listener is attached to.
+
+## Typing Hooks (`useState`, `useRef`, `useReducer`, Context)
+
+TypeScript infers primitives (`useState(0)` → `number`), but empty initial states (`null` or `[]`) require an explicit type argument so they aren't inferred as `null` or `never[]`:
+
+::code-wrapper{language="typescript"}
+```typescript
+const [user, setUser] = useState<User | null>(null)
+const inputRef = useRef<HTMLInputElement>(null) // RefObject<HTMLInputElement | null>
+const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+```
+::
+
+Type `createContext` with `undefined` default plus a custom guard hook so consumers never have to write `ctx!` non-null assertions:
+
+::code-wrapper{language="typescript"}
+```typescript
+const AuthContext = createContext<AuthValue | undefined>(undefined)
+
+export function useAuth(): AuthValue {
+  const ctx = useContext(AuthContext)
+  if (!ctx) throw new Error('useAuth must be used inside <AuthProvider>')
+  return ctx // Narrowed to AuthValue!
+}
+```
+::
+
+For `useReducer`, model actions as a discriminated union so invalid payloads fail at compile time:
+
+::code-wrapper{language="typescript"}
+```typescript
+type Action = { type: 'reset' } | { type: 'step'; delta: number }
+
+function reducer(state: number, action: Action): number {
+  return action.type === 'reset' ? 0 : state + action.delta
+}
+```
+::
+
+## Wrapping Native Elements & Refs (`ComponentProps`)
+
+When building design-system wrappers around native `<button>` or `<input>`, inherit every valid HTML attribute (`aria-*`, `disabled`, `type`, `ref`) via `ComponentProps<'button'>` and `Omit` only what you override.
+
+In **React 19+**, `ref` is passed directly as a regular prop—no `forwardRef` wrapper needed!
+
+::code-wrapper{language="typescript"}
+```typescript
+import type { ComponentProps } from 'react'
+
+type IconButtonProps = Omit<ComponentProps<'button'>, 'onClick'> & {
   label: string
-  variant?: 'primary' | 'secondary' | 'danger'  // union = autocomplete + exhaustiveness
-  size?: 'sm' | 'md' | 'lg'
-  onClick: (event: React.MouseEvent<HTMLButtonElement>) => void
-  disabled?: boolean
-  children?: ReactNode  // anything renderable: string, element, array of elements
+  onPress: () => void
 }
 
-function Button({ label, variant = 'primary', size = 'md', onClick, disabled, children }: ButtonProps) {
-  return (
-    <button
-      className={`btn btn-${variant} btn-${size}`}
-      onClick={onClick}
-      disabled={disabled}
-    >
-      {label || children}
-    </button>
-  )
-}
-
-// type vs interface: use `type` for unions and computed types, `interface` for
-// object shapes that might be extended. For props, `interface` is conventional
-// but `type` works identically. Prefer `type` if you don't need declaration merging.
-```
-::
-
-## Discriminated Unions for Variant Props
-
-::code-wrapper{language="tsx" filename="discriminated_unions.tsx"}
-```tsx
-// DISCRIMINATED UNION: different prop shapes for different variants.
-// The `variant` field is the discriminant — TypeScript narrows based on it.
-
-type InputProps =
-  | { variant: 'text'; value: string; onChange: (v: string) => void; placeholder?: string }
-  | { variant: 'number'; value: number; onChange: (v: number) => void; min?: number; max?: number }
-  | { variant: 'checkbox'; checked: boolean; onChange: (v: boolean) => void; label: string }
-
-function Input(props: InputProps) {
-  switch (props.variant) {
-    case 'text':
-      // TS knows: props is { variant: 'text'; value: string; ... }
-      // props.min would be a TYPE ERROR here — text variant doesn't have min
-      return <input type="text" value={props.value} placeholder={props.placeholder}
-        onChange={e => props.onChange(e.target.value)} />
-
-    case 'number':
-      // TS knows: props is { variant: 'number'; value: number; min?: number; ... }
-      return <input type="number" value={props.value} min={props.min} max={props.max}
-        onChange={e => props.onChange(Number(e.target.value))} />
-
-    case 'checkbox':
-      // TS knows: props is { variant: 'checkbox'; checked: boolean; label: string }
-      return <label><input type="checkbox" checked={props.checked}
-        onChange={e => props.onChange(e.target.checked)} /> {props.label}</label>
-  }
-}
-
-// Usage: <Input variant="text" value="hello" onChange={setStr} />
-// TS enforces the correct prop shape per variant — wrong props are type errors.
-```
-::
-
-## Typing Event Handlers
-
-::code-wrapper{language="tsx" filename="typing_events.tsx"}
-```tsx
-// React provides typed event interfaces. The generic is the DOM element type.
-
-function Form() {
-  const [email, setEmail] = useState('')
-
-  // React.ChangeEvent<HTMLInputElement> — fires on input/textarea/select change
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setEmail(e.target.value)  // TS knows e.target is HTMLInputElement → .value is string
-  }
-
-  // React.MouseEvent<HTMLButtonElement> — fires on click
-  const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.preventDefault()
-    // TS knows e.currentTarget is HTMLButtonElement → .disabled, .form, etc.
-  }
-
-  // React.KeyboardEvent<HTMLDivElement> — fires on keydown/keyup
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Enter') submit()
-    // e.key is string; e.keyCode is deprecated; e.code gives physical key
-  }
-
-  // React.FormEvent<HTMLFormElement> — fires on form submit
-  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault()
-    const formData = new FormData(e.currentTarget)  // e.currentTarget = <form>
-  }
-
-  return (
-    <form onSubmit={handleSubmit}>
-      <input value={email} onChange={handleChange} onKeyDown={handleKeyDown} />
-      <button onClick={handleClick}>Submit</button>
-    </form>
-  )
+export function IconButton({ label, onPress, ...rest }: IconButtonProps) {
+  return <button aria-label={label} onClick={onPress} {...rest} />
 }
 ```
 ::
 
-## Typing Hooks
+For **React 18** codebases that still require `forwardRef`, note that the generic parameter order is reversed (`<RefElement, Props>`):
 
-::code-wrapper{language="tsx" filename="typing_hooks.tsx"}
-```tsx
-// useState: inferred from initial value, or explicit generic
-const [count, setCount] = useState(0)           // infers number
-const [user, setUser] = useState<User | null>(null)  // explicit: User or null
-const [items, setItems] = useState<string[]>([])     // explicit: string array
-
-// useRef: the generic is the type of .current
-const inputRef = useRef<HTMLInputElement>(null)  // .current: HTMLInputElement | null
-const timerRef = useRef<number | null>(null)     // for setInterval/setTimeout IDs
-// NOTE: useRef(null) → .current is null initially. Always null-check: inputRef.current?.focus()
-
-// createContext: the generic is the context value type
-interface ThemeContextValue { theme: 'light' | 'dark'; toggle: () => void }
-const ThemeContext = createContext<ThemeContextValue | undefined>(undefined)
-// undefined default → enables the "outside provider" check in useTheme():
-function useTheme() {
-  const ctx = useContext(ThemeContext)
-  if (ctx === undefined) throw new Error('useTheme must be used within ThemeProvider')
-  return ctx  // TS knows ctx is ThemeContextValue (not undefined) after the throw
-}
-
-// useReducer: type the state and action
-type Action = { type: 'increment' } | { type: 'setStep'; step: number }
-const [state, dispatch] = useReducer(reducer, initialState)
-// dispatch is typed: dispatch({ type: 'increment' }) ✓
-// dispatch({ type: 'setStep' }) ✗ — missing required `step` field
-// dispatch({ type: 'decrement' }) ✗ — 'decrement' not in the Action union
-```
-::
-
-## Typing Refs and forwardRef
-
-::code-wrapper{language="tsx" filename="typing_forwardref.tsx"}
-```tsx
-import { forwardRef, useRef, useImperativeHandle } from 'react'
-
-// forwardRef: the first generic is the ref type (the DOM element), second is props
-const FancyInput = forwardRef<HTMLInputElement, FancyInputProps>(
-  function FancyInput(props, ref) {
+::code-wrapper{language="typescript"}
+```typescript
+const TextInput = forwardRef<HTMLInputElement, ComponentProps<'input'>>(
+  function TextInput(props, ref) {
     return <input ref={ref} {...props} />
   }
 )
-
-// useImperativeHandle: define a custom ref API type
-interface InputHandle {
-  focus: () => void
-  clear: () => void
-  getValue: () => string
-}
-
-const ControlledInput = forwardRef<InputHandle, ControlledInputProps>(
-  function ControlledInput(props, ref) {
-    const inputRef = useRef<HTMLInputElement>(null)
-    useImperativeHandle(ref, () => ({
-      focus: () => inputRef.current?.focus(),
-      clear: () => { if (inputRef.current) inputRef.current.value = '' },
-      getValue: () => inputRef.current?.value ?? '',
-    }), [])
-    return <input ref={inputRef} {...props} />
-  }
-)
-// Parent: const ref = useRef<InputHandle>(null) → ref.current?.focus() is typed
-```
-::
-
-## Utility Types for Props
-
-::code-wrapper{language="tsx" filename="utility_types.tsx"}
-```tsx
-import { type ComponentProps, type PropsWithChildren, type HTMLAttributes } from 'react'
-
-// ComponentProps<typeof Button> — extract the prop types of an existing component
-type ButtonProps = ComponentProps<typeof Button>
-// Useful for wrapping: function MyButton(props: ButtonProps) { return <Button {...props} /> }
-
-// PropsWithChildren — adds `children?: ReactNode` to any props type
-type CardProps = PropsWithChildren<{ title: string }>
-function Card({ title, children }: CardProps) {
-  return <div><h3>{title}</h3>{children}</div>
-}
-
-// HTMLAttributes<HTMLDivElement> — all standard HTML attributes for a div
-type DivProps = HTMLAttributes<HTMLDivElement>
-// Includes onClick, className, style, role, aria-*, data-*, etc.
-
-// Omit to remove props you're overriding
-type CustomButtonProps = Omit<ComponentProps<'button'>, 'onClick'> & {
-  onSelect: (id: string) => void  // replace onClick with a different handler
-}
-
-// Pick to select only specific props
-type OnlyClickProps = Pick<ComponentProps<'button'>, 'onClick' | 'disabled'>
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="tsx" filename="tips.tsx"}
-```tsx
-// [Idiom] Use `type` for props (not `interface`) when you need unions, intersections,
-// or utility types. Use `interface` when you need declaration merging (rare for props).
-
-// [Idiom] For event handlers passed as props, type them explicitly:
-//   onChange: (value: string) => void  — not (e: any) => void
-// This makes the component's API self-documenting and catches type mismatches.
-
-// [Idiom] Prefer discriminated unions over optional props for variant components.
-// `variant: 'text' | 'number'` with per-variant props catches more bugs than
-// `type?: string; min?: number; checked?: boolean` with everything optional.
-
-// [Debug] If TS complains about a ref being null, add the null check:
-//   inputRef.current?.focus() — not inputRef.current.focus()
-// useRef<T>(null) → T | null, not T. The null check is required by the type.
-
-// [Idiom] Type the return of custom hooks explicitly for complex returns:
-//   function useFetch(url: string): { data: T | null; loading: boolean; error: string | null }
-```
-::
+- **Idiom**: Use `ComponentProps<typeof ThirdPartyChart>` when wrapping external components whose prop interfaces weren't exported by the library author.
+- **Safety**: Return `as const` from tuple custom hooks (`return [isOpen, toggle] as const`) so TypeScript infers a fixed `[boolean, () => void]` tuple instead of `(boolean | (() => void))[]`.
+- **Idiom**: Prefer domain-level callback signatures on custom components (`onChange: (value: string) => void`) rather than leaking raw DOM events (`React.ChangeEvent<HTMLInputElement>`) to callers.
+- **Portability**: Type timer refs with `ReturnType<typeof setTimeout>` instead of `number` or `NodeJS.Timeout` so code compiles cleanly across both browser and Node/SSR environments.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="tsx" filename="edge_cases.tsx"}
-```tsx
-// [Gotcha] useRef<T>(null) creates a ref of type RefObject<T | null>. You can't
-// pass it to a DOM element that expects Ref<T> without the null check.
-// Use useRef<T>(null!) to assert non-null ONLY if you're certain it's set
-// before access — but prefer the safe null-check pattern.
+- **Gotcha**: Without `as const`, custom tuple hooks widen into an unordered union array, letting callers call a boolean as a function or pass a function as text:
 
-// [Gotcha] Children type: ReactNode includes null, undefined, string, number,
-// boolean, element, array. JSX.Element is narrower (only rendered elements).
-// Use ReactNode for children props — JSX.Element is too restrictive.
-
-// [Gotcha] Event handler generics must match the DOM element. React.ChangeEvent
-// <HTMLTextAreaElement> on an <input> → e.target is textarea, not input →
-// wrong property access compiles but is semantically wrong.
-
-// [Gotcha] The `exactOptionalPropertyTypes` TS config changes optional prop
-// behavior: { x?: string } no longer accepts { x: undefined }. This affects
-// React props — check your tsconfig before assuming optional = allows undefined.
-
-// [Gotcha] forwardRef components need explicit generic types — TS can't infer
-// the ref type from the JSX. Always: forwardRef<RefType, PropsType>(...)
+::code-wrapper{language="typescript"}
+```typescript
+function useToggle(init = false) {
+  const [on, setOn] = useState(init)
+  return [on, () => setOn(v => !v)] as const // ✅ [boolean, () => void]
+}
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Gotcha**: Enabling `"exactOptionalPropertyTypes": true` in `tsconfig.json` means `{ size?: 'sm' | 'lg' }` rejects `<Btn size={undefined} />` unless you explicitly write `{ size?: 'sm' | 'lg' | undefined }`.
+- **Gotcha**: `React.FC` (`FunctionComponent`) is discouraged in modern React + TypeScript: it prevents clean generic component declarations (`function List<T>`) and adds wrapper noise compared to typing `(props: Props)` directly.
+- **Gotcha**: `forwardRef` strips generic type parameters, turning a generic component's `T` into `unknown` unless you cast its signature or upgrade to React 19's direct `ref` prop (`ComponentPropsWithRef`).
 
-A component receives a `ref` prop but TypeScript says it's not a valid prop:
+## 🔍 Spot the Bug
 
-::code-wrapper{language="tsx" filename="spot_the_bug.tsx"}
-```tsx
-function MyInput(props: { value: string; onChange: (v: string) => void; ref?: React.Ref<HTMLInputElement> }) {
-  return <input ref={props.ref} value={props.value} onChange={e => props.onChange(e.target.value)} />
+A developer writes a custom `useDisclosure` tuple hook, yet calling `toggle()` inside a button throws a TypeScript error: *"This expression is not callable. Not all constituents of type 'boolean | (() => void)' are callable."* Why?
+
+::code-wrapper{language="typescript"}
+```typescript
+function useDisclosure(initial = false) {
+  const [isOpen, setIsOpen] = useState(initial)
+  const toggle = () => setIsOpen(prev => !prev)
+  return [isOpen, toggle]
 }
-// Parent: <MyInput ref={inputRef} ... /> → TS error: ref is not a valid prop
+
+function ModalDemo() {
+  const [isOpen, toggle] = useDisclosure()
+  return <button onClick={toggle}>{isOpen ? 'Close' : 'Open'}</button>
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`ref` is not a regular prop in React — it's special. React intercepts `ref` and doesn't pass it through to `props`. You can't type it as a regular prop and expect it to work. You must use `forwardRef`:
+By default, TypeScript infers an array literal `[isOpen, toggle]` as a mutable homogeneous array `(boolean | (() => void))[]`, meaning both `isOpen` and `toggle` receive the union type `boolean | (() => void)`.
 
-::code-wrapper{language="tsx"}
-```tsx
-const MyInput = forwardRef<HTMLInputElement, Omit<MyInputProps, 'ref'>>(
-  function MyInput(props, ref) {
-    return <input ref={ref} value={props.value} onChange={e => props.onChange(e.target.value)} />
-  }
-)
+**Fix**: Append `as const` (or add an explicit return tuple annotation `: [boolean, () => void]`) so TypeScript locks each positional index to its exact type:
+
+::code-wrapper{language="typescript"}
+```typescript
+function useDisclosure(initial = false) {
+  const [isOpen, setIsOpen] = useState(initial)
+  const toggle = () => setIsOpen(prev => !prev)
+  return [isOpen, toggle] as const
+}
 ```
 ::
-
-The same applies to `key` — React also intercepts it and doesn't pass it as a prop.
 
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="tsx" filename="key_takeaways.tsx"}
-```tsx
-// 1. Type props with interface or type. Use discriminated unions for variant
-//    components — the discriminant gives exhaustive switch checking + autocomplete.
-
-// 2. Event types: React.ChangeEvent<T>, React.MouseEvent<T>, React.KeyboardEvent<T>,
-//    React.FormEvent<T>. The generic is the DOM element type → e.target is typed.
-
-// 3. Hooks: useState<T>(initial), useRef<T>(null), createContext<T | undefined>(undefined),
-//    useReducer<State, Action>. Always type the Action as a discriminated union.
-
-// 4. forwardRef needs explicit generics: forwardRef<RefType, PropsType>(...).
-//    useImperativeHandle exposes a typed handle: forwardRef<Handle, Props>.
-
-// 5. Utility types: ComponentProps<typeof X> (extract props), PropsWithChildren<P>
-//    (add children), Omit<P, 'x'> (remove), Pick<P, 'x' | 'y'> (select).
-//    Use ReactNode (not JSX.Element) for children — it's the broader, correct type.
-```
-::

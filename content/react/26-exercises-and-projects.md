@@ -7,11 +7,13 @@ tags: ["exercises", "projects"]
 
 # 26 — Exercises & Projects
 
+Reading twenty-five chapters builds vocabulary, but hitting real state-teardown bugs, stale closures, and slow re-renders is what builds Staff-level engineering intuition. A pro pictures every feature below in terms of state ownership, fiber reconciliation identity (`key`), synchronization lifecycles, and network/security boundaries before typing a single JSX tag. Work through these progressive drills and capstone builds—whenever you hit friction, jump back to the linked chapter where the exact runtime mechanism lives.
+
 **Practice goal** · Switch users without retaining the previous shopping cart.
 
 ## Quick prediction
 
-What happens in this component or test?
+What happens to all nested local state inside `<Cart />` (promo draft input, open drawer state, optimistic item counts) when `accountId` changes from `'user_1'` to `'user_2'`?
 
 ::code-wrapper{language="javascript"}
 ```javascript
@@ -22,177 +24,136 @@ What happens in this component or test?
 <details>
 <summary>Check your reasoning</summary>
 
-Resets local state on account changes. Test switching accounts with an unfinished order.
+Changing `key` tells React's reconciler that this `<Cart />` is a brand-new component instance rather than an update to the previous one. React unmounts the old fiber subtree (running all `useEffect` cleanups) and mounts a fresh `<Cart />` with clean initial state—eliminating stale cross-account leaks without writing a single `useEffect` reset.
 
 </details>
 
-Reading twenty-five chapters builds vocabulary; building things builds judgment. Each exercise and project references the chapters where the relevant concepts are covered — hit a wall, then go back to that chapter. The wall is where the learning happens.
+## Phase 1: Foundations Drills (Chapters 3–14)
 
-## Beginner Exercises
+Build all five in a single focused session without looking up syntax unless stuck.
 
-### 1. Toggle Button
-**Requirements**: A button that toggles between "ON" and "OFF" states using `useState` (Ch 3).
-**Stretch**: Add a second button that resets to OFF and disables itself when already OFF (Ch 4 conditional rendering).
+| # | Drill | Core Requirement | Pro Stretch Goal | Chapters |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | **Toggle & Reset** | Toggle a button between `"ON"` and `"OFF"` with `useState`. | Add a `"Reset"` button that disables itself whenever state is already `"OFF"`. | [Ch 4](/react/04-state-and-usestate), [Ch 12](/react/12-conditional-rendering-patterns) |
+| **2** | **Controlled Greeting** | Controlled input rendering `Hello, {name}!` live as you type. | Hide greeting when trimmed input is empty; derive remaining character budget without extra `useState`. | [Ch 5](/react/05-event-handling), [Ch 14](/react/14-forms-controlled-and-uncontrolled) |
+| **3** | **Live RGB Swatch** | Three range sliders (`0–255`) driving a preview box's RGB background. | Compute the `#RRGGBB` hex string and contrast text color purely as derived values during render. | [Ch 3](/react/03-components-and-props), [Ch 4](/react/04-state-and-usestate) |
+| **4** | **Keyed Todo List** | Add items with stable `crypto.randomUUID()` IDs and remove any row via `"×"`. | Sync list changes to `localStorage` via a reusable `useLocalStorage` custom hook. | [Ch 11](/react/11-custom-hooks), [Ch 13](/react/13-lists-keys-and-reconciliation) |
+| **5** | **Pausable Clock** | Live clock ticking every second via `setInterval` inside `useEffect`. | Add a `12h / 24h` toggle and a `"Pause"` toggle that cleanly clears the timer without drift. | [Ch 6](/react/06-useeffect-and-lifecycle), [Ch 8](/react/08-useref-and-dom-access) |
 
-### 2. Name Form
-**Requirements**: A controlled input that displays a greeting (`Hello, {name}!`) below it as the user types (Ch 5 controlled components).
-**Stretch**: Disable the greeting when the input is empty; show a character count (Ch 9 derived state).
+## Phase 2: Architecture & Hooks Drills (Chapters 6–18)
 
-### 3. Color Picker
-**Requirements**: Three range inputs (R, G, B) that update a div's background color in real-time (Ch 3 + inline styles).
-**Stretch**: Display the hex color code using `useMemo` so it only recalculates when RGB values change (Ch 9).
+Pick at least three drills targeting your weakest mental models around closures, context boundaries, and async race conditions.
 
-### 4. Item List
-**Requirements**: Add items to a list via an input + button; delete items with an "×" button per item (Ch 6 list rendering + keys).
-**Stretch**: Persist the list to `localStorage` with a `useEffect` cleanup (Ch 6 + Ch 11 `useLocalStorage` hook).
+| # | Drill | Core Requirement | Pro Stretch Goal | Chapters |
+| :--- | :--- | :--- | :--- | :--- |
+| **6** | **Debounced Search** | Filter 500 items using a `300ms` `useDebounce(query, 300)` hook. | Wrap heavy filtering in `useMemo` and confirm non-matching siblings stay idle in React Profiler. | [Ch 9](/react/09-usememo-and-usecallback), [Ch 11](/react/11-custom-hooks), [Ch 20](/react/20-performance-optimization) |
+| **7** | **Accessible Accordion** | Multi-panel accordion where opening one panel closes the previous one. | Compose compound `<Accordion.Item>` children with full keyboard navigation and `aria-expanded`. | [Ch 7](/react/07-usecontext-and-prop-drilling), [Ch 15](/react/15-composition-vs-inheritance) |
+| **8** | **Abortable Fetch** | Fetch user details by ID and cancel in-flight requests via `AbortController` on rapid ID switches. | Extract into `useFetch(url)` handling `loading`, `error`, `data`, and ignoring `AbortError` cleanly. | [Ch 6](/react/06-useeffect-and-lifecycle), [Ch 17](/react/17-fetching-data) |
+| **9** | **Guarded Theme Context** | Light/dark Context applying `data-theme` to `document.documentElement` + `localStorage`. | Expose `useTheme()` that throws a clear descriptive error whenever called outside `<ThemeProvider>`. | [Ch 7](/react/07-usecontext-and-prop-drilling), [Ch 11](/react/11-custom-hooks) |
+| **10** | **Typed Cart Reducer** | `useReducer` cart supporting `add`, `remove`, and `setQty` with derived subtotal. | Convert to TypeScript discriminated unions with an exhaustive `const _exhaustive: never = action` check. | [Ch 10](/react/10-usereducer-and-complex-state), [Ch 23](/react/23-typescript-with-react) |
 
-### 5. Digital Clock
-**Requirements**: Display the current time, updating every second with `setInterval` inside `useEffect` (Ch 6 cleanup).
-**Stretch**: Add a 12/24-hour format toggle and stop the interval when a "Pause" button is pressed (Ch 6 + Ch 8 refs for interval ID).
+## Phase 3: Staff-Level Systems Drills (Chapters 20–25)
 
-## Intermediate Exercises
+These five drills test the exact mechanisms that separate senior React specialists from tutorial builders.
 
-### 6. Searchable List with Debounce
-**Requirements**: Filter a list of 100+ items by a search query, debounced 300ms using a `useDebounce` custom hook (Ch 11).
-**Stretch**: Memoize the filtered list with `useMemo` and verify via React DevTools Profiler that non-matching items don't re-render (Ch 9 + Ch 15).
+1. **Windowed 10,000-Row Table ([Ch 20](/react/20-performance-optimization))**: Compute `startIndex` and `endIndex` from scroll offset + viewport height so the DOM mounts ~25 rows instead of 10,000. *Stretch*: Measure variable row heights dynamically with callback refs.
+2. **Optimistic Like Button with Rollback ([Ch 17](/react/17-fetching-data), [Ch 21](/react/21-concurrent-features))**: Increment count instantly on click, simulate a `30%` network failure rate after `800ms`, and roll back cleanly with an accessible `role="alert"` toast on failure.
+3. **Polymorphic `<Box as="...">` ([Ch 8](/react/08-useref-and-dom-access), [Ch 23](/react/23-typescript-with-react))**: Type `<Box as="a" href="/docs">` so TypeScript enforces valid `<a>` attributes when `as="a"` and rejects `href` when `as="button"`, including forwarded ref types.
+4. **Behavioral Component Test Suite ([Ch 24](/react/24-testing))**: Write 5 Vitest + Testing Library + `userEvent` tests for an editable `<TodoRow />` covering render, toggle, inline edit (`{Enter}` to save, `{Escape}` to cancel), delete, and zero `getByTestId` escapes.
+5. **Hardened Markdown Comment Renderer ([Ch 25](/react/25-security))**: Render user Markdown via `DOMPurify` + `dangerouslySetInnerHTML`, and verify in a Vitest test that `<img src=x onerror=alert(1)>` and `<a href="   javascript:alert(1)">` are neutralized.
 
-### 7. Accordion Component
-**Requirements**: A collapsible accordion with multiple sections; only one section open at a time (Ch 4 conditional rendering + Ch 7 state lifting).
-**Stretch**: Make it accessible — keyboard navigable (arrow keys, Enter/Space), correct ARIA roles (`aria-expanded`, `aria-controls`), and animate with CSS transitions (Ch 14).
+**❌ Naive Reset Pattern (Watch out for this in your projects!)**
 
-### 8. Fetch + Display with Abort
-**Requirements**: Fetch data from a public API; cancel the in-flight request if the user clicks "Refresh" before the first resolves (Ch 6 + Ch 17 AbortController).
-**Stretch**: Extract the fetch logic into a `useFetch` hook with loading/error/success states and use it for a second data source (Ch 11 + Ch 17).
-
-### 9. Theme Toggle with Context
-**Requirements**: A light/dark theme toggle that applies a CSS class to the app root via Context (Ch 7); persists the choice to `localStorage`.
-**Stretch**: Add a `useTheme` hook that throws if used outside the provider, and consume it in three sibling components (Ch 7 + Ch 11).
-
-### 10. useReducer Cart
-**Requirements**: A shopping cart with add/remove/adjust-quantity actions using `useReducer` (Ch 10); display total price and item count.
-**Stretch**: Convert to TypeScript with a discriminated-union action type and exhaustiveness check in the reducer's `default` case (Ch 23).
-
-## Advanced Exercises
-
-### 11. Virtualized List
-**Requirements**: Render 10,000 rows but only mount the visible ones in the viewport using windowing (Ch 20 performance); scroll position drives which rows render.
-**Stretch**: Add dynamic row heights (measure with a ref) and compare frame rate with/without virtualization using the Profiler (Ch 15 + Ch 20).
-
-### 12. Optimistic Updates
-**Requirements**: A "Like" button that updates the count immediately and rolls back if the simulated server request fails (Ch 17 optimistic UI).
-**Stretch**: Add a 2-second artificial delay and show a "Saving…" indicator while the request is in-flight using `useTransition` (Ch 21).
-
-### 13. Polymorphic Component
-**Requirements**: A `<Box as="button" | "a" | "div">` component in TypeScript that types its props correctly based on the `as` prop (Ch 23 polymorphic components).
-**Stretch**: Add `forwardRef` support and verify that `ref` is correctly typed for each `as` variant (Ch 8 + Ch 23).
-
-### 14. Test a Component Suite
-**Requirements**: Write 5+ tests for a `TodoItem` component using RTL + `userEvent`: render, toggle, delete, edit mode, and accessibility (Ch 24).
-**Stretch**: Mock a `useTodos` hook with `vi.mock` and test the component in isolation from the hook's implementation (Ch 24 mocking).
-
-### 15. Sanitize Rich Text
-**Requirements**: A component that renders user-submitted Markdown as HTML via `dangerouslySetInnerHTML`, sanitized with DOMPurify (Ch 25).
-**Stretch**: Add URL validation in the sanitizer's `afterSanitizeAttributes` hook — strip any `href` that isn't `http:` or `https:` (Ch 25).
-
-## Project Ideas
-
-### Project 1 — Todo App with Sync (Beginner → Intermediate)
-A full-featured todo app with local persistence, filtering, and a simulated sync to a backend.
-**Beginner tier**: Add/complete/delete/filter todos, persist to `localStorage` (Ch 3, 6, 11).
-**Intermediate tier**: Add a `useReducer` for state management, optimistic sync with rollback on failure, and a `useSyncExternalStore` adapter for cross-tab sync (Ch 10, 17, 18).
-
-### Project 2 — E-Commerce Product Catalog (Intermediate)
-A product catalog with routing, cart, filtering, and pagination.
-**Core**: Product list + detail pages via React Router, cart state via Context, URL query params for filters (Ch 7, 19).
-**Advanced**: Lazy-load the detail route with `React.lazy` + `Suspense`, move cart to Zustand/Redux Toolkit, add optimistic "add to cart" (Ch 18, 21).
-
-### Project 3 — Real-Time Chat (Intermediate → Advanced)
-A WebSocket-based chat with message history, typing indicators, and auto-scroll.
-**Core**: WebSocket connection, message list, send on Enter, auto-scroll to newest (Ch 6, 8).
-**Advanced**: Virtualize the message list at 1000+ messages, debounce typing indicators, reproduce and fix a stale-closure bug in the `onmessage` handler (Ch 8, 20, 21).
-
-### Project 4 — Component Library with TypeScript + Tests (Advanced)
-A reusable component library (Button, Modal, Select, Tabs, DataTable) with full type safety and test coverage.
-**Core**: 8+ components with TypeScript generics, prop types exported, Storybook documentation (Ch 23).
-**Advanced**: Full RTL test suite covering keyboard navigation, visual regression tests, accessibility audit (focus trap in Modal, ARIA on Tabs), publish to a private npm registry (Ch 14, 24).
-
-### Project 5 — Server-Rendered Blog with Streaming (Advanced)
-A Next.js (or RSC framework) blog with Server Components, streaming, and SEO.
-**Core**: Post list + detail pages with server-side data fetching, one interactive island (comments) as a Client Component, `Suspense` streaming for slow data (Ch 22).
-**Advanced**: ISR with revalidation, Core Web Vitals measurement (LCP/CLS) before and after moving sections to Server Components, CSP header that blocks injected inline scripts (Ch 22, 25).
-
-## Mastery Self-Check Questions
-
-::code-wrapper{language="markdown" filename="self-check.md"}
-```markdown
-# Answer these without looking up the answer. If you can't, revisit the chapter.
-
-## Hooks (Ch 3-11)
-1. Why does `useEffect` with `[]` deps not see the latest state? What are the two fixes? (Ch 6, 8)
-2. When does `useMemo` HURT performance instead of helping? (Ch 9)
-3. `useState` vs `useReducer`: when is each the right choice? (Ch 10)
-4. What's the difference between a custom hook returning a tuple vs an object? (Ch 11)
-
-## Performance (Ch 13, 15, 20, 21)
-5. Why do `keys` matter in reconciliation? What happens with index keys on a reordered list? (Ch 13)
-6. Name three causes of unnecessary re-renders and their fixes. (Ch 15)
-7. When is virtualization the wrong solution? (Ch 20)
-8. `useTransition` vs `useDeferredValue`: when do you use each? (Ch 21)
-
-## Architecture (Ch 7, 18, 19, 22)
-9. When does Context cause performance problems, and what's the alternative? (Ch 7, 18)
-10. Server Component vs Client Component: what determines the choice? (Ch 22)
-11. Code splitting: when does `React.lazy` not help? (Ch 21)
-
-## TypeScript (Ch 23)
-12. Why does `<T,>` need a trailing comma in `.tsx`? (Ch 23)
-13. `ReactNode` vs `JSX.Element` for `children` — which and why? (Ch 23)
-14. What does the exhaustiveness check (`const _: never = action`) prevent? (Ch 23)
-
-## Testing (Ch 24)
-15. `getByText` vs `findByText`: when does each cause a flaky test? (Ch 24)
-16. Why is `userEvent` preferred over `fireEvent`? (Ch 24)
-17. When are snapshot tests harmful? (Ch 24)
-
-## Security (Ch 25)
-18. Name four places where JSX's auto-escaping does NOT protect you. (Ch 25)
-19. Why is `localStorage` a risky default for auth tokens? What's the alternative? (Ch 25)
-20. Why doesn't `url.startsWith('javascript:')` safely sanitize a URL? (Ch 25)
-```
-::
-
-## Suggested Approach
-
-- **Beginner exercises (1-5)**: Build all five in one session — they exercise Ch 3-6 fundamentals.
-- **Intermediate exercises (6-10)**: Pick three that touch your weakest chapters.
-- **Advanced exercises (11-15)**: These force engagement with Ch 20-25 — don't skip them.
-- **Projects**: Pick one per tier (beginner, intermediate, advanced). The advanced project is where the hardest lessons (stale closures, reconciliation, server/client boundaries, security gaps) actually stick.
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="takeaways.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-// 1. Exercises 1-5 → Ch 3-6: useState, controlled inputs, list rendering, useEffect cleanup.
-//    If these are hard, re-read Ch 3-6 before moving on.
-
-// 2. Exercises 6-10 → Ch 7-11: Context, useReducer, custom hooks, debounce, memoization.
-//    These bridge from "components work" to "components are well-architected."
-
-// 3. Exercises 11-15 → Ch 20-25: Virtualization, optimistic UI, TS generics, testing, security.
-//    These are the topics that separate mid-level from senior React engineers.
-
-// 4. Projects 1-5: Full applications that force you to combine multiple chapters.
-//    Project 5 (SSR blog) is the capstone — it exercises Ch 22 + 25 together.
-
-// 5. Self-check questions: if you can answer all 20 without looking up, you've mastered
-//    the curriculum. If not, the chapter reference tells you exactly where to go back.
+function ProfileEditor({ user }) {
+  const [bio, setBio] = useState(user.bio)
+  useEffect(() => { setBio(user.bio) }, [user.id]) // Double-renders with stale bio first!
+  return <textarea value={bio} onChange={(e) => setBio(e.target.value)} />
+}
 ```
 ::
+
+**✅ Pro Fix: Resetting subtree identity with `key`**
+
+::code-wrapper{language="javascript"}
+```javascript
+// Parent resets ProfileEditor cleanly in a single render pass whenever user.id changes
+<ProfileEditor key={user.id} user={user} />
+```
+::
+
+**Why**: Syncing props to local state inside `useEffect` paints one frame with the *old* user's `bio` mixed with the *new* user's props before scheduling a cascading second render. Passing `key={user.id}` discards the old state immediately during reconciliation.
+
+## Capstone Projects
+
+| Project | Tier | Core Architecture | Staff-Level Stretch |
+| :--- | :--- | :--- | :--- |
+| **1. Cross-Tab Synced Todo App** | Beginner → Intermediate | `useReducer` state + `localStorage` persistence + filter views ([Ch 6](/react/06-useeffect-and-lifecycle), [Ch 10](/react/10-usereducer-and-complex-state)) | Subscribe to browser `storage` events via `useSyncExternalStore` for instant multi-tab sync ([Ch 18](/react/18-context-and-state-management-libraries)) |
+| **2. URL-Driven Product Catalog** | Intermediate | React Router detail views + URL search params as single source of truth for filters ([Ch 19](/react/19-routing-react-router)) | Route-level `React.lazy` + `Suspense`, Zustand cart store, and `useDeferredValue` filter transitions ([Ch 18](/react/18-context-and-state-management-libraries), [Ch 21](/react/21-concurrent-features)) |
+| **3. Real-Time WebSocket Chat** | Intermediate → Advanced | WebSocket lifecycle hook, auto-scroll pinned only when near bottom, typing status ([Ch 6](/react/06-useeffect-and-lifecycle), [Ch 8](/react/08-useref-and-dom-access)) | Virtualize 5,000+ messages and solve stale closures inside `ws.onmessage` without reconnecting ([Ch 8](/react/08-useref-and-dom-access), [Ch 20](/react/20-performance-optimization)) |
+| **4. Accessible Design System** | Advanced | 6 generic TypeScript components (`Button`, `Dialog`, `Tabs`, `Select`, `Tooltip`, `DataTable`) ([Ch 15](/react/15-composition-vs-inheritance), [Ch 23](/react/23-typescript-with-react)) | Portal focus trapping in `Dialog`, Error Boundary isolation, and 100% `userEvent` + ARIA test suite ([Ch 16](/react/16-error-boundaries), [Ch 24](/react/24-testing)) |
+| **5. Streaming RSC Publishing App** | Staff Capstone | Server Components for zero-bundle markdown posts + streamed `Suspense` comments island ([Ch 22](/react/22-server-components-and-ssr)) | Strict nonce-based CSP header, DTO boundary (`server-only`), and Core Web Vitals (LCP/INP) audit ([Ch 22](/react/22-server-components-and-ssr), [Ch 25](/react/25-security)) |
+
+## 10-Question Staff Mastery Self-Check
+
+Test yourself closed-book before calling the track complete—if any answer feels fuzzy, jump straight to the linked chapter:
+
+1. **Stale Closures ([Ch 6](/react/06-useeffect-and-lifecycle), [Ch 8](/react/08-useref-and-dom-access))**: Why does an interval inside `useEffect(..., [])` read `count === 0` forever, and when do you fix it with a functional updater (`setCount(c => c + 1)`) versus `useEffectEvent` / a ref?
+2. **Memoization Cost ([Ch 9](/react/09-usememo-and-usecallback), [Ch 20](/react/20-performance-optimization))**: Why does wrapping a callback in `useCallback` do nothing for render count if the child receiving it is not wrapped in `React.memo` (or using it in an effect dep array)?
+3. **Reconciliation Identity ([Ch 13](/react/13-lists-keys-and-reconciliation))**: What exact DOM and uncontrolled-input bug occurs when you delete item `0` from a list keyed by array index (`key={i}`)?
+4. **Context Blast Radius ([Ch 7](/react/07-usecontext-and-prop-drilling), [Ch 18](/react/18-context-and-state-management-libraries))**: Why does putting high-frequency mouse coordinates or typing state into a top-level Context degrade INP, and how do selector-based external stores (`useSyncExternalStore` / Zustand) avoid it?
+5. **Concurrent Scheduling ([Ch 21](/react/21-concurrent-features))**: How do `useTransition` and `useDeferredValue` differ when you own the state setter versus when you only receive a fast-changing prop?
+6. **RSC Serialization Boundary ([Ch 22](/react/22-server-components-and-ssr))**: Why can a Server Component pass JSX `<ServerChild />` as `children` into a `'use client'` wrapper without turning `ServerChild` into a Client Component?
+7. **TypeScript Children & Generics ([Ch 23](/react/23-typescript-with-react))**: Why is `React.ReactNode` strictly preferred over `JSX.Element` for `children`, and why does `<T,>(props: ListProps<T>)` need a trailing comma in `.tsx` files?
+8. **Async Testing ([Ch 24](/react/24-testing))**: When do you choose `getByRole`, `queryByRole`, `findByRole`, and `waitForElementToBeRemoved`?
+9. **XSS Trust Boundaries ([Ch 25](/react/25-security))**: Name three places in a React codebase where JSX's automatic text escaping will **not** save you from XSS.
+10. **Token & Secret Architecture ([Ch 25](/react/25-security))**: Why are `VITE_*` variables and `localStorage` JWTs exposed in the browser, and how does an `HttpOnly` cookie + BFF proxy change the threat model?
 
 ## 💡 Tips & Tricks
 
-**Workflow** · Record one interaction in the profiler before memoizing list rows.
+- **Performance**: Record a real user interaction trace in React DevTools Profiler *before* adding `useMemo`, `useCallback`, or virtualization—measure the actual bottleneck commit first.
+- **Architecture**: Keep URL-worthy state (search query, active tab, sort order, pagination page) in URL search params rather than ephemeral `useState` so deep links, refreshes, and browser Back/Forward work out of the box.
+- **Workflow**: Build every capstone project with TypeScript `strict: true` and write one integration-level `userEvent` test per user flow as you build, rather than bolting tests on at the end.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Boundary** · Index keys can move edited text between records after deletion. Use persistent IDs.
+- **Gotcha**: Defining a child component function *inside* another component's render body (`function Parent() { function Child() { ... } }`) creates a brand-new function reference every render—forcing React to unmount and destroy `Child`'s DOM focus and state on every keystroke!
+- **Gotcha**: Mutating state in place (`items.push(newItem); setItems(items)`) keeps the exact same `Object.is` reference, causing React to bail out of re-rendering entirely. Always return new array/object references (`setItems(prev => [...prev, newItem])`).
+- **Gotcha**: Firing `fetch` inside `useEffect` without an `AbortController` or `let ignore = false` cleanup guard causes **out-of-order race conditions**, where a slow earlier response overwrites a fast newer response on screen.
+
+## 🔍 Spot the Bug
+
+In Drill #8 (Searchable User Directory), clicking `"Alice"` (slow `900ms` response) and immediately clicking `"Bob"` (fast `100ms` response) briefly shows Bob, then overwrites the screen with Alice `800ms` later:
+
+::code-wrapper{language="javascript"}
+```javascript
+useEffect(() => {
+  fetch(`/api/users/${userId}`)
+    .then((r) => r.json())
+    .then((data) => setUser(data))
+}, [userId])
+```
+::
+
+<details>
+<summary>Answer</summary>
+
+The effect has **no cleanup cancellation**, so when `userId` changes from `'alice'` to `'bob'`, Alice's stale Promise stays alive and calls `setUser(aliceData)` whenever it finishes last.
+
+Pass an `AbortController` signal and abort it in the cleanup function (or track `let active = true` and ignore stale resolutions):
+
+::code-wrapper{language="javascript"}
+```javascript
+useEffect(() => {
+  const controller = new AbortController()
+  fetch(`/api/users/${userId}`, { signal: controller.signal })
+    .then((r) => r.json())
+    .then(setUser)
+    .catch((e) => { if (e.name !== 'AbortError') setError(e) })
+  return () => controller.abort()
+}, [userId])
+```
+::
+
+</details>

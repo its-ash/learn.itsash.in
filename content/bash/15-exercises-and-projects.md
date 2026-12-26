@@ -7,7 +7,9 @@ tags: ["exercises", "projects"]
 
 # 15 — Production Projects: Backup, Deploy, Monitor & Capstone
 
-**Practice goal** · Process a filename containing a tab without splitting it.
+Production Bash scripts fail at the seams—partial file writes, zombie child processes, unverified archives, and filenames containing spaces or newlines. A pro treats every operational script as a tiny transaction engine: validate inputs early, gate destructive commands behind a dry-run wrapper, switch state atomically with symlinks or `mv`, and guarantee cleanup through `EXIT` traps. Here you will assemble seven battle-tested patterns from compact, composable building blocks.
+
+**Practice goal** · Process arbitrary filenames safely, gate side effects behind dry-run wrappers, supervise crashing processes with exponential backoff, and deploy atomically with zero-downtime symlink switches.
 
 ## Quick prediction
 
@@ -15,845 +17,530 @@ What happens here, and why?
 
 ::code-wrapper{language="bash"}
 ```bash
-printf '%s\0' 'a b' 'c' | tr -cd '\000' | wc -c
+printf '%s\0' $'report\tv1.csv' $'line1\nline2.txt' | tr -cd '\000' | wc -c
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Counts two delimiters. Test a file inventory with embedded newlines as well as spaces.
+It prints `2`. Because `\0` (NUL) is the only byte forbidden inside Unix filenames, NUL-delimited streams preserve tabs, spaces, and even embedded newlines as two exact records instead of splitting them into broken fragments.
 
 </details>
 
-## Project 1 — Production Backup Script
+---
+
+## Project 1 — Timestamped Backup with Retention & Verification
+
+A backup you have never verified is just an expensive empty file, and a retention loop driven by `ls` breaks the moment a path contains whitespace or non-sortable dates. Build backups around ISO timestamps (`YYYYMMDD_HHMMSS`), dry-run wrappers, archive integrity checks, and NUL-safe glob arrays.
+
+### Dry-Run Wrapper & Cleanup Trap
+
+Wrap every state-changing command in `run()` so `-n` / `--dry-run` logs exact argv tokens without executing them, and capture `$?` on line 1 of your `EXIT` trap so failure exit codes survive cleanup.
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-# ── Timestamped backup with retention, verification, and dry-run ──
 set -Eeuo pipefail
-
-readonly SCRIPT_NAME=$(basename "${BASH_SOURCE[0]}")
-readonly TS=$(date +%Y%m%d_%H%M%S)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Config ──
-RETENTION=5
-DRY_RUN=false
-COMPRESS=true
-VERBOSE=false
-
-usage() {
-    cat <<EOF
-Usage: $SCRIPT_NAME [OPTIONS] <source> <destination>
-
-Options:
-  -h, --help           Show this help
-  -n, --dry-run        Show what would be done (no execution)
-  -k, --keep N         Keep last N backups (default: $RETENTION)
-  -z, --gzip           Compress backup (default: on)
-  -v, --verbose        Verbose output
-
-Examples:
-  $SCRIPT_NAME /data /backups
-  $SCRIPT_NAME -n -k 10 /data /backups
-EOF
-}
-
+DRY_RUN=false; RETENTION=5; tmpfile=""
 log() { printf '[%s] %s\n' "$(date -Iseconds)" "$*" >&2; }
 die() { log "FATAL: $*"; exit 1; }
+cleanup() { local code=$?; [[ -n "$tmpfile" ]] && rm -f -- "$tmpfile"; exit "$code"; }
+trap cleanup EXIT
+run() { $DRY_RUN && { log "DRY RUN: $*"; return 0; }; "$@"; }
 ```
 ::
 
+### Flag Parsing & Validation
+
+Validate option arguments immediately with `${2:?message}` and enforce directory checks before touching disk.
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Parse args ──
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -h|--help)    usage; exit 0 ;;
         -n|--dry-run) DRY_RUN=true; shift ;;
-        -k|--keep)    RETENTION="${2:?--keep requires a number}"; shift 2 ;;
-        -z|--gzip)    COMPRESS=true; shift ;;
-        --no-gzip)    COMPRESS=false; shift ;;
-        -v|--verbose) VERBOSE=true; shift ;;
+        -k|--keep)    RETENTION="${2:?--keep requires N}"; shift 2 ;;
+        --)           shift; break ;;
         -*)           die "unknown option: $1" ;;
         *)            break ;;
     esac
 done
-
-[[ $# -ge 2 ]] || { usage; exit 1; }
-readonly SRC="$1"
-readonly DST="$2"
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Validate ──
+readonly SRC="${1:?missing <src>}" DST="${2:?missing <dst>}"
 [[ -d "$SRC" ]] || die "source not a directory: $SRC"
-[[ -d "$DST" ]] || mkdir -p "$DST" || die "can't create destination: $DST"
-
-# ── Cleanup trap ──
-tmpfile=""
-cleanup() {
-    local code=$?
-    [[ -n "$tmpfile" && -f "$tmpfile" ]] && rm -f "$tmpfile"
-    exit "$code"
-}
-trap cleanup EXIT
+run mkdir -p -- "$DST"
 ```
 ::
 
+### Atomic Archive Creation & Integrity Check
+
+❌ **Naive**: Writing directly to the final `.tar.gz` leaves a corrupt partial archive on disk if the disk fills up or `tar` is killed mid-stream—and retention might delete a good older backup to make room for it.
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Run wrapper (dry-run aware) ──
-run() {
-    if $DRY_RUN; then
-        log "DRY RUN: $*"
-    else
-        $VERBOSE && log "executing: $*"
-        "$@"
-    fi
-}
+# ❌ Partial archive looks like a valid backup if interrupted!
+tar -czf "$DST/backup_$(date +%s).tar.gz" "$SRC"
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── Create backup ──
-backup_file="$DST/backup_${TS}.tar.$([[ $COMPRESS == true ]] && echo gz || echo tar)"
-log "backing up '$SRC' to '$backup_file'"
-
-if $COMPRESS; then
-    run tar -czf "$backup_file" -C "$(dirname "$SRC")" "$(basename "$SRC")"
-else
-    run tar -cf "$backup_file" -C "$(dirname "$SRC")" "$(basename "$SRC")"
-fi
-```
-::
+✅ **Pro**: Stream into a temporary file inside `$DST` (same filesystem), verify gzip + tar headers, then atomically `mv` into place.
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Verify backup (only if not dry-run) ──
+ts=$(date +%Y%m%d_%H%M%S)
+archive="$DST/backup_${ts}.tar.gz"
 if ! $DRY_RUN; then
-    log "verifying backup..."
-    if $COMPRESS; then
-        gzip -t "$backup_file" 2>/dev/null || die "backup verification failed (corrupt gzip)"
-    else
-        tar -tf "$backup_file" &>/dev/null || die "backup verification failed (corrupt tar)"
-    fi
-    log "verification passed"
+    tmpfile=$(mktemp "$DST/.backup_${ts}.XXXXXX")
+    tar -czf "$tmpfile" -C "$(dirname "$SRC")" "$(basename "$SRC")"
+    gzip -t "$tmpfile" && tar -tzf "$tmpfile" >/dev/null || die "corrupt archive"
+    mv -f -- "$tmpfile" "$archive"
+    tmpfile=""
+else
+    log "DRY RUN: tar + verify -> $archive"
 fi
 ```
 ::
 
+### Safe Retention Pruning
+
+❌ **Naive**: Parsing `ls -1` splits filenames on whitespace and fails under `pipefail` when no backups exist yet.
+
+✅ **Pro**: Expand globs directly into a Bash array with `nullglob`; ISO timestamps sort chronologically by default, so array slicing cleanly isolates expired archives.
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Cleanup old backups ──
-log "retention: keeping last $RETENTION backups"
-mapfile -t backups < <(ls -1 "$DST"/backup_*.tar.* 2>/dev/null | sort -r)
+shopt -s nullglob
+backups=("$DST"/backup_*.tar.gz)
 if (( ${#backups[@]} > RETENTION )); then
-    for old in "${backups[@]:RETENTION}"; do
-        log "removing old backup: $old"
-        run rm -f "$old"
+    expired=$(( ${#backups[@]} - RETENTION ))
+    for old in "${backups[@]:0:expired}"; do
+        log "pruning: $old"
+        run rm -f -- "$old"
     done
 fi
-
-log "done"
 ```
 ::
 
-## Project 2 — Log Analyzer with Summary Report
+---
+
+## Project 2 — Single-Pass Access Log Analyzer
+
+Beginners often scan a 5 GB NGINX access log six separate times—once for total lines, once for top IPs, once for status codes, and once for error rates. Reading the file in a single `awk` pass cuts I/O by 80% while keeping Bash strictly as the report orchestrator.
+
+❌ **Naive**: Re-reading `$LOG` repeatedly in separate pipelines wastes disk I/O and drifts if the log is actively appended.
 
 ::code-wrapper{language="bash"}
 ```bash
-#!/usr/bin/env bash
-# ── Analyze an access log: top IPs, URLs, status codes, busiest hour ──
-set -euo pipefail
-
-readonly LOG="${1:-access.log}"
-
-[[ -f "$LOG" ]] || { echo "log not found: $LOG" >&2; exit 1; }
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Summary report ──
-report() {
-    local section=$1; shift
-    printf '\n=== %s ===\n' "$section"
-    "$@"
-}
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Top 10 client IPs ──
-report "Top 10 IPs" bash -c "awk '{print \$1}' \"\$1\" | sort | uniq -c | sort -rn | head -10" _ "$LOG"
-
-# ── Top 10 URLs ──
-report "Top 10 URLs" bash -c "awk '{print \$7}' \"\$1\" | sort | uniq -c | sort -rn | head -10" _ "$LOG"
-
-# ── Status code distribution ──
-report "Status Codes" bash -c "awk '{print \$9}' \"\$1\" | sort | uniq -c | sort -rn" _ "$LOG"
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Busiest hour ──
-report "Busiest Hour" bash -c "awk '{print \$4}' \"\$1\" | cut -d: -f2 | sort | uniq -c | sort -rn | head -1" _ "$LOG"
-
-# ── Total requests ──
-printf '\n=== Total Requests ===\n'
-wc -l < "$LOG"
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Error rate (4xx + 5xx) ──
-printf '\n=== Error Rate ===\n'
+# ❌ Scans the entire multi-GB log file 3 separate times
 total=$(wc -l < "$LOG")
 errors=$(awk '$9 >= 400' "$LOG" | wc -l)
-if ((total > 0)); then
-    awk -v e="$errors" -v t="$total" 'BEGIN { printf "%.2f%%\n", (e/t)*100 }'
-fi
+awk '{print $1}' "$LOG" | sort | uniq -c | sort -rn | head -5
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── Top error URLs ──
-report "Top Error URLs (4xx/5xx)" bash -c "awk '\$9 >= 400 {print \$7}' \"\$1\" | sort | uniq -c | sort -rn | head -10" _ "$LOG"
-```
-::
-
-## Project 3 — Git Pre-Commit Hook
+✅ **Pro**: Aggregate totals, status buckets, and hourly traffic inside one `awk` pass, and use dedicated top-K pipelines only when bounded sorting is required.
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-# ── .git/hooks/pre-commit: run ShellCheck and tests before commit ──
 set -euo pipefail
+readonly LOG="${1:-access.log}"
+[[ -r "$LOG" ]] || { printf 'unreadable log: %s\n' "$LOG" >&2; exit 1; }
 
-log() { printf '[pre-commit] %s\n' "$*" >&2; }
-
-# ── Get staged .sh files ──
-mapfile -t staged_sh < <(git diff --cached --name-only --diff-filter=ACM | grep '\.sh$' || true)
-
-if (( ${#staged_sh[@]} > 0 )); then
-    log "running ShellCheck on ${#staged_sh[@]} file(s)..."
-    # Use xargs for batch processing
-    printf '%s\n' "${staged_sh[@]}" | xargs shellcheck
-    log "ShellCheck passed"
-fi
+awk '
+  { total++; status[$9]++; split($4, t, ":"); hour[t[2]]++ }
+  $9 >= 400 { err++ }
+  END {
+    if (!total) exit 0
+    printf "Requests: %d | Error Rate: %.2f%%\n", total, (err / total) * 100
+    for (s in status) printf "  HTTP %s: %d\n", s, status[s]
+  }
+' "$LOG"
 ```
 ::
+
+To extract Top 10 offending endpoints on 4xx/5xx responses without shell-injection risks from `bash -c` string interpolation, pass `$LOG` directly to `awk` under `LC_ALL=C` (which speeds up byte-wise `sort` by 3–5x):
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Run bats tests if they exist ──
-if [[ -d test ]] && ls test/*.bats &>/dev/null; then
-    log "running bats tests..."
-    bats test/
-    log "tests passed"
-fi
+printf '\n=== Top 10 Error URLs (4xx/5xx) ===\n'
+LC_ALL=C awk '$9 >= 400 { print $7 }' "$LOG" \
+    | LC_ALL=C sort | uniq -c | LC_ALL=C sort -rn | head -n 10
 ```
 ::
+
+---
+
+## Project 3 — NUL-Safe Git Pre-Commit Hook
+
+A pre-commit hook sits directly in every developer's inner loop: it must lint *only* staged files, survive paths with spaces, and skip cleanly when zero matching files are staged.
+
+❌ **Naive**: `git diff --name-only | grep '\.sh$' | xargs shellcheck` splits filenames containing spaces and runs `shellcheck` with *no arguments* on macOS/BSD `xargs` when nothing matches (causing `shellcheck` to fail!).
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Run ShellCheck on staged .bats files too ──
-mapfile -t staged_bats < <(git diff --cached --name-only --diff-filter=ACM | grep '\.bats$' || true)
-if (( ${#staged_bats[@]} > 0 )); then
-    log "running ShellCheck on .bats files..."
-    printf '%s\n' "${staged_bats[@]}" | xargs shellcheck --shell bash
-fi
-
-log "all pre-commit checks passed"
-```
-::
-::code-wrapper{language="bash"}
-```bash
-# Install: chmod +x .git/hooks/pre-commit
+# ❌ Breaks on "scripts/deploy prod.sh" and empty file lists on BSD xargs
+git diff --cached --name-only | grep '\.sh$' | xargs shellcheck
 ```
 ::
 
-## Project 4 — Process Supervisor with Backoff
+✅ **Pro**: Use `git diff -z` to emit NUL-terminated paths into a Bash array, filter extensions natively with `[[ $f == *.sh ]]`, and invoke `shellcheck` + `bats` only when non-empty.
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-# ── Monitor a process, restart on crash with exponential backoff ──
-set -uo pipefail  # no set -e (we handle errors manually for restart logic)
+set -euo pipefail
+sh_files=(); bats_files=()
+while IFS= read -r -d '' f; do
+    [[ $f == *.sh ]]   && sh_files+=("$f")
+    [[ $f == *.bats ]] && bats_files+=("$f")
+done < <(git diff --cached -z --name-only --diff-filter=ACM)
 
-log() { printf '[%s] %s\n' "$(date -Iseconds)" "$*" >&2; }
-die() { log "FATAL: $*"; exit 1; }
+(( ${#sh_files[@]} ))   && shellcheck -- "${sh_files[@]}"
+(( ${#bats_files[@]} )) && shellcheck --shell=bash -- "${bats_files[@]}"
+```
+::
 
-[[ $# -ge 1 ]] || die "usage: $0 <command> [args...]"
+Run your `bats` test suite when present, using `nullglob` instead of `ls test/*.bats` to test file existence cleanly:
 
+::code-wrapper{language="bash"}
+```bash
+shopt -s nullglob
+tests=(test/*.bats)
+if (( ${#tests[@]} > 0 )); then
+    printf '[pre-commit] running %d bats suite(s)...\n' "${#tests[@]}" >&2
+    bats -- "${tests[@]}"
+fi
+```
+::
+
+---
+
+## Project 4 — Process Supervisor with Exponential Backoff
+
+When writing a lightweight daemon wrapper, **do not enable `set -e`**: a crashing child returns a non-zero status to `wait`, which is the exact event your supervisor exists to catch and recover from. Furthermore, Bash ignores trapped signals *while waiting on a foreground command*, so you must run the child in the background (`"$@" &`) and `wait "$child_pid"` for `TERM`/`INT` traps to fire immediately!
+
+### Graceful Signal Forwarding Trap
+
+Send `SIGTERM` first, poll liveness cheaply with `kill -0`, and escalate to `SIGKILL` only if the child refuses to exit within the grace window.
+
+::code-wrapper{language="bash"}
+```bash
+#!/usr/bin/env bash
+set -uo pipefail  # Omit -e: non-zero child exits drive our restart loop
+[[ $# -ge 1 ]] || { printf 'usage: %s <cmd> [args...]\n' "$0" >&2; exit 2; }
 child_pid=0
-backoff=1
-max_backoff=60
-max_restarts=0  # 0 = unlimited
-restart_count=0
 
-cleanup() {
-    local code=$?
-    if ((child_pid > 0)) && kill -0 "$child_pid" 2>/dev/null; then
-        log "stopping child (PID $child_pid)..."
+shutdown() {
+    if (( child_pid > 0 )) && kill -0 "$child_pid" 2>/dev/null; then
         kill -TERM "$child_pid" 2>/dev/null
-        # Wait up to 10s for graceful shutdown
-        for i in {1..10}; do
-            kill -0 "$child_pid" 2>/dev/null || break
-            sleep 1
-        done
-        kill -KILL "$child_pid" 2>/dev/null  # force if still alive
-        wait "$child_pid" 2>/dev/null
+        for _ in {1..10}; do kill -0 "$child_pid" 2>/dev/null || break; sleep 1; done
+        kill -KILL "$child_pid" 2>/dev/null || true
     fi
-    exit "$code"
+    exit 0
 }
-trap cleanup INT TERM EXIT
+trap shutdown INT TERM
+```
+::
 
-log "supervisor started: $*"
+### Exponential Backoff & Flap Reset Loop
 
+Double the delay (`1s → 2s → 4s … 60s`) on rapid crashes so a broken config does not peg CPU or DDoS downstream databases, and reset backoff to `1s` whenever the child stays healthy for at least 30 seconds.
+
+::code-wrapper{language="bash"}
+```bash
+backoff=1; max_backoff=60
 while true; do
-    log "starting: $*"
+    start_ts=$SECONDS
     "$@" &
     child_pid=$!
-
-    # Wait for the child to exit
-    if wait "$child_pid"; then
-        log "child exited normally"
-        break  # clean exit — stop supervisor
-    fi
-
-    exit_code=$?
-    log "child crashed (exit $exit_code)"
-
-    # Check restart limit
-    ((restart_count++))
-    if ((max_restarts > 0 && restart_count >= max_restarts)); then
-        die "max restarts ($max_restarts) reached"
-    fi
-
-    log "restarting in ${backoff}s (attempt $restart_count)..."
+    wait "$child_pid" && break  # Clean exit 0 stops the supervisor
+    rc=$?
+    (( SECONDS - start_ts >= 30 )) && backoff=1
+    printf '[supervisor] pid %d exited (%d); retry in %ds\n' "$child_pid" "$rc" "$backoff" >&2
     sleep "$backoff"
-
-    # Exponential backoff: 1, 2, 4, 8, 16, 32, 60, 60, ...
-    ((backoff *= 2))
-    ((backoff > max_backoff)) && backoff=$max_backoff
+    backoff=$(( backoff * 2 > max_backoff ? max_backoff : backoff * 2 ))
 done
-
-log "supervisor stopped"
 ```
 ::
 
-## Project 5 — Parallel Batch Image Resizer
+---
+
+## Project 5 — Bounded Parallel Batch Resizer (`wait -n`)
+
+Batch workers often throttle jobs in rigid chunks of 4 (`((++count % 4 == 0)) && wait`). That "batch barrier" stalls three idle CPU cores whenever one huge image takes 10x longer than the others.
+
+❌ **Naive**: Waiting for all 4 jobs in a batch to finish before starting job #5 creates straggler bottlenecks.
+
+::code-wrapper{language="bash"}
+```bash
+# ❌ Straggler trap: 3 cores sit idle waiting for the slowest image in each batch of 4
+(( ++count % 4 == 0 )) && wait
+```
+::
+
+✅ **Pro**: Use Bash 4.3+ `wait -n` as a sliding concurrency pool—the instant *any single* worker finishes, launch the next file immediately, and redirect worker stdin from `</dev/null` so background jobs never contend on pipe descriptors.
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-# ── Resize images in parallel with xargs -P ──
 set -euo pipefail
+readonly SIZE="${1:?usage: $0 <WxH> [dir]}" DIR="${2:-.}" MAX_JOBS=4
+command -v magick &>/dev/null || { echo "ImageMagick (magick) required" >&2; exit 1; }
 
-size="${1:?usage: $0 <size> [directory]}"
-dir="${2:-.}"
-
-command -v convert &>/dev/null || { echo "ImageMagick not found" >&2; exit 1; }
-[[ -d "$dir" ]] || { echo "not a directory: $dir" >&2; exit 1; }
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Resize function (exported for xargs) ──
 resize_one() {
-    local file=$1 size=$2
-    local base="${file%.*}"
-    local ext="${file##*.}"
-    local out="${base}_${size}.${ext}"
-    convert "$file" -resize "$size" "$out"
-    printf '%s → %s\n' "$file" "$out"
+    local f=$1 sz=$2 out="${1%.*}_${2}.${1##*.}"
+    magick "$f" -resize "$sz" "$out" </dev/null
+    printf '%s -> %s\n' "$f" "$out"
 }
-export -f resize_one
 ```
 ::
+
+Feed files via NUL-delimited `find -print0` and keep exactly `MAX_JOBS` active slots:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Find images and resize in parallel (4 at a time) ──
-count=0
-while IFS= read -r -d '' file; do
-    resize_one "$file" "$size" &
-    ((count++))
-    # Limit to 4 parallel jobs
-    ((count % 4 == 0)) && wait
-done < <(find "$dir" -maxdepth 1 -type f \( -iname "*.jpg" -o -iname "*.png" \) -print0)
-wait  # wait for remaining jobs
-
-printf 'resized %d images\n' "$count"
+active=0; total=0
+while IFS= read -r -d '' img; do
+    resize_one "$img" "$SIZE" &
+    (( ++active >= MAX_JOBS )) && { wait -n; (( active-- )); }
+    (( ++total ))
+done < <(find "$DIR" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.png' \) -print0)
+wait
+printf 'resized %d image(s)\n' "$total"
 ```
 ::
 
-## Project 6 — Dotfile Manager
+---
+
+## Project 6 — Idempotent Dotfile Symlink Manager
+
+Symlinking config files into `$HOME` has a famous trap: `ln -sf /repo/nvim ~/.config/nvim` when `~/.config/nvim` is already a symlink to a *directory* creates a nested symlink *inside* the target directory instead of replacing the link! Always pass `-n` (`--no-dereference`, i.e., `ln -sfn`).
+
+### Setup & Backup-Safe `link` Command
+
+Back up real files before linking, and use `ln -sfn` so re-running `link` is 100% idempotent.
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-# ── Symlink dotfiles from repo to $HOME with backup and status ──
 set -euo pipefail
+readonly REPO_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+readonly DOTFILES=(bashrc vimrc gitconfig tmux.conf zshrc)
 
-readonly SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-readonly DOTFILES=("bashrc" "vimrc" "gitconfig" "tmux.conf" "zshrc")
-
-usage() {
-    cat <<EOF
-Usage: $(basename "$0") <command>
-
-Commands:
-  link     Symlink dotfiles to $HOME (backups existing files)
-  unlink   Remove symlinks from $HOME
-  status   Show link status
-EOF
-}
-
-log() { printf '%s\n' "$*"; }
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Link dotfiles ──
-link() {
+cmd_link() {
     for dot in "${DOTFILES[@]}"; do
-        local src="$SCRIPT_DIR/$dot"
-        local dst="$HOME/.$dot"
-
-        [[ -f "$src" ]] || continue  # skip if source doesn't exist
-
-        # Backup existing file (if it's not already a symlink)
-        if [[ -e "$dst" && ! -L "$dst" ]]; then
-            local backup="$dst.backup.$(date +%s)"
-            mv "$dst" "$backup"
-            log "backed up existing .$dot → $backup"
-        fi
-
-        # Create symlink (force — replaces existing symlink)
-        ln -sf "$src" "$dst"
-        log "linked .$dot → $src"
+        local src="$REPO_DIR/$dot" dst="$HOME/.$dot"
+        [[ -e "$src" ]] || continue
+        [[ -e "$dst" && ! -L "$dst" ]] && mv -- "$dst" "$dst.bak.$(date +%s)"
+        ln -sfn -- "$src" "$dst"
+        printf 'linked .%s -> %s\n' "$dot" "$src"
     done
 }
 ```
 ::
 
+### Drift-Aware `status` & `unlink` Commands
+
+Check both `-L` (is it a symlink?) and `readlink` target equality so pointing at a stale repo checkout is flagged immediately.
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Unlink dotfiles ──
-unlink() {
+cmd_status() {
     for dot in "${DOTFILES[@]}"; do
-        local dst="$HOME/.$dot"
+        local src="$REPO_DIR/$dot" dst="$HOME/.$dot"
         if [[ -L "$dst" ]]; then
-            rm "$dst"
-            log "unlinked .$dot"
-        fi
+            [[ "$(readlink "$dst")" == "$src" ]] \
+                && printf '  OK   .%s\n' "$dot" \
+                || printf '  WARN .%s -> %s (wrong target)\n' "$dot" "$(readlink "$dst")"
+        elif [[ -e "$dst" ]]; then printf '  FILE .%s (unmanaged file)\n' "$dot"
+        else printf '  MISS .%s\n' "$dot"; fi
     done
 }
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Show status ──
-status() {
-    for dot in "${DOTFILES[@]}"; do
-        local src="$SCRIPT_DIR/$dot"
-        local dst="$HOME/.$dot"
-        if [[ -L "$dst" ]]; then
-            local target
-            target=$(readlink "$dst")
-            if [[ "$target" == "$src" ]]; then
-                log "  ✓ .$dot → $target"
-            else
-                log "  ⚠ .$dot → $target (wrong target!)"
-            fi
-        elif [[ -e "$dst" ]]; then
-            log "  ! .$dot exists (not a symlink)"
-        elif [[ -f "$src" ]]; then
-            log "  ✗ .$dot missing (not linked)"
-        fi
-    done
+cmd_unlink() {
+    for dot in "${DOTFILES[@]}"; do [[ -L "$HOME/.$dot" ]] && rm -- "$HOME/.$dot"; done
 }
+case "${1:-status}" in link|status|unlink) "cmd_${1:-status}" ;; *) exit 2 ;; esac
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── Dispatch ──
-case "${1:-}" in
-    link)   link ;;
-    unlink) unlink ;;
-    status) status ;;
-    *)      usage; exit 1 ;;
-esac
-```
-::
+---
 
-## Project 7 — Capstone: Deployment Script
+## Project 7 — Capstone: Atomic Symlink Deployment & Rollback
+
+Zero-downtime release scripts never overwrite live files in place (`rsync dist/ /var/www/app/`), because mid-sync HTTP requests read half-old, half-new assets. Instead, upload into an immutable timestamped directory (`releases/20261227_010000`), flip `current` atomically, verify `/health`, and auto-rollback if health probes fail.
+
+| Stage | Operational Invariant | Why It Matters |
+| :--- | :--- | :--- |
+| **1. Pre-flight** | Clean `git status --porcelain`; `prod` requires `main` branch | Prevents deploying untracked local hacks to production |
+| **2. Stage Release** | `rsync` to new `$REMOTE_PATH/releases/$ts` | Live traffic keeps serving old release untouched during upload |
+| **3. Atomic Cutover** | `ln -sfn releases/$ts current_tmp && mv -Tf current_tmp current` | `rename(2)` swaps the symlink in a single kernel metadata operation |
+| **4. Health & Rollback** | Poll `/health` with `--max-time`; re-point `current` if failing | Limits blast radius of bad builds to seconds instead of manual pages |
+
+### Environment Config & Pre-Flight Gate
+
+Store per-environment settings in an associative array and fail fast before building if git state or required binaries are invalid.
 
 ::code-wrapper{language="bash"}
 ```bash
 #!/usr/bin/env bash
-# ── Production deployment script: build, test, deploy, health check, rollback ──
 set -Eeuo pipefail
-
-readonly SCRIPT_NAME=$(basename "${BASH_SOURCE[0]}")
-readonly VERSION="2.0.0"
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Config (per-environment) ──
-declare -A ENVS=(
-    [staging_host]="staging.example.com"
-    [staging_path]="/var/www/staging"
-    [staging_service]="myapp-staging"
-    [prod_host]="prod.example.com"
-    [prod_path]="/var/www/prod"
-    [prod_service]="myapp-prod"
+declare -A CFG=(
+    [staging_host]="staging.example.com" [staging_path]="/var/www/staging"
+    [prod_host]="prod.example.com"       [prod_path]="/var/www/prod"
 )
-RELEASES_TO_KEEP=5
-DRY_RUN=false
-ROLLBACK=false
-HEALTH_RETRIES=5
-HEALTH_DELAY=5
-
-log() { printf '[%s] %s\n' "$(date -Iseconds)" "$*" >&2; }
-die() { log "FATAL: $*"; exit 1; }
-
-usage() {
-    cat <<EOF
-$SCRIPT_NAME v$VERSION
-
-Usage: $SCRIPT_NAME <env> [OPTIONS]
-
-Arguments:
-  env         Target environment (staging, prod)
-
-Options:
-  -h, --help       Show this help
-  -n, --dry-run    Show what would be done (no execution)
-  --rollback       Rollback to previous release
-  -k, --keep N     Keep last N releases (default: $RELEASES_TO_KEEP)
-
-Examples:
-  $SCRIPT_NAME staging
-  $SCRIPT_NAME prod --dry-run
-  $SCRIPT_NAME prod --rollback
-EOF
-}
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Parse args ──
-[[ $# -ge 1 ]] || { usage; exit 1; }
-ENV="$1"; shift
-case "$ENV" in
-    staging|prod) ;;
-    -h|--help) usage; exit 0 ;;
-    *) die "invalid env: $ENV (use: staging, prod)"; ;;
-esac
-
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -n|--dry-run)  DRY_RUN=true; shift ;;
-        --rollback)   ROLLBACK=true; shift ;;
-        -k|--keep)    RELEASES_TO_KEEP="${2:?--keep requires N}"; shift 2 ;;
-        -h|--help)    usage; exit 0 ;;
-        *)            die "unknown option: $1" ;;
-    esac
+ENV="${1:?usage: $0 <staging|prod> [--dry-run|--rollback]}"; shift
+DRY_RUN=false; ROLLBACK=false
+for arg in "$@"; do
+    case "$arg" in --dry-run) DRY_RUN=true ;; --rollback) ROLLBACK=true ;; *) exit 2 ;; esac
 done
-
-readonly ENV DRY_RUN ROLLBACK RELEASES_TO_KEEP
+HOST="${CFG[${ENV}_host]:?invalid env: $ENV}"; RPATH="${CFG[${ENV}_path]}"
+run() { $DRY_RUN && { printf '[DRY] %s\n' "$*" >&2; return 0; }; "$@"; }
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── Dependencies ──
-require() { command -v "$1" &>/dev/null || die "missing: $1"; }
-require rsync
-require ssh
-require curl
-
-# ── Run wrapper ──
-run() {
-    if $DRY_RUN; then
-        log "DRY RUN: $*"
-    else
-        "$@"
-    fi
-}
-```
-::
+Enforce branch and clean-tree invariants before building artifacts:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Config lookup ──
-get_config() { echo "${ENVS[${ENV}_$1]:-}"; }
-
-readonly HOST=$(get_config host)
-readonly REMOTE_PATH=$(get_config path)
-readonly SERVICE=$(get_config service)
-
-[[ -n "$HOST" ]] || die "no host configured for $ENV"
-[[ -n "$REMOTE_PATH" ]] || die "no path configured for $ENV"
-[[ -n "$SERVICE" ]] || die "no service configured for $ENV"
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Pre-deploy checks ──
 pre_check() {
-    log "pre-deploy checks for $ENV"
-
-    # For prod: require branch to be main
-    if [[ "$ENV" == "prod" ]]; then
-        local branch
-        branch=$(git rev-parse --abbrev-ref HEAD)
-        [[ "$branch" == "main" ]] || die "prod deploy requires main branch (current: $branch)"
+    for bin in git ssh rsync curl; do command -v "$bin" &>/dev/null || exit 1; done
+    if [[ "$ENV" == "prod" && "$(git rev-parse --abbrev-ref HEAD)" != "main" ]]; then
+        printf 'FATAL: prod deploy requires main branch\n' >&2; exit 1
     fi
-
-    # Check for uncommitted changes
-    if ! $DRY_RUN; then
-        [[ -z "$(git status --porcelain)" ]] || die "uncommitted changes — commit or stash first"
+    if ! $DRY_RUN && [[ -n "$(git status --porcelain)" ]]; then
+        printf 'FATAL: dirty working tree\n' >&2; exit 1
     fi
-
-    log "pre-checks passed"
 }
 ```
 ::
 
+### True Atomic Symlink Cutover
+
+❌ **Naive**: `ln -sfn "$new" "$RPATH/current"` actually executes `unlink("current")` followed by `symlink(...)`—leaving a brief microsecond window where `current` does not exist!
+
+✅ **Pro**: Create a temporary symlink next to `current` and atomically replace `current` via `mv -Tf` (GNU coreutils `rename(2)`).
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Build and test ──
-build_and_test() {
-    log "building..."
-
-    # Run tests in parallel with bats (if test dir exists)
-    if [[ -d test ]] && ls test/*.bats &>/dev/null; then
-        log "running tests..."
-        run bats test/ || die "tests failed"
-    fi
-
-    # Build (npm, make, etc.)
-    run npm run build || die "build failed"
-    log "build complete"
+deploy_release() {
+    local ts rel
+    ts=$(date +%Y%m%d_%H%M%S); rel="$RPATH/releases/$ts"
+    run npm run build
+    run ssh "$HOST" "mkdir -p '$rel'"
+    run rsync -az --delete dist/ "$HOST:$rel/"
+    run ssh "$HOST" "ln -sfn '$rel' '$RPATH/.current.tmp' && mv -Tf '$RPATH/.current.tmp' '$RPATH/current'"
+    run ssh "$HOST" "sudo systemctl reload-or-restart 'myapp-$ENV'"
 }
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── Deploy ──
-deploy() {
-    local ts=$(date +%Y%m%d_%H%M%S)
-    local release_dir="$REMOTE_PATH/releases/$ts"
+### Retrying Health Probe & Rollback
 
-    log "deploying to $HOST:$release_dir"
-
-    # Create release directory on remote
-    run ssh "$HOST" "mkdir -p '$release_dir'"
-
-    # Rsync build output to the new release directory
-    log "syncing files..."
-    run rsync -az --delete dist/ "$HOST:$release_dir/"
-
-    # Symlink current → new release (atomic switch)
-    log "switching current symlink..."
-    run ssh "$HOST" "ln -sfn '$release_dir' '$REMOTE_PATH/current'"
-
-    # Restart the service
-    log "restarting $SERVICE..."
-    run ssh "$HOST" "sudo systemctl restart '$SERVICE'"
-
-    # Cleanup old releases
-    cleanup_old_releases
-
-    log "deployed: $ts"
-    echo "$ts"  # return the release timestamp
-}
-```
-::
+Do not mask SSH failures with `|| true` inside command substitutions; query sorted releases cleanly and revert `current` automatically if `/health` fails 5 consecutive probes.
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Health check with retries ──
 health_check() {
-    local url="https://$HOST/health"
-    local attempt=1
-
-    while ((attempt <= HEALTH_RETRIES)); do
-        log "health check $attempt/$HEALTH_RETRIES: $url"
-
-        if curl -sf --max-time 5 "$url" &>/dev/null; then
-            log "health check passed"
-            return 0
-        fi
-
-        log "health check failed (attempt $attempt)"
-        ((attempt++))
-        sleep "$HEALTH_DELAY"
+    $DRY_RUN && return 0
+    for attempt in {1..5}; do
+        curl -fsS --max-time 5 "https://$HOST/health" >/dev/null && return 0
+        sleep 3
     done
-
-    die "health check failed after $HEALTH_RETRIES attempts"
+    return 1
 }
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Rollback ──
 rollback() {
-    log "rolling back to previous release..."
-
-    # Get the list of releases (sorted by name = by timestamp)
-    local releases
-    mapfile -t releases < <(ssh "$HOST" "ls -1 '$REMOTE_PATH/releases/' 2>/dev/null | sort -r" || true)
-
-    if (( ${#releases[@]} < 2 )); then
-        die "no previous release to rollback to (only ${#releases[@]} release(s))"
-    fi
-
-    local previous="${releases[1]}"  # second-newest
-    log "rolling back to: $previous"
-
-    run ssh "$HOST" "ln -sfn '$REMOTE_PATH/releases/$previous' '$REMOTE_PATH/current'"
-    run ssh "$HOST" "sudo systemctl restart '$SERVICE'"
-
-    log "rollback complete (now on $previous)"
+    local prev
+    prev=$(ssh "$HOST" "find '$RPATH/releases' -mindepth 1 -maxdepth 1 -type d | sort -r | sed -n '2p'")
+    [[ -n "$prev" ]] || { printf 'FATAL: no prior release found\n' >&2; exit 1; }
+    run ssh "$HOST" "ln -sfn '$prev' '$RPATH/.current.tmp' && mv -Tf '$RPATH/.current.tmp' '$RPATH/current'"
+    run ssh "$HOST" "sudo systemctl reload-or-restart 'myapp-$ENV'"
 }
 ```
 ::
 
+### Orchestrating `main` with Auto-Rollback & Retention
+
+Wire the stages together so a failed health check triggers an immediate rollback, and prune releases beyond the newest 5 only after health succeeds.
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Cleanup old releases ──
-cleanup_old_releases() {
-    log "cleaning up old releases (keeping $RELEASES_TO_KEEP)..."
-
-    local releases
-    mapfile -t releases < <(ssh "$HOST" "ls -1 '$REMOTE_PATH/releases/' 2>/dev/null | sort -r" || true)
-
-    if (( ${#releases[@]} > RELEASES_TO_KEEP )); then
-        for old in "${releases[@]:RELEASES_TO_KEEP}"; do
-            log "removing old release: $old"
-            run ssh "$HOST" "rm -rf '$REMOTE_PATH/releases/$old'"
-        done
-    fi
+prune_releases() {
+    run ssh "$HOST" "find '$RPATH/releases' -mindepth 1 -maxdepth 1 -type d | sort -r | tail -n +6 | xargs -r rm -rf --"
 }
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Main ──
 main() {
-    log "=== $SCRIPT_NAME v$VERSION → $ENV ==="
-
     pre_check
-
-    if $ROLLBACK; then
-        rollback
-    else
-        build_and_test
-        deploy
-        health_check
+    if $ROLLBACK; then rollback; return 0; fi
+    deploy_release
+    if ! health_check; then
+        printf 'ERROR: health check failed; rolling back!\n' >&2
+        rollback; exit 1
     fi
-
-    log "=== deployment complete ==="
+    prune_releases
 }
-
-main "$@"
+main
 ```
 ::
 
-## Production Checklist
+---
 
-::code-wrapper{language="markdown"}
-```markdown
-- [ ] `#!/usr/bin/env bash` shebang (portable)
-- [ ] `set -Eeuo pipefail` strict mode (-E for ERR trap inheritance)
-- [ ] `trap cleanup EXIT` for temp file cleanup
-- [ ] `trap err_handler ERR` for error logging
-- [ ] All variables quoted: `"$var"`, `"${arr[@]}"`
-- [ ] `local` for all function variables
-- [ ] `readonly` for constants
-- [ ] `main "$@"` entry point (functions defined before call)
-- [ ] `usage` function and arg validation
-- [ ] Errors to stderr (`>&2`), data to stdout
-- [ ] Meaningful exit codes (0=success, 1=failure, 2=usage)
-- [ ] `mktemp` for temp files (not predictable names)
-- [ ] Idempotent operations (`mkdir -p`, `[[ -e ]] || create`)
-- [ ] No `eval` on untrusted input
-- [ ] `find -print0 | while IFS= read -r -d ''` for filenames
-- [ ] ShellCheck clean (`shellcheck script.sh`)
-- [ ] `bats` tests for logic functions
-- [ ] `--dry-run` for dangerous operations
-- [ ] Dependency checks (`command -v`)
-- [ ] Graceful shutdown (`trap INT TERM`)
-- [ ] Health checks with retries
-- [ ] Atomic operations (temp file + `mv` for writes)
-```
-::
+## Production Readiness Reference
+
+| Guardrail | Standard Pattern | Failure Prevented |
+| :--- | :--- | :--- |
+| **Strict Header** | `#!/usr/bin/env bash` + `set -Eeuo pipefail` | Silent mid-pipeline failures & uninherited `ERR` traps |
+| **Exit Cleanup** | `cleanup() { local rc=$?; ...; exit "$rc"; }` on `EXIT` | Leaked temp files or lost failure exit codes |
+| **Option End Marker** | `rm -f -- "$file"` / `ln -sfn -- "$src" "$dst"` | Filenames starting with `-` interpreted as CLI flags |
+| **NUL Streams** | `find ... -print0` + `while IFS= read -r -d '' f` | Splitting paths on spaces, tabs, or embedded newlines |
+| **Atomic Writes** | Write to `mktemp` in target dir, verify, `mv -Tf` | Corrupt half-written backups or brief missing symlinks |
+| **Dry-Run Gate** | `run() { $DRY_RUN && ...; "$@"; }` | Destructive typos wiping live directories on first run |
 
 ## 💡 Tips & Tricks
 
-- **Debug**: run every script in this chapter through `shellcheck` before trusting it — Project 3's pre-commit hook exists precisely because ShellCheck catches unquoted expansions and word-splitting bugs that only surface on a machine with different `$IFS` or filenames containing spaces.
-- **Idiom**: `run()` wrapper functions (seen in Projects 1 and 7) that gate every side-effecting command behind `$DRY_RUN` are the cheapest insurance you can add to a deploy/backup script — retrofit one into any existing script before it touches production data for the first time.
-- **Performance**: Project 5's `((count % 4 == 0)) && wait` pattern throttles parallelism without a job-control library — for heavier fan-out, `xargs -P N` or GNU `parallel` do the same job with less bookkeeping and built-in output ordering.
-- **Safety**: `trap cleanup EXIT` (Projects 1 and 4) fires on *any* exit path — normal, `die`, or a signal — so it's the one place to guarantee temp files are removed and child processes are reaped, instead of duplicating cleanup at every early return.
-- **Debug**: when a supervised child (Project 4) misbehaves, `kill -0 "$pid"` is the idiomatic "is this PID still alive" check — it sends no signal, only tests permission and existence, and is far cheaper than parsing `ps` output.
+- **Safety**: Always pass `--` before dynamic path arguments (`rm -f -- "$old"`, `shellcheck -- "${files[@]}"`). Without `--`, a filename named `-rf` or `--help` is parsed as an option flag instead of a file path.
+- **Performance**: Use `wait -n` (Project 5) instead of modulo batch barriers (`count % 4 == 0 && wait`). `wait -n` keeps all worker slots saturated even when individual file sizes vary by an order of magnitude.
+- **Idiom**: Create temp files *inside the destination directory* (`mktemp "$DST/.tmp.XXXXXX"`) rather than `/tmp`. Because `/tmp` is often a separate `tmpfs` mount, `mv /tmp/foo "$DST/foo"` degrades into a slow non-atomic copy+unlink across filesystems instead of an instant atomic `rename(2)`.
+- **Debug**: Prefix byte-heavy sorting pipelines with `LC_ALL=C` (Project 2). Bypassing UTF-8 collation rules accelerates `sort` and `awk` on ASCII access logs by 3–5x.
+- **Portability**: Avoid piping potentially empty lists into `xargs cmd` without `-r` (`--no-run-if-empty`), as GNU `xargs` executes `cmd` once with zero arguments by default, whereas BSD/macOS `xargs` skips execution—collecting into a Bash array and checking `(( ${#arr[@]} ))` works identically everywhere.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`set -e` does not fire inside a conditional**: in Project 7's `build_and_test`, `run npm run build || die "build failed"` works because the failure is caught explicitly — but a bare failing command inside `if`, `while`, `&&`/`||`, or a pipeline (without `pipefail`) silently continues under `set -e`, which is why every project here pairs `set -e` with explicit `|| die` at the calls that matter most.
-- **`mapfile -t releases < <(ssh ... || true)` can silently mask a real SSH failure**: Project 7's rollback trailing `|| true` exists to tolerate "no releases directory yet," but it equally swallows a genuine SSH connection failure — the subsequent `(( ${#releases[@]} < 2 ))` check catches the empty case either way, but the error message ("no previous release") would mislead you if the real cause was a dead host.
-- **Backgrounded jobs in Project 5 inherit the parent's file descriptors**: `resize_one "$file" "$size" &` forked in a loop reading from `find ... -print0` means every background job also holds the same read end of that process substitution pipe open — usually harmless here, but it's the same mechanism that causes classic "background jobs reading stdin steal each other's input" bugs when the loop reads from stdin instead of a `-print0` fd.
-- **`${releases[1]}` in Project 7 assumes `sort -r` gives lexicographic order matching chronological order**: this only holds because the release directory names are `YYYYMMDD_HHMMSS` timestamps — zero-padded, fixed-width, sortable as strings. Swap in an unpadded or non-ISO timestamp format and "previous release" silently picks the wrong one.
+- **Foreground `wait` blocks Bash signal traps**: In Project 4, running `"$@"` in the foreground causes Bash to defer `SIGTERM` and `SIGINT` traps until the child exits on its own—defeating container stop timeouts! Always background the child (`"$@" &`) and `wait "$child_pid"` so signals interrupt `wait` immediately.
+- **`ln -sf` dereferences existing directory symlinks**: Without `-n` (`ln -sfn`), pointing a symlink at a directory when the destination is already a valid directory symlink places a new symlink *inside* the old target directory instead of updating the link itself.
+- **`set -e` is disabled inside `if` conditions and `||` chains**: Calling a multi-line function inside `if deploy_release; then ...` disables `set -e` for the *entire call tree* inside `deploy_release`! Keep `deploy_release` as a standalone statement if it relies on `set -e`, and reserve `if ! health_check` for functions explicitly designed to return status codes.
+- **Masking SSH failures with `|| true`**: Writing `mapfile -t rels < <(ssh "$HOST" "ls ..." || true)` swallows network timeouts and authentication failures, reporting a misleading "no previous release" error when the host was actually unreachable.
+- **Background jobs inheriting loop stdin**: Any background job (`cmd &`) spawned inside a `while read` loop inherits stdin unless redirected (`</dev/null`), allowing child tools like `ssh` or `ffmpeg` to silently consume filenames meant for subsequent loop iterations.
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
 
-Project 1's cleanup trap is:
+This deployment helper tries to run `deploy_steps` safely and print a custom failure alert if any step inside `deploy_steps` fails:
 
 ::code-wrapper{language="bash"}
 ```bash
-tmpfile=""
-cleanup() {
-    local code=$?
-    [[ -n "$tmpfile" && -f "$tmpfile" ]] && rm -f "$tmpfile"
-    exit "$code"
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+deploy_steps() {
+    npm run test          # Suppose unit tests FAIL (exit 1)!
+    rsync -az dist/ prod:/var/www/app/
 }
-trap cleanup EXIT
+
+if ! deploy_steps; then
+    printf 'ALERT: deploy failed!\n' >&2
+    exit 1
+fi
 ```
 ::
 
-If the script's main body never assigns anything to `tmpfile`, and later fails with `die "backup verification failed"` (which calls `exit 1`), what does `cleanup` do, and what exit code does the script report?
+What catastrophic side effect happens when `npm run test` fails with exit code `1`?
 
 <details>
 <summary>Answer</summary>
 
-`cleanup` runs (EXIT traps fire even when triggered by an explicit `exit`), reads `code=$?` — which captures `1` from `die`'s `exit 1`, since `$?` is evaluated as the very first statement inside `cleanup`, before anything else changes it — skips the `rm -f` because `tmpfile` is empty, and re-exits with `code`, i.e. `1`. The script correctly reports failure. The subtle part: if `local code=$?` weren't the *first* line of `cleanup`, any earlier command in the trap (even a no-op comparison) could overwrite `$?` before it's captured, and the script would exit `0` despite having failed — this is why every trap handler in this chapter captures `$?` immediately.
+**`rsync` still deploys the broken build to production, and if `rsync` succeeds (exit `0`), `deploy_steps` returns `0` and no alert is printed!**
+
+In POSIX shells and Bash, testing a function inside an `if`, `while`, `!`, `&&`, or `||` condition **completely disables `set -e` (`errexit`) for the entire dynamic extent of that function call**. Because `npm run test` is no longer guarded by `set -e`, execution falls straight through to `rsync`, overwriting production, and the function returns the exit status of its *last* command (`rsync` → `0`).
+
+**Fix**: Guard critical commands inside functions explicitly (`npm run test || return 1`), or run `deploy_steps` at the top level outside `if` and handle alerting in an `ERR` / `EXIT` trap.
 
 </details>

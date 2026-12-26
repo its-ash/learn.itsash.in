@@ -7,11 +7,13 @@ tags: ["data", "types"]
 
 # 04 — Data Types
 
-**Practice goal** · Handle the largest byte plus one without a panic.
+Every value in Rust has a fixed, statically known byte layout on the stack — there is no hidden object header, boxing overhead, or implicit numeric coercion. When you write `[u8; 4]` or `(i32, bool)`, you are describing exact contiguous bytes in RAM. Knowing the edge behaviors of these scalar and compound primitives — truncation direction, IEEE-754 `NaN` comparisons, 4-byte Unicode `char`s, and why `as` casts silently truncate whereas `TryFrom` protects invariants — separates production-grade systems code from subtle data corruption bugs.
+
+**Practice goal** · Convert, compare, and compute across numeric and text primitives without silent truncation or panics.
 
 ## Quick prediction
 
-What happens here, and why?
+What does this print, and does it behave the same in `--release`?
 
 ::code-wrapper{language="rust"}
 ```rust
@@ -22,311 +24,143 @@ println!("{}", 255u8.checked_add(1).is_none());
 <details>
 <summary>Check your reasoning</summary>
 
-Prints true across profiles. Choose checked arithmetic when overflow is an error.
+Prints `true` in **every** build profile. `255u8.checked_add(1)` returns `Option<u8>` (`None` on overflow) instead of panicking in debug or silently wrapping to `0` in release.
 
 </details>
 
-Rust is statically typed: every value has one type, known at compile time. The compiler usually infers it.
+## Integers, Division & Remainder Rules
 
-## Integers
+Rust provides explicit bit-width integers plus pointer-sized `usize`/`isize` (used for indexing and memory sizes):
 
-| Signed | Unsigned | Size |
-|---|---|---|
-| `i8` | `u8` | 1 byte |
-| `i16` | `u16` | 2 bytes |
-| `i32` (default) | `u32` | 4 bytes |
-| `i64` | `u64` | 8 bytes |
-| `i128` | `u128` | 16 bytes |
-| `isize` | `usize` | pointer size (8 on 64-bit, 4 on `wasm32`) |
+| Width | Signed | Unsigned | Notes |
+|---|---|---|---|
+| 8 / 16 / 32 / 64 / 128-bit | `i8`..`i128` | `u8`..`u128` | `i32` is the inferred integer default |
+| Pointer-sized | `isize` | `usize` | 64-bit on `x86_64`/`aarch64`, 32-bit on `wasm32` |
+
+Unlike Python (which floors toward $-\infty$), Rust integer division truncates **toward zero**, and `%` keeps the sign of the dividend (left operand). Use `rem_euclid` when you need a non-negative modulo index (such as wrapping ring-buffer offsets):
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let a = 42;            // i32 by default
-    let b = 42u8;          // suffix picks the type
-    let c: u64 = 1_000_000;
-    let d = 0xff;          // 255  (also 0o77, 0b1010, b'A')
-    println!("{a} {b} {c} {d}");
+    println!("{} {}", -7 / 2, -7 % 2);                 // -3 -1 (toward zero; negative remainder!)
+    println!("{}", (-7i32).rem_euclid(2));             // 1     (true non-negative modulo)
+    println!("{:?}", i32::MIN.checked_div(-1));        // None  (`i32::MIN / -1` overflows and PANICS!)
 }
 ```
 ::
 
-### Integer division truncates toward zero
+## Floating-Point Numbers (`f64`, `f32`) & The `NaN` Trap
+
+Floats default to `f64`. Because IEEE-754 defines `NaN != NaN`, floats implement `PartialOrd` rather than total `Ord` — which means standard `.sort()` won't compile on `Vec<f64>`:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    println!("{}", 5 / 2);                  // 2   — not 2.5
-    println!("{}", -7 / 2);                 // -3  — toward zero (Python gives -4!)
-    println!("{}", -7 % 2);                 // -1  — sign follows the left side
-    println!("{}", (-7i32).rem_euclid(2));  // 1   — always non-negative
+    println!("{}", (0.1f64 + 0.2 - 0.3).abs() < 1e-12); // true (never use `==` on float sums)
+    println!("{} {}", 1.0f64 / 0.0, (0.0f64 / 0.0).is_nan()); // inf true
+
+    let mut latencies = [3.2f64, 1.1, 2.5];
+    latencies.sort_by(f64::total_cmp); // total ordering (even handles NaN deterministically)
+    println!("{latencies:?}");         // [1.1, 2.5, 3.2]
 }
 ```
 ::
 
-### Overflow
+## Numeric Conversions: Dangerous `as` vs Safe `From` / `TryFrom`
+
+Rust **never** implicitly widens or narrows numbers (`1u8 + 1u16` won't compile). However, the `as` keyword performs raw bit truncation or saturating float casts **without ever reporting an error**:
+
+**❌ Naive**: Casting dynamic sizes or external numbers with `as`.
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let x: u8 = 255;
-    println!("{:?}", x.checked_add(1));     // None
-    println!("{}", x.wrapping_add(1));      // 0
-    println!("{}", x.saturating_add(1));    // 255
-    println!("{:?}", x.overflowing_add(1)); // (0, true)
+    println!("{}", 300i32 as u8);    // 44         (silently drops high bits!)
+    println!("{}", -1i32 as u32);    // 4294967295 (reinterprets sign bit!)
+    println!("{}", -5.9f64 as u8);   // 0          (float->int saturates, NaN -> 0)
 }
 ```
 ::
 
-- `255u8 + 1` with constants → **compile error**.
-- Same overflow at run time → **panic** in debug, **silent wrap** in release.
-
-**Tricky**: some operations panic in **both** debug and release:
+**✅ Pro**: Use `.into()` / `From` for guaranteed lossless widening, and `TryFrom` (`try_into()`) whenever a conversion can go out of range:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let zero = std::env::args().count() as i32 - 1;   // 0 at run time
-    // println!("{}", 10 / zero);       // panic: attempt to divide by zero  (release too!)
-    // println!("{}", i32::MIN / -1);   // panic: attempt to divide with overflow (release too!)
-    println!("{:?}", 10i32.checked_div(zero));   // None — the safe version
+    let port_wide: u32 = 8080u16.into();       // infallible widening
+    let bad = u8::try_from(300i32);            // Err(TryFromIntError) — caught cleanly!
+    println!("{port_wide} {}", bad.is_err());  // 8080 true
 }
 ```
 ::
 
-## Floats
+## `bool` and 4-Byte Unicode `char`
+
+Rust has zero "truthiness" (`if 1` is a type error; only `bool` is allowed). A `char` is always a **4-byte Unicode scalar value** (`U+0000..=U+D7FF` or `U+E000..=U+10FFFF`), whereas strings (`&str`, `String`) store variable-width **UTF-8 bytes** (1 to 4 bytes per `char`):
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let x = 2.5;          // f64 by default
-    let y: f32 = 2.5;
-
-    println!("{}", 0.1 + 0.2);          // 0.30000000000000004
-    println!("{}", 0.1 + 0.2 == 0.3);   // false
-    println!("{}", (0.1f64 + 0.2 - 0.3).abs() < 1e-10);   // true — compare with a tolerance
-
-    println!("{}", 7.0 / 0.0);          // inf — float division by zero does NOT panic
-    let nan = 0.0f64 / 0.0;
-    println!("{}", nan == nan);         // false — NaN is not equal to itself
-    println!("{}", nan.is_nan());       // true
+    let word = "hé🦀";
+    println!("char size: {}", size_of::<char>()); // 4 bytes
+    println!("bytes: {}", word.len());            // 7 (1 + 2 + 4 bytes in UTF-8)
+    println!("chars: {}", word.chars().count());  // 3 Unicode scalar values
 }
 ```
 ::
 
-**Tricky**: because of `NaN`, floats are not totally ordered. `sort()` does not work on `Vec<f64>`:
+## Compound Primitives: Tuples, Arrays & Newtypes
+
+**Tuples** group fixed heterogeneous types (including the zero-size empty tuple `()`, called **unit**). **Arrays** `[T; N]` store `N` contiguous items on the stack where the length `N` is baked into the type (`[i32; 3]` and `[i32; 4]` are distinct types!):
 
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    let mut v = vec![3.0, 1.0, 2.0];
-    // v.sort();                          // error[E0277]: the trait bound `f64: Ord` is not satisfied
-    v.sort_by(f64::total_cmp);            // works, NaN included
-    println!("{v:?}");                    // [1.0, 2.0, 3.0]
+    let single_tuple = (42,);      // trailing comma distinguishes `(i32,)` from `(42)`
+    let buf = [0u8; 4];            // [0, 0, 0, 0] on the stack
+    let idx = 9;
+    println!("{} {:?}", single_tuple.0, buf.get(idx)); // 42 None (`buf[idx]` would PANIC!)
 }
 ```
 ::
 
-## `as` Casts — Never Panic, Sometimes Lie
+When modeling domain IDs or units, remember that `type` creates only a transparent nickname, while a **tuple struct (newtype)** enforces zero-cost compile-time safety:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    println!("{}", 300i32 as u8);       // 44          — keeps the low 8 bits (300 - 256)
-    println!("{}", -1i32 as u32);       // 4294967295  — same bits, read as unsigned
-    println!("{}", 3.99f64 as i32);     // 3           — truncates, no rounding
-    println!("{}", -1.5f64 as u8);      // 0           — float→int SATURATES
-    println!("{}", 1e10f64 as i32);     // 2147483647  — clamped to i32::MAX
-    println!("{}", f64::NAN as i32);    // 0
-}
-```
-::
+type Meters = u64;       // alias ONLY: still mixes freely with any `u64`!
+struct Millis(u64);      // newtype: distinct type at compile time, identical 8 bytes at runtime
 
-Use `TryFrom` when a wrong value must be an error:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let big: i32 = 300;
-    match u8::try_from(big) {
-        Ok(v) => println!("fits: {v}"),
-        Err(e) => println!("error: {e}"),   // error: out of range integral type conversion attempted
-    }
-    let small: u8 = 7;
-    let wide: u32 = small.into();          // widening always fits → From/into, no error possible
-    println!("{wide}");
-}
-```
-::
-
-## `bool` and `char`
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let ok: bool = true;
-    // if 1 { }                 // error: expected `bool`, found integer — no truthiness in Rust
-    println!("{}", ok as i32);  // 1
-
-    let c = 'z';
-    let crab = '🦀';
-    println!("{}", std::mem::size_of::<char>());   // 4 — every char is 4 bytes
-
-    println!("{}", 'A' as u8 + 1);          // 66
-    println!("{}", (b'a' + 1) as char);     // b
-}
-```
-::
-
-**Tricky**: a `char` is not a "letter on screen" and a string's `len()` is not its character count:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let s = "héllo";
-    println!("{}", s.len());             // 6 — BYTES (é is 2 bytes in UTF-8)
-    println!("{}", s.chars().count());   // 5 — chars
-    // let first = s[0];                 // error: `str` cannot be indexed by `{integer}`
-    println!("{:?}", s.chars().next());  // Some('h')
-}
-```
-::
-
-## Tuples
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let t: (i32, f64, &str) = (1, 2.0, "three");
-    let (a, b, c) = t;                 // destructure
-    println!("{a} {b} {c} {}", t.0);   // access by position
-
-    let one = (5,);                    // a 1-element tuple needs the comma
-    let not_tuple = (5);               // just 5 in parentheses (compiler warns)
-    println!("{one:?} {not_tuple:?}"); // (5,) 5
-
-    let unit = ();                     // the "empty" type — what functions return by default
-    println!("{unit:?}");              // ()
-}
-```
-::
-
-## Arrays
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let a = [1, 2, 3];          // type [i32; 3] — the length is part of the type
-    let zeros = [0; 5];         // [0, 0, 0, 0, 0]
-    println!("{} {:?}", a.len(), zeros);
-
-    let i = std::env::args().count() + 4;   // 5 at run time
-    println!("{:?}", a.get(i));            // None — safe access
-    // println!("{}", a[i]);               // panic: index out of bounds: the len is 3 but the index is 5
-    // println!("{}", a[5]);               // constant index → compile error: this operation will panic at runtime
-}
-```
-::
-
-**Tricky**: `[i32; 3]` and `[i32; 4]` are **different types**:
-
-::code-wrapper{language="rust"}
-```rust
-fn sum3(a: [i32; 3]) -> i32 { a.iter().sum() }
-
-fn main() {
-    println!("{}", sum3([1, 2, 3]));
-    // sum3([1, 2, 3, 4]);   // error[E0308]: expected an array with a size of 3, found one with a size of 4
-}
-```
-::
-
-Use a slice `&[i32]` to accept any length (chapter 09).
-
-## Type Aliases vs Newtypes
-
-::code-wrapper{language="rust"}
-```rust
-type Meters = f64;            // alias — just another name, NO protection
-struct Seconds(f64);          // newtype — a real, distinct type, same memory cost
-
-fn wait(s: Seconds) { println!("waiting {}s", s.0); }
-
-fn main() {
-    let d: Meters = 5.0;
-    // wait(d);               // error: expected `Seconds`, found `f64`
-    wait(Seconds(5.0));
-}
+fn sleep_for(d: Millis) { println!("{}ms", d.0); }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Debug** — `std::any::type_name::<T>()` shows the exact inferred type.
-- **Debug** — `std::mem::size_of::<T>()` shows the size of a type in bytes.
-- **Idiom** — `i64::from(x)` / `x.into()` for lossless widening; `T::try_from(x)` for narrowing.
-- **Lint** — `clippy::cast_possible_truncation` flags risky `as` casts.
-- **Idiom** — newtypes (`struct UserId(u64)`) stop you from mixing up two `u64` parameters.
+- **Safety**: Enable `#![warn(clippy::cast_possible_truncation, clippy::cast_sign_loss)]` in production crates so dangerous `as` casts never slip past review.
+- **Idiom**: Use `.get(i)` instead of `[i]` whenever `i` comes from user input or arithmetic — `.get(i)` returns `Option<&T>` without panicking.
+- **Domain Modeling**: Wrap primitive IDs (`struct UserId(u64);`, `struct OrderId(u64);`) in newtypes so `cancel(user_id, order_id)` can never be called with swapped arguments.
+- **Debug**: Inspect exact memory footprint at compile time with `std::mem::size_of::<T>()` and alignment with `std::mem::align_of::<T>()`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Division** — `-7 / 2 == -3` (toward zero). Use `div_euclid`/`rem_euclid` for floor-style math.
-- **Division** — integer `/ 0` and `MIN / -1` panic even in release; float `/ 0.0` gives `inf`.
-- **Casts** — `as` between integers wraps; float→int saturates; `NaN as i32 == 0`. No errors, ever.
-- **Float** — `NaN != NaN`; `Vec<f64>` has no `sort()`; use `sort_by(f64::total_cmp)`.
-- **Strings** — `.len()` is bytes, not characters; strings cannot be indexed with `s[0]`.
-- **Portability** — `usize` is 32 bits on `wasm32`. Use `u64` for IDs and file formats.
-- **Tuple** — `(5)` is an integer; `(5,)` is a tuple.
-
-## 🧠 Spot the Bug
-
-::code-wrapper{language="rust"}
-```rust
-fn checksum(values: &[u8]) -> u8 {
-    let mut sum: u8 = 0;
-    for &v in values {
-        sum += v;
-    }
-    sum
-}
-
-fn main() {
-    println!("{}", checksum(&[200, 100, 50]));
-}
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-`200 + 100` overflows `u8` on the first addition.
-
-- `cargo run` (debug): **panic** — attempt to add with overflow.
-- `cargo run --release`: prints **94** — `(200 + 100 + 50) % 256`, silently.
-
-If wrap-around is what a checksum wants, say so:
-
-::code-wrapper{language="rust"}
-```rust
-fn checksum(values: &[u8]) -> u8 {
-    values.iter().fold(0u8, |acc, &v| acc.wrapping_add(v))
-}
-```
-::
-
-**The lesson**: when overflow is possible, pick `wrapping_*`, `checked_*` or `saturating_*` explicitly.
-
-</details>
+- **Release Panics**: Unlike `+` or `*` (which wrap in `--release`), integer division `/ 0`, `% 0`, and `i32::MIN / -1` **panic in both debug and release builds**! Use `checked_div` for untrusted divisors.
+- **Negative Modulo Indexing**: In Rust, `-1 % 8` evaluates to `-1`, not `7`. Use `(-1isize).rem_euclid(8)` for circular indexing.
+- **UTF-8 Grapheme Clusters**: Even `.chars().count()` counts Unicode scalar values, not visible human glyphs — `"👨‍👩‍👧‍👦".chars().count()` is `7` (four emoji joined by three zero-width joiners), and `.len()` is `25` bytes!
+- **Stack Overflow with Giant Arrays**: `let huge = [0u8; 16_000_000];` allocates 16 MB directly on the thread stack (default 2–8 MB) and crashes immediately with a stack overflow. Use `vec![0u8; 16_000_000]` for large buffers.
+- **1-Tuple Syntax**: `(5)` is just the integer `5` in parentheses; a single-element tuple requires `(5,)`.
 
 ## 🧠 Quick Quiz
 
+What are the four lines printed by this program?
+
 ::code-wrapper{language="rust"}
 ```rust
 fn main() {
-    println!("{}", 257u16 as u8);
+    println!("{}", 258u16 as u8);
     println!("{}", -1i8 as u8);
-    println!("{}", 2.9f32 as u8);
     println!("{}", -9 % 4);
+    println!("{}", "🦀".len());
 }
 ```
 ::
@@ -334,21 +168,18 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="bash"}
-```bash
-1
-255
+::code-wrapper{language="shell"}
+```shell
 2
+255
 -1
+4
 ```
 ::
 
-257 keeps its low byte (1). `-1i8` is `0xFF` → 255 as `u8`. Float→int truncates. `%` keeps the sign of the left side.
+1. `258` is `0x0102`; `as u8` keeps the lowest 8 bits (`0x02` = `2`).
+2. `-1i8` in two's-complement is `0xFF`, which reinterprets as `255u8`.
+3. `%` preserves the dividend's sign (`-9 = (-2 * 4) + (-1)`).
+4. `'🦀'` encodes as 4 UTF-8 bytes (`String::len` / `str::len` always returns byte length).
 
 </details>
-
-## Summary
-
-Integers default to `i32`, floats to `f64`. Overflow, division and `as` casts each have their own rules — use `checked_*` and `TryFrom` when wrong values must not slip through.
-
-Next: Functions.

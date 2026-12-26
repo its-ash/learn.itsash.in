@@ -7,11 +7,13 @@ tags: ["ecosystem"]
 
 # 33 — The Ecosystem
 
-**Practice goal** · Identify duplicate package versions in a dependency tree.
+Rust intentionally keeps its standard library (`std`) compact and rock-solid—so HTTP, JSON serialization, async runtimes, CLI argument parsing, and structured observability live in battle-tested community crates on [crates.io](https://crates.io) and [docs.rs](https://docs.rs). In real projects, knowing the handful of foundational crates—and their sharp edges like silent unknown config keys, uninitialized log subscribers, or duplicate major versions in `Cargo.lock`—saves days of debugging. Under the hood, a pro treats every `cargo add` as both a compile-time and supply-chain decision, auditing transitive dependency trees before shipping.
+
+**Practice goal** · Master the core production crates (`serde`, `clap`, `thiserror`/`anyhow`, `tracing`) and keep your dependency graph lean, unified, and audited.
 
 ## Quick prediction
 
-What happens here, and why?
+Two sub-crates in your workspace both return `http::HeaderMap`, yet passing one to the other fails with: `expected http::HeaderMap, found http::HeaderMap (two different versions of crate http are being used)`. Which command pinpoints the culprit?
 
 ::code-wrapper{language="bash"}
 ```bash
@@ -22,194 +24,171 @@ cargo tree -d
 <details>
 <summary>Check your reasoning</summary>
 
-Reports dependencies present in different versions. Identically named types from distinct versions can be incompatible.
+`cargo tree -d` (`--duplicates`) lists every crate compiled in **more than one SemVer-incompatible major version** (for instance, `http v0.2.12` alongside `http v1.2.0`). To `rustc`, types from two distinct SemVer major versions are completely unrelated types even if their module paths look identical! Align your web/HTTP crates onto matching major releases to eliminate the split.
 
 </details>
 
-Crates are found on [crates.io](https://crates.io) and documented on [docs.rs](https://docs.rs). Add one with `cargo add name`.
+## The Production Crate Map
 
-## A Starter Map
-
-| Need | Popular choice | Lighter alternative |
+| Domain | Standard De-Facto Choice | Lean / Specialized Alternative |
 |---|---|---|
-| Serialize JSON/TOML/YAML | `serde` + `serde_json` / `toml` | — |
-| Command-line arguments | `clap` (derive) | `pico-args`, `argh` |
-| Errors in libraries | `thiserror` | hand-written enum |
-| Errors in applications | `anyhow` | `Box<dyn Error>` |
-| Async runtime | `tokio` | `smol` |
-| HTTP client | `reqwest` (async) | `ureq` (blocking) |
-| Web server | `axum` | `actix-web` |
-| Database | `sqlx` | `rusqlite`, `diesel` |
-| Logging | `tracing` + `tracing-subscriber` | `log` + `env_logger` |
-| Random numbers | `rand` | `fastrand` |
-| Dates and times | `chrono` | `time`, `jiff` |
-| Data-parallel loops | `rayon` | `std::thread::scope` |
-| Benchmarks | `criterion` | `divan` |
+| Serialization (JSON, TOML, YAML) | `serde` + `serde_json` / `toml` | `miniserde`, `rkyv` (zero-copy binary) |
+| CLI Argument Parsing | `clap` (with `derive` feature) | `lexopt`, `argh` (tiny binary footprint) |
+| Library Error Enums | `thiserror` (v2) | Hand-written `Display` + `std::error::Error` |
+| Application / CLI Error Context | `anyhow` | `eyre` / `color-eyre`, `miette` (diagnostic spans) |
+| Async Runtime & Web | `tokio` + `axum` + `reqwest` | `smol`, `ureq` (pure blocking HTTP—no async needed!) |
+| Database Access | `sqlx` (async, compile-time SQL check) | `rusqlite` (embedded SQLite), `diesel` |
+| Structured Observability | `tracing` + `tracing-subscriber` | `log` + `env_logger` |
+| Data Parallelism & Hashing | `rayon`, `ahash` / `rustc-hash` | `std::thread::scope` |
+| Testing & Benchmarking | `nextest`, `proptest`, `insta`, `divan` | `criterion` (v0.8) |
 
-## `serde` — Serialization
+## `serde`: Zero-Overhead Serialization & Config Traps
+
+`serde`'s derive macros generate direct visitor code with zero runtime reflection—meaning formatting or parsing JSON via `serde_json` rivals hand-rolled C parsers:
 
 ::code-wrapper{language="rust"}
 ```rust
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
-struct User {
-    name: String,
-    #[serde(default)]                // missing → false (bool's Default)
-    admin: bool,
-    #[serde(rename = "e-mail")]      // JSON key differs from the Rust name
-    email: Option<String>,
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AppConfig {
+    pub bind_addr: String,
+    #[serde(default = "default_workers")] // calls fn when field is omitted
+    pub max_workers: usize,
+    pub tls_cert: Option<String>,         // `Option<T>` defaults to `None` automatically
 }
 
-fn main() {
-    let u: User = serde_json::from_str(r#"{"name":"Ada","extra":42}"#).unwrap();
-    println!("{u:?}");     // User { name: "Ada", admin: false, email: None }
-    println!("{}", serde_json::to_string(&u).unwrap());
-    // {"name":"Ada","admin":false,"e-mail":null}
-}
+fn default_workers() -> usize { 4 }
 ```
 ::
 
-**Tricky** behaviors worth knowing (same `User` struct as above):
+**⚠️ Silent Config Bug**: Without `#[serde(deny_unknown_fields)]`, `serde` **silently ignores** unrecognized keys (helpful for forward-compatible REST responses, disastrous for user config files where `maxWorkerss = 16` gets ignored and falls back to `4`!). Only omit `deny_unknown_fields` on external API payloads that evolve independently—and note that `deny_unknown_fields` conflicts with `#[serde(flatten)]`.
 
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    // 1. Unknown fields ("extra" above) are IGNORED by default — typos in config keys pass silently.
-    //    Add #[serde(deny_unknown_fields)] to the struct to reject them.
+## `clap`: Type-Safe CLI Parsing from Doc Comments
 
-    // 2. A missing non-Option field without #[serde(default)] is an error:
-    let e = serde_json::from_str::<User>(r#"{"admin":true}"#);
-    println!("{}", e.unwrap_err());   // missing field `name` at line 1 column 14
-
-    // 3. Option<T> fields may be missing even WITHOUT #[serde(default)] → None.
-
-    // 4. Wrong types are errors, not conversions:
-    let e2 = serde_json::from_str::<User>(r#"{"name":5}"#);
-    println!("{}", e2.unwrap_err());  // invalid type: integer `5`, expected a string
-}
-```
-::
-
-## `clap` — Command-Line Arguments
+With `cargo add clap --features derive`, `clap` turns struct fields into validated flags and turns `///` doc comments straight into `--help` text:
 
 ::code-wrapper{language="rust"}
 ```rust
 use clap::Parser;
+use std::path::PathBuf;
 
-/// Greets people.
-#[derive(Parser, Debug)]
-struct Args {
-    /// How many times to greet
-    #[arg(short, long, default_value_t = 1)]
-    count: u32,
-    /// Who to greet
-    name: String,
-}
-
-fn main() {
-    let args = Args::parse();           // reads std::env::args, exits with help on error
-    for _ in 0..args.count {
-        println!("hello {}", args.name);
-    }
+/// Compresses and uploads build artifacts.
+#[derive(Debug, Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Compression level (1..=9)
+    #[arg(short, long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=9))]
+    level: u8,
+    /// Input file path (supports non-UTF-8 OS paths unlike `String`!)
+    input: PathBuf,
 }
 ```
 ::
+
+Calling `Cli::parse()` parses `std::env::args_os()`, rejects `--level 99` automatically, and exits cleanly with formatted usage help.
+
+## `thiserror` (Libraries) vs `anyhow` (Applications)
+
+The cleanest split in the Rust ecosystem separates **callers who inspect errors programmatically** from **operators reading failure logs**:
+
+- **Libraries (`thiserror`)**: Expose concrete enums so callers can `match` specific variants (`Timeout` vs `CorruptHeader`) and decide whether to retry.
+- **Binaries & Services (`anyhow`)**: Erase heterogeneous error types behind `anyhow::Result<T>` and attach human context at every I/O boundary via `.with_context(|| ...)`.
+
+::code-wrapper{language="rust"}
+```rust
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("key `{0}` exceeded 256-byte limit")]
+    KeyTooLong(String),
+    #[error("disk I/O failed")]
+    Io(#[from] std::io::Error), // implements `From<io::Error>` + `Error::source()`
+}
+```
+::
+
+Inside `main` or an application handler, wrap calls with lazy context strings:
+
+::code-wrapper{language="rust"}
+```rust
+use anyhow::{Context, Result};
+
+pub fn load_port(path: &str) -> Result<u16> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read port file `{path}`"))?;
+    raw.trim().parse().context("port file did not contain a valid u16")
+}
+```
+::
+
+## `tracing`: Structured Spans & The Silent-Subscriber Trap
+
+Unlike flat line loggers (`log::info!`), `tracing` records structured key-value fields **and** hierarchical async execution **spans** (so concurrent tasks handling 10,000 requests don't interleave unreadable gibberish).
+
+**❌ Naive**: Calling `tracing::info!("listening")` without installing a subscriber in `main()`—every event is **silently dropped**!
+
+**✅ Pro**: Install `tracing_subscriber::fmt` once at startup in the **binary** (never inside a library crate):
+
+::code-wrapper{language="rust"}
+```rust
+#[tracing::instrument(skip(token))] // auto-creates a span with `user_id`, redacting `token`!
+pub fn authenticate(user_id: u64, token: &str) {
+    tracing::info!(bytes = token.len(), "verifying credentials");
+}
+
+fn main() {
+    tracing_subscriber::fmt().with_env_filter("info,my_app=debug").init();
+    authenticate(42, "sk_live_secret");
+}
+```
+::
+
+## Auditing & Pruning Dependencies
+
+Before committing a new dependency, inspect its transitive footprint, license posture, and security advisories:
 
 ::code-wrapper{language="bash"}
 ```bash
-cargo run -- --count 2 bob     # hello bob (twice)
-cargo run -- --help            # generated from the /// comments
-cargo run -- --count x bob     # error: invalid value 'x' for '--count <COUNT>'
+cargo add reqwest --no-default-features --features rustls-tls,json
+cargo tree                        # inspect transitive crates pulled in
+cargo audit                       # check Cargo.lock against RustSec vulnerability DB
+cargo deny check                  # enforce licenses, ban duplicate crates & advisories in CI
 ```
 ::
-
-## `anyhow` and `thiserror`
-
-::code-wrapper{language="rust"}
-```rust
-// Library: precise error types callers can match on
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
-    #[error("file not found: {0}")]
-    Missing(String),
-    #[error("bad number")]
-    Parse(#[from] std::num::ParseIntError),   // `?` converts automatically
-}
-
-// Application: one error type for everything, plus context messages
-use anyhow::Context;
-
-fn main() -> anyhow::Result<()> {
-    let text = std::fs::read_to_string("port.txt").context("reading port.txt")?;
-    let port: u16 = text.trim().parse().context("port.txt must contain a number")?;
-    println!("{port}");
-    Ok(())
-}
-```
-::
-
-**Tricky**: don't return `anyhow::Error` from a library — callers can no longer `match` on what went wrong.
-
-## Logging
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    log::info!("starting");      // prints NOTHING — no logger installed!
-}
-```
-::
-
-**Tricky**: `log` and `tracing` are only front-ends. Without a backend, every message is silently dropped:
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    env_logger::init();          // backend — reads RUST_LOG
-    log::info!("starting");      // shown with: RUST_LOG=info cargo run
-}
-```
-::
-
-## Choosing a Crate
-
-- **Activity** — recent releases, issues answered.
-- **Downloads** — popularity, not a security audit.
-- **Dependencies** — `cargo tree` after adding; some crates pull in dozens more.
-- **Features** — turn off what you don't need: `default-features = false`.
-- **Security** — run `cargo audit` (known vulnerabilities) and `cargo deny` (licenses, duplicates) in CI.
 
 ## 💡 Tips & Tricks
 
-- **Tooling** — `cargo add`, `cargo tree`, `cargo tree -d` (duplicate versions), `cargo update -p name`.
-- **Tooling** — `cargo audit` and `cargo outdated` keep dependencies healthy.
-- **Idiom** — `thiserror` for libraries, `anyhow` for binaries.
-- **Idiom** — `#[serde(deny_unknown_fields)]` on config structs to catch typos.
-- **Idiom** — pick one async runtime (usually Tokio) for the whole project.
+- **Performance**: Use `.with_context(|| format!(...))` (closure) instead of `.context(format!(...))` in `anyhow`—the eager `.context(format!(...))` allocates and formats the error string on **every `Ok` call**!
+- **Security**: Always pass `skip(password, token, secret)` to `#[tracing::instrument]`—by default, `#[instrument]` logs the `Debug` output of **every** function argument!
+- **Binary Size & Build Speed**: If a CLI tool only makes 3 synchronous HTTP requests, reach for `ureq` instead of `reqwest` + `tokio`—you shave ~120 transitive crates and 30+ seconds off clean builds.
+- **Workspace Hygiene**: Centralize shared crate versions under `[workspace.dependencies]` in the root `Cargo.toml` and inherit them with `serde.workspace = true` so member crates never drift onto mismatched versions.
+- **Portability**: Prefer `rustls-tls` over `native-tls` / OpenSSL features on networking crates so cross-compiling static Linux/musl Docker images works without C header headaches.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **serde** — unknown fields are ignored unless you deny them.
-- **serde** — `Option` fields default to `None` when missing; other fields error unless `#[serde(default)]`.
-- **Logging** — `log`/`tracing` macros do nothing without an initialized subscriber/logger.
-- **Runtimes** — mixing Tokio and another runtime compiles, then fails at run time ("no reactor running").
-- **Formats** — `bincode`-style formats have no field names; changing a struct breaks old saved data. Use JSON or another self-describing format for anything stored long-term.
+- **Library Boundary Leak**: Returning `anyhow::Error` in a public library trait or function forces callers to downcast by runtime `TypeId` instead of exhaustive `match`. Keep `anyhow` strictly inside binaries and internal app layers.
+- **Library Subscriber Conflict**: Never call `tracing_subscriber::fmt::init()` or `env_logger::init()` inside a **library** crate—global logger initialization can only happen once per process, and calling it twice panics the host application!
+- **Async Runtime Mismatch**: Calling a `reqwest` / `tokio::time::sleep` function from inside a non-Tokio thread or `async-std` executor panics at runtime with `"there is no reactor running, must be called from the context of a Tokio 1.x runtime"`.
+- **Non-Self-Describing Binary Formats**: Formats like `bincode` serialize fields strictly by declaration index without field names. Reordering two fields or inserting an `Option<T>` corrupts every previously persisted blob silently; use JSON, Protobuf, or explicitly versioned headers for durable storage.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+An operator edits `server.toml` to enable TLS (`enable_tls = true`) and restarts the daemon. The server boots cleanly with zero errors—and serves plaintext HTTP on port 8080! Why did `serde` betray the operator?
 
 ::code-wrapper{language="rust"}
 ```rust
-#[derive(serde::Deserialize, Debug)]
-struct Config {
-    port: u16,
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ServerCfg {
+    pub port: u16,
     #[serde(default)]
-    debug: bool,
+    pub enable_tls: bool,
 }
 
 fn main() {
-    let cfg: Config = toml::from_str("port = 8080\ndebgu = true").unwrap();
-    println!("{cfg:?}");
+    let cfg: ServerCfg = toml::from_str("port = 8080\nenable_tls = true").unwrap();
+    println!("tls = {}", cfg.enable_tls);
 }
 ```
 ::
@@ -217,27 +196,21 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-Prints `Config { port: 8080, debug: false }`. The key is misspelled (`debgu`), serde ignores unknown keys, and `debug` falls back to its default. The user thinks debug mode is on; it isn't.
+`#[serde(rename_all = "kebab-case")]` expects the TOML key to be **`enable-tls`** (with a hyphen)! Because `ServerCfg` lacks `#[serde(deny_unknown_fields)]`, `serde` treats `enable_tls` (with an underscore) as an unknown extra key, **silently discards it**, and falls back to `#[serde(default)]` (`false`)—leaving TLS disabled in production without a single warning!
 
-Reject unknown keys:
+Always add `#[serde(deny_unknown_fields)]` (and optionally `#[serde(alias = "enable_tls")]` if you want to accept both spellings) on operator-facing configuration structs:
 
 ::code-wrapper{language="rust"}
 ```rust
-#[derive(serde::Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    port: u16,
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ServerCfg {
+    pub port: u16,
     #[serde(default)]
-    debug: bool,
+    pub enable_tls: bool,
 }
-// Error: unknown field `debgu`, expected `port` or `debug`
+// Now fails loudly at startup: unknown field `enable_tls`, expected `port` or `enable-tls`!
 ```
 ::
 
 </details>
-
-## Summary
-
-The ecosystem covers almost every need; a few crates (`serde`, `clap`, `tokio`, `anyhow`/`thiserror`, `tracing`) show up in nearly every project. Learn their defaults — serde ignores unknown fields, loggers need a backend — and audit what you add.
-
-Next: Common Pitfalls.

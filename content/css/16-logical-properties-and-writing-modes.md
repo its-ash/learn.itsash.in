@@ -7,152 +7,162 @@ tags: ["logical", "properties", "writing", "modes"]
 
 # 16 — Logical Properties & Writing Modes: i18n-Ready CSS
 
+Physical directions like `left` and `top` break the moment your product ships in Arabic, Hebrew, or vertical Japanese, forcing painful `[dir="rtl"]` override sheets. Under the hood, browser layout engines map every box onto two flow-relative axes: **inline** (the direction words run within a line) and **block** (the direction lines stack). Writing logical CSS ties your spacing, borders, and offsets directly to those text-flow axes so layouts mirror and rotate automatically at zero extra cost.
+
 **Practice goal** · Mirror a navigation row in RTL without physical offsets.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+Which physical side receives the `1rem` padding here, and why?
 
 ::code-wrapper{language="css"}
 ```css
-[dir=rtl] { padding-inline-start: 1rem; }
+[dir="rtl"] .nav-item { padding-inline-start: 1rem; }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Pads the right side in horizontal RTL text. Switch direction and compare physical padding.
+The **right** side receives `1rem` of padding. In horizontal right-to-left (`rtl`) flow, the inline axis runs from right to left, so `inline-start` resolves to `right`. Switch `dir="ltr"` and the exact same rule pads the left side without a single override.
 
 </details>
 
-Physical properties (`left`, `right`, `top`, `bottom`, `width`) don't flip in RTL or vertical writing modes. Logical properties (`inline-start`, `block-start`, `inline-size`) are *flow-relative* — they adapt to the writing direction automatically. Writing logical CSS from day one makes your code i18n-ready at zero cost.
+## The Logical Axes — `inline` vs `block`
 
-## The Logical Axes — inline and block
+Instead of memorizing screen edges (`top`, `right`, `bottom`, `left`), picture two perpendicular arrows that rotate with the language's `writing-mode` and `direction`:
 
-::code-wrapper{language="text"}
-```text
-inline  = the writing direction (horizontal in LTR/RTL, vertical in vertical-rl)
-block   = the direction lines stack (top→bottom in horizontal, right→left in vertical-rl)
-start   = beginning of the inline/block axis
-end     = end of the inline/block axis
+- **Inline axis**: The direction characters flow inside a line (horizontal in English and Arabic; vertical in traditional Japanese).
+- **Block axis**: The direction new paragraphs and lines stack (top-to-bottom in English and Arabic; right-to-left in vertical Japanese).
 
-In horizontal LTR:  inline = horizontal (→), block = vertical (↓)
-                      inline-start = left, inline-end = right, block-start = top, block-end = bottom
-In horizontal RTL:  inline = horizontal (←), block = vertical (↓)
-                      inline-start = right, inline-end = left (FLIPPED)
-In vertical-rl:     inline = vertical (↓), block = horizontal (←)
-                      inline-size = height, block-size = width (SWAPPED)
-```
-::
+| Writing Mode & Direction | `inline-start` → `inline-end` | `block-start` → `block-end` | `inline-size` / `block-size` |
+| :--- | :--- | :--- | :--- |
+| Horizontal LTR (`horizontal-tb`, `ltr`) | `left` → `right` | `top` → `bottom` | `width` / `height` |
+| Horizontal RTL (`horizontal-tb`, `rtl`) | `right` → `left` (flipped) | `top` → `bottom` | `width` / `height` |
+| Vertical RL (`vertical-rl`, `ltr`) | `top` → `bottom` (rotated) | `right` → `left` (swapped) | `height` / `width` |
 
-## The Mapping (horizontal LTR)
+## Physical-to-Logical Property Mapping
+
+Replace directional box-model properties with their flow-relative equivalents so a single rule works across every locale:
+
+| Physical (Horizontal LTR) | Logical Equivalent | Multi-Side Shorthand |
+| :--- | :--- | :--- |
+| `width` / `height` | `inline-size` / `block-size` | — |
+| `margin-left` / `margin-right` | `margin-inline-start` / `margin-inline-end` | `margin-inline` |
+| `padding-top` / `padding-bottom` | `padding-block-start` / `padding-block-end` | `padding-block` |
+| `left` / `right` | `inset-inline-start` / `inset-inline-end` | `inset-inline` |
+| `top` / `bottom` | `inset-block-start` / `inset-block-end` | `inset-block` |
+| `text-align: left` / `right` | `text-align: start` / `end` | — |
+| `border-top-left-radius` | `border-start-start-radius` (`block-inline` order) | — |
+
+Here is a card component authored cleanly with logical sizing, spacing, and alignment:
 
 ::code-wrapper{language="css"}
 ```css
-/* Physical → Logical (horizontal LTR) */
 .card {
-  margin-inline-start: 1rem;    /* = margin-left in LTR, margin-right in RTL (auto-flip) */
-  padding-inline-end: 2rem;     /* = padding-right in LTR, padding-left in RTL */
-  inset-inline-start: 0;        /* = left: 0 in LTR, right: 0 in RTL (for positioning) */
-  inline-size: 300px;           /* = width in horizontal, height in vertical */
-  block-size: 200px;            /* = height in horizontal, width in vertical */
-  border-inline-start: 2px solid red;  /* left border in LTR, right border in RTL */
+  inline-size: min(100%, 24rem);
+  padding-block: 1.5rem;
+  padding-inline: 1.25rem;
+  border-inline-start: 3px solid oklch(0.62 0.18 245);
+  text-align: start;
 }
-
-/* Shorthands */
-.box { margin-inline: 1rem; }       /* both inline-start and inline-end */
-.box { margin-block: 2rem; }        /* both block-start and block-end */
-.box { inset-inline: 0; }           /* both inline insets */
-
-/* Logical text-align */
-.text { text-align: start; }        /* left in LTR, right in RTL */
-.text { text-align: end; }          /* right in LTR, left in RTL */
 ```
 ::
 
-## Writing Modes
+## Writing Modes & Bidirectional Isolation
+
+`writing-mode` rotates the entire block/inline coordinate system, which is indispensable for East Asian typography or vertical decorative labels on data tables:
 
 ::code-wrapper{language="css"}
 ```css
-.vertical { writing-mode: vertical-rl; }   /* vertical, right-to-left (Japanese/Chinese) */
-.vertical-lr { writing-mode: vertical-lr; } /* vertical, left-to-right (Mongolian) */
-/* horizontal-tb (default): horizontal, top-to-bottom. */
-/* With vertical-rl: inline = vertical, block = horizontal. Logical properties adapt automatically;
-   physical properties (width, margin-left) DON'T — they're always physical. */
+.jp-column { writing-mode: vertical-rl; } /* lines run top→bottom, stack right→left */
+.axis-label { writing-mode: sideways-lr; } /* rotates horizontal text 90° counter-clockwise */
 ```
 ::
 
-## `direction` and `unicode-bidi`
+When embedding dynamic user strings (like LTR phone numbers, prices, or Latin usernames) inside an RTL sentence, the Unicode Bidirectional Algorithm can scramble surrounding punctuation. Isolate untrusted inline text so its directionality stays self-contained:
 
 ::code-wrapper{language="css"}
 ```css
-[dir="rtl"] { direction: rtl; }   /* sets the base direction (flips inline flow) */
-bdi { unicode-bidi: isolate; }    /* isolate bidirectional text — LTR numbers in RTL flow */
-/* unicode-bidi: isolate prevents embedded user content (names, numbers) from corrupting RTL flow. */
+.user-handle, bdi { unicode-bidi: isolate; }
 ```
 ::
 
-## The Mixing Trap — logical + physical breaks i18n
+## The Mixing Trap — Logical Spacing + Physical Offsets
 
-### Anti-pattern: logical padding with physical positioning
+The #1 internationalization bug happens when an author mixes logical box-model spacing with physical positioning on the same element.
+
+**❌ Naive — Logical padding paired with physical `left`**:
 
 ::code-wrapper{language="css"}
 ```css
-/* ❌ padding flips (logical) but the icon doesn't (physical left) → in RTL, padding is on the right
-   but the icon is on the left. They get out of sync. */
-.card { padding-inline-start: 2.5rem; }
-.card .icon { position: absolute; left: 0.5rem; }  /* physical — doesn't flip */
+.search-input { padding-inline-start: 2.5rem; }
+.search-icon { position: absolute; left: 0.75rem; } /* stays pinned left in RTL! */
 ```
 ::
 
+**✅ Pro — Consistent logical coordinates**:
+
 ::code-wrapper{language="css"}
 ```css
-/* ✓ Both logical → both flip together in RTL. */
-.card { padding-inline-start: 2.5rem; }
-.card .icon { position: absolute; inset-inline-start: 0.5rem; }  /* logical — flips */
+.search-input { padding-inline-start: 2.5rem; }
+.search-icon { position: absolute; inset-inline-start: 0.75rem; }
 ```
 ::
 
-## When to Use Physical (the exception)
+**Why**: In RTL (`dir="rtl"`), `padding-inline-start` moves the empty icon gutter to the **right**, while `left: 0.75rem` leaves the icon stranded on the **left** right on top of the user's typed text. Using `inset-inline-start` moves the icon and its reserved gutter together.
+
+## When Physical Properties Are Actually Right
+
+Keep physical coordinates for visual physics that do not depend on reading order — such as a light source casting a drop shadow or a physical geographic map control:
 
 ::code-wrapper{language="css"}
 ```css
-/* Physical properties are correct for effects that SHOULD'T flip: */
-.logo { inset-block-start: 1rem; inset-inline-start: 1rem; }  /* always top-left, even in RTL */
-.shadow { box-shadow: 2px 2px 4px gray; }  /* light direction is physical, not flow-relative */
-.gradient { background: linear-gradient(to right, red, blue); }  /* visual direction, not reading direction */
+.elevated-panel {
+  box-shadow: 0 8px 24px oklch(0 0 0 / 0.12); /* overhead light stays physical */
+}
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use logical properties (`margin-inline-start`, `inset-inline-start`, `inline-size`) for *all* flow-relative layout — they flip automatically in RTL and vertical writing modes. The same CSS works for every language.
-- **Idiom**: `text-align: start`/`end` (not `left`/`right`) — `start` is left in LTR, right in RTL. The logical equivalent for text alignment.
-- **Idiom**: `unicode-bidi: isolate` on embedded user content (names, numbers) in bidirectional text — prevents LTR content from corrupting the RTL flow. Essential for user-generated content in international apps.
-- **Idiom**: keep physical properties for effects that *shouldn't* flip — a logo pinned top-left, a shadow's light direction, a decorative gradient direction. Logical = flow-relative; physical = absolute visual.
-
-## ⚠️ Edge Cases & Gotchas
-
-- **Mixing logical and physical breaks i18n**: one flips, the other doesn't → they get out of sync. Use logical *consistently* for flow-relative layout.
-- **`width`/`height` vs `inline-size`/`block-size`**: in horizontal mode, `inline-size` = `width`, `block-size` = `height`. In vertical mode, they swap. Mixing both in one rule is confusing.
-- **`direction: rtl` doesn't flip physical properties**: `left`/`right`/`margin-left` are always physical. Use logical properties or `dir`-specific overrides.
-- **`writing-mode` affects `inline`/`block`**: with `vertical-rl`, `inline` is vertical, `block` is horizontal. Logical properties adapt; physical ones don't.
-- **Logical `border-radius`**: `border-start-start-radius`, `border-start-end-radius`, etc. — corners named by (block, inline). `border-top-left-radius` = `border-start-start-radius` in horizontal LTR.
-- **`inset` shorthand is physical**: `inset: 0` = all four physical sides. `inset-inline: 0` = both inline sides (logical). They're different shorthands.
-
-## 🧠 Spot the Bug
+- **Idiom**: Use two-value logical shorthands (`margin-inline: auto`, `padding-block: 1rem`, `inset-inline: 0`) instead of four-value physical shorthands so you never accidentally reset vertical margins when centering horizontally.
+- **Safety**: Wrap dynamic usernames, SKUs, and currency figures in `<bdi>` or `unicode-bidi: isolate` so embedded LTR tokens never reorder adjacent RTL punctuation.
+- **Clarity**: Prefer `text-align: start` and `text-align: end` over `left` and `right` globally; tables with numeric columns aligned to `end` automatically stay flush against the trailing edge in RTL.
+- **Portability**: Flip directional UI icons (chevrons, back/next arrows) in RTL with a single attribute rule while leaving universal icons (checkmarks, magnifying glasses, clocks) unmirrored:
 
 ::code-wrapper{language="css"}
 ```css
-.card { padding-inline-start: 2.5rem; }
-.card .icon { position: absolute; left: 0.5rem; }
+[dir="rtl"] .icon-directional { scale: -1 1; }
+```
+::
+
+## ⚠️ Edge Cases & Gotchas
+
+- **Shorthand Trap**: `inset: 1rem 2rem 3rem 4rem` is **always physical** (`top right bottom left`), despite sharing the `inset-*` prefix with logical `inset-block` and `inset-inline`. Never assume `inset` flips in RTL!
+- **Corner Naming Order**: Logical border-radius properties always list the **block** edge before the **inline** edge (`border-start-end-radius` = top-right in LTR, top-left in RTL). Reversing the mental order rounds the wrong corner.
+- **Transform Axis**: `translateX(100%)` is strictly physical (+X always moves right). If a slide-out drawer enters from `inset-inline-end: 0`, flip its off-screen transform in `[dir="rtl"]` or calculate a `--dir: 1` / `-1` custom property.
+- **Dimension Collisions**: Setting both `width: 200px` and `inline-size: 300px` on the same rule resolves by **source order** in horizontal mode because the engine aliases them to the same underlying dimension, then splits them apart into width *and* height if a parent switches to `vertical-rl`.
+
+## 🔍 Spot the Bug
+
+A badge sits tucked into the top-trailing corner of an avatar card, and its outer corner is rounded to match the card's border radius. Why does this break in Arabic (`dir="rtl"`)?
+
+::code-wrapper{language="css"}
+```css
+.card { position: relative; border-radius: 12px; }
+.badge {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  border-top-right-radius: 12px;
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`padding-inline-start` is logical → flips to the right in RTL (correct, space for the icon). But `.icon { left: 0.5rem; }` is physical → `left` is always the left side, even in RTL. In RTL, the padding is on the right (correct), but the icon is on the left (wrong — it should be on the right, where the padding is). They get out of sync. Fix: `inset-inline-start: 0.5rem` (logical) → flips with the padding. The lesson: mixing logical and physical properties breaks i18n — one flips, the other doesn't. Use logical *consistently* for flow-relative layout.
+`inset-inline-end: 0` correctly moves `.badge` to the **top-left** corner in RTL (`dir="rtl"`), because `inline-end` is `left`. However, `border-top-right-radius: 12px` is physical, so it still rounds the badge's **top-right** inner corner while leaving the outer top-left corner sharp and poking past `.card`! Replace the physical corner property with `border-start-end-radius: 12px` (`block-start` + `inline-end`) so the rounded corner mirrors alongside the badge's position.
 
 </details>

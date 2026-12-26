@@ -7,6 +7,8 @@ tags: ["slices"]
 
 # 09 — Slices
 
+A **slice** is a zero-copy borrowed window into contiguous memory — like an array, `Vec`, or `String`. Under the hood, a pro pictures a slice as a two-word **fat pointer** (`ptr`, `len`) sitting on the stack: it never allocates or copies elements, yet the borrow checker freezes the backing buffer so your window can never dangle. Writing functions that accept `&[T]` and `&str` makes your APIs work seamlessly across heap vectors, stack arrays, and static literals.
+
 **Practice goal** · Read the first complete Unicode scalar without slicing a partial byte sequence.
 
 ## Quick prediction
@@ -22,44 +24,46 @@ println!("{:?}", "é".get(0..1));
 <details>
 <summary>Check your reasoning</summary>
 
-Prints None. The byte range splits a UTF-8 code point. Direct indexing by that range panics.
+Prints `None`. In UTF-8, `"é"` takes two bytes (`[0xC3, 0xA9]`), so byte range `0..1` splits a code point in half. `.get()` returns `None` safely, whereas direct indexing (`&"é"[0..1]`) panics at runtime.
 
 </details>
 
-A **slice** is a borrowed view into part of an array, `Vec` or string. It stores only a pointer and a length — it never owns or copies data.
+## Range Syntax & Bounds Checking
 
-## Range Syntax
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let a = [1, 2, 3, 4, 5];
-    println!("{:?}", &a[1..3]);   // [2, 3]       — start included, end excluded
-    println!("{:?}", &a[..2]);    // [1, 2]       — from the start
-    println!("{:?}", &a[3..]);    // [4, 5]       — to the end
-    println!("{:?}", &a[..=1]);   // [1, 2]       — end included
-    println!("{:?}", &a[..]);     // [1, 2, 3, 4, 5]
-    println!("{:?}", &a[5..]);    // []           — start == len is allowed (empty)
-}
-```
-::
-
-**Tricky**: these panic at run time:
+Range indexing creates a borrowed view (`&[T]`) using start-inclusive, end-exclusive bounds by default.
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let a = [1, 2, 3];
-    let n = std::env::args().count() + 3;   // 4 at run time
-    // &a[n..]      → panic: range start index 4 out of range for slice of length 3
-    // &a[2..1]     → panic: slice index starts at 2 but ends at 1
-    // &a[..n]      → panic: range end index 4 out of range for slice of length 3
-    println!("{:?}", a.get(n..));           // None — the non-panicking version
-}
+let a = [10, 20, 30, 40, 50];
+println!("{:?} {:?}", &a[1..3], &a[..2]);   // [20, 30] [10, 20]
+println!("{:?} {:?}", &a[3..], &a[..=1]);   // [40, 50] [10, 20]
+println!("{:?} {:?}", &a[..], &a[5..]);     // [10..50] [] (start == len is valid empty)
 ```
 ::
 
-## `&[T]` — Array and Vec Slices
+**❌ Naive** — Indexing with dynamic bounds panics if out of range or inverted (`start > end`):
+
+::code-wrapper{language="rust"}
+```rust
+let a = [1, 2, 3];
+let end = 5;
+// let bad = &a[..end];  // PANIC: range end index 5 out of range for slice of length 3
+// let rev = &a[2..1];   // PANIC: slice index starts at 2 but ends at 1
+```
+::
+
+**✅ Pro** — Use `.get()` whenever indices come from external input or arithmetic:
+
+::code-wrapper{language="rust"}
+```rust
+let a = [1, 2, 3];
+println!("{:?} {:?}", a.get(..5), a.get(2..1)); // None None — zero panics
+```
+::
+
+## `&[T]` — Universal Sequence Views
+
+Because `Vec<T>` and `[T; N]` both coerce to `&[T]` via `Deref`, taking a slice parameter avoids forcing callers to heap-allocate a `Vec`.
 
 ::code-wrapper{language="rust"}
 ```rust
@@ -67,176 +71,135 @@ fn sum(values: &[i32]) -> i32 {
     values.iter().sum()
 }
 
-fn main() {
-    let arr = [1, 2, 3];
-    let v = vec![4, 5, 6];
-    println!("{}", sum(&arr));        // array → slice
-    println!("{}", sum(&v));          // Vec → slice
-    println!("{}", sum(&v[1..]));     // part of a Vec
-    println!("{}", sum(&[]));         // empty slice → 0
-}
+let (arr, v) = ([1, 2, 3], vec![4, 5, 6]);
+println!("{} {} {}", sum(&arr), sum(&v[1..]), sum(&[])); // 6 11 0
 ```
 ::
 
-Useful slice methods:
+Slices ship with high-level iteration and decomposition methods that eliminate manual index loops and off-by-one bugs:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let a = [1, 2, 3, 4, 5];
-    println!("{:?}", a.first());                        // Some(1)
-    println!("{:?}", a.last());                         // Some(5)
-    println!("{:?}", a.split_first());                  // Some((1, [2, 3, 4, 5]))
-    println!("{}", a.contains(&3));                     // true
-    println!("{:?}", a.chunks(2).collect::<Vec<_>>());  // [[1, 2], [3, 4], [5]]
-    for w in a.windows(2) { print!("{w:?} "); }         // [1, 2] [2, 3] [3, 4] [4, 5]
-    println!();
-
-    let empty: &[i32] = &[];
-    println!("{:?} {:?}", empty.first(), empty.iter().max());  // None None
-    println!("{}", a.windows(9).count());               // 0 — window bigger than slice: no panic
-}
+let a = [1, 2, 3, 4, 5];
+println!("{:?} {:?}", a.first(), a.split_first()); // Some(1) Some((1, [2, 3, 4, 5]))
+println!("{:?}", a.chunks(2).collect::<Vec<_>>()); // [[1, 2], [3, 4], [5]]
+println!("{:?}", a.windows(3).collect::<Vec<_>>()); // [[1, 2, 3], [2, 3, 4], [3, 4, 5]]
+println!("{}", a.windows(9).count());              // 0 — oversized window yields empty, no panic
 ```
 ::
 
-### Mutable slices
+### Mutable slices & disjoint splitting
+
+A `&mut [T]` lets you mutate elements in place, sort, swap, or reverse a sub-window without reallocating:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn double_all(values: &mut [i32]) {
-    for x in values.iter_mut() {
-        *x *= 2;
-    }
-}
-
-fn main() {
-    let mut v = vec![1, 2, 3, 4];
-    double_all(&mut v[1..3]);   // only the middle two
-    println!("{v:?}");          // [1, 4, 6, 4]
-
-    v.sort();
-    v.reverse();
-    v.swap(0, 3);
-    println!("{v:?}");          // [1, 4, 4, 6]
-}
+let mut v = vec![1, 2, 3, 4];
+for x in &mut v[1..3] { *x *= 10; }
+v.swap(0, 3);
+println!("{v:?}"); // [4, 20, 30, 1]
 ```
 ::
 
-## `&str` — String Slices
-
-A string literal is a `&str` (more precisely `&'static str`). Slicing a `String` also gives `&str`:
+The borrow checker rejects taking two `&mut` slices of the same buffer via indexing because it doesn't prove index disjointness. Use `split_at_mut` to safely divide a mutable buffer into two non-overlapping halves:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let s = String::from("hello world");
-    let hello: &str = &s[0..5];
-    let world: &str = &s[6..];
-    println!("{hello}-{world}");    // hello-world
-
-    let lit: &'static str = "baked into the binary";
-    println!("{lit}");
-}
+let mut buf = [1, 2, 3, 4];
+let (left, right) = buf.split_at_mut(2); // safe disjoint (&mut [1, 2], &mut [3, 4])
+left[0] = 10;
+right[0] = 30;
+println!("{buf:?}"); // [10, 2, 30, 4]
 ```
 ::
 
-**Tricky**: string ranges are **byte** positions. Cutting inside a multi-byte character panics:
+## `&str` — UTF-8 String Slices
+
+A `&str` is a fat pointer (`ptr`, `byte_len`) guaranteed at the type level to point to valid UTF-8 bytes. String literals (`"hi"`) are `&'static str` baked directly into the binary's read-only data segment.
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    let s = "héllo";                // é takes 2 bytes (positions 1 and 2)
-    println!("{}", &s[0..1]);       // h
-    println!("{}", &s[1..3]);       // é
-    // &s[0..2]                     // panic: end byte index 2 is not a char boundary;
-    //                              //        it is inside 'é' (bytes 1..3 of string)
-
-    // Safe: cut by characters
-    let first_two: String = s.chars().take(2).collect();
-    println!("{first_two}");        // hé
-    println!("{:?}", s.get(0..2));  // None — the non-panicking version
-}
+let s = String::from("hello world");
+let (hello, world): (&str, &str) = (&s[..5], &s[6..]);
+let lit: &'static str = "baked into rodata";
+println!("{hello}-{world} ({lit})");
 ```
 ::
 
-## Why Slices Protect You
+**❌ Naive** — String slice ranges index **bytes**, not characters. Slicing inside a multi-byte UTF-8 scalar panics immediately:
+
+::code-wrapper{language="rust"}
+```rust
+let s = "héllo"; // 'h' is byte 0; 'é' spans bytes 1..3
+// let bad = &s[0..2]; // PANIC: byte index 2 is not a char boundary
+```
+::
+
+**✅ Pro** — Use `.get()` for untrusted byte offsets, or `char_indices()` to slice cleanly on scalar boundaries without allocating:
+
+::code-wrapper{language="rust"}
+```rust
+let s = "héllo";
+let end = s.char_indices().nth(2).map_or(s.len(), |(i, _)| i);
+println!("{} {:?}", &s[..end], s.get(0..2)); // hé None
+```
+::
+
+## How Slices Prevent Iterator & Index Invalidation
+
+If `first_word` returned a raw byte index (`usize`), clearing the string afterward would silently leave you with a stale index. Returning `&str` ties the slice's lifetime to the source buffer:
 
 ::code-wrapper{language="rust"}
 ```rust
 fn first_word(s: &str) -> &str {
-    s.split(' ').next().unwrap_or("")
+    s.split_whitespace().next().unwrap_or("")
 }
 
-fn main() {
-    let mut s = String::from("hello world");
-    let w = first_word(&s);
-    // s.clear();          // error[E0502]: cannot borrow `s` as mutable because it is also borrowed as immutable
-    println!("{w}");       // hello
-    s.clear();             // fine after the last use of w
-}
+let mut s = String::from("hello world");
+let w = first_word(&s);
+// s.clear();       // error[E0502]: cannot borrow `s` as mutable while `w` is alive
+println!("{w}");    // hello
+s.clear();          // OK — `w` is no longer used after println!
 ```
 ::
 
-If `first_word` returned an index (`5`) instead of a slice, `s.clear()` would compile and the index would silently point at nothing. A slice ties the result to the data.
-
-**Tricky**: `split` keeps empty pieces:
+Watch the subtle difference between `split(' ')` and `split_whitespace()` on repeated delimiters:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn main() {
-    println!("{:?}", "a,b,,c".split(',').collect::<Vec<_>>());      // ["a", "b", "", "c"]
-    println!("{:?}", "  a  b ".split(' ').collect::<Vec<_>>());     // ["", "", "a", "", "b", ""]
-    println!("{:?}", "  a  b ".split_whitespace().collect::<Vec<_>>()); // ["a", "b"]
-    println!("[{}]", first_word(""));                               // [] — empty input, empty word
-}
-
-fn first_word(s: &str) -> &str { s.split(' ').next().unwrap_or("") }
-```
-::
-
-## Two Mutable Halves
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let mut buf = [1, 2, 3, 4];
-    // let a = &mut buf[..2];
-    // let b = &mut buf[2..];   // error[E0499]: cannot borrow `buf` as mutable more than once
-    let (a, b) = buf.split_at_mut(2);
-    a[0] = 10;
-    b[0] = 30;
-    println!("{buf:?}");        // [10, 2, 30, 4]
-}
+println!("{:?}", "a,,b".split(',').collect::<Vec<_>>());          // ["a", "", "b"]
+println!("{:?}", "  a  b ".split_whitespace().collect::<Vec<_>>()); // ["a", "b"]
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — take `&[T]` and `&str` parameters, not `&Vec<T>` / `&String`.
-- **Safety** — `.get(i)` and `.get(a..b)` return `Option` instead of panicking — use them on untrusted indexes.
-- **Idiom** — `windows(n)` and `chunks(n)` replace most hand-written index loops.
-- **Debug** — "is not a char boundary" always means you sliced a string by a byte number that falls inside a character.
-- **Idiom** — `split_whitespace()` instead of `split(' ')` when input may have repeated spaces.
+- **Idiom**: Accept `&[T]` and `&str` in function parameters instead of `&Vec<T>` or `&String` so callers can pass arrays, sub-slices, literals, or vectors without cloning.
+- **Safety**: Reach for `.get(i)` and `.get(a..b)` whenever indices are computed or untrusted — they return `Option` instead of crashing the thread.
+- **Idiom**: Replace manual `for i in 0..v.len() - 1` loops with `.windows(2)` or `.chunks_exact(n)` to eliminate bounds checks and off-by-one bugs.
+- **Performance**: Slice pattern matching (`if let [first, rest @ ..] = slice`) compiles down to a single length check and pointer offset.
+- **Debug**: A runtime panic saying `"byte index N is not a char boundary"` always means byte-based slicing hit the middle of a 2-, 3-, or 4-byte UTF-8 character.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Bounds** — `&a[len..]` is an empty slice (OK); `&a[len + 1..]` panics.
-- **Order** — `&a[3..1]` panics; ranges are never reversed.
-- **UTF-8** — `&s[0..2]` on `"héllo"` panics. String ranges are bytes, not characters.
-- **Empty** — `first()`, `last()`, `iter().max()` return `None` on an empty slice.
-- **Underflow** — `&v[v.len() - 3..]` underflows when `v.len() < 3` (see below).
-- **Split** — `split(',')` keeps empty strings between consecutive separators.
+- **Underflow**: Writing `&v[v.len() - 3..]` panics (or wraps in release mode and panics on bounds) whenever `v.len() < 3`. Always use `v.len().saturating_sub(3)`.
+- **Boundary quirk**: `&a[a.len()..]` is completely valid and returns an empty slice `&[]`, whereas `&a[a.len() + 1..]` panics.
+- **Reversed ranges**: `&a[3..1]` panics at runtime — Rust ranges never auto-reverse or clamp to empty.
+- **Trailing & consecutive delimiters**: `"a,b,".split(',')` yields `["a", "b", ""]` (three items); use `split_terminator(',')` if trailing delimiters shouldn't produce a trailing `""`.
+- **Oversized windows vs chunks**: `[1, 2].windows(5)` yields `0` items safely, while `chunks(0)` or `windows(0)` panics immediately because step size cannot be zero.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does this helper crash on short inputs, and how do you fix it cleanly?
 
 ::code-wrapper{language="rust"}
 ```rust
-fn last_three(data: &[i32]) -> &[i32] {
+fn tail_three(data: &[i32]) -> &[i32] {
     &data[data.len() - 3..]
 }
 
 fn main() {
-    println!("{:?}", last_three(&[10, 20]));
+    println!("{:?}", tail_three(&[10, 20]));
 }
 ```
 ::
@@ -244,47 +207,16 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-`data.len()` is `2`, and `2 - 3` underflows a `usize`:
+`data.len()` is a `usize` (`2`), so `2 - 3` underflows! In debug builds it panics with `attempt to subtract with overflow`; in release builds it wraps to `usize::MAX` and panics on the slice bounds check.
 
-- debug: panic — attempt to subtract with overflow
-- release: wraps to a huge number, then panics on the slice bounds check
-
-Fix:
+Use `saturating_sub` so inputs shorter than 3 clamp cleanly to index `0`:
 
 ::code-wrapper{language="rust"}
 ```rust
-fn last_three(data: &[i32]) -> &[i32] {
-    let start = data.len().saturating_sub(3);   // 0 instead of underflow
-    &data[start..]
+fn tail_three(data: &[i32]) -> &[i32] {
+    &data[data.len().saturating_sub(3)..]
 }
 ```
 ::
 
-**The lesson**: `len() - k` is a bug whenever the slice can be shorter than `k`.
-
 </details>
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="rust"}
-```rust
-fn main() {
-    let v = vec![1, 2, 3, 4, 5, 6];
-    let s = &v[1..5];
-    println!("{} {:?} {:?}", s.len(), &s[1..], s.chunks(3).last());
-}
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-`4 [3, 4, 5] Some([5])` — `s` is `[2, 3, 4, 5]`. Slicing a slice re-counts from **its** start. The last chunk of 3 is just `[5]`.
-
-</details>
-
-## Summary
-
-Slices (`&[T]`, `&str`) are borrowed views made of a pointer and a length. Ranges panic when out of bounds or (for strings) when they cut a character in half — use `.get()` when unsure.
-
-Next: Lifetimes.

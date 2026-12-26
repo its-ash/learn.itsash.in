@@ -1,158 +1,146 @@
 ---
-name: LLM from Scratch
+name: LLM Architecture & Engineering
 category: AI
 icon: "ph:brain"
 order: 15
-title: "LLM from Scratch — Build, Train, Align, and Serve"
-description: "A 36-chapter curriculum for building language models from first principles: math, RNNs, attention, transformers, tokenization, pretraining, scaling, fine-tuning, alignment, quantization, inference systems, evaluation, and capstone projects."
+title: "How to Build, Train, Align, and Serve an LLM"
+description: "A 36-chapter conceptual guide to building modern language models end to end: numerical foundations, tokenization, attention, modern transformers, pretraining at scale, SFT, RLHF/DPO/GRPO alignment, quantization, high-throughput serving, and production evaluation."
 ---
 
-# LLM from Scratch — Build, Train, Align, and Serve
+# How to Build, Train, Align, and Serve an LLM
 
-A code-first curriculum for engineers who want to understand language models well enough to implement one. Each chapter uses small, tricky examples, explained failures, and the exact mechanics behind RNNs, attention, transformers, training, alignment, and serving.
+What actually happens inside a Large Language Model, and what do you need to master to design, train, align, and serve one like a Staff LLM Architect?
 
-## Design your first model
+Most resources split into two frustrating extremes: high-level metaphors that hide how the machine actually works, or thousand-line PyTorch scripts where boilerplate obscures the underlying math and systems trade-offs. This 36-chapter track takes a third path: **100% concept-first engineering**. Every mechanism—from BPE subword merges and Rotary Position Embeddings (RoPE) to AdamW memory budgets, Grouped-Query Attention (GQA), DeepSeek-style Multi-Head Latent Attention (MLA), Direct Preference Optimization (DPO), Group Relative Policy Optimization (GRPO), and PagedAttention serving—is unpacked through **plain-English mental models, worked small-number math in prose and tables, side-by-side comparisons of legacy vs. modern techniques, and real production failure modes**.
 
-Start with a single sequence. The embedding turns each token ID into a row of features. Each causal block mixes that row with earlier context. The final row supplies one score per candidate token.
+## What This Track Is & Who You Become
+
+By the end of this curriculum, you will not view an LLM as a mysterious black box or a hosted API endpoint. You will hold the complete blueprint of a modern language model in your head:
+
+- **You can size any architecture on the back of an envelope**: Given a parameter count, hidden dimension, head layout, and context window, you can calculate exact weight memory, training VRAM (weights + gradients + FP32 optimizer states + activations), and per-token KV cache footprint.
+- **You know how modern LLM techniques differ from older ones**: You can explain why frontier models moved from Sinusoidal embeddings to RoPE and YaRN, from Post-LayerNorm to Pre-RMSNorm, from ReLU/GELU to SwiGLU, from Multi-Head Attention to GQA and MLA, from Dense blocks to fine-grained Mixture-of-Experts (MoE), and from PPO-based RLHF to DPO and verifiable-reward GRPO.
+- **You can diagnose what broke when a run fails**: Whether a pretraining run spikes into NaNs at step 4,000, an MoE router collapses onto two experts, an SFT chat model refuses to stop generating, or a 4-bit quantized model loses reasoning accuracy on outlier channels, you will recognize the exact mechanical cause and know the fix.
+
+## Interactive Architecture Sizing Lab
+
+Start by exploring how a single sequence flows through a causal decoder. The embedding table converts each integer token ID into a dense vector of width *d*. Each transformer block mixes information across earlier positions (attention) and transforms features per token (feed-forward network). Finally, the unembedding projection produces one raw score (logit) for every entry in the vocabulary.
 
 ::model-lab
 ::
 
-**Try it** · Double the width from 128 to 256. The embedding table doubles, while the block weights quadruple because each projection grows in two dimensions. Increase context instead and check which memory cost changes.
+**Try this mental experiment** · Double the hidden width from 128 to 256. Notice that the embedding table doubles in parameter count (vocabulary × width), whereas the transformer block weights **quadruple** because every projection matrix grows along both its input and output dimensions. Next, hold the width steady and quadruple the context length: parameter memory barely flinches, yet attention work and runtime KV cache memory surge. Follow the [attention mechanics](/llm/09-attention-from-first-principles), inspect the [complete decoder blueprint](/llm/16-gpt-from-scratch), and connect those numbers directly to [production serving capacity](/llm/31-serving-slos-and-production-inference).
 
-Follow the [attention calculation](/llm/09-attention-from-first-principles), [build the decoder](/llm/16-gpt-from-scratch), then [plan serving capacity](/llm/31-serving-slos-and-production-inference).
+## The Complete Map of How an LLM Is Built
 
-## How to Use This Course
+Building a production-grade LLM is not a single training job—it is a six-stage industrial pipeline where every stage transforms a distinct artifact and hands strict invariants to the next:
 
-1. **Read sequentially** (01 → 36) if your goal is to build a model yourself.
-2. **Run every example** in Python. Most snippets need only the standard library, NumPy, or PyTorch.
-3. **Predict first**, then open the answer. The prediction blocks are the core of the course.
-4. **Build the GPT in chapter 16** after you finish transformers, then return to scaling, alignment, and serving.
-5. **Do the capstone in chapter 36** only after you can train, sample, and evaluate a tiny model end to end.
+::request-flow{steps="Data & Tokenizer/Pretrained Base/Post-Trained Chat/Production Engine" actions="Clean & Pretrain,SFT & Align,Quantize & Serve" notes="Raw web, code, and book corpora are filtered, deduplicated, and compressed into integer subword IDs (32k–256k vocab).|Trillions of tokens train a causal transformer via next-token cross-entropy, producing a base model that predicts document continuations.|Curated instruction dialogues (SFT) and preference or verifiable-reward runs (DPO/GRPO) shape the base model into a reliable assistant.|Weights are compressed (FP8/INT4 AWQ) and deployed behind continuous batching, PagedAttention KV caches, and safety guardrails."}
+::
+
+| Pipeline Stage | What Goes In | What Comes Out | Key Modern Techniques | Classic Failure Mode if Misconfigured |
+|---|---|---|---|---|
+| **1. Data & Tokenization** | Raw web text, code, math, multilingual corpora | Clean packed token streams + frozen subword vocabulary | Byte-level BPE, MinHash/LSH dedup, quality classifiers, document-boundary masking | Train/serve tokenizer skew, leaked evaluation benchmarks, inefficient fertility on code or non-Latin scripts |
+| **2. Architecture & Attention** | Untrained tensor blueprint and parameter budget | Initialized causal decoder (Dense or MoE) | Pre-RMSNorm, SwiGLU, RoPE/YaRN, GQA or MLA, FlashAttention, fine-grained MoE | Exploding residual variance at depth, quadratic OOM on long context, MoE router collapse |
+| **3. Pretraining at Scale** | Packed token batches + thousands of GPU-hours | **Base Model** (strong world model, zero chat manners) | BF16/FP8 mixed precision, AdamW with warmup + cosine/WSD decay, activation checkpointing, Chinchilla vs. inference-optimal token budgets | FP16 overflow NaNs, loss spikes from high learning rate, undertrained oversized weights |
+| **4. Post-Training (SFT & Alignment)** | Base model + instruction traces, preferences, verifiable tasks | **Aligned Assistant / Reasoning Model** | Loss-masked SFT, strict chat templates, LoRA/QLoRA adapters, DPO, RLHF, GRPO with verifiable rewards | Missing prompt loss mask (model imitates user), EOS token amnesia (infinite rambling), reward hacking |
+| **5. Quantization & High-Throughput Serving** | Aligned checkpoint + latency/throughput SLOs | Low-latency token stream under strict TTFT & TPOT budgets | FP8, INT4 AWQ/GPTQ, KV cache paging (PagedAttention), continuous batching, prefix caching, speculative decoding | Outlier-channel accuracy collapse in naive INT4, KV cache fragmentation OOM, prefill starving decode |
+| **6. Evaluation, Grounding & Safety** | Served model + adversarial & domain test suites | Verified, grounded, production-monitored LLM system | Slice-based evals, decontamination checks, pass@k, RAG grounding, tool-call schemas, layered guardrails | Benchmark memorization masquerading as reasoning, sycophancy, over-refusal, prompt-injected tool calls |
+
+## The Beginner-to-Pro Roadmap
+
+1. **Master the numerical and optimization core first (Chapters 01–04)**: Do not rush past softmax stability, cross-entropy gradients, backprop gains, and AdamW memory math. Every 70B training crash traces back to a violation of these four chapters.
+2. **Understand why Transformers won by seeing what broke before them (Chapters 05–13)**: Trace N-grams, embedding geometry, and recurrent bottlenecks so that scaled dot-product attention, causal masks, RoPE, Pre-RMSNorm, and SwiGLU click as inevitable engineering solutions rather than arbitrary formulas.
+3. **Treat Tokenization and Data as first-class architecture (Chapters 14–15)**: A model can never see characters—only token IDs. Learn how BPE merges shape arithmetic, multilingual cost, and context length before looking at full GPT assembly.
+4. **Connect Pretraining math to Scale (Chapters 16–23)**: Follow how initialization, learning-rate schedules, BF16 mixed precision, scaling laws, Mixture-of-Experts, and long-context extensions turn a toy decoder into a frontier foundation model.
+5. **Bridge from Base Model to Product (Chapters 24–36)**: Study how SFT, LoRA, DPO/GRPO, sampling algorithms, KV-cached serving engines, quantization, and rigorous evaluations turn raw next-token probabilities into trustworthy systems.
+6. **Test yourself on every prediction block**: Every chapter opens with a thought experiment and closes with a realistic diagnostic quiz. Pause and form your own answer before expanding the solution—active prediction is what builds Staff-level intuition.
 
 ## Prerequisites
 
-- Comfortable Python: functions, classes, lists, and reading stack traces.
-- High-school algebra plus a willingness to relearn vectors, matrices, and probability in chapter 02.
-- A machine that can run PyTorch on CPU. A GPU helps from chapter 16 onward, but the first half of the course does not require one.
-- Optional: the [Python](/python) course if you need a language refresher, and [Prompt Engineering](/prompt-engineering) after you can serve a model.
+- **Zero programming or framework setup required**: You do not need Python, PyTorch, CUDA, or a GPU to take this course. Every concept, architecture trade-off, and equation is taught directly in plain language and concrete worked tables.
+- **Basic arithmetic**: Comfort with addition, multiplication, exponents, averages, and percentages. All vector, matrix, probability, and logarithm ideas are built gently from scratch in [Chapter 02](/llm/02-math-for-language-models).
+- **Curiosity about how things actually work**: A willingness to trace small concrete numbers (like 3 tokens with 4 features) by hand so large numbers (128,000 tokens with 8,192 features) make complete intuitive sense.
+- **Companion tracks**: Pair this course with [Prompt Engineering](/prompt-engineering) to master steering aligned models from the outside, and [System Design & Architecture](/architecture) to design surrounding distributed infrastructure.
 
 ## Curriculum
 
-### Part I — Foundations
+### Part I — Foundations & Training Mechanics
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 01 | [Introduction and the LLM Stack](/llm/01-introduction-and-the-llm-stack) | What an LLM actually computes, the training-to-serving pipeline, and the mistakes that waste the first month. |
-| 02 | [Math for Language Models](/llm/02-math-for-language-models) | Vectors, matmul, softmax, cross-entropy, and the numerical traps that silently break training. |
-| 03 | [Neural Networks and Backpropagation](/llm/03-neural-networks-and-backpropagation) | Layers, activations, computational graphs, and gradients you can check by hand. |
-| 04 | [Training Loops, Loss, and Stability](/llm/04-training-loops-loss-and-stability) | Batches, AdamW, clipping, NaNs, and the loop every later chapter reuses. |
+| 01 | [Introduction and the LLM Stack](/llm/01-introduction-and-the-llm-stack) | What an LLM actually computes, teacher forcing vs. autoregressive generation, the 6-stage build pipeline, and back-of-the-envelope VRAM math. |
+| 02 | [Math for Language Models](/llm/02-math-for-language-models) | Tensor axes, matrix multiplication shapes, broadcasting traps, max-shifted softmax, log-sum-exp, and cross-entropy loss with real numbers. |
+| 03 | [Neural Networks and Backpropagation](/llm/03-neural-networks-and-backpropagation) | Linear projections, ReLU vs. GELU vs. SwiGLU gates, chain-rule gradient flow, vanishing/exploding Jacobian products, and parameter counting. |
+| 04 | [Training Loops, Loss, and Stability](/llm/04-training-loops-loss-and-stability) | Shifted token batches, document-level split hygiene, SGD vs. AdamW moment states, global gradient clipping, accumulation math, and NaN forensics. |
 
-### Part II — Sequence Models
-
-| # | Topic | Why It Matters |
-|---|---|---|
-| 05 | [Language Modeling and N-grams](/llm/05-language-modeling-and-ngrams) | Next-token prediction, perplexity, smoothing, and why count models fail. |
-| 06 | [Embeddings and Representation Geometry](/llm/06-embeddings-and-representation-geometry) | Token vectors, cosine similarity, anisotropy, and embedding bugs. |
-| 07 | [Recurrent Networks and BPTT](/llm/07-recurrent-networks-and-bptt) | Hidden state, unrolling, vanishing gradients, and truncated backprop. |
-| 08 | [LSTMs, GRUs, and Seq2Seq](/llm/08-lstms-grus-and-seq2seq) | Gates, teacher forcing, exposure bias, and the encoder-decoder bottleneck. |
-
-### Part III — Attention and Transformers
+### Part II — Sequence Models & Representation Geometry
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 09 | [Attention from First Principles](/llm/09-attention-from-first-principles) | Queries, keys, values, scaled dots, and the softmax Jacobian. |
-| 10 | [The Transformer Architecture](/llm/10-the-transformer-architecture) | Encoder, decoder, residual streams, and a full block you can implement. |
-| 11 | [Multi-Head Attention, Masks, and KV Cache](/llm/11-multi-head-attention-masks-and-kv-cache) | Head splits, causal masks, padding masks, and cached keys and values. |
-| 12 | [Positional Encodings](/llm/12-positional-encodings) | Sinusoidal, learned, RoPE, ALiBi, and length extrapolation failures. |
-| 13 | [Transformer Blocks: Norms, Residuals, FFNs](/llm/13-transformer-blocks-norms-residuals-ffns) | Pre-LN vs Post-LN, RMSNorm, SwiGLU, and residual scaling. |
+| 05 | [Language Modeling and N-grams](/llm/05-language-modeling-and-ngrams) | Autoregressive probability chains, perplexity intuition, sparsity explosions, and why pure count tables hit a wall. |
+| 06 | [Embeddings and Representation Geometry](/llm/06-embeddings-and-representation-geometry) | How discrete IDs become dense vectors, dot product vs. cosine similarity, anisotropy, and weight-tying trade-offs. |
+| 07 | [Recurrent Networks and BPTT](/llm/07-recurrent-networks-and-bptt) | Sequential hidden states, unrolling across time, why repeated matrix multiplication destroys long-range gradients, and GPU serialization limits. |
+| 08 | [LSTMs, GRUs, and Seq2Seq](/llm/08-lstms-grus-and-seq2seq) | Additive cell-state highways, gating mechanics, exposure bias, and the fixed-vector bottleneck that directly motivated attention. |
 
-### Part IV — Data and Tokenization
-
-| # | Topic | Why It Matters |
-|---|---|---|
-| 14 | [Tokenization](/llm/14-tokenization) | BPE, WordPiece, Unigram, byte-level fallbacks, and train/serve mismatch. |
-| 15 | [Pretraining Data Pipelines](/llm/15-pretraining-data-pipelines) | Cleaning, dedup, packing, document boundaries, and eval contamination. |
-
-### Part V — Building and Training a GPT
+### Part III — Attention & Modern Transformer Architecture
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 16 | [GPT from Scratch](/llm/16-gpt-from-scratch) | A complete decoder-only model, training loop, and sampler in PyTorch. |
-| 17 | [Initialization and Residual Scaling](/llm/17-initialization-and-residual-scaling) | Why default init explodes deep residual nets, and how to fix it. |
-| 18 | [Optimizers, Schedules, and Dynamics](/llm/18-optimizers-schedules-and-dynamics) | Warmup, cosine decay, weight decay, batch size, and loss spikes. |
-| 19 | [Mixed Precision, Accumulation, and Checkpointing](/llm/19-mixed-precision-accumulation-checkpointing) | bf16, fp16, GradScaler, activation checkpointing, and resume bugs. |
+| 09 | [Attention from First Principles](/llm/09-attention-from-first-principles) | Queries, keys, values, why variance forces `1/√d_k` scaling, attention weight tables by hand, and softmax saturation. |
+| 10 | [The Transformer Architecture](/llm/10-the-transformer-architecture) | The residual stream mental model, encoder vs. causal decoder dataflow, and how attention + FFN sublayers cooperate. |
+| 11 | [Multi-Head Attention, Masks, and KV Cache](/llm/11-multi-head-attention-masks-and-kv-cache) | Parallel subspace heads, causal and padding masks, KV cache memory math, and MHA vs. MQA vs. GQA vs. MLA comparisons. |
+| 12 | [Positional Encodings](/llm/12-positional-encodings) | Why attention is permutation-equivariant without positions, Sinusoidal vs. ALiBi vs. RoPE rotations, and context extrapolation via YaRN. |
+| 13 | [Transformer Blocks: Norms, Residuals, FFNs](/llm/13-transformer-blocks-norms-residuals-ffns) | Post-LN vs. Pre-LN gradient highways, LayerNorm vs. RMSNorm math, SwiGLU dimension sizing (`8d/3`), and modern Llama/DeepSeek block anatomy. |
 
-### Part VI — Scale and Architecture Variants
-
-| # | Topic | Why It Matters |
-|---|---|---|
-| 20 | [Scaling Laws and Compute Budgets](/llm/20-scaling-laws-and-compute-budgets) | Kaplan vs Chinchilla, tokens-per-parameter, and undertrained models. |
-| 21 | [Mixture of Experts](/llm/21-mixture-of-experts) | Routers, load balancing, expert collapse, and sparse compute. |
-| 22 | [Long Context and Efficient Attention](/llm/22-long-context-and-efficient-attention) | Sliding windows, sparse patterns, YaRN, and the quadratic wall. |
-| 23 | [Encoder, Decoder, and Encoder-Decoder Families](/llm/23-encoder-decoder-families) | BERT, GPT, T5, prefix LMs, and when each objective is the right tool. |
-
-### Part VII — Post-Training
+### Part IV — Tokenization & Pretraining Data
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 24 | [Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates) | Instruction data, loss masks, EOS bugs, and catastrophic forgetting. |
-| 25 | [LoRA, QLoRA, and PEFT](/llm/25-lora-qlora-and-peft) | Low-rank adapters, merge vs serve, rank choice, and target modules. |
-| 26 | [Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo) | Preference data, reward hacking, KL control, and verifiable rewards. |
-| 27 | [Distillation and Synthetic Data](/llm/27-distillation-and-synthetic-data) | Teacher traces, rejection sampling, dedup, and student collapse. |
+| 14 | [Tokenization](/llm/14-tokenization) | Tracing BPE merges step by step, WordPiece vs. Unigram, byte fallbacks, vocabulary size trade-offs, digit splitting, and train/serve skew. |
+| 15 | [Pretraining Data Pipelines](/llm/15-pretraining-data-pipelines) | Web filtering, exact and fuzzy MinHash deduplication, sequence packing with document masks, domain mixing, and benchmark decontamination. |
 
-### Part VIII — Inference and Systems
+### Part V — Pretraining a Foundation Model
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 28 | [Decoding and Sampling](/llm/28-decoding-and-sampling) | Greedy, beam, temperature, top-k, top-p, min-p, and repetition traps. |
-| 29 | [Inference Systems: KV Cache, Batching, Speculation](/llm/29-inference-systems-kv-batching-speculation) | Prefill vs decode, continuous batching, prefix cache, speculative decode. |
-| 30 | [Quantization and Compression](/llm/30-quantization-and-compression) | INT8, INT4, AWQ, GPTQ, FP8, GGUF, and eval-after-quant. |
-| 31 | [Serving, SLOs, and Production Inference](/llm/31-serving-slos-and-production-inference) | TTFT, TPOT, vLLM/SGLang, admission control, and prefix routing. |
+| 16 | [GPT End-to-End Architecture Blueprint](/llm/16-gpt-from-scratch) | Tracing a complete causal decoder from token IDs to sampled text, exact parameter/FLOP accounting, and architectural sanity checks. |
+| 17 | [Initialization and Residual Scaling](/llm/17-initialization-and-residual-scaling) | Variance preservation across depth, `1/√(2N)` residual branch scaling, embedding scale traps, and surviving step zero at 80+ layers. |
+| 18 | [Optimizers, Schedules, and Dynamics](/llm/18-optimizers-schedules-and-dynamics) | Linear warmup mechanics, Cosine vs. Warmup-Stable-Decay (WSD) schedules, critical batch size, weight decay exclusions, and loss-spike recovery. |
+| 19 | [Mixed Precision, Accumulation, and Checkpointing](/llm/19-mixed-precision-accumulation-checkpointing) | FP32 vs. FP16 vs. BF16 vs. FP8 bit layouts, master weights, activation memory explosion, recomputation trade-offs, and deterministic resumption. |
 
-### Part IX — Evaluation, Safety, and Practice
+### Part VI — Scaling Laws, MoE & Long Context
 
 | # | Topic | Why It Matters |
 |---|---|---|
-| 32 | [Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination) | Perplexity, pass@k, judges, leakage, and slice-level failure. |
-| 33 | [Hallucination, Safety, and Robustness](/llm/33-hallucination-safety-and-robustness) | Calibration, refusals, over-refusals, and training-time vs serving-time defenses. |
-| 34 | [Retrieval, Tools, and Agents](/llm/34-retrieval-tools-and-agents) | RAG grounding, tool schemas, and why a base model is not an agent. |
-| 35 | [Debugging Training and Inference](/llm/35-debugging-training-and-inference) | A systematic checklist for NaNs, silent quality loss, and serve/train skew. |
-| 36 | [Exercises and Capstone Projects](/llm/36-exercises-and-capstone-projects) | Drills and end-to-end builds that prove you can ship a tiny LLM. |
+| 20 | [Scaling Laws and Compute Budgets](/llm/20-scaling-laws-and-compute-budgets) | `6ND` FLOP math, Kaplan vs. Chinchilla 20-tokens-per-parameter optimality, and why modern small models deliberately overtrain for inference cost. |
+| 21 | [Mixture of Experts (MoE)](/llm/21-mixture-of-experts) | Total vs. active parameters, top-k routing, auxiliary vs. auxiliary-loss-free load balancing, shared/fine-grained experts, and router collapse. |
+| 22 | [Long Context and Efficient Attention](/llm/22-long-context-and-efficient-attention) | FlashAttention SRAM tiling IO math, sliding-window attention, ring attention across devices, and progressive RoPE context extension. |
+| 23 | [Encoder, Decoder, and Encoder-Decoder Families](/llm/23-encoder-decoder-families) | Bidirectional encoders (BERT), causal decoders (GPT/Llama), span-corruption Seq2Seq (T5), and choosing the right architecture for embeddings vs. generation. |
 
-## Learning Path Suggestions
+### Part VII — Post-Training: SFT, PEFT & Alignment
 
-### If you want to implement a model yourself
+| # | Topic | Why It Matters |
+|---|---|---|
+| 24 | [Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates) | Special control tokens, assistant-only loss masking, multi-turn packing, EOS stopping mastery, and preventing catastrophic forgetting. |
+| 25 | [LoRA, QLoRA, and PEFT](/llm/25-lora-qlora-and-peft) | Low-rank `B × A` matrix math, rank and alpha scaling, why targeting all linear layers beats Q/V-only, NF4 base weights, and adapter merging pitfalls. |
+| 26 | [Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo) | Bradley-Terry reward models, 4-model PPO memory pressure, DPO closed-form preference shifts, KL divergence leashes, and GRPO verifiable-reward reasoning. |
+| 27 | [Distillation and Synthetic Data](/llm/27-distillation-and-synthetic-data) | Logit KD vs. sequence-level reasoning traces, rejection sampling, diversity collapse, and training compact models that punch above their size. |
 
-Read 01–16 in order. Do not skip RNNs (07–08): they explain why attention won. Implement the GPT in 16 on a tiny corpus, then read 17–19 before you scale anything. Finish with 28 and 36.
+### Part VIII — Quantization & High-Throughput Inference Systems
 
-### If you already train models and want systems depth
+| # | Topic | Why It Matters |
+|---|---|---|
+| 28 | [Decoding and Sampling](/llm/28-decoding-and-sampling) | Greedy vs. beam search failure modes, temperature scaling, top-k, nucleus (top-p), min-p dynamic thresholds, and structured constrained decoding. |
+| 29 | [Inference Systems: KV Cache, Batching, Speculation](/llm/29-inference-systems-kv-batching-speculation) | Compute-bound prefill vs. memory-bandwidth-bound decode, continuous batching, PagedAttention virtual memory, radix prefix caching, and speculative decoding math. |
+| 30 | [Quantization and Compression](/llm/30-quantization-and-compression) | Weight-only vs. weight-activation quantization, outlier activation channels, AWQ vs. GPTQ vs. FP8, KV cache quantization, and post-quantization evals. |
+| 31 | [Serving, SLOs, and Production Inference](/llm/31-serving-slos-and-production-inference) | TTFT vs. TPOT trade-offs, chunked prefill, prefill/decode disaggregation, tensor vs. pipeline parallelism, admission control, and capacity planning. |
 
-Skim 01–10. Read 11, 14, 19, 22, and 28–31 carefully. Those chapters cover the bugs that show up as latency, OOM, and quality regressions in production.
+### Part IX — Evaluation, Safety, Agents & System Blueprints
 
-### If your focus is post-training and product quality
-
-Read 14, 16, 24–27, 32, and 33. Alignment cannot repair a broken tokenizer, a leaked eval set, or a chat template mismatch.
-
-## Companion Resources
-
-- [Attention Is All You Need](https://arxiv.org/abs/1706.03762) — the original transformer paper.
-- [The Illustrated Transformer](https://jalammar.github.io/illustrated-transformer/) — visual walkthrough of the same architecture.
-- [nanoGPT](https://github.com/karpathy/nanoGPT) — a compact GPT training reference.
-- [Neural Networks: Zero to Hero](https://karpathy.ai/zero-to-hero.html) — backpropagation and GPT lectures.
-- [Hugging Face Transformers docs](https://huggingface.co/docs/transformers) — production model APIs after you understand the internals.
-- [vLLM documentation](https://docs.vllm.ai/) — serving after chapter 31.
-
-## Tooling to Install
-
-::code-wrapper{language="bash"}
-```bash
-python3 -m pip install torch numpy
-```
-::
-
-CPU is enough for chapters 01–15 and for a tiny GPT. Use a GPU when you train longer contexts or larger batches.
-
-## License
-
-These notes are yours to use, share, and modify.
+| # | Topic | Why It Matters |
+|---|---|---|
+| 32 | [Evaluation, Benchmarks, and Contamination](/llm/32-evaluation-benchmarks-and-contamination) | Perplexity limits, multiple-choice log-prob traps, pass@k variance, LLM-as-a-judge biases, n-gram/semantic decontamination, and slice-level scorecards. |
+| 33 | [Hallucination, Safety, and Robustness](/llm/33-hallucination-safety-and-robustness) | Why next-token models hallucinate under uncertainty, confidence calibration, refusal vs. over-refusal tuning, prompt injection mechanics, and defense-in-depth. |
+| 34 | [Retrieval, Tools, and Agents](/llm/34-retrieval-tools-and-agents) | Parametric vs. non-parametric memory, chunking and hybrid reranking failure modes, tool-use state machines, context budget discipline, and error recovery loops. |
+| 35 | [Debugging Training and Inference](/llm/35-debugging-training-and-inference) | Master triage playbooks for sudden NaNs, plateaued loss, silent quality regressions, broken chat templates, quantized degradation, and latency spikes. |
+| 36 | [Architecture Blueprints and End-to-End Case Studies](/llm/36-exercises-and-capstone-projects) | Complete conceptual design drills, VRAM/FLOP sizing exercises, failure-mode autopsies, and end-to-end LLM build blueprints from raw corpus to production SLOs. |

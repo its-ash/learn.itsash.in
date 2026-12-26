@@ -7,9 +7,9 @@ tags: ["getting", "started"]
 
 # 01 — Toolchain, Project Layout & JVM Execution Model
 
-In a Scala console, try `val price = 4; println(price * 3)`. The compiler infers an integer type and the expression prints 12. Reassigning price fails because val creates a stable binding.
+Scala feels like a clean, high-level scripting language on the surface, yet every line compiles down to strict JVM `.class` bytecode. Understanding how `scalac` transforms your source—and how `scala-cli` and `sbt` manage builds—gives you X-ray vision when debugging cryptic type errors, classpath mismatches, or unexpected heap allocations. Under the hood, a pro always pictures the exact Java classes, static singletons, and methods the compiler emits.
 
-**Practice goal** · Compare the runtime and compiler versions.
+**Practice goal** · Compare the runtime library version with the compiler pipeline and inspect generated JVM bytecode.
 
 ## Quick prediction
 
@@ -24,240 +24,173 @@ println(scala.util.Properties.versionNumberString)
 <details>
 <summary>Check your reasoning</summary>
 
-Reports the loaded Scala library version. Compare with the compiler version when diagnosing classpath issues.
+Prints the loaded Scala standard library version at runtime (note: in Scala 3, standard library collections share the `2.13.x` binary artifact while Scala 3 adds TASTy metadata on top). Checking this catches classpath mismatches in multi-module builds.
 
 </details>
 
-## Compiler Pipeline: `.scala` → JVM Bytecode
+## Compiler Pipeline: `.scala` → TASTy & JVM Bytecode
 
-::code-wrapper{language="scala"}
-```scala
-// scalac pipeline (what actually happens):
-//   .scala → [parser] → AST → [typer] → typed AST → [uncurry] → [lazyVals]
-//          → [cleanup] → [jvm] → .class bytecode
-//
-// Each phase is observable:
-//   scalac -Xshow-class Simple.scala       // show class output
-//   scalac -Xprint:typer Simple.scala      // dump typed AST after typer phase
-//   scalac -Xprint:delambdafy Simple.scala // see how lambdas become classes
-```
-::
+When you compile Scala 3 code, `scalac` runs a pipeline of transformations: **Parser** (source → untyped AST) → **Typer** (type inference, `given` resolution, TASTy generation) → **Erasure & Cleanup** (generics erased, lambdas desugared) → **JVM Backend** (`.class` bytecode emission).
+
+You can inspect any compiler phase directly from your terminal instead of guessing what the compiler inferred:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Inspect what scalac emits — object becomes a final class with MODULE$ singleton
-scalac -Xprint:jvm Hello.scala 2>&1 | head -40
+# Print code right after type inference & implicit resolution
+scala-cli compile Hello.scala -O -Xprint:typer
 
-# Decompilation with javap reveals the JVM-level representation:
-#   object Config  →  public final class Config$  with static MODULE$ field
-#   def greet      →  public String greet(String)
-#   val timeout    →  private final int timeout; public int timeout()
+# Inspect how lambdas desugar into JVM methods and invokedynamic calls
+scala-cli compile Hello.scala -O -Xprint:delambdafy
 ```
 ::
 
-## scala-cli — Single-File & Scripting
+## Instant Execution with `scala-cli`
+
+For single files, prototypes, and CLI scripts, you do not need a heavy project folder. `scala-cli` reads `//> using` directives at the top of your file, fetches dependencies via Coursier, and compiles immediately:
 
 ::code-wrapper{language="scala"}
 ```scala
 //> using scala 3.3.3
-//> using dep com.typesafe::config:1.4.3
+//> using dep com.lihaoyi::os-lib:0.10.0
 
-import com.typesafe.config.ConfigFactory
-
-@main def run(path: String = "application.conf"): Unit =
-  val cfg = ConfigFactory.load(path)
-  println(cfg.getString("app.name"))
-  // scala-cli uses 'using' directives at file top — pinned Scala version,
-  // deps, and JVM version are resolved via Coursier under the hood.
-  // No build.sbt needed; ideal for CLIs, scripts, prototyping.
+@main def countLines(file: String): Unit =
+  val lines = os.read.lines(os.pwd / file)
+  println(s"$file has ${lines.size} lines")
 ```
 ::
+
+Run, watch, or bundle the script into a standalone binary in one command:
 
 ::code-wrapper{language="bash"}
 ```bash
-scala-cli run .                        # run all .scala in directory
-scala-cli run . -- --watch             # recompile on change
-scala-cli package . --executable -o app # fat JAR / native-image GraalVM
-scala-cli repl                         # REPL with project deps on classpath
+scala-cli run Count.scala -- README.md
+scala-cli run Count.scala --watch -- README.md
+scala-cli package Count.scala -o count-lines --assembly
 ```
 ::
 
-## sbt — Multi-Module Build
+## Multi-Module Production Builds with `sbt`
+
+Once an application grows into domain, infrastructure, and API layers, `sbt` manages incremental compilation via Zinc. Always enable strict compiler flags from day one so bugs surface at compile time:
 
 ::code-wrapper{language="scala"}
 ```scala
-// build.sbt — production layout with cross-building and strict settings
 ThisBuild / scalaVersion := "3.3.3"
-ThisBuild / organization := "com.acme"
-ThisBuild / version      := sys.env.getOrElse("APP_VERSION", "0.1.0-SNAPSHOT")
-
-// Compile-time fatal warnings, unused-symbol detection
 ThisBuild / scalacOptions ++= Seq(
   "-deprecation", "-feature", "-unchecked",
-  "-Wunused:all", "-Werror",        // fail build on warnings
-  "-explain",                        // human-readable type error explanations
-  "-new-syntax", "-indent"           // Scala 3 braces-optional syntax
+  "-Wunused:all", "-Werror", "-explain"
 )
-
-// Parallel cross-build across Scala 2.13 + 3.x for library publishing
-lazy val core = crossProject(JVMPlatform, JSPlatform)
-  .crossType(CrossType.Pure)
-  .settings(
-    libraryDependencies ++= Seq(
-      "org.typelevel" %% "cats-core" % "2.10.0",
-      "org.scalameta" %% "munit"     % "1.0.0" % Test
-    )
-  )
-
-lazy val app = project
-  .dependsOn(core.jvm)
-  .enablePlugins(JavaAppPackaging)   // sbt-native-packager → Debian/RPM/Docker
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-sbt compile              # incremental compile — only recompiles changed closure
-sbt ~compile             # watch mode — recompile on save
-sbt "coreJS/fastLinkJS"  # Scala.js fast-opt for dev
-sbt release              # cross-publish with signed artifacts (sbt-release)
-sbt dependencyTree       # visualize transitive dependency graph
-```
-::
-
-## Bytecode Reality: Scala Constructs on the JVM
+Define clean module boundaries in `build.sbt` so pure domain logic never depends on database or HTTP libraries:
 
 ::code-wrapper{language="scala"}
 ```scala
-// What Scala emits at the bytecode level — critical for interop & perf:
+lazy val domain = project.in(file("modules/domain"))
 
-object Config:                          // → final class Config$ with static MODULE$
-  val timeout: Int = 5000               // → private static int + static getter
-  def url: String = "https://api.x"     // → public static String url()
-
-case class Point(x: Int, y: Int)        // → public final class Point
-  // Auto-generated: apply, unapply, copy, equals, hashCode, toString, productElementNames
-  // equals() uses field-by-field comparison — no reference identity
-  // hashCode() uses MurmurHash3.productHash — consistent with equals
-
-enum Color(val hex: Int):               // → sealed abstract class Color with nested finals
-  case Red extends Color(0xFF0000)      // → public static final Color Red
-  case Blue extends Color(0x0000FF)
-
-extension (s: String)                   // → static method with String as first param
-  def slug: String = s.toLowerCase.replaceAll("[^a-z0-9]+", "-")
-  // From Java: StringOps$.MODULE$.slug$extension("Hello World")
+lazy val app = project.in(file("modules/app"))
+  .dependsOn(domain)
+  .settings(libraryDependencies += "org.scalameta" %% "munit" % "1.0.0" % Test)
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# Verify what Java sees when calling Scala — critical for cross-language teams
-javap -p -c target/scala-3.3.3/classes/com/acme/Point.class | head -60
+ Notice the double `%%` operator: it automatically appends the Scala binary version (e.g., `munit_3`) to the Maven artifact name, whereas a single `%` is used for pure Java libraries.
 
-# javap output shows:
-#   public int x();                    — getter (Scala 3: no () on val access)
-#   public Point copy(int, int);       — generated copy
-#   public boolean equals(java.lang.Object); — value-based equals
-#   public int hashCode();             — MurmurHash3
-```
-::
+### Standard Production Directory Layout
 
-## Project Layout — Production Structure
+Keep pure Algebraic Data Types (ADTs) isolated in `domain/`, side-effecting adapters in `infra/`, and wire them together in a thin `Main.scala`:
 
-::code-wrapper{language="bash"}
-```bash
-# Standard multi-module sbt project
+::code-wrapper{language="shell"}
+```shell
 my-service/
 ├── build.sbt
-├── project/
-│   ├── build.properties               # sbt version pin: sbt.version=1.9.8
-│   └── plugins.sbt                    # sbt-native-packager, sbt-jmh, etc.
-├── modules/
-│   ├── core/
-│   │   └── src/{main,test}/scala/com/acme/core/
-│   ├── domain/
-│   │   └── src/main/scala/com/acme/domain/   # pure ADTs, no I/O deps
-│   └── infra/
-│       └── src/main/scala/com/acme/infra/    # DB, HTTP clients, side-effects
-├── app/
-│   └── src/main/scala/com/acme/Main.scala    # thin composition root
-└── .jvmopts                                    # -Xmx2g -XX:+UseZGC
+├── project/build.properties          # Pins sbt: sbt.version=1.10.0
+├── modules/domain/src/main/scala/    # Pure business logic & types
+└── modules/app/src/main/scala/       # HTTP/DB wiring & @main entrypoint
 ```
 ::
 
-## 🔍 Spot the Bug — Incremental Compilation Staleness
+## Bytecode Reality: How Scala Maps to the JVM
+
+The JVM has no native notion of Scala `object` singletons, `case class` values, or `extension` methods. Knowing the exact bytecode translation prevents surprises during Java interop and profiling:
+
+| Scala 3 Construct | Emitted JVM Bytecode | Runtime Cost |
+|---|---|---|
+| `object Config` | `final class Config$` with static `MODULE$` field | Lazy-initialized singleton on first access |
+| `case class Point(x: Int)` | `final class Point` with `equals`, `hashCode`, `copy`, `unapply` | 1 heap object; structural MurmurHash3 equality |
+| `extension (s: String) def slug` | Static helper method taking `String` as first argument | Zero wrapper allocation |
+| `@main def run()` | Final class `run` with `public static void main(String[])` | Standard JVM entrypoint |
+
+Here is how those constructs look side by side in Scala 3:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Symptom: sbt says "compiling 0 files" but you changed a trait method
-// signature that downstream modules use. Tests fail with NoSuchMethodError.
+object Config:
+  val timeoutMs: Int = 5000
 
-// Root cause: sbt's incremental compiler tracks API signatures, but
-// renaming a method while keeping the same erased signature (e.g.
-// def process(items: List[Int]) → def process(items: Seq[Int]))
-// can miss the downstream recompile because the erased signature is
-// identical (List → Seq both erase to scala.collection.immutable.Seq).
+case class Point(x: Int, y: Int)
 
-// Fix: force clean for erased-signature changes
-//   sbt clean compile
-// Or use Zinc's stronger analysis:
-//   incOptions ~= (_.withRecompileAllFraction(1.0))
+extension (s: String)
+  def slug: String = s.trim.toLowerCase.replace(" ", "-")
 ```
 ::
 
-<details>
-<summary>Answer</summary>
+You can verify the exact JVM methods generated for any class using `javap`:
 
-The `NoSuchMethodError` at runtime happens because Zinc (sbt's incremental compiler) uses **name + erased signature** for staleness detection. When two different source-level signatures erase to the same bytecode signature, Zinc doesn't detect the change in downstream modules.
-
-**Fix**: Run `sbt clean compile` for signature-level refactors, or configure `incOptions` with stricter recompile triggers in `build.sbt`.
-
-</details>
+::code-wrapper{language="bash"}
+```bash
+javap -p target/scala-3.3.3/classes/Point.class
+```
+::
 
 ## 💡 Tips & Tricks
 
-**`-Xprint:typer` for debugging type inference failures**: The compiler dumps the fully-typed AST — you see exactly what types it inferred at each step, exposing where inference diverges from your expectation.
-
-::code-wrapper{language="bash"}
-```bash
-# Show typed AST to debug "found vs required" errors
-scala-cli compile . --scalac-option "-Xprint:typer" 2>&1 | grep -A5 "myMethod"
-```
-::
-
-**Coursier for reproducible toolchain**: Use `cs` (Coursier) to bootstrap Scala, sbt, and scalafmt — avoids Homebrew version drift across CI machines.
-
-::code-wrapper{language="bash"}
-```bash
-# Pin everything via Coursier — CI uses identical versions
-cs install scala3 sbt scalafmt
-cs launch scalafmt:3.8.3 -- --test src/   # format check in CI
-```
-::
-
-**`-explain` in Scala 3 gives human-readable type errors**: Far more actionable than the terse Scala 2 messages.
+- **Debug**: Pass `-explain` to `scalac` (or `scala-cli compile -O -explain`). Scala 3 prints detailed prose explaining *why* types mismatched or why a `given` instance was not found.
+- **Tooling**: Bootstrap your entire team toolchain (`scala`, `scala-cli`, `sbt`, `scalafmt`) with Coursier (`cs`) rather than OS package managers so local machines and CI runners never drift.
+- **Productivity**: Run `sbt ~testQuick` during development—Zinc recompiles only the affected source closure and re-runs only tests whose dependencies changed.
+- **Performance**: Add a `.jvmopts` file (`-Xmx2g`, `-XX:+UseG1GC` or `-XX:+UseZGC`) to your repo root so `sbt` and forked runs share deterministic memory limits.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Scala 2 and Scala 3 cannot share the same binary artifact**: Scala 2.13 and 3.x have different TASTy/classfile formats. For cross-published libraries, use `%%` (cross-built) not `%%` with a hardcoded version.
+- **Safety**: `object` bodies initialize **lazily** on first access via a synchronized static lock. Putting blocking network or DB calls inside an `object` body risks deadlocks during concurrent startup—keep `object` fields pure and run startup I/O inside `@main`.
 
-**`object` initialization is lazy**: The `MODULE$` singleton initializes on first access, not at class-load time. Side effects in `object` bodies run at an unpredictable time — use `@main` or explicit initialization.
+::code-wrapper{language="scala"}
+```scala
+// ❌ Naive: runs side effect unpredictably when Config is first touched
+object BadConfig:
+  val db = connectToDatabase()
 
-**`-Werror` + Scala 2 macro libraries**: Macro expansions can produce warnings that become errors. Use `-Wconf:cat=unused:silent` to suppress warnings from generated code.
+// ✅ Pro: explicit initialization called deterministically from @main
+object SafeConfig:
+  def connect(): DbClient = connectToDatabase()
+```
+::
 
-**JVM target mismatch**: If `scalaVersion` targets JVM 17 but your `JAVA_HOME` is JDK 11, `sbt` fails with `UnsupportedClassVersionError`. Pin `javaOptions` and `fork := true` to control the JVM version sbt uses for running.
+- **Build**: Zinc incremental compilation tracks changes using erased JVM signatures. Refactoring `def run(xs: List[Int])` to `def run(xs: List[String])` erases to the exact same `List` bytecode signature—if downstream modules throw `ClassCastException` or `NoSuchMethodError`, run `sbt clean compile`.
+- **Portability**: Mixing Scala 2.13 and Scala 3 artifacts requires caution. Never hardcode `_2.13` on a macro-based library in Scala 3; always let `%%` resolve the native `_3` artifact.
+- **Operations**: When `-Werror` is active, generated code or deprecations in third-party macros can break builds. Silence targeted categories cleanly with `-Wconf:cat=deprecation:ws` instead of turning off `-Werror`.
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
 
-What does `scalac -Xprint:delambdafy` show, and why does it matter for performance?
+Why does `sbt update` fail to resolve dependencies on Maven Central for this `build.sbt` configuration?
+
+::code-wrapper{language="scala"}
+```scala
+ThisBuild / scalaVersion := "3.3.3"
+
+libraryDependencies ++= Seq(
+  "org.postgresql" %% "postgresql" % "42.7.3",
+  "org.scalameta"  %% "munit"      % "1.0.0" % Test
+)
+```
+::
 
 <details>
 <summary>Answer</summary>
 
-`-Xprint:delambdafy` shows how the compiler desugars lambdas (`x => x * 2`) into JVM constructs:
-- **Non-capturing lambdas** → a singleton `$$Lambda$` object (zero allocation per call).
-- **Capturing lambdas** → a new `$$Lambda$` instance per invocation, capturing free variables as fields.
+`org.postgresql:postgresql` is a pure **Java** library, not a cross-built Scala artifact. Using `%%` instructs `sbt` to resolve `postgresql_3:42.7.3`, which does not exist on Maven Central and fails dependency resolution.
 
-This matters for hot paths: a lambda capturing `this` allocates on every call. In performance-critical code, hoist the lambda to a `val` or use a non-capturing method reference.
+Use a single `%` for Java libraries (`"org.postgresql" % "postgresql" % "42.7.3"`) and `%%` only for Scala libraries (`"org.scalameta" %% "munit" % "1.0.0"`).
+
 </details>

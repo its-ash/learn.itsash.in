@@ -7,13 +7,13 @@ tags: ["introduction", "setup"]
 
 # 01 — Introduction & Setup
 
-At the Python prompt, enter `price = 4; print(price * 3)`. The first statement binds a name to a number. The second reads that number and prints 12. Change the value to `"4"` and predict how repetition changes the output.
+When you run a Python file, Python does not read your text line by line like a shell script. Under the hood, **CPython** first compiles your `.py` source into compact bytecode instructions and executes them inside a C-based virtual machine. Understanding this two-step pipeline—and isolating every project inside its own virtual environment—prevents 90% of "it works on my machine" dependency, import, and performance headaches in real software.
 
-**Practice goal** · Verify which interpreter owns a package installation.
+**Practice goal** · Verify which interpreter owns a package installation and see how CPython compiles and runs your code.
 
 ## Quick prediction
 
-What happens here, and why?
+What happens here, and why does it protect your environment?
 
 ::code-wrapper{language="python"}
 ```python
@@ -24,18 +24,18 @@ import sys; print(sys.executable)
 <details>
 <summary>Check your reasoning</summary>
 
-Shows the active interpreter. Use that executable with -m pip to avoid installing into another environment.
+It prints the exact binary path of the active Python interpreter (for example, `/project/.venv/bin/python`). Running `python -m pip install ...` uses this exact interpreter rather than whichever stray `pip` happens to come first on your shell `PATH`.
 
 </details>
 
 ## Execution Model: Source → Bytecode → VM
 
-Python is not "purely interpreted". CPython does two steps:
+CPython runs your code in two distinct phases:
 
-1. It **compiles** your `.py` source into **bytecode**.
-2. The **CPython VM** runs that bytecode, one instruction at a time.
+1. **Compile phase**: Parses the entire `.py` file (catching any `SyntaxError` upfront) and compiles it into **bytecode**.
+2. **Evaluation phase**: The **CPython Virtual Machine** executes those bytecode instructions on a stack frame at runtime.
 
-You can see the bytecode with the `dis` module:
+You can inspect the compiled bytecode of any function with the built-in `dis` module:
 
 ::code-wrapper{language="python"}
 ```python
@@ -45,308 +45,244 @@ def add(a, b):
     return a + b
 
 dis.dis(add)
-# Output on 3.14 (opcode names change between versions!):
-#   RESUME                   0
-#   LOAD_FAST_BORROW_LOAD_FAST_BORROW 1 (a, b)
-#   BINARY_OP                0 (+)
-#   RETURN_VALUE
 ```
 ::
 
-**Tricky**: `a + b` is ONE bytecode op (`BINARY_OP`), but that op does a lot. It must check the types at run time, because `add(1, 2)`, `add("a", "b")` and `add([1], [2])` all use the same bytecode:
+Notice that `a + b` compiles to a single `BINARY_OP (+)` bytecode instruction, regardless of what types you pass. CPython resolves the types dynamically **when the instruction executes**:
 
 ::code-wrapper{language="python"}
 ```python
 def add(a, b):
     return a + b
 
-print(add(1, 2))        # 3
-print(add("1", "2"))    # '12'   — same bytecode, string concat
-print(add([1], [2]))    # [1, 2] — same bytecode, list concat
-print(add(1, "2"))      # TypeError: unsupported operand type(s) for +: 'int' and 'str'
+print(add(1, 2), add("1", "2"), add([1], [2]))  # 3 '12' [1, 2]
+print(add(1, "2"))  # TypeError: unsupported operand type(s) for +: 'int' and 'str'
 ```
 ::
 
-The error happens at **run time**, not when the file is compiled. Python compiles the whole file first, so a `SyntaxError` stops everything, but a `TypeError` only appears when that line runs:
+Because type dispatch happens at runtime, a type bug inside an uncalled function won't crash startup—whereas a `SyntaxError` anywhere in the file aborts compilation before line 1 ever runs:
 
 ::code-wrapper{language="python"}
 ```python
 def never_called():
-    return 1 + "2"       # bug, but no error — this line never runs
+    return 1 + "2"  # latent TypeError, but never executed
 
-print("still works")     # prints fine
-
-# def broken(:          # a SyntaxError anywhere stops the WHOLE file, even line 1
+print("App started cleanly!")  # runs without issue
 ```
 ::
 
 ### Implementation Landscape
 
-| Implementation | Engine | Use Case |
+| Implementation | Engine | Best Use Case |
 |---|---|---|
-| **CPython** | C interpreter (3.13+ has an experimental JIT and a free-threaded build) | Default — the reference implementation. All examples here target CPython 3.11+. |
-| **PyPy** | JIT compiler, often 4–10× faster on long pure-Python loops | CPU-bound code without heavy C-extension dependencies. |
-| **MicroPython** | Small interpreter for microcontrollers | ESP32, Raspberry Pi Pico — reduced stdlib. |
+| **CPython** | C bytecode VM (3.13+ adds experimental JIT & free-threading) | Default reference runtime; fastest C/Rust extension ecosystem (`numpy`, `pydantic`). |
+| **PyPy** | Tracing JIT compiler (often 4–10× faster on pure-Python loops) | Long-running, CPU-heavy pure-Python services without C-API bottlenecks. |
+| **MicroPython** | Compact bytecode VM for microcontrollers | Embedded hardware (ESP32, RP2040) with kilobytes of RAM. |
 
-### The GIL — one thread runs Python bytecode at a time
+### The GIL: One Thread Runs Python Bytecode at a Time
 
-In the standard CPython build, the **Global Interpreter Lock (GIL)** lets only one thread run Python bytecode at any moment. Threads still help when you wait for I/O (network, disk), because the GIL is released while waiting. They do **not** help for pure-Python math.
+In standard CPython builds, the **Global Interpreter Lock (GIL)** ensures only one OS thread executes Python bytecode at a time. Threads still speed up **I/O-bound** work (HTTP calls, database queries) because CPython releases the GIL while waiting on OS sockets, but threads will **not** parallelize pure-Python CPU math:
 
 ::code-wrapper{language="python"}
 ```python
 import threading, time
 
-def work():
-    sum(i * i for i in range(5_000_000))
+def burn(): sum(i * i for i in range(3_000_000))
 
-t0 = time.perf_counter()
-work(); work()
-print(f"sequential: {time.perf_counter() - t0:.2f}s")
-
-t0 = time.perf_counter()
-ts = [threading.Thread(target=work) for _ in range(2)]
+t0 = time.perf_counter(); burn(); burn()
+t1 = time.perf_counter()
+ts = [threading.Thread(target=burn) for _ in range(2)]
 for t in ts: t.start()
 for t in ts: t.join()
-print(f"2 threads:  {time.perf_counter() - t0:.2f}s")   # about the SAME — not 2× faster
+print(f"seq={t1 - t0:.2f}s | 2-threads={time.perf_counter() - t1:.2f}s")
 ```
 ::
 
-Use `multiprocessing` for CPU-bound parallel work (chapter 21). Python 3.13+ also has an optional **free-threaded** build (`python3.13t`) without the GIL.
+Both timings finish roughly equal. For CPU-bound parallelism, pros use `multiprocessing` (separate processes, separate GILs — Chapter 21), C/Rust extensions that release the GIL, or Python 3.13+'s experimental free-threaded build (`python3.13t`).
 
 ## Environment Setup
 
-Never develop with the system Python. macOS and Linux distros ship an old version that OS tools depend on.
+Never install project packages into your OS system Python—macOS and Linux system tools rely on it. Modern pros use `uv` (a fast all-in-one Python and virtualenv manager):
 
-::code-wrapper{language="bash" filename="setup.sh"}
+::code-wrapper{language="bash"}
 ```bash
-# Option A: uv (recommended) — installs Python AND manages venvs
 curl -LsSf https://astral.sh/uv/install.sh | sh
 uv python install 3.12
 uv venv .venv
 source .venv/bin/activate
+```
+::
 
-# Option B: pyenv + venv (traditional)
-curl https://pyenv.run | bash
-pyenv install 3.12
-pyenv local 3.12              # writes .python-version in this folder
+If your team uses traditional `pyenv` + standard library `venv`, the workflow is:
+
+::code-wrapper{language="bash"}
+```bash
+pyenv install 3.12 && pyenv local 3.12
 python -m venv .venv
 source .venv/bin/activate
 ```
 ::
 
-Check that you use the Python you think you use:
+Always verify your active interpreter before installing dependencies:
 
 ::code-wrapper{language="bash"}
 ```bash
-which python                                       # must be inside .venv/bin/
-python -c "import sys; print(sys.executable)"      # the real interpreter path
-python -c "import sys; print(sys.prefix != sys.base_prefix)"   # True → inside a venv
+python -c "import sys; print(sys.executable, sys.prefix != sys.base_prefix)"
+python -m pip install ruff pytest
 ```
 ::
 
-**Tricky**: `pip install x` and `python -m pip install x` can install into **different** Pythons if your `PATH` has more than one. `python -m pip` always uses the pip that belongs to that `python`.
+When `sys.prefix != sys.base_prefix` prints `True`, you are safely isolated inside a virtual environment.
 
-## The REPL
+## The REPL (Interactive Prompt)
 
-Python ships an interactive **Read-Eval-Print Loop**:
+Running `python` (or `ipython`) with no filename opens an interactive **Read-Eval-Print Loop**. At the prompt, bare expressions print their `repr()` (developer representation) and store the last non-`None` result in `_`:
 
 ::code-wrapper{language="python"}
 ```python
 >>> 2 + 2
 4
->>> _ * 10          # `_` holds the last printed result (REPL only)
+>>> _ * 10
 40
->>> "hi"            # the REPL shows repr() — with quotes
+>>> "hi"          # REPL displays repr() -> 'hi'
 'hi'
->>> print("hi")     # print() shows str() — no quotes
+>>> print("hi")   # print() writes str() -> hi (and returns None!)
 hi
->>> x = 5           # assignments print nothing
->>> None            # None prints nothing either
->>>
 ```
 ::
 
-**Tricky**: `print()` returns `None`. In the REPL that is hidden, but you can see it:
+Watch out for a classic beginner surprise: `print()` writes text to stdout as a side effect, then **returns `None`**:
 
 ::code-wrapper{language="python"}
 ```python
->>> result = print("hello")
-hello
->>> print(result)
-None
->>> print(print("a"))   # inner print runs first, outer prints its return value
-a
-None
+result = print("hello")  # prints: hello
+print(result)            # prints: None
 ```
 ::
 
-`ipython` is a better REPL with colors, tab completion, `%timeit`, and `obj?` for help:
+## Running Scripts & the `__main__` Guard
 
-::code-wrapper{language="python"}
-```python
-In [1]: %timeit sum(range(1000))
-6.53 µs ± 45.1 ns per loop (mean ± std. dev. of 7 runs, 100000 loops each)
-
-In [2]: len?          # shows the docstring
-```
-::
-
-## Running Scripts
-
-::code-wrapper{language="python" filename="hello.py"}
-```python
-import sys
-
-print("Hello, World!")
-print(__name__)     # '__main__' when run directly
-print(sys.argv)     # ['hello.py', 'a', 'b'] for: python hello.py a b
-```
-::
+You can execute code directly as a file, inline via `-c`, or interactively after a script finishes via `-i`:
 
 ::code-wrapper{language="bash"}
 ```bash
-python hello.py a b
-python -c "print(1 + 1)"       # run one line without a file
-python -i hello.py             # run, then stay in the REPL with its variables
+python hello.py arg1 arg2
+python -c "import sys; print(sys.version_info[:2])"
+python -i hello.py
 ```
 ::
 
-### The `__name__ == "__main__"` guard
+Every Python module has a built-in `__name__` variable. When run directly (`python tools.py`), `__name__` is `"__main__"`. When imported (`import tools`), `__name__` is `"tools"`.
 
-::code-wrapper{language="python" filename="tools.py"}
+❌ **Naive** (top-level code runs as an unwanted side effect on every `import`):
+
+::code-wrapper{language="python"}
 ```python
 def greet(name):
     return f"Hi {name}"
 
-print("tools loaded")          # runs on EVERY import — usually a mistake
-
-if __name__ == "__main__":     # runs ONLY with: python tools.py
-    print(greet("Ada"))
+print(greet("Ada"))  # fires even when a test file runs `import tools`!
 ```
 ::
+
+✅ **Pro** (guard entry-point code with `if __name__ == "__main__":`):
 
 ::code-wrapper{language="python"}
 ```python
-import tools        # prints "tools loaded"  (but NOT "Hi Ada")
-import tools        # prints nothing — modules run only once per process, then cached
+def greet(name):
+    return f"Hi {name}"
+
+if __name__ == "__main__":
+    print(greet("Ada"))  # runs ONLY when executed directly
 ```
 ::
 
-### Shebang and executable scripts
+Note that Python executes an imported module's top-level statements **only once per process**, caching the module object in `sys.modules`. Subsequent `import tools` statements reuse the cached module instantly.
 
-::code-wrapper{language="python" filename="greet.py"}
-```python
-#!/usr/bin/env python3
-print("Hello from an executable script!")
-```
-::
+## `.py` vs `.pyc` Bytecode Cache
 
-::code-wrapper{language="bash"}
-```bash
-chmod +x greet.py
-./greet.py
-```
-::
-
-## `.py` vs `.pyc`
-
-- CPython caches compiled bytecode of **imported** modules in `__pycache__/module.cpython-312.pyc`.
-- The next import skips the compile step if the source did not change.
-- The script you run directly (`python main.py`) is **not** cached — only modules it imports.
-- `.pyc` files only skip *compiling*. They do not make the code run faster.
+When you `import mymod`, CPython caches its compiled bytecode in `__pycache__/mymod.cpython-312.pyc` so future startups skip parsing and compiling if `mymod.py` hasn't changed:
 
 ::code-wrapper{language="bash"}
 ```bash
 echo 'X = 1' > mymod.py
-python main.py          # main.py does: import mymod
-ls __pycache__/
-# mymod.cpython-312.pyc        ← no main.cpython-312.pyc!
+python -c "import mymod"
+ls __pycache__/   # -> mymod.cpython-312.pyc
 ```
 ::
 
-## Speed: Python loop vs built-in
+Two key nuances pros know:
+- **Only imported modules are cached**: The top-level entry script (`python main.py`) is recompiled on every run, which is why entry scripts should stay thin.
+- **Startup speed, not runtime speed**: `.pyc` files only skip compilation—the VM executes the exact same bytecode instructions at the exact same speed.
 
-The same work can be 10× faster if the loop runs in C instead of in bytecode:
+## Performance Mental Model: Bytecode Loop vs. C Built-in
+
+Each iteration of a Python `for` loop pays VM dispatch and reference-counting overhead. Built-in functions like `sum()`, `min()`, `max()`, and `any()` run their loop directly in compiled C:
 
 ::code-wrapper{language="python"}
 ```python
 import time
-
-N = 5_000_000
+N = 3_000_000
 
 t0 = time.perf_counter()
 total = 0
-for i in range(N):       # N bytecode loops
-    total += i
-print(f"for loop: {time.perf_counter() - t0:.3f}s")
-
-t0 = time.perf_counter()
-total = sum(range(N))    # one C call, loop runs in C
-print(f"sum():    {time.perf_counter() - t0:.3f}s")   # several times faster
+for i in range(N): total += i
+t1 = time.perf_counter()
+fast = sum(range(N))
+print(f"bytecode loop: {t1 - t0:.3f}s | C sum(): {time.perf_counter() - t1:.3f}s")
 ```
 ::
 
-**Rule**: prefer built-ins (`sum`, `min`, `max`, `any`, `all`, `sorted`, `"".join`) over hand-written loops.
+Delegating tight loops to C-backed built-ins routinely delivers a **5×–15× speedup** with cleaner code.
 
-## Project Structure Conventions
+## Standard Project Layout
 
-::code-wrapper{language="bash"}
-```bash
+Modern Python projects separate package code inside `src/` and declare metadata in `pyproject.toml` (covered in depth in Chapter 25):
+
+::code-wrapper{language="shell"}
+```shell
 my-project/
-├── pyproject.toml       # project metadata + dependencies (ch. 25)
-├── README.md
-├── src/
-│   └── my_project/
-│       ├── __init__.py
-│       └── main.py
-├── tests/
-│   └── test_main.py
-└── .python-version      # pinned Python version
+├── pyproject.toml
+├── .python-version
+├── src/my_project/
+│   ├── __init__.py
+│   └── main.py
+└── tests/
+    └── test_main.py
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Debug** — `python -i script.py` runs the script, then opens a REPL with all its variables still alive.
-- **Debug** — `breakpoint()` anywhere in code opens the `pdb` debugger at that line. No import needed.
-- **Tooling** — `python -m http.server 8000` serves the current folder over HTTP in one command.
-- **Safety** — `python -m pip` instead of `pip` guarantees you install into the Python you run.
-- **Idiom** — `python -c "import sys; print(sys.version)"` is the fastest way to check the version in CI.
-- **Cleanup** — `__pycache__/` is safe to delete at any time. Add it to `.gitignore`.
+- **Debug**: Run `python -i script.py` to drop straight into an interactive REPL the moment your script finishes (or crashes), with every variable still alive to inspect.
+- **Debug**: Drop `breakpoint()` on any line to pause execution in the interactive `pdb` debugger—no `import pdb` needed.
+- **Safety**: Always invoke `python -m pip` (or `uv pip`) instead of bare `pip` so packages never land in the wrong interpreter.
+- **Tooling**: Need to preview static files fast? Run `python -m http.server 8000` in any directory.
+- **Cleanup**: `__pycache__/` folders are pure build artifacts—add `__pycache__/` and `*.py[cod]` to `.gitignore` and delete them anytime.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Portability** — `python` may not exist, or may be Python 2, on older systems. Use `python3` in portable scripts.
-- **Shadowing** — a file named `random.py`, `json.py` or `email.py` in your folder hides the stdlib module. `import random` then imports *your* file:
+- **Shadowing stdlib modules**: Naming a scratch script `random.py`, `json.py`, or `http.py` shadows Python's standard library because the script's directory sits at `sys.path[0]`:
 
-::code-wrapper{language="python" filename="random.py"}
+::code-wrapper{language="python"}
 ```python
+# Inside a file mistakenly named random.py:
 import random
-print(random.randint(1, 6))
-# AttributeError: module 'random' has no attribute 'randint'
-# (consider renaming '.../random.py' since it has the same name as the
-#  standard library module ...)          ← it imported ITSELF (3.13+ message)
+print(random.randint(1, 6))  # AttributeError: module 'random' imported itself!
 ```
 ::
 
-- **Syntax** — mixing tabs and spaces gives `TabError`, even if the editor shows them the same. Use spaces only.
-- **REPL only** — `_` (last result) works only at the interactive prompt, not inside scripts.
-- **Imports** — `python app/main.py` puts `app/` on `sys.path`; `python -m app.main` puts the *current folder* on `sys.path`. This difference breaks imports (chapter 17).
-- **Version** — `sys.version_info >= (3, 11)` works because tuples compare item by item. `sys.version >= "3.9"` is a string compare and is **wrong**: `"3.10" >= "3.9"` is `False`.
+- **Script path vs. module path**: `python app/main.py` puts `app/` on `sys.path[0]`, whereas `python -m app.main` puts your current working directory on `sys.path[0]`. Always launch multi-file packages via `python -m`.
+- **Version comparisons**: Never compare `sys.version` as a string (`"3.10" >= "3.9"` is `False` lexicographically!). Always compare tuples: `sys.version_info >= (3, 11)`.
+- **REPL-only `_`**: The automatic `_` last-result variable only exists in the interactive REPL. Inside a `.py` file, `_` is just an ordinary variable name used by convention for throwaway values.
+- **Portability**: On Linux/macOS outside an activated venv, `python` may not exist while `python3` does. Use `#!/usr/bin/env python3` in executable shebangs.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-This script "sometimes" fails with `ModuleNotFoundError`. Why?
+Given `src/app/__init__.py`, `src/app/utils.py`, and `src/app/main.py` (which contains `from app.utils import helper`), why does this command fail with `ModuleNotFoundError: No module named 'app'`?
 
 ::code-wrapper{language="bash"}
 ```bash
-# project/
-#   src/
-#     app/
-#       __init__.py
-#       main.py      # does: from app.utils import helper
-#       utils.py
-
 cd project/src/app
 python main.py
 ```
@@ -355,9 +291,9 @@ python main.py
 <details>
 <summary>Answer</summary>
 
-`python main.py` puts the script's own folder (`app/`) at `sys.path[0]`. Python then looks for a package `app` *inside* `app/`, and it does not exist.
+Running `python main.py` places `main.py`'s own directory (`project/src/app`) at `sys.path[0]`. When Python executes `from app.utils import helper`, it searches for an `app/` folder *inside* `project/src/app/`—which doesn't exist.
 
-Fix: run it as a module from `src/`:
+Run the package as a module from `project/src` instead so `src/` is on `sys.path`:
 
 ::code-wrapper{language="bash"}
 ```bash
@@ -366,40 +302,4 @@ python -m app.main
 ```
 ::
 
-Now `src/` is on `sys.path`, so `app` is found as a top-level package.
-
 </details>
-
-## 🧠 Quick Quiz
-
-What does this print?
-
-::code-wrapper{language="python"}
-```python
-x = print("A"), print("B")
-print(x)
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-::code-wrapper{language="bash"}
-```bash
-A
-B
-(None, None)
-```
-::
-
-The comma makes a tuple. Both `print` calls run left to right, and each returns `None`.
-
-</details>
-
-## Key Takeaways
-
-- CPython compiles source to bytecode, then runs it in a VM. Type errors appear only when a line runs.
-- Imported modules are cached as `.pyc` in `__pycache__/`; the main script is not.
-- Use `uv` or `pyenv` plus a venv per project. Use `python -m pip`.
-- The GIL stops threads from speeding up CPU-bound pure Python code.
-- How you start a script (`python file.py` vs `python -m pkg.mod`) changes `sys.path` and can break imports.

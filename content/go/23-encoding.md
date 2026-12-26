@@ -7,7 +7,9 @@ tags: ["encoding"]
 
 # 23 — Encoding: JSON, CSV, gob
 
-**Practice goal** · Produce an empty array for zero API results.
+Serialization sits on the outer boundary of every Go service, translating strongly typed structs into wire formats like JSON, CSV, or compact binary `gob` streams. That boundary is full of subtle mismatches: JSON lacks 64-bit integers, treats `null` differently from `[]`, and blurs "field omitted" with "field set to `0`". Under the hood, Go's `encoding/*` packages inspect exported struct fields and backtick metadata tags via cached type reflection encoders, streaming directly over `io.Reader` and `io.Writer` pipelines.
+
+**Practice goal** · Serialize and parse API payloads without silent precision loss, zero-value drops, or `null` slice surprises.
 
 ## Quick prediction
 
@@ -22,360 +24,211 @@ b, _ := json.Marshal([]int(nil)); fmt.Println(string(b))
 <details>
 <summary>Check your reasoning</summary>
 
-Prints null. Initialize an empty slice to encode an empty array.
+Prints `null`, not `[]`! `encoding/json` serializes a `nil` slice as JSON `null` and a non-nil zero-length slice (`[]int{}` or `make([]int, 0)`) as `[]`. Always initialize API response slices (`items := []Item{}`) when frontend clients expect an array.
 
 </details>
 
-## JSON — Struct Tags and `omitempty`
+## JSON Struct Tags: `omitempty` vs `omitzero` (Go 1.24+)
+
+Struct tags control how **exported** fields serialize (unexported fields are always invisible to `encoding/json`):
+
+| Tag / Type Pattern | Behavior on Zero Value | Best Used For |
+|---|---|---|
+| `` `json:"count"` `` | Always serialized (`"count":0`) | Required response fields |
+| `` `json:"email,omitempty"` `` | Omitted for `""`, `0`, `false`, `nil`, `len==0` (NOT `time.Time{}`!) | Strings, slices, maps where empty == absent |
+| `` `json:"born_at,omitzero"` `` (Go 1.24+) | Omitted for **any** zero value or `IsZero() == true` | `time.Time`, structs, custom value types |
+| `*int` with `omitempty`/`omitzero` | `nil` → omitted; `&0` → `"count":0` | PATCH payloads & nullable scalars where `0`/`false` is meaningful |
+| `` `json:"-"` `` | Always ignored (`json:"-,"` encodes literal key `"-"`) | Secrets, password hashes, internal caches |
+| `` `json:"id,string"` `` | Wraps scalar in JSON quotes (`"id":"9007199254740993"`) | 64-bit Snowflake IDs consumed by JavaScript clients |
+
+**❌ Naive `omitempty` (Drops Valid `0` and Keeps Zero `time.Time`)**
 
 ::code-wrapper{language="go"}
 ```go
-type User struct {
-	// JSON tags control serialization:
-	ID       int64  `json:"id"`                          // serialize as "id"
-	Name     string `json:"name" validate:"required"`   // multiple tags
-	Email    string `json:"email,omitempty"`             // omit if zero value
-	Password string `json:"-"`                           // never serialize
-	Age      *int   `json:"age,omitempty"`              // *int: nil=omit, 0=include
-	CreatedAt time.Time `json:"created_at"`              // snake_case in JSON
+type PatchReq struct {
+	Retries   int       `json:"retries,omitempty"`    // ❌ Retries: 0 is silently dropped!
+	ExpiresAt time.Time `json:"expires_at,omitempty"` // ❌ emits "0001-01-01T00:00:00Z"!
 }
 ```
 ::
 
-::code-wrapper{language="go"}
-```go
-// ─── omitempty traps ───
-type Response struct {
-	Count int    `json:"count,omitempty"`   // 0 → omitted (but 0 may be valid!)
-	Items []int  `json:"items,omitempty"`    // nil/empty → omitted
-	Name  string `json:"name,omitempty"`     // "" → omitted
-	Done  bool   `json:"done,omitempty"`     // false → omitted
-}
-
-r := Response{Count: 0, Items: []int{}}
-data, _ := json.Marshal(r)
-// {"items":[]}  — Count and Name omitted (zero values), Items included (non-nil empty)
-// ⚠️ Count=0 was omitted — but 0 might be a valid count!
-
-// ✅ Fix: use *int for fields where 0 is a valid value:
-type FixedResponse struct {
-	Count *int `json:"count,omitempty"`  // nil → omitted, 0 → "count":0
-}
-c := 0
-fr := FixedResponse{Count: &c}
-data, _ = json.Marshal(fr)
-// {"count":0}  — 0 is included because *int is non-nil
-```
-::
-
-## JSON — Streaming with `json.Encoder`/`Decoder`
+**✅ Pro Fix (Pointer for Tri-State Scalar + `omitzero` for Structs/`time.Time`)**
 
 ::code-wrapper{language="go"}
 ```go
-// ─── Encoder — streaming write (NDJSON, log files) ───
-func writeNDJSON(path string, records []User) error {
-	f, err := os.Create(path)
-	if err != nil { return err }
-	defer f.Close()
-
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")  // pretty-print (optional, don't use for NDJSON)
-	for _, r := range records {
-		if err := enc.Encode(r); err != nil {  // one JSON object per line
-			return err
-		}
-	}
-	return nil
+type PatchReq struct {
+	Retries   *int      `json:"retries,omitzero"`    // nil = omit, new(0) = "retries":0
+	ExpiresAt time.Time `json:"expires_at,omitzero"` // Go 1.24+: calls ExpiresAt.IsZero()!
 }
 ```
 ::
 
+**Why**: `omitempty` checks reflection emptiness (which treats all structs like `time.Time` as non-empty!), whereas Go 1.24's `omitzero` checks `v == zero` and `IsZero() bool`, and `*int` separates `nil` (unset) from `0` (set to zero).
+
+## The `float64` Precision Trap (> $2^{53}$)
+
+Unmarshaling JSON numbers into `any` (`map[string]any`) converts every number to IEEE-754 `float64`, silently corrupting integers above $2^{53}$ (`9,007,199,254,740,992`):
+
+**❌ Naive Untyped Unmarshal (Silent ID Corruption)**
+
 ::code-wrapper{language="go"}
 ```go
-// ─── Decoder — streaming read (HTTP bodies, large files) ───
-func decodeStream(r io.Reader) error {
-	dec := json.NewDecoder(r)
-	for {
-		var u User
-		if err := dec.Decode(&u); err != nil {
-			if err == io.EOF { break }
-			return err
-		}
-		process(u)  // one record at a time — no full buffering
-	}
-	return nil
-}
+var m map[string]any
+_ = json.Unmarshal([]byte(`{"id": 1234567890123456789}`), &m)
+fmt.Println(int64(m["id"].(float64))) // 1234567890123456768 — CORRUPTED!
 ```
 ::
 
+**✅ Pro Fix (Typed `int64` Struct or `dec.UseNumber()`)**
+
 ::code-wrapper{language="go"}
 ```go
-// ─── DisallowUnknownFields — strict schema ───
-func strictDecode(r io.Reader, v any) error {
-	dec := json.NewDecoder(r)
-	dec.DisallowUnknownFields()  // error on unrecognized fields
-	return dec.Decode(v)
-}
-// Useful for API clients where the server shouldn't add fields silently.
+dec := json.NewDecoder(strings.NewReader(`{"id": 1234567890123456789}`))
+dec.UseNumber() // keeps raw digits as string-backed json.Number
+var m map[string]any
+_ = dec.Decode(&m)
+id, err := m["id"].(json.Number).Int64() // 1234567890123456789 — exact!
 ```
 ::
 
-## JSON — The `float64` Number Trap
+**Why**: `float64` only has 53 bits of mantissa precision; decoding directly into a typed `int64` struct field or enabling `UseNumber()` parses all 64 bits directly from the decimal digits.
+
+## Strict HTTP Decoding & Trailing-Junk Protection
+
+For HTTP request bodies, combine `http.MaxBytesReader`, `DisallowUnknownFields()`, and a second EOF check so malformed or oversized payloads fail explicitly:
 
 ::code-wrapper{language="go"}
 ```go
-// encoding/json decodes numbers as float64 by default.
-// This loses precision for large integers (> 2^53).
-
-func jsonNumberTrap() {
-	var v any
-	json.Unmarshal([]byte(`{"id": 12345678901234567890}`), &v)
-	m := v.(map[string]any)
-	id := m["id"].(float64)
-	fmt.Println(int64(id))  // 12345678901234567000 — WRONG (precision lost!)
-}
-
-// ✅ Fix 1: UseNumber — numbers become json.Number (string-backed)
-func jsonUseNumber() {
-	dec := json.NewDecoder(strings.NewReader(`{"id": 12345678901234567890}`))
-	dec.UseNumber()
-	var v any
-	dec.Decode(&v)
-	m := v.(map[string]any)
-	n := m["id"].(json.Number)  // json.Number is a string
-	id, _ := n.Int64()  // 12345678901234567890 — exact
-	fmt.Println(id)
-}
-
-// ✅ Fix 2: Unmarshal into a typed struct (best for known schemas)
-type Data struct {
-	ID int64 `json:"id"`  // unmarshal directly into int64 — exact
-}
-func jsonStruct() {
-	var d Data
-	json.Unmarshal([]byte(`{"id": 12345678901234567890}`), &d)
-	fmt.Println(d.ID)  // 12345678901234567890 — exact
-}
-```
-::
-
-## Custom Marshalers — `MarshalJSON`/`UnmarshalJSON`
-
-::code-wrapper{language="go"}
-```go
-// Implement json.Marshaler/Unmarshaler for custom serialization.
-
-type Money struct {
-	cents int64  // unexported — serialize as a string
-}
-
-func (m Money) MarshalJSON() ([]byte, error) {
-	// Serialize as "$12.34" string (not a number — avoids float precision issues):
-	s := fmt.Sprintf(`"$%d.%02d"`, m.cents/100, m.cents%100)
-	return []byte(s), nil
-}
-
-func (m *Money) UnmarshalJSON(data []byte) error {
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)) // 1 MiB cap
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		return err
 	}
-	// Parse "$12.34" → 1234 cents
-	parts := strings.Split(strings.TrimPrefix(s, "$"), ".")
-	if len(parts) != 2 { return errors.New("invalid money format") }
-	dollars, _ := strconv.ParseInt(parts[0], 10, 64)
-	cents, _ := strconv.ParseInt(parts[1], 10, 64)
-	m.cents = dollars*100 + cents
+	if dec.More() || dec.Decode(&struct{}{}) != io.EOF {
+		return errors.New("body must contain a single JSON value")
+	}
 	return nil
 }
-
-type Product struct {
-	Price Money `json:"price"`
-}
-p := Product{Price: Money{cents: 1234}}
-data, _ := json.Marshal(p)
-// {"price":"$12.34"}
 ```
 ::
 
-## JSON — Handling Null and Empty
+Why the second `Decode` check matters: `json.Decoder` is built for concatenated JSON streams (NDJSON), so a single `dec.Decode(dst)` happily ignores trailing garbage like `{"role":"user"}{"role":"admin"}` unless you verify `io.EOF`!
+
+## Custom Marshalers (`TextMarshaler` & `Marshaler`)
+
+For domain scalars like `Money` (stored in integer cents to avoid float rounding) or enums, implementing `encoding.TextMarshaler` / `TextUnmarshaler` works automatically across JSON (including as **JSON map keys**!), XML, and flags:
 
 ::code-wrapper{language="go"}
 ```go
-type Nullable struct {
-	// *string: nil → "null", "" → `""`, "x" → `"x"`
-	Optional *string `json:"optional"`
+type Cents int64
 
-	// []string: nil → "null", []string{} → "[]"
-	Tags []string `json:"tags"`
-
-	// string: "" → `""` (always present unless omitempty)
-	Name string `json:"name"`
+func (c Cents) MarshalText() ([]byte, error) {
+	neg := ""; if c < 0 { neg = "-"; c = -c }
+	return fmt.Appendf(nil, "%s%d.%02d", neg, c/100, c%100), nil
 }
 
-func nullDemo() {
-	// nil pointer and nil slice → "null":
-	n1 := Nullable{}
-	data, _ := json.Marshal(n1)
-	// {"optional":null,"tags":null,"name":""}
-
-	// Non-nil empty slice → "[]":
-	n2 := Nullable{Tags: []string{}}
-	data, _ = json.Marshal(n2)
-	// {"optional":null,"tags":[],"name":""}
-
-	// Non-nil pointer → the string value:
-	s := ""
-	n3 := Nullable{Optional: &s}
-	data, _ = json.Marshal(n3)
-	// {"optional":"","tags":null,"name":""}
-}
-
-// For APIs: distinguish "field absent" (null) from "field is empty" ("")
-// Use *string (null = absent, "" = explicitly empty).
-```
-::
-
-## CSV — Streaming Read/Write
-
-::code-wrapper{language="go"}
-```go
-import "encoding/csv"
-
-func readCSV(path string) ([][]string, error) {
-	f, err := os.Open(path)
-	if err != nil { return nil, err }
-	defer f.Close()
-
-	r := csv.NewReader(f)
-	r.FieldsPerRecord = -1  // allow variable columns per row
-	// r.Comma = ';'  // change delimiter (default is comma)
-
-	records, err := r.ReadAll()  // reads all into memory
-	// For large files, read one at a time:
-	// for { record, err := r.Read(); if err == io.EOF { break }; ... }
-	return records, err
-}
-
-func writeCSV(path string, records [][]string) error {
-	f, err := os.Create(path)
+func (c *Cents) UnmarshalText(b []byte) error {
+	f, err := strconv.ParseFloat(string(b), 64) // or exact fixed-point split
 	if err != nil { return err }
-	defer f.Close()
+	*c = Cents(math.Round(f * 100))
+	return nil
+}
+```
+::
 
-	w := csv.NewWriter(f)
-	defer w.Flush()  // ⚠️ must Flush to write buffered data
+Notice the receiver split: **value receiver** `(c Cents) MarshalText` so both `Cents` and `*Cents` serialize cleanly, and **pointer receiver** `(c *Cents) UnmarshalText` so decoding mutates the target.
 
-	for _, record := range records {
-		if err := w.Write(record); err != nil {
+## CSV Streaming & The `Flush` Error Trap
+
+`csv.Writer` wraps an internal `bufio.Writer` — calling `defer w.Flush()` alone silently discards disk-full errors! Always check `w.Error()` after `w.Flush()`:
+
+::code-wrapper{language="go"}
+```go
+func writeCSV(out io.Writer, rows [][]string) error {
+	w := csv.NewWriter(out)
+	for _, row := range rows {
+		if err := w.Write(row); err != nil {
 			return err
 		}
 	}
-	return w.Flush()  // ✅ check Flush error (defer discards it)
+	w.Flush()
+	return w.Error() // returns any I/O error encountered during Write or Flush
 }
 ```
 ::
 
-## `gob` — Go-to-Go Binary Serialization
+When reading huge CSV files, loop `rec, err := r.Read()` instead of `r.ReadAll()`, and optionally set `r.ReuseRecord = true` to reuse a single `[]string` backing slice across rows with zero per-row slice allocations.
+
+## `gob` — Stateful Go-to-Go Binary Streams
+
+`encoding/gob` transmits self-describing Go structs in compact binary form (great for internal caches or Go RPCs, not cross-language APIs). A `gob.Encoder` writes each type's schema **once per stream**, so reuse one encoder across records instead of creating a new encoder per item:
 
 ::code-wrapper{language="go"}
 ```go
-// gob is Go's binary encoding — faster and smaller than JSON for Go types.
-// Only works between Go programs (not cross-language).
-
-type CacheEntry struct {
-	Key   string
-	Value []byte
-	Expiry time.Time
-}
-
-func gobEncode(entries []CacheEntry) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	for _, e := range entries {
-		if err := enc.Encode(e); err != nil {
-			return nil, err
-		}
+func encodeBatch(w io.Writer, items []CacheEntry) error {
+	enc := gob.NewEncoder(w) // sends CacheEntry type descriptor once on first Encode
+	for _, it := range items {
+		if err := enc.Encode(it); err != nil { return err }
 	}
-	return buf.Bytes(), nil
+	return nil
 }
-
-func gobDecode(data []byte) ([]CacheEntry, error) {
-	dec := gob.NewDecoder(bytes.NewReader(data))
-	var entries []CacheEntry
-	for {
-		var e CacheEntry
-		if err := dec.Decode(&e); err != nil {
-			if err == io.EOF { break }
-			return nil, err
-		}
-		entries = append(entries, e)
-	}
-	return entries, nil
-}
-
-// ⚠️ gob requires types to be registered if using interfaces:
-// gob.Register(MyType{})
-// Without registration, decoding an interface value panics.
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `*int`/`*string` for fields where zero value is valid — `omitempty` omits zero values, which drops valid 0/""/false. `*int` lets nil=omit, 0=include.
-- **Idiom**: use `json.Decoder` for streaming (HTTP bodies, large files) — `json.Unmarshal` buffers everything. `Decoder.Decode` reads one value at a time.
-- **Idiom**: use `DisallowUnknownFields()` for strict API contracts — catches typos in JSON field names (client sends "usrname" instead of "username" → error, not silent ignore).
-- **Idiom**: use `UseNumber()` when decoding into `any` and you need integer precision — `json.Number` is string-backed, preserving exact values. For known schemas, use typed structs.
-- **Idiom**: implement `MarshalJSON`/`UnmarshalJSON` for custom serialization (Money as string, timestamps in a specific format, redacted fields). This is cleaner than post-processing the JSON.
-- **Safety**: `csv.Writer.Flush()` can fail — don't rely on `defer w.Flush()` (error discarded). Call `w.Flush()` explicitly and check the error.
+- **Idiom**: Use `omitzero` (Go 1.24+) instead of `omitempty` for `time.Time`, UUID structs, and custom value types with an `IsZero() bool` method.
+- **Idiom**: Prefer `encoding.TextMarshaler` / `TextUnmarshaler` over `json.Marshaler` for string-like custom types — `encoding/json` uses it automatically *and* allows the type to serve as a `map[MyType]V` JSON key!
+- **Performance**: Set `r.ReuseRecord = true` on `csv.Reader` when streaming million-row CSVs (just don't retain the returned `[]string` slice past the next `Read()`).
+- **Idiom**: Add `,string` (`json:"id,string"`) to 64-bit integer IDs exposed to browser/JavaScript frontends where `JSON.parse` uses 53-bit `Number` floats.
+- **Forward-look**: Go 1.25+ ships experimental `encoding/json/v2` (`GOEXPERIMENT=jsonv2`), which makes `nil` slices serialize as `[]` by default and upgrades case matching to strict exact match!
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`omitempty` omits valid zero values**: `Count int` with `omitempty` → `0` is omitted. If 0 is valid, use `*int`.
-- **nil slice → "null", empty slice → "[]"**: `var s []int` → `null`; `[]int{}` → `[]`. APIs may treat these differently — be deliberate.
-- **`json.Unmarshal` into `any` makes numbers `float64`**: asserting to `int` panics. Use `UseNumber` or typed structs.
-- **Unknown JSON fields are ignored by default**: `DisallowUnknownFields()` makes it an error. Without it, a typo in a field name is silently ignored (data lost).
-- **`time.Time` is serialized as RFC3339 by default**: `{"created_at":"2024-03-15T14:30:00Z"}`. Parse with `time.Parse(time.RFC3339, ...)`.
-- **`gob` requires type registration for interfaces**: `gob.Register(MyType{})` before encoding/decoding interface values. Without it, decode panics.
-- **`csv.Writer` must be flushed**: `defer w.Flush()` discards the error. Call `w.Flush()` explicitly and check the return.
-- **Large JSON → `json.Unmarshal` allocates everything**: for large responses, use `json.Decoder` to stream-record by record.
-- **`json.Marshal` panics on cyclic structures**: a struct that references itself (directly or via a cycle) causes an infinite loop in `Marshal` → stack overflow.
+- **Gotcha (Pointer receiver on `MarshalJSON`)**: Defining `func (m *Money) MarshalJSON()` on a **pointer receiver** means a non-pointer struct field `Price Money` serialized by value (`json.Marshal(product)`) will **not** satisfy `json.Marshaler` and will serialize as `{}`! Always put `MarshalJSON` / `MarshalText` on a **value receiver**.
+- **Gotcha (Infinite recursion inside `MarshalJSON`)**: Calling `json.Marshal(m)` inside `(m MyStruct) MarshalJSON()` calls `MarshalJSON()` again recursively until the goroutine stack overflows! Define a local alias type `type alias MyStruct; return json.Marshal(alias(m))` to strip methods when delegating.
+- **Gotcha (`[]byte` encodes as Base64)**: `encoding/json` serializes `[]byte` fields as Base64 strings (`"aGVsbG8="`), whereas `[N]byte` or `[]uint16` serializes as a JSON number array `[104,101,...]`. Use `json.RawMessage` when embedding pre-encoded raw JSON bytes!
+- **Gotcha (`json.Encoder.Encode` appends `\n`)**: `enc.Encode(v)` appends a trailing newline character (`\n`), while `json.Marshal(v)` does not — keep this in mind when computing HMAC signatures over encoded JSON payloads.
+- **Gotcha (Unexported struct fields silently ignored)**: `type User struct { id int ` + "`json:\"id\"`" + ` }` marshals to `{}` and unmarshals to `0` with **zero compiler or runtime errors** because `id` starts with a lowercase letter.
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+Why does `json.Marshal(Order{Total: Money{1999}})` output `{"total":{}}` instead of `{"total":"$19.99"}`?
 
 ::code-wrapper{language="go"}
 ```go
-type T struct {
-	A int    `json:"a"`
-	B string `json:"b,omitempty"`
-	C *int   `json:"c,omitempty"`
+type Money struct{ cents int64 }
+
+func (m *Money) MarshalJSON() ([]byte, error) {
+	return fmt.Appendf(nil, `"$%d.%02d"`, m.cents/100, m.cents%100), nil
 }
 
-t := T{A: 0, B: "", C: nil}
-data, _ := json.Marshal(t)
+type Order struct {
+	Total Money `json:"total"`
+}
 ```
 ::
 
-What's the JSON output?
-::
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="json"}
-```json
-{"a":0}
+`MarshalJSON` was defined on a **pointer receiver** `(m *Money)`, and `json.Marshal(Order{...})` passed `Order` **by value**!
+
+Because a non-addressable value `Order{...}.Total` has type `Money` (whose method set does NOT include pointer-receiver methods), `encoding/json` sees that `Money` does not implement `json.Marshaler`, falls back to struct reflection, sees only the unexported `cents` field, and emits `{}`!
+
+Always define `MarshalJSON` (and `MarshalText`) on a **value receiver** so both `Money` and `*Money` implement the interface:
+
+::code-wrapper{language="go"}
+```go
+func (m Money) MarshalJSON() ([]byte, error) {
+	return fmt.Appendf(nil, `"$%d.%02d"`, m.cents/100, m.cents%100), nil
+}
 ```
 ::
-
-- `A` → `"a":0` — no `omitempty`, always included.
-- `B` → omitted — `omitempty` + zero value (`""`).
-- `C` → omitted — `omitempty` + nil pointer.
-
-So only `A` appears.
-
-If you wanted to include `B` even when empty, remove `omitempty`. If you wanted to include `C` with a value, set `C` to a non-nil pointer: `c := 0; t.C = &c` → `"c":0`.
 
 </details>
 
 ## 📚 What's Next
 
-→ [24 — Time & Dates](/go/24-time-and-dates) — monotonic clock, the reference time format, time zones, and the `==` vs `Equal` trap.
+→ [24 — Time & Dates](/go/24-time-and-dates) — monotonic vs wall clocks, the `2006-01-02` reference layout, time zones, and the `==` vs `Equal` trap.

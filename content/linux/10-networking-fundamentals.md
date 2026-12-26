@@ -7,327 +7,186 @@ tags: ["networking", "fundamentals"]
 
 # 10 — Networking Fundamentals
 
-**Practice goal** · Compare IPv4 and IPv6 localhost resolution.
+Every network failure on Linux boils down to one of four layers: **Link/Interface (`ip link`/`ip addr`) → Routing (`ip route`) → Name Resolution (NSS + DNS) → Socket/Firewall (`ss` + `nftables`/UFW)**. Pros never guess "the network is flaky" — they isolate the exact layer where a packet drops, distinguish instant `Connection refused` (`RST`) from hanging `Connection timed out` (`DROP`), and verify listening bind addresses (`127.0.0.1` vs `0.0.0.0`).
+
+**Practice goal** · Observe how NSS resolves dual-stack (`IPv6` vs `IPv4`) hostnames differently from raw DNS tools.
 
 ## Quick prediction
 
-What happens here, and why?
+Your Node/Go server binds purely to `127.0.0.1:3000`, yet `curl http://localhost:3000` fails intermittently or falls back after a delay. What does this command reveal?
 
 ::code-wrapper{language="bash"}
 ```bash
-getent hosts localhost
+getent ahosts localhost
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Can return IPv6 first. Test the address family your application actually uses.
+`getent ahosts` runs the exact glibc Name Service Switch (`NSS`) lookup your applications use, often returning IPv6 `::1` **first** ahead of `127.0.0.1`. If your service only bound IPv4 `127.0.0.1:3000`, clients trying `[::1]:3000` hit `ECONNREFUSED` before retrying IPv4 (or failing outright).
 
 </details>
 
-Networking is how your Linux box talks to other machines — via TCP/IP, DNS, HTTP, SSH. This chapter covers the network stack, interface configuration (`ip`), routing, DNS, sockets (`ss`), and the everyday tools (`curl`, `ssh`, `rsync`).
+## Interfaces & Routing (`iproute2`)
 
-## The TCP/IP Model
-
-::code-wrapper{language="bash"}
-```bash
-┌─────────────────────────────────────┐
-│  Application  (HTTP, SSH, DNS, ...)  │  ← your programs
-├─────────────────────────────────────┤
-│  Transport    (TCP / UDP)            │  ← ports, reliability
-├─────────────────────────────────────┤
-│  Internet     (IP)                   │  ← routing, IP addresses
-├─────────────────────────────────────┤
-│  Link         (Ethernet, Wi-Fi)      │  ← MAC addresses, switches
-└─────────────────────────────────────┘
-```
-::
-
-## Network Interfaces
+Forget deprecated `ifconfig` and `netstat` (from the 1990s `net-tools` package, which misses secondary CIDR addresses and namespaces). Modern Linux speaks `ip` and `ss`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: comprehensive network state in one command
-ip -br addr show              # brief (one line per interface: name, state, IP)
-ip route                      # routing table
-ss -tlnp                      # TCP listening + process
-
-# Legacy (deprecated but common):
-ifconfig                      # interfaces + IPs
-netstat -rn                   # routing table (use ip route instead)
+ip -br link                      # L2 interface state (UP, DOWN, LOWER_UP carrier)
+ip -br addr                      # L3 IPv4/IPv6 CIDR addresses per interface
+ip route                         # kernel routing table (default gateway + local subnets)
+ip route get 1.1.1.1             # exact egress interface + source IP chosen for 1.1.1.1!
 ```
 ::
 
-Interface names:
-- `eth0`, `enp3s0`, `ens33` — Ethernet (`en` = Ethernet, `p` = PCI bus, `s` = slot).
-- `wlan0`, `wlp2s0` — Wi-Fi.
-- `lo` — loopback (`127.0.0.1`).
-- `docker0`, `br-xxx` — Docker bridges.
+`ip route get <dest>` is a superpower on multi-homed hosts (VPN + Docker + eth0): it asks the kernel's routing engine which interface, gateway, and source IP a packet to `<dest>` will actually take.
 
-### Configuring (Temporary)
+Temporary `ip addr add` / `ip route add` commands vanish on reboot; persist configuration in `/etc/netplan/*.yaml` (Ubuntu — test safely with `sudo netplan try`, which auto-reverts in 120s if you lose SSH!) or `nmcli` (RHEL/Rocky).
+
+## Sockets & Listening Ports (`ss`)
+
+When a service isn't reachable, check **if** it is listening and **which IP** it bound to:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo ip link set eth0 up               # bring interface up
-sudo ip addr add 192.168.1.10/24 dev eth0   # add an IP
-sudo ip route add default via 192.168.1.1    # default gateway
-# These are TEMPORARY (lost on reboot). Persistent config is in:
-# /etc/netplan/ (Ubuntu), /etc/NetworkManager/ or nmcli (RHEL)
+sudo ss -tulpn                   # TCP/UDP (-tu), listening (-l), PID/process (-p), numeric (-n)
+ss -tan state time-wait | wc -l  # count sockets in TIME-WAIT
+ss -ti dst 10.0.1.25             # live TCP RTT, cwnd, and retransmits to a backend!
 ```
 ::
 
-### Ubuntu — Netplan
+| `Local Address:Port` in `ss -tlnp` | Who Can Connect? |
+|---|---|
+| `127.0.0.1:5432` or `[::1]:5432` | **Localhost only** — external packets to `eth0` are rejected! |
+| `10.0.1.15:5432` | Only traffic arriving for that specific private interface IP |
+| `0.0.0.0:80` or `*:80` / `[::]:80` | All IPv4 (and dual-stack IPv6 if `IPV6_V6ONLY=0`) interfaces |
 
-::code-wrapper{language="yaml"}
-```yaml
-# /etc/netplan/01-netcfg.yaml
-network:
-  version: 2
-  ethernets:
-    eth0:
-      dhcp4: true
-    eth1:
-      addresses: [192.168.1.10/24]
-      routes:
-        - to: default
-          via: 192.168.1.1
-      nameservers:
-        addresses: [8.8.8.8, 1.1.1.1]
-```
-::
+## DNS: `dig` vs `getent` vs `systemd-resolved`
+
+### ❌ Naive vs ✅ Pro: `dig` Bypasses `/etc/hosts` and NSS!
+
+A classic debugging trap occurs when `dig api.internal` returns `10.0.5.99`, yet `curl https://api.internal` hits `127.0.0.1`:
 
 ::code-wrapper{language="bash"}
 ```bash
-sudo netplan apply          # apply config
-sudo netplan try            # test (rolls back if you don't confirm in 120s)
+# ❌ NAIVE: dig speaks raw UDP/TCP port 53 to DNS — it completely ignores /etc/hosts & NSS!
+dig +short api.internal
+
+# ✅ PRO: test BOTH the OS resolver path (NSS) and the upstream DNS server
+getent ahosts api.internal       # follows /etc/nsswitch.conf (hosts: files resolve dns)
+resolvectl query api.internal    # inspects systemd-resolved cache + split-DNS routing
 ```
 ::
 
-## Routing
+Also never hand-edit `/etc/resolv.conf` if `ls -l /etc/resolv.conf` shows a symlink to `/run/systemd/resolve/stub-resolv.conf` (`127.0.0.53`) — `systemd-resolved` or `NetworkManager` will overwrite your edit on the next DHCP lease renewal.
+
+## HTTP Probing with `curl`
+
+Test endpoints, TLS handshakes, and origin servers (even before switching public DNS!) in single one-liners:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: diagnose "can't reach X"
-ip route                      # show routing table
-ip route get 8.8.8.8          # which route + interface for this destination?
-tracepath 8.8.8.8             # trace the path (no root needed)
-mtr 8.8.8.8                   # continuous traceroute (live)
+# Print HTTP status + DNS/Connect/TLS/TTFB timing breakdown without body noise
+curl -sS -o /dev/null -w "code=%{http_code} dns=%{time_namelookup}s tls=%{time_appconnect}s total=%{time_total}s\n" https://example.com
 
-# default route — where packets go if no other route matches (your gateway)
-# 192.168.1.0/24 dev eth0 — this subnet is directly on eth0 (no router)
+# Test a new server IP with full SNI + TLS cert validation BEFORE flipping DNS!
+curl -i --resolve app.example.com:443:203.0.113.50 https://app.example.com/healthz
 ```
 ::
 
-## DNS
+## SSH Bastions, Port Forwarding & `rsync`
+
+Reach private subnets cleanly without copying private keys onto bastion hosts (`ssh -J` proxies end-to-end encrypted SSH from your laptop):
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: full DNS diagnostic chain
-cat /etc/resolv.conf                # nameservers (often auto-generated)
-cat /etc/hosts                      # static overrides (checked BEFORE DNS)
-cat /etc/nsswitch.conf | grep hosts # order: files dns?
-dig example.com                     # full DNS query (A record)
-dig @8.8.8.8 example.com            # query a specific server
-getent hosts example.com            # via NSS (checks /etc/hosts, then DNS)
-
-# Edge Case: /etc/hosts overrides DNS
-# If /etc/hosts has "127.0.0.1 example.com", dig shows the real IP
-# but getent/curl/ping use 127.0.0.1 (hosts is checked first)
+ssh -J alice@bastion.example.com alice@10.0.2.15
+# Tunnel local 127.0.0.1:15432 safely through bastion to private RDS 10.0.3.9:5432
+ssh -N -L 127.0.0.1:15432:10.0.3.9:5432 alice@bastion.example.com
 ```
 ::
 
-### Edge Case: `resolv.conf` Is Often Auto-Generated
+### ❌ Naive vs ✅ Pro: `rsync` Trailing Slash & Dry-Run (`-n`)
+
+Prefer `rsync` over `scp` for resumable delta transfers, and memorize the **source trailing-slash rule** (and always dry-run `-n` whenever `--delete` is present!):
 
 ::code-wrapper{language="bash"}
 ```bash
-# On modern systems, resolv.conf is generated by systemd-resolved or NetworkManager
-# Don't edit it directly — changes are overwritten
-resolvectl status                   # systemd-resolved status
-resolvectl dns eth0 8.8.8.8         # set DNS for an interface
-# Edit Netplan/NetworkManager config for persistence
+# Trailing slash on source ("dist/") copies CONTENTS of dist into /var/www/app/
+# Omitting slash ("dist") creates a nested /var/www/app/dist/ folder!
+rsync -avzn --delete dist/ alice@web1:/var/www/app/   # -n = dry-run first!
+rsync -avz  --delete dist/ alice@web1:/var/www/app/   # execute after verifying
 ```
 ::
 
-## Sockets — `ss` (Replaces `netstat`)
+## Firewalls (UFW / `firewalld` / `nftables`)
+
+### ❌ Naive vs ✅ Pro: Don't Lock Yourself Out Over SSH
+
+Enabling a default-deny ingress firewall before allowing TCP port 22 (or your custom SSH port) severs your remote session on the spot:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: find what's listening on port 80 + established connections
-ss -tlnp | grep :80              # TCP listening + numeric + process
-ss -t state established          # all established TCP connections
-ss -t state time-wait            # connections in TIME_WAIT
-ss -s                            # socket summary
-ss -i                            # internal TCP info (RTT, congestion, cwnd)
-```
-::
-
-Common `ss` flags: `-t` TCP, `-u` UDP, `-l` listening, `-n` numeric (don't resolve), `-p` show process.
-
-## HTTP — `curl`
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: production HTTP health check
-curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" https://example.com
-# 200 0.342s
-
-# POST JSON with headers:
-curl -H "Content-Type: application/json" \
-     -d '{"key":"value"}' \
-     https://api.example.com
-
-# Override DNS (test a specific server without changing DNS):
-curl --resolve example.com:443:1.2.3.4 https://example.com
-
-# Debug TLS:
-curl -v https://example.com 2>&1 | head
-```
-::
-
-## SSH — Secure Shell
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: jump host (bastion) to reach an internal server
-ssh -J jumpuser@jumphost alice@internal.server
-
-# Local port forward (tunnel to an internal service):
-ssh -L 8080:internal-app:80 alice@bastion
-# Now localhost:8080 → internal-app:80 (via bastion)
-
-# Dynamic SOCKS proxy:
-ssh -D 1080 alice@server
-
-# SSH config file simplifies frequent connections:
-# ~/.ssh/config
-# Host prod
-#     HostName prod.example.com
-#     User alice
-#     Port 2222
-#     IdentityFile ~/.ssh/id_ed25519
-```
-::
-
-## `rsync` (Preferred over `scp`)
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: efficient sync with delete + exclude + dry-run
-rsync -avz --delete --exclude='*.log' --exclude='node_modules' dir/ alice@server:/tmp/dir/
-# -a: archive (recursive, preserve perms/owner/timestamps)
-# -v: verbose
-# -z: compress
-# --delete: delete files on dest not in source
-# --exclude: skip patterns
-
-# Trailing slash matters:
-# rsync dir/ dest/  → copies CONTENTS of dir into dest (dest/file1)
-# rsync dir dest/   → copies dir itself into dest (dest/dir/file1)
-
-# Always dry-run first:
-rsync -avzn dir/ alice@server:/tmp/dir/
-```
-::
-
-## Firewall
-
-::code-wrapper{language="bash"}
-```bash
-# UFW (Ubuntu)
-sudo ufw allow 22/tcp
-sudo ufw allow 80/tcp
+# ✅ PRO (Ubuntu UFW): allow/rate-limit SSH FIRST, then enable
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw limit 22/tcp            # blocks IPs making >6 SSH attempts in 30s
 sudo ufw allow 443/tcp
-sudo ufw limit 22/tcp           # rate-limit SSH (blocks brute force)
-sudo ufw --force enable
-
-# firewalld (RHEL)
-sudo firewall-cmd --zone=public --add-service=http --permanent
-sudo firewall-cmd --reload
-```
-::
-
-### Caveat: Always Allow SSH Before Enabling UFW
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: enable firewall without allowing SSH → locked out
-sudo ufw enable
-# PRODUCTION: allow SSH first
-sudo ufw allow 22/tcp
 sudo ufw enable
 ```
 ::
 
-## Diagnostics
+On RHEL/Rocky with `firewalld`, always pair `--permanent` with `--reload` (without `--permanent`, rules vanish on reboot; with *only* `--permanent`, rules aren't active until `--reload`):
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: network diagnostic flow
-ping -c 4 8.8.8.8               # is the host reachable? (ICMP)
-mtr 8.8.8.8                     # where does it fail? (continuous traceroute)
-nc -zv example.com 80           # is port 80 open?
-sudo tcpdump -i eth0 port 80 -n # capture port 80 traffic
-dig example.com                 # DNS resolving?
-curl -v https://example.com    # HTTP working?
-
-# Edge Case: ping fails but host is up
-# Some firewalls block ICMP. A failed ping doesn't always mean the host is down.
-# Try curl or nc instead.
+sudo firewall-cmd --permanent --add-service=https
+sudo firewall-cmd --reload && sudo firewall-cmd --list-all
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `ss` (not `netstat`) for socket statistics — `ss` is faster, more informative, and `netstat` is deprecated. `ss -tlnp` is the go-to for "what's listening?"
-- **Idiom**: use `ip` (not `ifconfig`) for interface config — `ifconfig` is deprecated and missing features. `ip -br addr` gives a clean one-line-per-interface view.
-- **Idiom**: use `rsync` (not `scp`) for file transfer — `rsync` only sends diffs, resumes interrupted transfers, and preserves attributes. `scp` copies the whole file every time.
-- **Idiom**: use `curl -s -o /dev/null -w "%{http_code}"` for script-friendly HTTP checks — extracts just the status code, no body.
-- **Idiom**: use `dig +short` for just the IP — `dig +short example.com` gives `93.184.216.34` (no headers, no metadata).
-- **Debug**: use `mtr` (not `traceroute`) for live route diagnosis — `mtr` updates continuously, showing packet loss per hop. `traceroute` is one-shot.
+- **Debug**: Memorize the TCP failure signature: **instant `Connection refused`** means a TCP `RST` came back (host is reachable, firewall allowed packet, nothing listening on that port — or `REJECT` rule); **60-second hang (`Connection timed out`)** means zero reply came back (firewall `DROP`, security group block, asymmetric route, or dead host).
+- **Idiom**: Always pass `-n` (numeric) to `ss -tulpn`, `ip`, `tcpdump -nn`, and `mtr -n` during outages — broken reverse DNS will otherwise stall every diagnostic command for 5–30 seconds!
+- **Performance**: Use `mtr -rwzc 20 <host>` (or `mtr --tcp -P 443 <host>` when ICMP is blocked) to catch intermittent packet loss at a specific router hop.
+- **Debug**: Capture exact wire packets with `sudo tcpdump -ni eth0 'tcp port 443 and host 10.0.1.5' -c 20` — if `SYN` leaves `eth0` and zero `SYN-ACK` returns, the drop is upstream of your server.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **"Connection refused" vs "Connection timed out"**: refused = something is listening but refused you (port closed, or firewall REJECT). Timed out = nothing responded (firewall DROP, or network issue). The distinction matters for diagnosis.
-- **`/etc/hosts` overrides DNS**: `/etc/hosts` is checked before DNS (controlled by `nsswitch.conf`: `hosts: files dns`). A stale entry in `/etc/hosts` can silently override the correct DNS record. `dig` bypasses `/etc/hosts`; `getent hosts` respects it.
-- **`resolv.conf` is often auto-generated**: on systemd-resolved or NetworkManager systems, editing `/etc/resolv.conf` directly is overwritten on reboot. Use `resolvectl` or edit Netplan/NetworkManager config.
-- **`scp` can't do remote-to-remote**: `scp alice@server1:file alice@server2:file` doesn't work directly — it tries to copy from server1 to your local machine then to server2. Use `rsync` or `ssh alice@server1 "scp file alice@server2:file"`.
-- **`rsync` trailing slash matters**: `rsync dir/ dest/` copies the *contents* of `dir`. `rsync dir dest/` copies `dir` itself. Always dry-run first (`-n`).
-- **Firewall can block ICMP (ping)**: a failed ping doesn't always mean the host is down. Try `curl` or `nc -zv host port`.
-- **Port conflicts on `-p`**: `-p 8080:80` fails if host port 8080 is already in use. Check with `ss -tlnp | grep 8080`.
+- **Docker bypasses UFW and `firewalld` input rules!**: Publishing a container with `docker run -p 5432:5432` injects rules into the `DOCKER` / `FORWARD` NAT chains *ahead* of UFW's `INPUT` chain, exposing Postgres to the entire network! Bind local-only container ports explicitly: `-p 127.0.0.1:5432:5432`.
+- **Ping (`ICMP`) failure does not prove a host is down**: Cloud security groups (AWS EC2, GCP) drop ICMP Echo by default. Probe actual TCP application ports with `nc -zv -w 3 host 443` or `curl`.
+- **SSH tunnel `-L 8080:...` vs `-L 127.0.0.1:8080:...`**: If `GatewayPorts yes` is set, omitting `127.0.0.1:` can expose your tunnel port to everyone on your local Wi-Fi/LAN. Bind `127.0.0.1` explicitly.
+- **Ephemeral port exhaustion under high outbound churn**: Calling an upstream API thousands of times per second without HTTP Keep-Alive fills ~28,000 ephemeral ports with `TIME-WAIT` sockets (`ss -s`), causing `Cannot assign requested address`. Reuse pooled Keep-Alive connections!
+- **MTU black holes on VPNs/overlays**: WireGuard, VXLAN, and PPPoE shrink usable MTU below 1500 bytes (e.g., 1420). If `ping` and SSH banners work yet large `curl`/TLS responses freeze mid-handshake, test path MTU with `ping -M do -s 1392 <host>`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-An admin wants to test if a web server is reachable, but this command hangs for 60 seconds:
+An engineer deploys a database inside Docker on a public VPS, locks down the host with UFW so **only SSH and HTTPS** are allowed, and assumes port `5432` is private:
 
 ::code-wrapper{language="bash"}
 ```bash
-curl http://internal-server:80/
+sudo ufw default deny incoming
+sudo ufw allow 22/tcp && sudo ufw allow 443/tcp && sudo ufw enable
+docker run -d --name db -p 5432:5432 postgres:16
 ```
 ::
 
-`ping internal-server` works. `dig internal-server` returns the correct IP. What's likely wrong, and what should they check?
+Ten minutes later, external scanners are brute-forcing `postgres` on `VPS_PUBLIC_IP:5432`. Why didn't `ufw default deny incoming` block port 5432?
 
 <details>
 <summary>Answer</summary>
 
-"Connection timed out" (curl hanging) + "ping works" means the host is reachable at the network layer (ICMP) but the TCP port (80) is not responding. Likely causes:
+`-p 5432:5432` defaults to `0.0.0.0:5432:5432`, and Docker rewrites destination NAT (`PREROUTING` → `FORWARD` chain) directly into the container bridge network — completely bypassing UFW's `INPUT` chain!
 
-1. **Firewall is DROPping port 80** (DROP = no response, hangs until timeout; REJECT = immediate "connection refused"). Check: `sudo ufw status` or `sudo firewall-cmd --list-all` or `sudo iptables -L -n`.
-
-2. **The web server isn't running** and the firewall is set to DROP (not REJECT) — so instead of "connection refused," it hangs. Check: `ss -tlnp | grep :80`.
-
-3. **A firewall on the path** (not the server itself) is blocking port 80. Check: `mtr --tcp --port 80 internal-server`.
+Unless external hosts truly need direct DB access, bind published container ports explicitly to loopback (`127.0.0.1`) or keep containers on an internal Docker bridge network with no `-p` flag at all:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Diagnostic flow:
-ss -tlnp | grep :80               # is the server listening?
-nc -zv internal-server 80         # is the port open? (gives clearer error than curl)
-sudo iptables -L -n              # local firewall rules
-mtr --tcp --port 80 internal-server  # path diagnostic
+docker run -d --name db -p 127.0.0.1:5432:5432 postgres:16
 ```
 ::
 
-The key insight: **"connection refused" (fast) vs "connection timed out" (slow) tells you whether the firewall is REJECTing or DROPping, and whether anything is listening at all.**
 </details>

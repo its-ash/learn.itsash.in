@@ -16,6 +16,10 @@ function page(file, path) {
   if (paths.has(path)) throw Error('Duplicate path ' + path)
   paths.add(path)
   const body = source.slice(header[0].length)
+  const slug = path.split('/')[1]
+  const textOnly = ['prompt-engineering', 'llm', 'architecture'].includes(slug)
+  if (textOnly && (body.includes('::code-wrapper') || /^```/m.test(body)))
+    throw Error(file + ' is in a concept/text-only track and must not contain fenced code blocks or ::code-wrapper')
   const lines = body.split(/\r?\n/)
   let fenced = false
   for (const [i, line] of lines.entries()) {

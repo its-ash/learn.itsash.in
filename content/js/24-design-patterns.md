@@ -7,7 +7,9 @@ tags: ["design", "patterns"]
 
 # 24 — Design Patterns: Module, Observer, Strategy & State Machine
 
-**Practice goal** · Remove a subscriber using the same function identity.
+As codebases grow, ad-hoc conditionals and tangled event listeners turn simple feature updates into fragile surgery. Design patterns give you reusable structural blueprints for encapsulating state, decoupling broadcasters from listeners, swapping algorithms cleanly, and making impossible UI states unrepresentable. Under the hood, a V8 pro views patterns in JavaScript not through heavy Java-style class hierarchies, but through first-class functions, lexical closures, `Set`-backed reference tables, and `AbortSignal` lifecycles.
+
+**Practice goal** · Remove a subscriber using the same function identity or an `AbortSignal`.
 
 ## Quick prediction
 
@@ -15,14 +17,17 @@ What happens here, and why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const bus = new EventTarget(); const save = () => console.log(1); for (const n of [1, 2]) bus.addEventListener('save', save); bus.dispatchEvent(new Event('save'))
+const bus = new EventTarget();
+const save = () => console.log(1);
+for (const n of [1, 2]) bus.addEventListener("save", save);
+bus.dispatchEvent(new Event("save"));
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Logs once. Duplicate listeners share identity. Fresh arrow wrappers would register twice.
+Logs `1` **once**. `EventTarget` deduplicates listeners that share the same `(type, callback, capture)` identity. Passing inline arrow wrappers (`() => save()`) creates two distinct function objects in heap memory and logs twice.
 
 </details>
 
@@ -31,404 +36,241 @@ Logs once. Duplicate listeners share identity. Fresh arrow wrappers would regist
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const controller = new AbortController(); bus.addEventListener('save', save, { signal: controller.signal }); controller.abort()
+const controller = new AbortController();
+bus.addEventListener("save", save, { signal: controller.signal });
+controller.abort(); // removes listener without needing the callback reference again
 ```
 ::
 
-Use a fresh bus for this variation. Aborting removes the registration without requiring another callback reference.
+Aborting tears down every listener bound to that signal in one call, preventing detached listener leaks.
 
 </details>
 
-## Module Pattern (Revealing Module)
+## Module Pattern (Encapsulation via Closures & ESM)
+
+Before ES Modules (`import`/`export`), the **Revealing Module** pattern used an IIFE closure to hide private state and return only a public object. Today, every ESM file already has private module scope by default, while closures and `#private` fields encapsulate per-instance state.
+
+**❌ Naive — Exposing mutable internal state on an object**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Revealing module pattern: private state via closures, public API via return ──
-const UserService = (() => {
-    // Private state (closure-captured, not accessible outside)
-    const users = new Map();
-    let nextId = 1;
-
-    // Private methods
-    const validate = (user) => {
-        if (!user.name || typeof user.name !== "string") {
-            throw new Error("invalid name");
-        }
-    };
-
-    const generateId = () => nextId++;
-
-    // Public API (revealed via the return object)
-    const create = (userData) => {
-        validate(userData);
-        const id = generateId();
-        const user = { id, ...userData, createdAt: Date.now() };
-        users.set(id, user);
-        return user;
-    };
-
-    const getById = (id) => users.get(id);
-    const getAll = () => [...users.values()];
-    const remove = (id) => users.delete(id);
-
-    return { create, getById, getAll, remove };  // reveal only the public API
-})();
-
-// Usage:
-UserService.create({ name: "Alice" });
-UserService.create({ name: "Bob" });
-console.log(UserService.getAll());  // [{ id: 1, name: "Alice", ... }, { id: 2, ... }]
-// UserService.validate({});  // ✗ TypeError: not a function (private — not revealed)
+const userStore = {
+  users: new Map(),
+  add(u) { this.users.set(u.id, u); },
+};
+userStore.users.clear(); // external caller silently wipes internal state!
 ```
 ::
+
+**✅ Pro Fix — Closure-scoped state with a minimal public surface**
+
+::code-wrapper{language="javascript"}
+```javascript
+function createUserStore() {
+  const users = new Map(); // private to closure lexical environment
+  let nextId = 1;
+  return {
+    create: (name) => {
+      if (!name?.trim()) throw new TypeError("Name required");
+      const user = { id: nextId++, name };
+      users.set(user.id, user);
+      return user;
+    },
+    getById: (id) => users.get(id),
+  };
+}
+```
+::
+
+**Why**: Variables declared inside `createUserStore` live in its V8 `Context` slot and cannot be reached or mutated from outside except through the returned methods.
 
 ## Observer / Pub-Sub Pattern
 
+The Observer pattern decouples **what happened** (the emitter) from **who cares** (the subscribers). Using a `Set` per event name guarantees O(1) unsubscribe and automatic duplicate-listener protection.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Observer pattern: subjects notify subscribers on state change ──
-class EventEmitter {
-    #handlers = new Map();
+class Emitter {
+  #events = new Map();
 
-    on(event, handler) {
-        if (!this.#handlers.has(event)) this.#handlers.set(event, new Set());
-        this.#handlers.get(event).add(handler);
-        return () => this.off(event, handler);  // return unsubscribe function
-    }
+  on(event, fn) {
+    let subs = this.#events.get(event);
+    if (!subs) this.#events.set(event, (subs = new Set()));
+    subs.add(fn);
+    return () => subs.delete(fn); // return one-call disposer
+  }
 
-    once(event, handler) {
-        const unsubscribe = this.on(event, (...args) => {
-            unsubscribe();  // auto-remove after first call
-            handler(...args);
-        });
-        return unsubscribe;
-    }
-
-    off(event, handler) {
-        this.#handlers.get(event)?.delete(handler);
-    }
-
-    emit(event, ...args) {
-        const handlers = this.#handlers.get(event);
-        if (handlers) for (const handler of handlers) handler(...args);
-    }
-
-    clear() {
-        this.#handlers.clear();
-    }
+  emit(event, payload) {
+    for (const fn of [...(this.#events.get(event) ?? [])]) fn(payload);
+  }
 }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Usage ──
-const emitter = new EventEmitter();
-const unsubscribe = emitter.on("data", (data) => console.log("received:", data));
-emitter.emit("data", { id: 1 });  // "received: { id: 1 }"
-unsubscribe();  // remove the listener
-emitter.emit("data", { id: 2 });  // no output (listener removed)
-```
-::
+Notice `[...(this.#events.get(event) ?? [])]` in `emit`: snapshotting the `Set` prevents skipping or double-firing handlers when a `once` listener unsubscribes itself mid-iteration:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── WeakRef for auto-cleanup (subscriber can be GC'd without unsubscribing) ──
-class WeakEventEmitter {
-    #handlers = new Map();
-
-    on(event, handler, target = {}) {
-        if (!this.#handlers.has(event)) this.#handlers.set(event, new Map());
-        const weakTarget = new WeakRef(target);
-        this.#handlers.get(event).set(handler, { weakTarget, handler });
-    }
-
-    emit(event, ...args) {
-        const handlers = this.#handlers.get(event);
-        if (!handlers) return;
-        for (const [handler, { weakTarget }] of handlers) {
-            if (weakTarget.deref()) {  // only call if the target still exists
-                handler(...args);
-            } else {
-                handlers.delete(handler);  // auto-cleanup: target was GC'd
-            }
-        }
-    }
-}
+const bus = new Emitter();
+const off = bus.on("order", (item) => {
+  off(); // safe even while emit() is iterating
+  console.log("First order:", item);
+});
+bus.emit("order", "coffee"); // "First order: coffee"
+bus.emit("order", "tea");    // nothing logged
 ```
 ::
 
 ## Strategy Pattern
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Strategy: interchangeable algorithms behind a common interface ──
-class Sorter {
-    constructor(strategy) {
-        this.strategy = strategy;
-    }
+Instead of sprawling `if/else` or `switch` blocks that grow every time you add a pricing rule or sort mode, the Strategy pattern maps keys directly to interchangeable functions.
 
-    setStrategy(strategy) {
-        this.strategy = strategy;
-    }
-
-    sort(data) {
-        return this.strategy(data);
-    }
-}
-
-// Concrete strategies (interchangeable algorithms)
-const strategies = {
-    ascending: (data) => [...data].sort((a, b) => a - b),
-    descending: (data) => [...data].sort((a, b) => b - a),
-    shuffle: (data) => [...data].sort(() => Math.random() - 0.5),
-    alphabetical: (data) => [...data].sort((a, b) => String(a).localeCompare(String(b))),
-};
-
-// Usage:
-const sorter = new Sorter(strategies.ascending);
-console.log(sorter.sort([3, 1, 2]));  // [1, 2, 3]
-sorter.setStrategy(strategies.descending);
-console.log(sorter.sort([3, 1, 2]));  // [3, 2, 1]
-sorter.setStrategy(strategies.shuffle);
-console.log(sorter.sort([1, 2, 3, 4, 5]));  // shuffled
-```
-::
+**❌ Naive — Rigid branching that violates open/closed design**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Strategy for payment processing ──
-const paymentStrategies = {
-    creditCard: (amount, cardInfo) => {
-        // process credit card payment
-        return { status: "paid", method: "creditCard", amount };
-    },
-    paypal: (amount, paypalInfo) => {
-        return { status: "paid", method: "paypal", amount };
-    },
-    crypto: (amount, walletInfo) => {
-        return { status: "paid", method: "crypto", amount };
-    },
-};
-
-function processPayment(method, amount, info) {
-    const strategy = paymentStrategies[method];
-    if (!strategy) throw new Error(`unknown payment method: ${method}`);
-    return strategy(amount, info);
+function shippingCost(tier, weight) {
+  if (tier === "standard") return weight * 1.5;
+  if (tier === "express") return weight * 3.0 + 10;
+  if (tier === "free") return 0;
+  throw new Error(`Unknown tier: ${tier}`);
 }
 ```
 ::
 
-## State Machine Pattern
+**✅ Pro Fix — Lookup table of pure strategy functions**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Finite state machine: explicit states, transitions, and side effects ──
-class StateMachine {
-    #state;
-    #states;
-    #emitter = new EventEmitter();
+const shippingStrategies = {
+  standard: (w) => w * 1.5,
+  express: (w) => w * 3.0 + 10,
+  free: () => 0,
+};
 
-    constructor(initialState, states) {
-        this.#state = initialState;
-        this.#states = states;
-    }
-
-    get state() { return this.#state; }
-
-    transition(action) {
-        const currentState = this.#states[this.#state];
-        const nextState = currentState?.transitions?.[action];
-        if (!nextState) {
-            throw new Error(`invalid transition: ${this.#state} → ${action}`);
-        }
-        // Run exit action for current state
-        currentState.onExit?.(this);
-        // Transition
-        this.#state = nextState;
-        // Run entry action for new state
-        this.#states[nextState].onEntry?.(this);
-        // Notify listeners
-        this.#emitter.emit("transition", { from: currentState, action, to: nextState });
-    }
-
-    on(event, handler) { return this.#emitter.on(event, handler); }
-    can(action) { return Boolean(this.#states[this.#state]?.transitions?.[action]); }
+function calcShipping(tier, weight) {
+  const fn = Object.hasOwn(shippingStrategies, tier) && shippingStrategies[tier];
+  if (!fn) throw new RangeError(`Unknown tier: ${tier}`);
+  return fn(weight);
 }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Traffic light state machine ──
-const trafficLight = new StateMachine("red", {
-    red:    { transitions: { go: "green" }, onEntry: (m) => console.log("STOP") },
-    green:  { transitions: { warn: "yellow" }, onEntry: (m) => console.log("GO") },
-    yellow: { transitions: { stop: "red" }, onEntry: (m) => console.log("SLOW DOWN") },
-});
+**Why**: First-class functions make JavaScript strategy classes unnecessary boilerplate. Checking `Object.hasOwn` also blocks prototype keys like `"toString"` or `"constructor"` from executing by accident.
 
-trafficLight.on("transition", ({ to }) => console.log(`→ ${to}`));
-trafficLight.transition("go");    // → green, "GO"
-trafficLight.transition("warn");  // → yellow, "SLOW DOWN"
-trafficLight.transition("stop");  // → red, "STOP"
-// trafficLight.transition("go"); from yellow → Error: invalid transition
-```
-::
+## Finite State Machine (FSM) Pattern
+
+Boolean flags (`isLoading`, `isError`, `isSuccess`) multiply into `2^n` combinations—most of them illegal states like `isLoading && isSuccess`. A Finite State Machine enforces one explicit state at a time and rejects invalid transitions loudly.
+
+| Approach | 4 Booleans (`loading`, `error`, `done`, `retrying`) | Explicit FSM (`idle` / `pending` / `resolved` / `rejected`) |
+|---|---|---|
+| Possible states | 16 combinations (12 invalid) | 4 valid states only |
+| Illegal transition (e.g., `resolve` while `idle`) | Silently corrupts flags | Throws immediately or returns `false` |
+| Side-effect trigger | Scattered flag checks | Deterministic `transition(event)` boundary |
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── HTTP request state machine ──
-const requestStates = {
-    idle: { transitions: { send: "pending" } },
-    pending: { transitions: { resolve: "success", reject: "error" } },
-    success: { transitions: { reset: "idle" } },
-    error: { transitions: { retry: "pending", reset: "idle" } },
+const requestChart = {
+  idle:    { SEND: "pending" },
+  pending: { RESOLVE: "success", REJECT: "error" },
+  success: { RESET: "idle" },
+  error:   { RETRY: "pending", RESET: "idle" },
 };
+
+function createMachine(chart, state = "idle") {
+  return {
+    get state() { return state; },
+    send(action) {
+      const next = chart[state]?.[action];
+      if (!next) throw new Error(`Invalid transition: ${state} -> ${action}`);
+      return (state = next);
+    },
+  };
+}
 ```
 ::
+
+Trying `machine.send("RESOLVE")` from `"idle"` throws immediately instead of rendering half-loaded UI.
 
 ## Builder Pattern for Fluent APIs
 
+When constructing complex queries or requests with optional clauses, positional arguments (`query("users", ["id"], "age > 18", null, 10)`) are unreadable. Builders accumulate configuration step-by-step and return `this` (or a new immutable copy) for chaining.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Builder: construct complex objects step-by-step with method chaining ──
-class QueryBuilder {
-    #table = "";
-    #columns = [];
-    #conditions = [];
-    #orderBy = "";
-    #limit = null;
-
-    select(...columns) { this.#columns = columns; return this; }
-    from(table) { this.#table = table; return this; }
-    where(condition) { this.#conditions.push(condition); return this; }
-    orderBy(column) { this.#orderBy = column; return this; }
-    limit(n) { this.#limit = n; return this; }
-
-    build() {
-        let sql = `SELECT ${this.#columns.join(", ") || "*"} FROM ${this.#table}`;
-        if (this.#conditions.length) sql += ` WHERE ${this.#conditions.join(" AND ")}`;
-        if (this.#orderBy) sql += ` ORDER BY ${this.#orderBy}`;
-        if (this.#limit !== null) sql += ` LIMIT ${this.#limit}`;
-        return sql;
-    }
+class UrlBuilder {
+  #url;
+  constructor(base) { this.#url = new URL(base); }
+  path(segment) { this.#url.pathname = segment; return this; }
+  param(k, v) { if (v != null) this.#url.searchParams.set(k, v); return this; }
+  build() { return this.#url.toString(); }
 }
 
-// Fluent API (method chaining — each method returns `this`)
-const query = new QueryBuilder()
-    .select("name", "email")
-    .from("users")
-    .where("age > 18")
-    .where("active = true")
-    .orderBy("name")
-    .limit(10)
-    .build();
-console.log(query);  // "SELECT name, email FROM users WHERE age > 18 AND active = true ORDER BY name LIMIT 10"
+const endpoint = new UrlBuilder("https://api.example.com")
+  .path("/v1/items")
+  .param("limit", 20)
+  .param("cursor", undefined) // cleanly skipped
+  .build();
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Factory pattern for object creation ──
-function createButton({ text = "Click", onClick = () => {}, disabled = false } = {}) {
-    const button = document.createElement("button");
-    button.textContent = text;
-    button.disabled = disabled;
-    button.addEventListener("click", onClick);
-    return button;
-}
-```
-::
+- **Idiom**: Prefer ES Modules over Singleton classes. Module evaluation runs once per realm and caches exports in the runtime module map, giving you a natural singleton without global variables—though dependency injection remains cleaner for unit tests.
+- **Memory**: Return an unsubscribe function from `.on()` or accept `{ signal }` from an `AbortController` so callers never have to store separate handler references just to clean up.
+- **Composition**: Wrap functions with higher-order decorators (logging, retries, timing) using `Reflect.apply(fn, this, args)` so `this` context and arguments forward intact:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Singleton via module (ESM is a singleton by default) ──
-// config.js:
-// const config = { apiUrl: "..." };
-// export default config;  // ESM modules are singletons (same instance everywhere)
-
-// ── Singleton with lazy initialization ──
-let _instance = null;
-class Database {
-    constructor() {
-        if (_instance) return _instance;  // return existing instance
-        _instance = this;
-        this.connection = connect();
-    }
-}
+const withTiming = (fn) => function (...args) {
+  const t0 = performance.now();
+  try { return Reflect.apply(fn, this, args); }
+  finally { console.log(`${fn.name}: ${(performance.now() - t0).toFixed(2)}ms`); }
+};
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Decorator pattern (function decorators) ──
-function withLogging(fn) {
-    return function(...args) {
-        console.log(`calling ${fn.name} with`, args);
-        const result = fn.apply(this, args);
-        console.log(`result:`, result);
-        return result;
-    };
-}
-const add = withLogging((a, b) => a + b);
-add(1, 2);  // logs "calling with [1, 2]", "result: 3"
-```
-::
+- **Immutability**: If a Builder instance might be shared and branched (e.g., a base query reused with two different `.limit()` calls), return a cloned `new Builder({ ...state })` from each step instead of mutating `this`.
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Event listeners and memory leaks ──
-// Always provide a way to unsubscribe (return a cleanup function or use AbortController).
-// If the subscriber is GC'd but the publisher holds a strong reference, the listener leaks.
+- **Memory Leak**: Strong references inside long-lived global event buses keep every closed over component and DOM subtree alive in V8's old generation heap until `off()` or `controller.abort()` runs.
+- **Gotcha**: Passing an object method directly as a Strategy or Observer callback detaches its `this` binding (`bus.on("tick", clock.update)` invokes `update` with `this === undefined` in strict mode). Wrap with `() => clock.update()` or `.bind(clock)`.
+- **Safety**: Looking up strategies on a plain object (`strategies[userInput]`) without `Object.hasOwn(strategies, userInput)` allows inputs like `"valueOf"` or `"toString"` to resolve inherited `Object.prototype` methods!
+- **Trap**: Mutating the `Set` of subscribers during `emit()` without snapshotting (`for (const fn of subs)`) causes newly added listeners in the same tick to fire immediately in the current loop.
+- **Gotcha**: Forgetting `return this` on a single Builder method silently breaks chaining with `TypeError: Cannot read properties of undefined`.
 
-// ── `this` in strategy methods ──
-// When passing a method as a strategy, `this` is lost (detached).
-// Fix: use .bind(this) or arrow functions: strategy = strategy.bind(this)
+## 🔍 Spot the Bug
 
-// ── State machine: invalid transitions should throw (not silently ignore) ──
-// Silent ignoring makes debugging harder. Explicit errors catch bugs early.
-
-// ── Singleton is an anti-pattern for testing ──
-// Singletons make testing harder (global state, hard to reset between tests).
-// Use dependency injection instead for testable code.
-
-// ── Builder must return `this` for chaining ──
-// Forgetting `return this` breaks the chain — each method returns undefined.
-```
-::
-
-## 🧠 Quick Quiz
-
-What pattern is this, and what's the issue?
+What pattern is used below, and why does `bus.emit("save")` throw in strict mode?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const emitter = new EventEmitter();
-emitter.on("update", function() { this.render(); });
+class Editor {
+  #content = "draft";
+  save() { console.log("Saving:", this.#content); }
+}
+
+const editor = new Editor();
+const bus = new Emitter();
+bus.on("save", editor.save);
+bus.emit("save");
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-This is the **Observer pattern** (event emitter), but there's a `this` binding issue.
+This is the **Observer (Event Emitter) pattern**, and it throws `TypeError: Cannot read private member #content from an object whose class did not declare it` (or `Cannot read properties of undefined`).
 
-When the emitter calls the handler, `this` inside the regular function is determined by the **call site** — which is the emitter (not the component that registered the handler). So `this.render()` would fail because `this` is the emitter, not the component.
+Passing `editor.save` extracts the raw function reference without its receiver. When `Emitter.emit` invokes `fn(payload)`, `this` inside `save()` is `undefined` (ES classes always execute in strict mode).
 
-**Fix**: use an arrow function (lexical `this`) or `bind`:
+**Fix**: Preserve lexical `this` with an arrow function or `.bind()`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-emitter.on("update", () => this.render());  // arrow: `this` is the enclosing scope
-// or:
-emitter.on("update", this.render.bind(this));  // bind: `this` is the component
+bus.on("save", () => editor.save());
 ```
 ::
-
-**The lesson**: event handler callbacks lose their `this` binding (the emitter's call site determines `this`, not the registration site). Use arrow functions or `.bind(this)` to preserve the correct `this`.
 
 </details>

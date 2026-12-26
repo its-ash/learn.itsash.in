@@ -7,7 +7,9 @@ tags: ["web", "storage", "apis"]
 
 # 21 — Storage Architecture: localStorage, IndexedDB & Fetch API Internals
 
-**Practice goal** · Round-trip a literal plus and a space through one URL.
+Browsers expose three distinct persistence and network engines—synchronous string key-values (`localStorage`), asynchronous transactional object stores (`IndexedDB`), and streaming HTTP primitives (`fetch` + `Cache`). Treating `localStorage` like a database freezes the UI thread on large payloads, while reading a `fetch` response stream twice or assuming a `404` rejects a Promise causes subtle production outages. A pro picks the right storage tier by payload size and thread cost, streams or aborts network bodies cleanly, and caches responses with `.clone()`.
+
+**Practice goal** · Round-trip a literal plus sign and a space safely through URL query parameters.
 
 ## Quick prediction
 
@@ -15,14 +17,14 @@ What happens here, and why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-console.log(new URLSearchParams('q=a+b').get('q'))
+console.log(new URLSearchParams("q=a+b").get("q"));
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints a b. Construct parameters from an object to preserve literal plus signs.
+Prints `"a b"`. In `application/x-www-form-urlencoded` query strings, raw `+` decodes as a space (`U+0020`). Passing an object (`new URLSearchParams({ q: "a+b" })`) percent-encodes literal plus signs as `%2B`.
 
 </details>
 
@@ -31,389 +33,206 @@ Prints a b. Construct parameters from an object to preserve literal plus signs.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const params = new URLSearchParams({ q: 'a+b c' }); console.log(new URLSearchParams(params.toString()).get('q'))
+const params = new URLSearchParams({ q: "a+b c" });
+console.log(params.toString()); // "q=a%2Bb+c"
+console.log(new URLSearchParams(params.toString()).get("q")); // "a+b c"
 ```
 ::
 
-The plus and space survive the round trip. The encoded form is q=a%2Bb+c.
+Constructing `URLSearchParams` from a key-value record encodes `+` as `%2B` and space as `+`, preserving both characters across a round trip.
 
 </details>
 
-## localStorage / sessionStorage: Synchronous Key-Value
+## Choosing the Right Browser Storage Tier
+
+Every origin (`scheme + host + port`) gets isolated storage buckets with starkly different threading, capacity, and serialization rules:
+
+| Storage API | Threading | Typical Quota | Data Types | Lifetime |
+|---|---|---|---|---|
+| `sessionStorage` | **Synchronous** (blocks UI) | ~5 MB | UTF-16 strings only | Current tab session |
+| `localStorage` | **Synchronous** (blocks UI) | ~5–10 MB | UTF-16 strings only | Persistent across restarts |
+| `IndexedDB` | **Asynchronous** (non-blocking) | Hundreds of MB+ (disk-% quota) | Structured-clone objects, Blobs | Persistent across restarts |
+| `Cache` API | **Asynchronous** (non-blocking) | Shared origin disk quota | `Request` → `Response` pairs | Persistent (Service Worker / PWA) |
+
+Because `localStorage` coerces every value to a string and throws synchronously when disk quota is full or Safari Private Mode restricts writes, always serialize JSON and guard `setItem`:
+
+**❌ Naive — Unserialized Write Without Quota Protection**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── localStorage: persistent, synchronous, ~5-10MB, strings only ──
-// ── sessionStorage: per-tab, cleared on tab close ──
-
-// ── API (synchronous — blocks the main thread) ──
-localStorage.setItem("key", "value");    // store (must be a string)
-localStorage.getItem("key");              // retrieve (returns string or null)
-localStorage.removeItem("key");          // delete one
-localStorage.clear();                     // delete all
-localStorage.length;                      // number of items
-localStorage.key(0);                     // key at index (iteration)
+localStorage.setItem("prefs", { dark: true }); // coerces to "[object Object]"!
 ```
 ::
 
+**✅ Pro Fix — JSON Serialization + Safe `QuotaExceededError` Guard**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Storing objects (must serialize — only strings) ──
-const config = { host: "localhost", port: 3000 };
-localStorage.setItem("config", JSON.stringify(config));  // serialize
-const loaded = JSON.parse(localStorage.getItem("config"));  // deserialize
-
-// ── ⚠️ localStorage is synchronous (blocks the main thread) ──
-// ⚠️ Quota exceeded throws (can't catch with async — it's synchronous)
-try {
-    localStorage.setItem("large", "x".repeat(10_000_000));
-} catch (e) {
-    if (e.name === "QuotaExceededError") {
-        console.log("storage full");  // ~5-10MB limit
-    }
+function savePrefs(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false; // handles QuotaExceededError or disabled storage gracefully
+  }
 }
 ```
 ::
 
+**Why**: `setItem` invokes `ToString()` on non-string values (`"[object Object]"`), and exceeding the ~5 MB UTF-16 quota throws a synchronous `DOMException` (`QuotaExceededError`) that crashes render code if uncaught.
+
+To synchronize state (like theme switches or logouts) across **other** open tabs of the same origin, listen for the `storage` event on `window`:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Storage event (cross-tab synchronization) ──
 window.addEventListener("storage", (e) => {
-    // Fires in OTHER tabs when localStorage changes (not the tab that made the change)
-    console.log("key:", e.key);       // changed key (null if clear())
-    console.log("old:", e.oldValue);  // old value (null if new key)
-    console.log("new:", e.newValue);  // new value (null if removed)
+  if (e.key === "auth_logout") location.reload(); // fires in OTHER tabs, not the writing tab
 });
-// Use case: sync state across tabs (e.g., logout in one tab → all tabs update)
 ```
 ::
 
-## IndexedDB: Asynchronous Transactional Store
+## `IndexedDB`: Asynchronous Transactional Storage
+
+For datasets larger than a few kilobytes—offline queues, binary `Blob`s, or searchable catalogs—`IndexedDB` runs off the main UI thread using structured cloning (no `JSON.stringify` bottleneck) and indexed B-tree lookups.
+
+Wrap the event-based `IDBOpenDBRequest` in a compact Promise helper and define stores/indexes inside `onupgradeneeded`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── IndexedDB: async, transactional, ~50MB-unlimited, stores objects ──
-// Much more powerful than localStorage, but complex API.
-
-// ── Open a database ──
-const request = indexedDB.open("MyApp", 1);  // name, version
-request.onupgradeneeded = (e) => {
-    // Called when the DB is created or version changes — create stores here
-    const db = e.target.result;
-    if (!db.objectStoreNames.contains("users")) {
-        const store = db.createObjectStore("users", { keyPath: "id" });
-        store.createIndex("email", "email", { unique: true });  // index for queries
-    }
-};
-request.onsuccess = (e) => {
-    const db = e.target.result;
-    // Use the database...
-};
+const openDB = (name, version, upgrade) =>
+  new Promise((resolve, reject) => {
+    const req = indexedDB.open(name, version);
+    req.onupgradeneeded = () => upgrade(req.result);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Promisified IndexedDB wrapper ──
-function idbGetAll(db, storeName) {
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, "readonly");
-        const store = tx.objectStore(storeName);
-        const req = store.getAll();
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-    });
-}
-```
-::
+Once opened, transactions automatically commit at the end of the microtask checkpoint once no requests remain pending:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Full promisified wrapper (modern approach) ──
-const openDB = (name, version, onUpgrade) =>
-    new Promise((resolve, reject) => {
-        const req = indexedDB.open(name, version);
-        req.onupgradeneeded = (e) => onUpgrade(e.target.result);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-    });
+const db = await openDB("AppDB", 1, (d) => {
+  d.createObjectStore("users", { keyPath: "id" }).createIndex("email", "email", { unique: true });
+});
 
-async function dbExample() {
-    const db = await openDB("MyApp", 1, (db) => {
-        const store = db.createObjectStore("users", { keyPath: "id" });
-        store.createIndex("email", "email", { unique: true });
-    });
-
-    // Add (transaction → store → add)
+function putUser(user) {
+  return new Promise((resolve, reject) => {
     const tx = db.transaction("users", "readwrite");
-    await new Promise((res, rej) => {
-        const req = tx.objectStore("users").add({ id: 1, name: "Alice", email: "a@b.com" });
-        req.onsuccess = res;
-        req.onerror = () => rej(req.error);
-    });
-
-    // Query by index
-    const emailIndex = db.transaction("users", "readonly").objectStore("users").index("email");
-    const user = await new Promise((res, rej) => {
-        const req = emailIndex.get("a@b.com");
-        req.onsuccess = () => res(req.result);
-        req.onerror = () => rej(req.error);
-    });
-    console.log(user);  // { id: 1, name: "Alice", email: "a@b.com" }
+    tx.objectStore("users").put(user);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
 }
 ```
 ::
 
-## Fetch API: Request/Response and Streaming
+## `fetch()` Internals: Status Checks, Timeouts & Streaming
+
+Two design rules of `fetch()` trip up developers migrating from high-level HTTP clients:
+1. **`fetch()` only rejects on network/CORS/abort failures**—HTTP `404` and `500` resolve normally with `response.ok === false`.
+2. **`response.body` is a single-use `ReadableStream`**—calling `.json()` or `.text()` locks and drains the byte stream permanently.
+
+**❌ Naive — Assuming `fetch()` Throws on HTTP 500 + No Timeout**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Basic fetch (returns a Promise<Response>) ──
-const response = await fetch("/api/data", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: "Alice" }),
-});
-if (!response.ok) throw new Error(`HTTP ${response.status}`);
-const data = await response.json();  // parse JSON (returns a Promise)
+const res = await fetch("/api/orders"); // hangs forever if server stalls!
+const data = await res.json(); // parses 500 HTML error page or treats error JSON as valid!
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Response properties ──
-response.ok;           // true if status is 200-299
-response.status;       // HTTP status code (200, 404, 500, etc.)
-response.headers.get("Content-Type");  // read response headers
-response.redirected;   // true if redirected
-response.type;         // "basic", "cors", "opaque", "error"
-```
-::
+**✅ Pro Fix — Explicit `res.ok` Guard + `AbortSignal.timeout()`**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Body consumption methods (each can only be called ONCE — body is a stream) ──
-await response.json();     // parse as JSON
-await response.text();     // read as text
-await response.blob();     // read as Blob (binary data)
-await response.arrayBuffer(); // read as ArrayBuffer (raw bytes)
-await response.formData(); // parse as FormData
+const res = await fetch("/api/orders", { signal: AbortSignal.timeout(5000) });
+if (!res.ok) throw new Error(`HTTP ${res.status}`);
+const data = await res.json();
 ```
 ::
 
+**Why**: `AbortSignal.timeout(5000)` natively aborts the underlying TCP/HTTP request after 5 seconds with a `TimeoutError` (no manual `setTimeout` + `clearTimeout` boilerplate), and `!res.ok` catches any status outside `200–299`.
+
+For large NDJSON feeds or LLM token streams, iterate chunks incrementally via `ReadableStream` without buffering the whole payload in RAM:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Streaming response (for large data — process chunks) ──
-const response = await fetch("/api/stream");
-const reader = response.body.getReader();
+const res = await fetch("/api/chat-stream");
 const decoder = new TextDecoder();
-while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    console.log(decoder.decode(value, { stream: true }));  // process each chunk
+for await (const chunk of res.body) {
+  processChunk(decoder.decode(chunk, { stream: true })); // { stream: true } preserves split UTF-8 bytes
 }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── AbortController for cancellation ──
-const controller = new AbortController();
-const timer = setTimeout(() => controller.abort(), 5000);
-try {
-    const response = await fetch("/api/slow", { signal: controller.signal });
-    clearTimeout(timer);
-    const data = await response.json();
-} catch (e) {
-    if (e.name === "AbortError") console.log("cancelled");
-    else throw e;
-}
-```
-::
+## Offline-First Caching with the `Cache` API
 
-## Production Pattern: Offline-First with Cache API
+When storing a `Response` in the browser's `Cache` API while also returning it to your app, you **must** `.clone()` the response first so both consumers get their own stream tee:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Cache API: store fetch responses for offline access (PWA pattern) ──
-const CACHE_NAME = "app-v1";
-const urlsToCache = ["/", "/index.html", "/styles.css", "/app.js"];
-
-// Install: pre-cache critical resources
-async function cacheResources() {
-    const cache = await caches.open(CACHE_NAME);
-    await cache.addAll(urlsToCache);  // fetch and store all
-}
-
-// Fetch: serve from cache, fall back to network
-async function fetchWithCache(request) {
-    const cached = await caches.match(request);
-    if (cached) return cached;  // cache hit (offline-first)
-    // Cache miss → fetch from network
-    const response = await fetch(request);
-    if (response.ok) {
-        const cache = await caches.open(CACHE_NAME);
-        cache.put(request, response.clone());  // cache for next time (clone — body can only be consumed once)
-    }
-    return response;
-}
-
-// Stale-while-revalidate (serve cache immediately, update in background)
-async function staleWhileRevalidate(request) {
-    const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(request);
-    const fetchPromise = fetch(request).then(response => {
-        if (response.ok) cache.put(request, response.clone());
-        return response;
-    });
-    return cached || fetchPromise;  // serve cache immediately, update in background
+async function staleWhileRevalidate(req) {
+  const cache = await caches.open("app-v1");
+  const cached = await cache.match(req);
+  const network = fetch(req).then((res) => {
+    if (res.ok) cache.put(req, res.clone()); // clone() tees the stream before returning res
+    return res;
+  });
+  return cached ?? network;
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Typed-safe localStorage wrapper ──
-const storage = {
-    get(key, defaultValue = null) {
-        const value = localStorage.getItem(key);
-        if (value === null) return defaultValue;
-        try { return JSON.parse(value); } catch { return value; }
-    },
-    set(key, value) {
-        localStorage.setItem(key, JSON.stringify(value));
-    },
-    remove(key) { localStorage.removeItem(key); },
-};
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Debounced localStorage writes (avoid excessive writes on input) ──
-const debouncedSave = debounce((key, value) => storage.set(key, value), 500);
-input.addEventListener("input", () => debouncedSave("draft", input.value));
-
-// ── Fetch with retry and timeout ──
-async function fetchWithRetry(url, { retries = 3, timeout = 5000 } = {}) {
-    for (let i = 0; i < retries; i++) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeout);
-        try {
-            const response = await fetch(url, { signal: controller.signal });
-            clearTimeout(timer);
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            return await response.json();
-        } catch (e) {
-            clearTimeout(timer);
-            if (i === retries - 1) throw e;
-            await new Promise(r => setTimeout(r, 1000 * 2 ** i));  // exponential backoff
-        }
-    }
-}
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Cookie-based auth (not localStorage for security) ──
-// Store auth tokens in httpOnly cookies (not accessible via JS — XSS-resistant)
-// fetch includes cookies by default in same-origin requests
-// For cross-origin: credentials: "include"
-fetch("/api/user", { credentials: "include" });
-```
-::
+- **Security**: Never store long-lived JWTs or session tokens in `localStorage`—any single XSS vulnerability can read `localStorage` in one line. Store session credentials in `HttpOnly; Secure; SameSite=Lax` cookies instead.
+- **Idiom**: Combine user cancellation and a hard timeout into one signal using `AbortSignal.any([userController.signal, AbortSignal.timeout(5000)])`.
+- **Performance**: Debounce `localStorage.setItem` calls on high-frequency `input` events; synchronous disk-backed storage writes on every keystroke cause noticeable typing lag on lower-end devices.
+- **Streaming UTF-8**: Always pass `{ stream: true }` to `TextDecoder.prototype.decode(chunk, { stream: true })` when reading multi-chunk streams, or multi-byte emoji/CJK characters split across TCP packet boundaries will corrupt into `U+FFFD` replacement characters.
 
 ## ⚠️ Edge Cases & Gotchas
 
+- **Gotcha**: An `IndexedDB` transaction **auto-commits** as soon as control returns to the event loop without an active IDB request—putting an unrelated `await fetch(...)` in the middle of a transaction kills it!
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── localStorage is synchronous (blocks the main thread) ──
-// ⚠️ Don't store large data in localStorage — it blocks the UI.
-// Use IndexedDB for large data (async, non-blocking).
-
-// ── localStorage stores strings only ──
-localStorage.setItem("count", 42);  // stored as "42" (string)
-const count = localStorage.getItem("count");  // "42" (string — must parse)
-// Use JSON.stringify/parse for non-string values.
+const tx = db.transaction("users", "readwrite");
+const user = await fetch("/api/me").then((r) => r.json()); // yields to network!
+tx.objectStore("users").put(user); // TransactionInactiveError: tx already auto-committed!
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── localStorage quota (~5-10MB) — throws on overflow ──
-try { localStorage.setItem("big", "x".repeat(20_000_000)); }
-catch (e) { /* QuotaExceededError */ }
+- **Gotcha**: `localStorage.getItem("missing")` returns `null` (not `undefined`), and `JSON.parse(null)` returns `null`—which bypasses default parameter values (`const cfg = JSON.parse(localStorage.getItem("cfg")) ?? defaultCfg`, use `??`!).
+- **Gotcha**: Distinguishing a user-cancelled `fetch` from a real network failure requires checking `err.name === "AbortError"` (or `"TimeoutError"` for `AbortSignal.timeout`).
+- **Gotcha**: Cross-origin `fetch` omits cookies by default; pass `{ credentials: "include" }` (and ensure the server responds with an explicit `Access-Control-Allow-Origin` origin plus `Access-Control-Allow-Credentials: true`).
 
-// ── localStorage is per-origin (protocol + domain + port) ──
-// http://example.com and https://example.com have DIFFERENT localStorage
-```
-::
+## 🔍 Spot the Bug
+
+Why does the final line throw a `TypeError`, and how do you fix it cleanly?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── fetch body can only be consumed ONCE ──
-const response = await fetch("/api");
-await response.text();   // consume body
-// await response.json();  // ✗ TypeError: body already consumed
-// Clone if you need to read twice: const clone = response.clone();
-
-// ── fetch doesn't reject on HTTP errors (only on network errors) ──
-const response = await fetch("/api/404");
-// response.ok === false, but the Promise is RESOLVED (not rejected)
-// Must check response.ok manually:
-if (!response.ok) throw new Error(`HTTP ${response.status}`);
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── IndexedDB transactions auto-commit if no operations are pending ──
-// Don't mix async (await) between transaction creation and operation — the transaction
-// may auto-commit before the operation runs.
-```
-::
-
-## 🧠 Quick Quiz
-
-Why does this throw a `TypeError`, and how do you fix it?
-
-::code-wrapper{language="javascript"}
-```javascript
-const response = await fetch("/api/data");
-const text = await response.text();
-const json = JSON.parse(text);
-const blob = await response.blob();  // TypeError!
+const res = await fetch("/api/report");
+const rawText = await res.text();
+const blob = await res.blob();
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-The `response.body` is a **stream** — it can only be consumed **once**. After `await response.text()`, the stream is exhausted. Calling `await response.blob()` throws `TypeError: Body has already been consumed`.
+`res.body` is a one-shot `ReadableStream`. Calling `await res.text()` locks and consumes the stream to completion (`res.bodyUsed === true`), so calling `await res.blob()` afterward throws `TypeError: Body is unusable / body stream already read`.
 
-**Fix**: clone the response before consuming (each clone has its own body stream):
-
-::code-wrapper{language="javascript"}
-```javascript
-const response = await fetch("/api/data");
-const clone = response.clone();  // create a copy with an independent body stream
-const text = await response.text();
-const blob = await clone.blob();  // ✓ works (clone has its own body)
-```
-::
-
-Or, decide which format you need and consume it once:
+Call `res.clone()` **before** reading the body so the browser tees the underlying byte stream into two independent readers:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const response = await fetch("/api/data");
-const json = await response.json();  // consume once as JSON
+const res = await fetch("/api/report");
+const copy = res.clone();
+const [rawText, blob] = await Promise.all([res.text(), copy.blob()]);
 ```
 ::
-
-**The lesson**: a `Response` body is a one-time stream. Reading it with `.text()`, `.json()`, `.blob()`, or `.arrayBuffer()` consumes it permanently. Use `.clone()` if you need to read the body in multiple formats.
 
 </details>

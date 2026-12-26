@@ -7,208 +7,211 @@ tags: ["typography", "text"]
 
 # 05 — Typography Engine: Font Loading, Variable Fonts & Text Overflow
 
-**Practice goal** · Check whether a large inline link clips at double zoom.
+Roughly 80% of every web interface is text, which means the browser's typography engine directly dictates both your Largest Contentful Paint (LCP) and your Cumulative Layout Shift (CLS). Beginners drop four `@font-face` files on a page without `font-display`, set `line-height: 24px` on `<body>`, and watch mobile headings overlap while text stays invisible for three seconds on slow 4G. A pro controls the exact font-loading timeline, ships a single **variable WOFF2** file with declared axis ranges, uses **unitless `line-height`**, and handles dynamic user strings with resilient wrapping and clamping rules.
+
+**Practice goal** · Load web fonts without invisible text flashes or layout jumps, prevent `line-height` overlap at any zoom level, and truncate unpredictable strings cleanly.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+What is the computed `line-height` (in pixels) of `<strong>` inside `<p>`?
 
 ::code-wrapper{language="css"}
 ```css
-p { line-height: 1.5; } p strong { font-size: 20px; }
+p { font-size: 16px; line-height: 1.5; }
+p strong { font-size: 24px; }
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Gives strong a 30px line height. A unitless multiplier is inherited and recomputed.
+**`36px`** (`1.5 × 24px`). Because `1.5` is **unitless**, descendants inherit the *raw multiplier* `1.5` and recompute `line-height` against their own `font-size`. Had `p` used `line-height: 1.5em` or `24px`, `p` would have computed `24px` once and passed that fixed `24px` down to `24px` `<strong>` text, cramming lines together!
 
 </details>
 
-Typography is 80% of web UI. The engine handles it through: font matching (fallback stack), font loading (FOIT/FOUT), text layout (line boxes, wrapping, truncation), and OpenType features (variable font axes). Every "my text overlaps" or "my font flashes" bug is in one of these stages.
+## System Font Stacks & Web Font Loading (`font-display`)
 
-## Font Stack — the fallback chain
+Every `font-family` list is a fallback cascade evaluated per glyph (if an emoji or CJK character is missing from the first font, the engine falls through to the next font for *just that character*).
 
 ::code-wrapper{language="css"}
 ```css
 :root {
-  /* System stack: 0KB download, native OS UI font. The production default. */
-  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  /* The engine tries each in order. The LAST must be a generic family (guaranteed to exist).
-     Quote multi-word names. Generic: serif | sans-serif | monospace | cursive | fantasy | system-ui. */
+  --font-sans: "Inter Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
 }
 ```
 ::
 
-## `@font-face` — loading strategy with `font-display`
+When loading a custom `@font-face`, `font-display` controls the tradeoff between **FOIT** (Flash of Invisible Text) and **FOUT / CLS** (Flash of Unstyled Text / Layout Shift):
+
+| `font-display` | Block (Invisible) Window | Swap Window | When Pros Use It |
+|---|---|---|---|
+| `swap` | ~`0ms` (shows fallback immediately) | Infinite | Brand headings & primary UI fonts where readability beats waiting |
+| `optional` | ~`100ms` | **None** (uses cached/fast font or sticks to fallback for this pageview) | **Zero-CLS performance apps** — eliminates mid-read text reflow completely |
+| `fallback` | ~`100ms` | ~`3s` | Balanced middle ground for body copy |
+| `block` *(avoid)* | Up to **`3000ms`** invisible! | Infinite | Icon fonts only (where fallback letters look broken) |
+
+### ❌ Naive: Unoptimized `@font-face` causes invisible text & fails variable weights
+
+::code-wrapper{language="css"}
+```css
+/* Missing font-display (3s blank text on 3G!) and missing weight range (550 fails) */
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/inter.ttf");
+}
+```
+::
+
+### ✅ Pro: WOFF2 Variable Font + `font-display` + Metric Matching
 
 ::code-wrapper{language="css"}
 ```css
 @font-face {
-  font-family: "Inter";
-  src: url("inter.woff2") format("woff2-variations"),  /* variable font: best compression + all weights in one file */
-       url("inter-static.woff2") format("woff2");        /* fallback: static weight */
-  font-weight: 100 900;       /* RANGE — declares this face covers all weights (variable font) */
+  font-family: "Inter Variable";
+  src: url("/fonts/inter-var-latin.woff2") format("woff2");
+  font-weight: 100 900; /* unlocks EVERY weight from 100..900 in a single file! */
   font-style: normal;
-  font-display: swap;         /* show fallback IMMEDIATELY, swap when loaded → no invisible text (FOIT) */
-  /* font-display values:
-     auto    = browser decides (usually swap)
-     block   = invisible up to 3s, then swap (FOIT for 3s — bad)
-     swap    = fallback immediately, swap when ready (FOUT — recommended for body text)
-     fallback = 100ms invisible, 3s swap window, may not load at all (good for decorative)
-     optional = 100ms invisible, no swap — if it doesn't load fast, never shows (zero layout shift) */
-  unicode-range: U+0000-00FF;  /* only load Latin glyphs → smaller download for CJK pages */
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+2000-206F; /* downloads only when Latin glyphs appear */
 }
 ```
 ::
 
-### Anti-pattern: blocking font load with invisible text
-
-::code-wrapper{language="css"}
-```css
-/* ❌ font-display: block (or no font-display on some browsers) → invisible text for up to 3s
-   while the font loads. Users see a blank page. Bounce. */
-@font-face { font-family: "BrandFont"; src: url("brand.woff2"); }
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ font-display: swap → fallback text shows instantly, font swaps when ready.
-   Pair with <link rel="preload"> for the critical font to minimize the swap window. */
-@font-face { font-family: "BrandFont"; src: url("brand.woff2") format("woff2"); font-display: swap; }
-```
-::
+Pair your critical primary WOFF2 font with `<link rel="preload">` (note that **`crossorigin` is mandatory** on font preloads, even for same-origin files, or the browser downloads the font twice!):
 
 ::code-wrapper{language="html"}
 ```html
-<!-- Preload the critical font → starts downloading before CSS parses -->
-<link rel="preload" href="/fonts/brand.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/inter-var-latin.woff2" as="font" type="font/woff2" crossorigin>
 ```
 ::
 
-## Variable Fonts — continuous weight axes
+## Why `line-height` Must Be Unitless on Containers
+
+### ❌ Naive: Length or `em` `line-height` inherits as a frozen pixel value
 
 ::code-wrapper{language="css"}
 ```css
-@font-face {
-  font-family: "Inter";
-  src: url("inter.woff2") format("woff2-variations");
-  font-weight: 100 900;  /* declares the weight RANGE. Without this, font-weight:450 won't work. */
-  font-stretch: 75% 125%; /* width axis (condensed ↔ expanded) */
-}
-.heading { font-weight: 580; }  /* any value in the range — no separate font file per weight */
-.body { font-weight: 430; font-stretch: 100%; }
-/* One file = all weights. Saves KB vs loading 400/500/600/700 separately. */
+body { font-size: 16px; line-height: 1.5em; } /* computes to 24px on body */
+h1   { font-size: 3rem; } /* 48px text stuck inside an inherited 24px line box → OVERLAPS! */
 ```
 ::
 
-## `line-height` — why unitless is the only correct choice
+### ✅ Pro: Unitless `line-height` scales per element automatically
 
 ::code-wrapper{language="css"}
 ```css
-body { line-height: 1.5; }  /* unitless: 1.5 × EACH element's font-size, computed per-element */
-/* h1 with font-size: 3rem (48px) → line-height: 72px (1.5 × 48). Correct. */
+body       { line-height: 1.5; }  /* 16px → 24px; 32px → 48px */
+h1, h2, h3 { line-height: 1.15; text-wrap: balance; } /* tighter leading + balanced lines */
+p          { max-inline-size: 65ch; text-wrap: pretty; } /* prevents lonely 1-word orphans */
 ```
 ::
 
-### Anti-pattern: line-height with a unit causes overlap
+## Truncation, Line Clamping & Wrapping Matrix
+
+### Single-Line & Multi-Line Ellipsis (`…`)
 
 ::code-wrapper{language="css"}
 ```css
-/* ❌ px/em line-height is a FIXED value inherited as-is → doesn't scale with child font-size */
-body { line-height: 24px; font-size: 16px; }
-h1 { font-size: 3rem; }  /* inherits 24px line-height on 48px text → lines OVERLAP (24 < 48) */
-```
-::
-
-::code-wrapper{language="css"}
-```css
-/* ✓ unitless line-height is computed per-element → scales with each child's font-size */
-body { line-height: 1.5; }
-h1 { font-size: 3rem; }  /* line-height: 72px (1.5 × 48). No overlap. */
-```
-::
-
-## Text Truncation — single and multi-line
-
-::code-wrapper{language="css"}
-```css
-/* Single-line ellipsis: the trio. All three required. */
+/* Single-line ellipsis: requires ALL THREE declarations (and min-width: 0 inside flex/grid!) */
 .truncate {
-  white-space: nowrap;        /* prevent wrapping */
-  overflow: hidden;           /* clip what doesn't fit */
-  text-overflow: ellipsis;    /* show … at the clip point */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+```
+::
 
-/* Multi-line clamp: -webkit-box is still the standard (line-clamp property is landing but partial) */
-.clamp-3 {
-  display: -webkit-box;            /* deprecated but the only way line-clamp works */
+::code-wrapper{language="css"}
+```css
+/* Multi-line clamp (3 lines max): universal baseline across all modern engines */
+.line-clamp-3 {
+  display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;           /* show 3 lines, then … */
+  -webkit-line-clamp: 3;
   overflow: hidden;
 }
 ```
 ::
 
-## `white-space` — the wrapping control matrix
+### `white-space` & Word-Breaking Quick Matrix
 
-::code-wrapper{language="text"}
-```text
-Value      Spaces    Newlines   Wrapping    Use case
-normal     collapse  collapse   wrap        default body text
-nowrap     collapse  collapse   NO wrap     horizontal scroller items, truncation
-pre        preserve  preserve   NO wrap     <pre>-like code display
-pre-wrap   preserve  preserve   wrap        code with long lines that should wrap
-pre-line   collapse  preserve   wrap        user input with explicit line breaks
-```
-::
+| Property / Value | Spaces & Tabs | `\n` Newlines | Soft Line Wrap | Best Use Case |
+|---|---|---|---|---|
+| `white-space: normal` | Collapse | Collapse | Wraps | Standard prose |
+| `white-space: nowrap` | Collapse | Collapse | **Never wraps** | Badges, tabs, `.truncate` |
+| `white-space: pre-wrap` | **Preserve** | **Preserve** | Wraps | Code blocks & chat/LLM markdown |
+| `white-space: pre-line` | Collapse | **Preserve** | Wraps | User comments (`textarea` output without `<br>`) |
+| `overflow-wrap: anywhere` | — | — | Breaks long URLs/tokens **only if needed** | Safe default for user-generated URLs/hashes |
+| `word-break: break-all` | — | — | Splits **every** word mid-syllable at edge | Avoid for English prose (ruins readability) |
 
-## Word breaking — `overflow-wrap` vs `word-break`
+## Numeric Alignment for Dashboards & Timers
+
+Proportional fonts give `"1"` a narrower glyph box than `"8"`, making live counters, prices, and table columns jitter left and right on every update.
 
 ::code-wrapper{language="css"}
 ```css
-/* overflow-wrap: break-word → breaks ONLY when a word would overflow. Gentle, preferred. */
-.url { overflow-wrap: break-word; }  /* long URL breaks only if it can't fit */
-
-/* word-break: break-all → breaks ANYWHERE, even mid-word. Aggressive, hurts CJK readability. */
-.cjk { word-break: break-all; }  /* don't use for Latin text — splits words mid-character */
-
-/* hyphens: auto → browser hyphenates using dictionary. Needs lang attribute. */
-[lang="en"] p { hyphens: auto; -webkit-hyphens: auto; }  /* requires <html lang="en"> */
+.stat-value, td.numeric, .countdown {
+  font-variant-numeric: tabular-nums lining-nums;
+}
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: `font-display: optional` for non-critical fonts → zero layout shift (if it doesn't load in ~100ms, the browser never swaps). Use for decorative/brand fonts where FOUT is worse than never loading.
-- **Idiom**: `unicode-range` to subset `@font-face` → a CJK page only loads the Latin face for Latin text, not the full CJK font. Dramatic KB savings.
-- **Idiom**: variable fonts (one file, all weights) replace 4–6 static font files. Declare `font-weight: 100 900` in `@font-face` or arbitrary weights won't work.
-- **Idiom**: `text-wrap: balance` for headings (evens line lengths, no manual `<br>`) and `text-wrap: pretty` for paragraphs (avoids single-word last line). Free typography polish, no JS.
-- **Idiom**: `font-size: clamp(1rem, 0.9rem + 0.5vw, 1.25rem)` — fluid body type bounded by rem → respects user font-size setting, no media queries.
+- **CLS Elimination**: Add `size-adjust`, `ascent-override`, and `descent-override` inside a fallback `@font-face` (using `local("Arial")`) so your fallback font occupies the exact vertical and horizontal footprint of your web font before `font-display: swap` completes.
+- **Polish**: Apply `text-wrap: balance` to hero headlines, card titles, and empty-state messages (browsers automatically cap it to short ~6-line blocks so layout stays instant).
+- **Polish**: Enable `font-variant-numeric: tabular-nums` on every price column, timer, badge counter, and progress readout so updating digits never causes horizontal jitter.
+- **Performance**: Always serve `.woff2` exclusively for modern browsers — WOFF2 Brotli compression is ~30% smaller than WOFF and ~60% smaller than raw `.ttf`/`.otf`, with >98% global support.
+- **Accessibility**: Never truncate critical error messages or legal labels with `.truncate` unless full text remains accessible without hover (touch and keyboard users cannot see `title="..."` tooltips!).
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`@font-face` `src` order matters**: list `woff2` first (best compression), then `woff`. The browser picks the first format it supports.
-- **`line-height` with `em`/`px` inherits as a computed value**: `line-height: 1.5em` on body computes to `24px` (at 16px font) and inherits as `24px` — same trap as `px`. Unitless is the only safe choice.
-- **`vertical-align` only works on inline/table-cell elements**: it does NOT vertically center block elements. Use flexbox `align-items: center` for block centering.
-- **`text-align: justify` creates whitespace "rivers"**: especially with short words or narrow columns. Prefer `left` for screen readability; `justify` for print.
-- **Variable fonts need the axis range declared**: `font-weight: 100 900;` in `@font-face`. Without it, `font-weight: 450` may not work (the browser doesn't know the font supports that weight).
-- **`hyphens: auto` requires the `lang` attribute**: `<html lang="en">` — without it, the browser can't look up hyphenation rules. Safari needs `-webkit-hyphens`.
+- **Double Download Trap**: Preloading a font `<link rel="preload" as="font" href="...">` **without the `crossorigin` attribute** forces the browser to ignore the preloaded cache entry and download the entire font file a **second time** when `@font-face` requests it via anonymous CORS mode!
+- **Fake Bold / Italic ("Faux Synthesis")**: If you apply `font-weight: 700` or `font-style: italic` to a `@font-face` that only loaded weight `400`, the browser smears and slants glyphs algorithmically, ruining CJK and display typefaces. Either load the true axis/file or disable synthesis on display/icon fonts with `font-synthesis: none;`.
+- **Flex Truncation Failure**: `.truncate` (`text-overflow: ellipsis`) **silently fails inside a flex item** unless the flex item (or its flex wrapper ancestor) has `min-width: 0` (or `overflow: hidden`) — otherwise the flex item simply expands to fit the entire unwrapped string!
+- **Padding Clip on `.line-clamp-3`**: Never put `padding-bottom` directly on an element with `-webkit-line-clamp` and `overflow: hidden` — hidden lines continue rendering inside the bottom padding zone and peek out cut in half! Put padding on an outer wrapper instead.
+- **Hyphenation Silent No-Op**: `hyphens: auto;` does **nothing** unless the ancestor HTML element declares an explicit language attribute (`<html lang="en">`), because hyphenation dictionaries are language-specific.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Two subtle production bugs appear here: the preloaded font downloads **twice** in the DevTools Network tab, and `.filename` overflows the card instead of showing `…`:
+
+::code-wrapper{language="html"}
+```html
+<link rel="preload" href="/fonts/geist.woff2" as="font" type="font/woff2">
+<div class="file-row">
+  <span class="filename">quarterly_consolidated_audit_2026_final_v9.pdf</span>
+</div>
+```
+::
 
 ::code-wrapper{language="css"}
 ```css
-body { line-height: 20px; font-size: 16px; }
-h1 { font-size: 3rem; }
+.file-row { display: flex; }
+.filename { white-space: nowrap; text-overflow: ellipsis; }
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`line-height: 20px` is inherited by `h1` as a fixed 20px value. `h1`'s font-size is `3rem` (48px). A 20px line-height on 48px text is smaller than the text → lines overlap (the text is taller than the line box). Fix: `line-height: 1.5` (unitless) — computed per-element: `h1` gets 72px (1.5 × 48), body gets 24px (1.5 × 16). Both proportional. A unit (`px` or `em`) is a fixed inherited value that doesn't scale with the child's font-size.
+1. **Missing `crossorigin` on `<link rel="preload" as="font">`**: Font fetches always use anonymous CORS mode in CSS, so omitting `crossorigin` causes a cache-key mismatch and downloads `geist.woff2` twice.
+2. **Missing `overflow: hidden` (and `min-width: 0`) on `.filename`**: `text-overflow: ellipsis` does nothing unless `overflow: hidden` (or `clip`) clips the text box, and inside `display: flex`, `min-width: 0` ensures the item can shrink below its content length.
+
+**Fix**:
+
+::code-wrapper{language="html"}
+```html
+<link rel="preload" href="/fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+```
+::
+
+::code-wrapper{language="css"}
+```css
+.file-row { display: flex; }
+.filename { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+```
+::
 
 </details>

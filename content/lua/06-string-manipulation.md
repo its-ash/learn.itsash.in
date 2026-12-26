@@ -7,7 +7,9 @@ tags: ["string", "manipulation"]
 
 # 06 — Strings, Patterns & Byte Processing
 
-**Practice goal** · Count UTF-8 code points in a currency label.
+In OpenResty gateways, Neovim plugins, and game engines, Lua parses logs, text buffers, and binary packets without pulling in a massive regex engine. Under the hood, every Lua string is an immutable, 8-bit clean, hash-interned byte sequence: equality checks become `O(1)` pointer comparisons, while text processing relies on a fast, non-backtracking pattern matcher and `string.byte`/`string.pack` for raw bytes.
+
+**Practice goal** · Count UTF-8 code points in a currency label and extract structured fields safely without regex traps.
 
 ## Quick prediction
 
@@ -15,539 +17,239 @@ What happens here, and why?
 
 ::code-wrapper{language="lua"}
 ```lua
-print(#"€")
+print(#"€", utf8.len("€"))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 3 in UTF-8. Use utf8.len to count code points.
+Prints `3  1`. The `#` operator always measures raw byte length (`€` is three UTF-8 bytes: `0xE2 0x82 0xAC`), whereas `utf8.len` decodes UTF-8 sequences to count actual Unicode code points.
 
 </details>
 
-Lua strings are **immutable, interned byte sequences**. There is no separate "character" type — a character is a 1-byte string. Pattern matching uses Lua's own **pattern engine** (not regex): simpler syntax, no alternation (`|`) or lookahead, but with captures, anchors, and a frontier pattern. The `string` library operates on bytes; `utf8` (5.3+) operates on code points. For complex parsing, use **LPeg** (Parsing Expression Grammars).
+## String Interning, Long Brackets & Byte Slicing
 
-## String Representation & Interning
+Because Lua strings are immutable and interned inside the VM string table, two identical short strings point to the exact same memory address. Modifying a string always allocates a new string, and Lua provides no `s[i]` indexing syntax — use `string.sub` (1-indexed, negative indices count from the end).
 
 ::code-wrapper{language="lua"}
 ```lua
--- Strings are immutable: any "modification" creates a new string
 local s = "hello"
-local t = s:upper()  -- t is a NEW string "HELLO"; s is unchanged
--- s and "hello" may share the same interned object
-print(s == "hello")  -- true (pointer comparison after interning — no memcmp)
+print(s == "hel" .. "lo")  -- true (O(1) interned pointer equality)
+print(s:sub(1, 1), s:sub(-2))  -- "h"  "lo"
+print(s:sub(2, -2))            -- "ell" (bytes 2 through len-1)
+```
+::
 
--- Long strings: [[ ]] preserves everything literally (no \n, \t escaping)
-local template = [[
-{
-  "name": "Alice",
-  "value": "no need to escape \n here — it's literal"
-}
-]]
--- Nestable: [==[ ]==] — = count must match, allows [[ ]] inside
-local code = [==[
-  local s = [[inner]]  -- this [[ ]] is inside [==[ ]==] — no conflict
+Long brackets `[[ ... ]]` preserve newlines and backslashes literally, and adding matching `=` signs lets you nest raw blocks cleanly without escaping quotes or inner brackets:
+
+::code-wrapper{language="lua"}
+```lua
+local payload = [==[
+{"msg": "raw \n stays literal", "nested": [[safe]]}
 ]==]
-
--- Byte length: # (not character length for multi-byte UTF-8)
-#"héllo"  -- 6 (é = 2 bytes: 0xC3 0xA9)
-utf8.len("héllo")  -- 5 (character count)
-
--- Indexing: NO s[i] syntax. Use string.sub(s, i, j)
-local s = "hello"
-s:sub(1, 1)    -- "h" (byte 1 — 1-indexed)
-s:sub(-1)      -- "o" (last byte — negative = from end)
-s:sub(-2)      -- "lo" (last 2 bytes)
-s:sub(2, -2)   -- "ell" (from byte 2 to byte -2)
+print(payload:find([[\n]], 1, true) ~= nil)  -- true
 ```
 ::
 
-## Pattern Engine — Not Regex
+## Lua Patterns vs Regex
 
-Lua patterns look like regex but are a different engine. No `|`, no `(?:)`, no lookahead. But has captures, `%` classes, `-` (lazy), and frontier `%f`.
+Lua does **not** embed PCRE regex (which would outweigh the entire Lua VM). Instead, it ships a compact character-by-character pattern engine using `%` as its escape character.
+
+| Token | Meaning | Regex Difference |
+|---|---|---|
+| `%a` / `%d` / `%s` / `%w` | Letter / Digit / Whitespace / Alphanumeric | Uppercase (`%A`, `%D`, `%S`, `%W`) negates the class |
+| `%l` / `%u` / `%p` / `%x` | Lowercase / Uppercase / Punctuation / Hex | Uses `%`, never `\` (`%.` matches literal `.`, `%%` matches `%`) |
+| `+` / `*` / `?` | `1+` greedy / `0+` greedy / `0 or 1` | Applied to a single character class only, not `(group)+` |
+| `-` | `0+` **lazy** (non-greedy) | Unique single-char token equivalent to regex `*?` |
+| `^` / `$` / `()` | Start anchor / End anchor / Capture group | **No `\|` alternation**, no `(?:)`, no general lookahead |
+| `%bxy` / `%f[set]` | Balanced delimiter pair / Frontier boundary | `%b()` matches nested parentheses cleanly! |
+
+Because `-` is non-greedy and `%bxy` tracks balanced delimiters, tasks that trip up regex become clean one-liners:
 
 ::code-wrapper{language="lua"}
 ```lua
--- Character classes (use % prefix, not \):
--- %a  letter         %A  non-letter
--- %d  digit          %D  non-digit
--- %s  whitespace     %S  non-whitespace
--- %w  alphanumeric   %W  non-alphanumeric
--- %l  lowercase      %u  uppercase
--- %p  punctuation    %c  control char
--- %x  hex digit
--- .  any character
--- [abc]  char class     [^abc]  negation
--- [a-z]  range          [%w_]   combined
-
--- Quantifiers:
--- +   1 or more (greedy)
--- *   0 or more (greedy)
--- -   0 or more (lazy/non-greedy)  ← unique to Lua, not in regex
--- ?   0 or 1
-
--- Anchors:
--- ^   start of string (only at pattern start)
--- $   end of string (only at pattern end)
-
--- Captures: ( ) groups; %1, %2 backreferences in replacement
--- Frontier: %f[set] — boundary between non-set and set char (like lookahead for boundary)
-
--- Key differences from regex:
--- NO alternation: (cat|dog) doesn't work — use multiple matches or LPeg
--- NO lookahead/lookbehind
--- NO backreferences in the MATCH pattern (only in gsub replacement)
--- % is the escape, not \  (use %. for literal dot, %% for literal %)
+local tag = "<b>first</b><b>second</b>"
+print(tag:match("<b>(.*)</b>"))   -- "first</b><b>second" (greedy *)
+print(tag:match("<b>(.-)</b>"))   -- "first" (lazy -)
+print("(a + (b * c)) + d":match("%b()"))  -- "(a + (b * c))" (balanced)
 ```
 ::
 
-## `string.match`, `string.gmatch`, `string.find`, `string.gsub`
+## Core Matchers: `match`, `find`, `gmatch`, `gsub`
+
+The four workhorse functions cover extraction, offset lookup, streaming iteration, and transformation:
+
+- `s:match(pat, init?)` returns captured strings (or the whole match if there are no `()`).
+- `s:find(pat, init?, plain?)` returns `start_idx, end_idx, ...captures`. Pass `true` as the 4th argument for fast literal substring search.
+- `s:gmatch(pat)` returns an iterator yielding captures across the string.
+- `s:gsub(pat, repl, max_n?)` returns `new_string, count`, accepting a string, table, or function as `repl`.
 
 ::code-wrapper{language="lua"}
 ```lua
--- string.match(s, pattern, init?) → captures (or whole match if no captures), or nil
-local s = "2024-01-15"
-local y, m, d = s:match("(%d+)-(%d+)-(%d+)")  -- "2024", "01", "15"
-local whole = s:match("%d+-")  -- "2024-" (no captures → returns whole match)
+local y, m, d = ("2026-04-15"):match("(%d+)-(%d+)-(%d+)")  -- "2026", "04", "15"
+local i, j = ("v1.2.3"):find(".", 1, true)                -- 3, 3 (literal dot!)
 
--- string.find(s, pattern, init?, plain?) → start, end, captures... (or nil)
-local start, en = s:find("%d+")  -- 1, 4 (position of "2024")
-local start2, en2, cap = s:find("(%d+)-(%d+)")  -- 1, 7, "2024", "01"
--- Use plain=true for literal search (no pattern interpretation):
-local p = "a.b.c"
-p:find(".", 1, true)  -- 2, 2 (literal dot at position 2; not "any char")
-
--- string.gmatch(s, pattern) → iterator over all matches
-local csv = "a,b,c,d"
-for col in csv:gmatch("([^,]+)") do  -- capture each non-comma sequence
-  print(col)  -- a / b / c / d
+for k, v in ("host=db port=5432"):gmatch("(%w+)=(%w+)") do
+  print(k, v)  -- host db / port 5432
 end
--- With multiple captures, each iteration yields all captures:
-for k, v in ("a=1, b=2"):gmatch("(%w+)=(%w+)") do
-  print(k, v)  -- a 1 / b 2
-end
-
--- string.gsub(s, pattern, replacement, n?) → new_string, count
--- replacement: string (with %1, %0 for captures), function, or table
-local result, count = ("hello world"):gsub("o", "0")  -- "hell0 w0rld", 2
-local result2 = ("a=1"):gsub("(%w)=(%w)", "%2=%1")  -- "1=a" (swap captures)
-local result3 = ("hello"):gsub("%w", function(c) return c:upper() end)  -- "HELLO"
-local result4 = ("hello"):gsub("l", function(c) return nil end)  -- "heo" (nil → delete)
-local result5 = ("hello"):gsub("%w", {h = "H", e = "E", l = "L", o = "O"})  -- "HELL0"
--- table replacement: matched string → key → replacement value (nil = delete)
 ```
 ::
 
-### Anti-pattern: gsub with magic characters in replacement
+Passing a **table** or **function** to `gsub` lets you build single-pass template engines without multiple scans:
 
 ::code-wrapper{language="lua"}
 ```lua
--- BAD: % in replacement string is interpreted as capture backreference
-local user_input = "50%"
-local result = ("score"):gsub("score", user_input)  -- ERROR: invalid capture index %'
--- user_input "50%" → % is interpreted as capture reference → errors
-
--- FIX: escape % as %% in the replacement, OR use a function (no interpretation)
-local safe = user_input:gsub("%%", "%%%%")  -- "50%%" — now gsub won't interpret
-local result = ("score"):gsub("score", safe)  -- "50%" (correct)
-
--- SAFER: function replacement — return value is used literally, no % interpretation
-local result2 = ("score"):gsub("score", function() return user_input end)  -- "50%"
+local vars = { user = "Alice", role = "admin" }
+local out = ("Hi ${user} (${role}/${missing})"):gsub("%${([%w_]+)}", vars)
+print(out)  -- "Hi Alice (admin/${missing})" (nil lookup leaves match unchanged)
 ```
 ::
 
-## Production Pattern: Log Parser
+### The `gsub` Replacement `%` Trap
+
+**❌ Naive**: Passing untrusted or dynamic strings directly as `gsub`'s replacement string crashes or corrupts output whenever the string contains `%`.
 
 ::code-wrapper{language="lua"}
 ```lua
--- Parse Apache/nginx-style log line:
--- 192.168.1.1 - - [10/Jan/2024:13:55:36 +0000] "GET /path HTTP/1.1" 200 1234
+local discount = "50% off"
+-- CRASH: bad capture index (%o) because gsub parses % in replacement strings!
+local msg = ("Promo: {{deal}}"):gsub("{{deal}}", discount)
+```
+::
+
+**✅ Pro**: Wrap dynamic replacement values in a closure — `gsub` uses a function's return string verbatim without interpreting `%` escapes.
+
+::code-wrapper{language="lua"}
+```lua
+local discount = "50% off"
+local msg = ("Promo: {{deal}}"):gsub("{{deal}}", function() return discount end)
+print(msg)  -- "Promo: 50% off"
+```
+::
+
+## Structured Parsing: Logs & Frontier Boundaries
+
+Combine anchored captures (`^`) and lazy spans (`.-`) to parse access logs in a single pass without intermediate allocations:
+
+::code-wrapper{language="lua"}
+```lua
+local LOG_PAT = '^(%S+) %S+ %S+ %[(.-)%] "(%S+) (%S+) %S+" (%d+) (%d+)'
 local function parse_log(line)
-  -- Pattern with captures: IP, date, method, path, status, size
-  local pattern = '^(%S+) %S+ %S+ %[(.-)%] "(%S+) (%S+) %S+" (%d+) (%d+)'
-  local ip, date, method, path, status, size = line:match(pattern)
-  if not ip then return nil, "unparseable: " .. line end
-  return {
-    ip = ip, date = date, method = method, path = path,
-    status = tonumber(status), size = tonumber(size),
-  }
+  local ip, ts, verb, path, code, bytes = line:match(LOG_PAT)
+  if not ip then return nil, "malformed log line" end
+  return { ip = ip, ts = ts, verb = verb, path = path, code = tonumber(code), bytes = tonumber(bytes) }
 end
-
-local entry = parse_log('192.168.1.1 - - [10/Jan/2024:13:55:36 +0000] "GET /api HTTP/1.1" 200 1234')
-print(entry.ip, entry.method, entry.path, entry.status)  -- 192.168.1.1 GET /api 200
 ```
 ::
 
-## Production Pattern: CSV Parser (handles quoted fields)
+When you need regex `\b` word boundaries, use the **frontier pattern** `%f[set]`, which matches the zero-width position where the previous byte is *not* in `set` and the next byte *is* in `set` (treating start/end of string as `\0`):
 
 ::code-wrapper{language="lua"}
 ```lua
--- CSV: commas separate fields, quoted fields can contain commas
-local function parse_csv(line)
-  local fields = {}
-  local field = ""
-  local in_quotes = false
-  local i = 1
-  while i <= #line do
-    local c = line:sub(i, i)
-    if c == '"' then
-      if in_quotes and line:sub(i + 1, i + 1) == '"' then
-        field = field .. '"'  -- escaped quote ""
-        i = i + 1
-      else
-        in_quotes = not in_quotes
-      end
-    elseif c == "," and not in_quotes then
-      fields[#fields + 1] = field
-      field = ""
-    else
-      field = field .. c
-    end
-    i = i + 1
-  end
-  fields[#fields + 1] = field
-  return fields
-end
-
-print(parse_csv('a,b,"c,d",e')[3])  -- "c,d" (quoted field with comma preserved)
+-- Replace whole word "cat" without touching "scatter" or "catnip"
+local res = ("cat scatter catnip cat"):gsub("%f[%w_]cat%f[^%w_]", "dog")
+print(res)  -- "dog scatter catnip dog"
 ```
 ::
 
-## Production Pattern: INI Config Parser
+## UTF-8 Code Points vs Bytes (Lua 5.3+)
+
+`string.sub`, `#s`, and character classes like `.` operate on single bytes. On UTF-8 text, slicing arbitrary byte offsets can split a multi-byte character in half. Use `utf8.offset` to translate character indices into safe byte boundaries, and `utf8.codes` to iterate code points:
 
 ::code-wrapper{language="lua"}
 ```lua
--- INI format: [section] / key = value / ; comment
-local function parse_ini(text)
-  local config, section = {}, nil
-  for line in text:gmatch("[^\r\n]+") do
-    line = line:gsub("^%s*(.-)%s*$", "%1")  -- trim
-    if line:sub(1, 1) == ";" or line == "" then
-      -- comment or empty, skip
-    elseif line:match("^%[(.-)%]$") then
-      section = line:match("^%[(.-)%]$")
-      config[section] = {}
-    elseif section then
-      local key, val = line:match("^([^=]+)=(.*)$")
-      if key and val then
-        key = key:gsub("^%s*(.-)%s*$", "%1")  -- trim key
-        -- type coercion: number, true, false, or string
-        val = tonumber(val) or (val == "true" and true or (val == "false" and false or val))
-        config[section][key] = val
-      end
-    end
-  end
-  return config
+local function utf8_sub(s, i, j)
+  local b1 = utf8.offset(s, i)
+  local b2 = j and (utf8.offset(s, j + 1) - 1) or #s
+  return b1 and s:sub(b1, b2) or ""
 end
 
-local ini = parse_ini([[
-[server]
-host = localhost
-port = 8080
-debug = true
-]])
-print(ini.server.host, ini.server.port, ini.server.debug)  -- localhost 8080 true
+print(utf8_sub("héllo €!", 1, 7))  -- "héllo €" (safe multi-byte slice)
 ```
 ::
 
-## Frontier Pattern `%f[set]` — Boundary Detection
+If input comes from the network, validate UTF-8 first: `utf8.len(s)` returns `nil, bad_byte_pos` when `s` contains invalid byte sequences.
+
+## Binary Packing & Byte Inspection
+
+Because Lua strings are 8-bit clean (embedded `\0` bytes are first-class citizens), they double as immutable byte buffers. In Lua 5.3+, prefer `string.pack` and `string.unpack` over manual bit-shifting arithmetic for binary protocols:
 
 ::code-wrapper{language="lua"}
 ```lua
--- %f[set] matches the position where the previous char is NOT in set, and next IS
--- Like a zero-width boundary assertion (analogous to \b in regex)
-
--- Find word boundaries:
-local s = "hello world"
-for word in s:gmatch("%f[%a]%a+%f[%A]") do
-  print(word)  -- "hello" / "world" (words bounded by non-letters)
-end
-
--- %f[%a]: transition from non-alpha to alpha (start of word)
--- %f[%A]: transition from alpha to non-alpha (end of word)
--- Combined: %f[%a]%a+%f[%A] matches a complete word
-
--- Edge case: frontier at string start/end
--- %f[set] at position 1: "previous char" is treated as \0 (not in any set)
--- So %f[%a] at start of string matches (transition from \0 to alpha)
+-- ">I2I4s1": big-endian uint16, uint32, and 1-byte-length-prefixed string
+local pkt = string.pack(">I2I4s1", 0x1234, 50000, "ping")
+local id, seq, tag, next_pos = string.unpack(">I2I4s1", pkt)
+print(string.format("0x%X %d %s (next=%d)", id, seq, tag, next_pos))
 ```
 ::
 
-## UTF-8 Handling (Lua 5.3+)
+For single-byte inspection or LuaJIT/5.1 compatibility, `s:byte(i, j)` returns raw integer byte values (`0..255`) directly onto the Lua stack without allocating substrings:
 
 ::code-wrapper{language="lua"}
 ```lua
--- utf8.codes(s) → iterator over (position, codepoint) pairs
-local s = "héllo"
-for pos, cp in utf8.codes(s) do
-  print(pos, cp, utf8.char(cp))  -- byte position, codepoint number, char
-end
--- 1  104 h
--- 2  233 é
--- 4  108 l  (note: position jumped by 2 — é is 2 bytes)
--- ...
-
--- utf8.codepoint(s, i?) → codepoint at byte position
-utf8.codepoint("é", 1)  -- 233
-
--- utf8.char(cp, ...) → string from codepoints
-utf8.char(233)  -- "é"
-utf8.char(104, 233, 108)  -- "hél"
-
--- utf8.len(s) → number of codepoints, or nil + position if invalid
-utf8.len("héllo")  -- 5
-utf8.len("\xFF")    -- nil, 1 (invalid byte at position 1)
-
--- utf8.offset(s, n, i?) → byte position of the n-th character
-utf8.offset("héllo", 3)  -- 4 (3rd char "l" starts at byte 4 — é took 2 bytes)
-```
-::
-
-### Production: UTF-8 safe string operations
-
-::code-wrapper{language="lua"}
-```lua
--- string.sub operates on BYTES, not characters. For UTF-8, use utf8.offset.
-local function utf8_sub(s, start_char, end_char)
-  local start_byte = utf8.offset(s, start_char)
-  local end_byte = end_char and (utf8.offset(s, end_char + 1) - 1) or #s
-  return s:sub(start_byte, end_byte)
-end
-
-local s = "héllo"
-utf8_sub(s, 1, 3)  -- "hél" (first 3 characters, not first 3 bytes)
-
--- UTF-8 safe reverse
-local function utf8_reverse(s)
-  local chars = {}
-  for _, cp in utf8.codes(s) do
-    table.insert(chars, 1, utf8.char(cp))  -- prepend each codepoint
-  end
-  return table.concat(chars)
-end
-
-print(utf8_reverse("héllo"))  -- "olléh" (correct character reversal)
--- s:reverse() would give "olléh" too for this case, but breaks on multi-byte
--- sequences where byte order matters (e.g., combining marks)
-```
-::
-
-## Binary Protocol Parsing with `string.byte`/`string.char`
-
-::code-wrapper{language="lua"}
-```lua
--- string.byte(s, i, j) → byte values at positions i..j
--- string.char(b1, b2, ...) → string from byte values
-
-local function read_uint16_be(data, offset)  -- big-endian 16-bit
-  local b1, b2 = data:byte(offset, offset + 1)
-  return b1 * 256 + b2, offset + 2  -- value, new offset
-end
-
-local function read_uint32_le(data, offset)  -- little-endian 32-bit
-  local b1, b2, b3, b4 = data:byte(offset, offset + 3)
-  return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216, offset + 4
-end
-
-local function write_uint16_be(value)
-  return string.char(math.floor(value / 256), value % 256)
-end
-
-local function write_uint32_le(value)
-  return string.char(
-    value % 256,
-    math.floor(value / 256) % 256,
-    math.floor(value / 65536) % 256,
-    math.floor(value / 16777216) % 256
-  )
-end
-
--- Production: binary protocol parser (e.g., DNS header)
-local function parse_dns_header(data)
-  local offset = 1
-  local id, offset = read_uint16_be(data, offset)
-  local flags, offset = read_uint16_be(data, offset)
-  local qdcount, offset = read_uint16_be(data, offset)
-  local ancount, offset = read_uint16_be(data, offset)
-  local nscount, offset = read_uint16_be(data, offset)
-  local arcount, offset = read_uint16_be(data, offset)
-  return {
-    id = id, flags = flags,
-    qdcount = qdcount, ancount = ancount,
-    nscount = nscount, arcount = arcount,
-  }
-end
-
--- Build a binary message:
-local msg = write_uint16_be(0x1234) .. write_uint32_le(50000)
-print(#msg)  -- 6 (2 + 4 bytes)
-```
-::
-
-## `string.format` — C `printf` Compatible
-
-::code-wrapper{language="lua"}
-```lua
--- %s string, %d integer, %f float, %x hex, %o octal, %c char
--- %5d right-padded width 5, %-5d left-padded
--- %.2f 2 decimal places, %05d zero-padded width 5
--- %q: Lua-safe quoted string (escapes for embedding in Lua source)
-
-string.format("%d", 42)        -- "42"
-string.format("%5d", 42)       -- "   42" (right-aligned)
-string.format("%-5d|", 42)     -- "42   |" (left-aligned)
-string.format("%05d", 42)       -- "00042" (zero-padded)
-string.format("%.2f", 3.14159) -- "3.14"
-string.format("%x", 255)       -- "ff" (hex)
-string.format("%X", 255)       -- "FF"
-string.format("%q", "he\"llo") -- '"he\\"llo"' (escaped for Lua source)
-string.format("%q", "tab\there") -- '"tab\\there"'
-
--- Edge case: %s coerces via tostring, but numbers get full precision
-string.format("%s", 3.14)      -- "3.14"
-string.format("%s", true)      -- "true"
-tostring(3.14)                  -- "3.14" (same)
-
--- Integer formatting with thousands separator (manual — no built-in)
-local function format_int(n)
-  local s = tostring(math.abs(n))
-  s = s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
-  return (n < 0 and "-" or "") .. s
-end
-print(format_int(1234567))  -- "1,234,567"
+local b1, b2 = ("\x12\x34"):byte(1, 2)
+local u16_be = b1 * 256 + b2  -- 0x1234 (4660)
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**Use `string.format` for building structured strings, not `..` chains**: More readable, handles type coercion.
+- **Performance**: Never concatenate strings in a loop with `s = s .. chunk` — interning each intermediate buffer causes `O(n²)` copying. Collect chunks in a table and call `table.concat(parts)` once at the end.
+- **Performance**: Anchor prefix checks with `^` (e.g., `s:find("^GET ")`) or pass `plain = true` (`s:find("needle", 1, true)`). Unanchored pattern failures scan every byte of the input before returning `nil`.
+- **Safety**: Use `string.format("%q", val)` when generating Lua source or log values — it escapes quotes, control bytes, and newlines into a valid Lua literal.
+- **Idiom**: `string.rep("?", n, ", ")` (Lua 5.2+) takes a third separator argument, generating `"?, ?, ?"` in one C call with zero intermediate tables.
 
 ::code-wrapper{language="lua"}
 ```lua
--- Instead of: "x=" .. tostring(x) .. ", y=" .. tostring(y)
-local s = string.format("x=%s, y=%s", x, y)
--- Faster for complex formatting; same performance for simple concat
-```
-::
-
-**`string.rep(s, n, sep)` with separator (5.2+)**: Build repeated patterns with separators.
-
-::code-wrapper{language="lua"}
-```lua
-string.rep("ab", 3, "-")  -- "ab-ab-ab" (sep between repetitions)
-```
-::
-
-**Pattern optimization: anchor with `^` and `$` for early exit**: Unanchored patterns scan the whole string; anchored patterns can fail fast at the start.
-
-::code-wrapper{language="lua"}
-```lua
--- SLOWER on non-matching input (scans entire string before failing)
-("hello"):match("world")
-
--- FASTER (fails immediately at position 1 — ^ forces start match)
-("hello"):match("^world")
-```
-::
-
-**`string.gsub` with function for transformations**: More flexible than string replacements.
-
-::code-wrapper{language="lua"}
-```lua
--- URL-encode: replace special chars with %XX
-local function url_encode(s)
-  s = s:gsub("([^%w])", function(c)
-    return string.format("%%%02X", string.byte(c))
-  end)
-  return s
-end
-print(url_encode("hello world&foo"))  -- "hello%20world%26foo"
-
--- URL-decode:
-local function url_decode(s)
-  s = s:gsub("%%(%x%x)", function(hex)
-    return string.char(tonumber(hex, 16))
-  end)
-  return s
-end
-print(url_decode("hello%20world%26foo"))  -- "hello world&foo"
+local placeholders = string.rep("?", 4, ", ")  -- "?, ?, ?, ?"
 ```
 ::
 
 ## ⚠️ Edge Cases & Gotchas
 
-**`%` is the escape character, not `\`**: `%.` matches literal dot, `%$` matches literal dollar.
+- **Trap (`gsub` returns two values)**: Wrapping `s:gsub(...)` directly inside another function call passes the *replacement count* as an extra unexpected argument! Wrap in extra parentheses `(s:gsub(...))` to keep only the string.
 
 ::code-wrapper{language="lua"}
 ```lua
-"price: $5".match("price: $5", "%$%d")  -- error: .match is not a method
-("price: $5"):match("%$%d")  -- "$5" (escaped $ as literal)
-("a.b.c"):match("%.")  -- "." (first literal dot, at position 2)
-("a.b.c"):match(".", 1, true)  -- not valid; use plain find for literal
+print(tonumber(("ff"):gsub("f", "1")))    -- ERROR / wrong: passes ("11", 2) -> base 2!
+print(tonumber((("ff"):gsub("f", "1"))))  -- 11 (parentheses truncate to 1 return value)
 ```
 ::
 
-**`string.format` `%s` with `nil` errors**: Unlike `print()`, `format` doesn't auto-handle nil.
+- **Trap (`string.format("%s", nil)` throws)**: Unlike `print` or Lua 5.4's `%p`, `%s` in Lua 5.1–5.3 rejects `nil` or booleans in some runtimes, and `%d` rejects `nil` everywhere. Guard nullable fields with `tostring(v)` or `v or "N/A"`.
+- **Gotcha (Splitting by literal delimiter)**: Lua has no `string.split`, and `s:gmatch("([^.]+)")` treats `.` inside `[]` literally *unless* the delimiter is `%`, `-`, `]`, or `^`, plus `+` drops empty fields (`"a,,b"`). Escape magic punctuation before building dynamic patterns:
 
 ::code-wrapper{language="lua"}
 ```lua
-string.format("value: %s", nil)  -- ERROR: bad argument #2 to 'format' (string expected, got nil)
--- Fix: tostring explicitly
-string.format("value: %s", tostring(nil))  -- "value: nil"
-```
-::
-
-**Patterns are case-sensitive**: `%a` is letters; `%A` is non-letters. `[a-z]` won't match `A`. Use character classes or `[a-zA-Z]`.
-
-**No built-in `split` function**: Lua has no `string.split`. Build one with `gmatch`.
-
-::code-wrapper{language="lua"}
-```lua
-local function split(s, sep)
-  sep = sep or "%s"  -- default: whitespace
-  local parts = {}
-  for part in s:gmatch("([^" .. sep .. "]+)") do
-    parts[#parts + 1] = part
-  end
-  return parts
+local function escape_pat(s)
+  return (s:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"))
 end
--- WARNING: if sep contains pattern magic chars (., +, *, etc.), escape them!
-local function split_literal(s, sep)
-  sep = sep:gsub("([%%%.%+%-%*%?%[%]%(%)%$%^])", "%%%1")  -- escape magic chars
-  local parts = {}
-  for part in s:gmatch("([^" .. sep .. "]+)") do
-    parts[#parts + 1] = part
-  end
-  return parts
-end
-print(split_literal("a.b.c.d", "."))  -- {"a", "b", "c", "d"} (literal dot split)
 ```
 ::
 
-## 🧠 Spot the Bug
+- **Portability (Locale-dependent character classes)**: `%a` and `%l` consult the C `ctype` locale in standard Lua, which can behave inconsistently across servers. Use explicit ASCII ranges like `[A-Za-z]` for protocol grammars.
+
+## 🔍 Spot the Bug
+
+Why does this domain check let an attacker bypass validation, and what is the second bug on the `gsub` line?
 
 ::code-wrapper{language="lua"}
 ```lua
-local s = "a.b.c"
-local result = s:gsub(".", "X")
-print(result)
+local function sanitize_host(host)
+  if not host:match("api.example.com") then return nil end
+  return tonumber(host:gsub("%D+", ""))
+end
+print(sanitize_host("evil-apiXexampleYcom:8080"))
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Prints `XXXXX` (5 X's), not `aXbXc`.
+There are **two** classic Lua string bugs:
 
-In Lua patterns, `.` means "any character", not a literal dot. So `gsub(".", "X")` replaces EVERY character with `X`. To match a literal dot, escape it: `%.`:
-
-::code-wrapper{language="lua"}
-```lua
-local result = s:gsub("%.", "X")  -- "aXbXc" (correct)
-```
-::
-
-The trap: regex users expect `\.` but Lua uses `%.`. The escape character is `%`, not `\`.
+1. **Unescaped `.` and missing anchors**: In Lua patterns, `.` matches *any* character, and `match` without `^...$` matches anywhere inside the string. `"evil-apiXexampleYcom:8080"` matches `"api.example.com"`! Escape dots with `%.` and anchor both ends: `^api%.example%.com$`.
+2. **Multi-return leak into `tonumber`**: `host:gsub("%D+", "")` returns **two** values: `("8080", 2)`. Passing both directly into `tonumber(str, base)` sets `base = 2`, so `"8080"` fails binary parsing and returns `nil`! Wrap in parentheses: `tonumber((host:gsub("%D+", "")))`.
 
 </details>

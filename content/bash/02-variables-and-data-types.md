@@ -7,714 +7,275 @@ tags: ["variables", "data", "types"]
 
 # 02 — Variable Internals, Quoting Mechanics & Expansion Order
 
-**Practice goal** · Compare an unset label with an empty label.
+In most programming languages, a variable holds a typed reference in memory, and passing `file` to a function never splits it into multiple arguments. In Bash, almost every variable is stored as a raw string, and leaving `$file` unquoted tells the shell parser to slice its value apart on whitespace and expand wildcard characters against the filesystem. Mastering Bash's strict 9-step expansion pipeline and quoting rules eliminates 80% of real-world shell bugs overnight.
+
+**Practice goal** · Distinguish unset vs empty variables, prevent word-splitting and glob injection with proper quoting, and transform strings in-process using parameter expansion.
 
 ## Quick prediction
 
-What happens here, and why?
+What does this one-liner print, and why?
 
 ::code-wrapper{language="bash"}
 ```bash
-label=''; echo "${label-default}"
+label=''; printf '[%s]\n' "${label-default}"
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints a blank line. A single minus handles unset values only. Use ${label:-default} for empty values too.
+It prints `[]` (empty brackets). Without a colon, `${label-default}` only substitutes `default` when `label` is **completely unset**. Because `label=''` is set to the empty string, its empty value passes right through. Use `${label:-default}` (with `:`) to fall back on both unset **and** empty values.
 
 </details>
 
-## Variable Assignment: No Spaces, No Mercy
+## Variable Assignment: Why Spaces Around `=` Fail
+
+Bash is a command launcher first: it splits every line on whitespace to find a command name followed by arguments. Writing `name = "Alice"` parses `name` as a program to execute with two arguments (`"="` and `"Alice"`).
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Assignment is a single token — no spaces around = ──
-name="Alice"           # assignment: name gets "Alice"
-count=5                # integers are still strings — "5"
-pi=3.14                # still a string — "3.14"
-empty=""               # empty string (distinct from unset)
+# ❌ Parsed as: run command `name` with args `=` and `Alice`
+name = "Alice"
 
-# ── Why no spaces? Bash tokenizes on whitespace ──
-# name = "Alice"   → tokens: ["name", "=", "Alice"]
-#                    Bash sees: command "name" with args "=" "Alice"
-#                    → "name: command not found" (unless a function/command named "name" exists)
-
-# ── Multiple assignments on one line ──
-a=1 b=2 c=3            # valid — three assignments (visible only to the next command)
-a=1 b=2 c=3 echo "$a"  # CAUTION: a,b,c are set ONLY for this echo command (temporary env)
-#                        After the echo, a,b,c are unset (they were command-scoped env vars).
-
-# ── Chained assignment (same value) ──
-x=y=z=42               # x="y=z=42" (NOT what you'd expect — x gets the literal string "y=z=42")
-# To assign the same value: x=42; y=42; z=42  OR:  x=42 y=$x z=$x  (but these are env-scoped)
-# Clean way:
-x=42; y=$x; z=$x       # each is a separate statement — persists.
+# ✅ Single assignment token — no spaces around `=`
+name="Alice"
+count=5          # Stored internally as string "5"
 ```
 ::
 
-## The Expansion Pipeline (What Happens in What Order)
+Prefixing a command with `VAR=val` exports that variable **only into that single command's environment** without polluting your current shell:
 
 ::code-wrapper{language="bash"}
 ```bash
-# When Bash processes a line, expansions happen in THIS order:
-# 1. Brace expansion:     {a,b}          → a b
-# 2. Tilde expansion:     ~              → /home/user
-# 3. Parameter/variable:   $var           → value
-# 4. Arithmetic:          $((1+2))       → 3
-# 5. Command substitution: $(cmd)         → output
-# 6. Process substitution: <(cmd)         → /dev/fd/63
-# 7. Word splitting:      (only on unquoted results of 3,4,5)
-# 8. Pathname expansion:  *.txt          → file1.txt file2.txt
-# 9. Quote removal:        strips quotes from already-expanded tokens
+TZ=UTC date              # Runs `date` with TZ=UTC in its child environment
+printf '%s\n' "${TZ:-}"  # Still unset/unchanged in the current shell!
 ```
 ::
 
+## The 9-Step Expansion Pipeline
+
+Every time Bash reads a command line, it runs expansions in a fixed, non-negotiable sequence before executing anything:
+
+1. **Brace expansion**: `{a,b}` → `a b`
+2. **Tilde expansion**: `~` → `/Users/alice`
+3. **Parameter expansion**: `$var` / `${var}`
+4. **Arithmetic expansion**: `$((1 + 2))` → `3`
+5. **Command substitution**: `$(cmd)`
+6. **Process substitution**: `<(cmd)` → `/dev/fd/63`
+7. **Word splitting**: Splits **unquoted** results of steps 3–5 using `$IFS` (space, tab, newline)
+8. **Pathname expansion (globbing)**: Expands **unquoted** `*`, `?`, `[...]` against files on disk
+9. **Quote removal**: Strips outer quote characters before passing `argv` to the program
+
+Because brace expansion (step 1) runs **before** variable expansion (step 3), ranges like `{1..$n}` do not expand numerically:
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Why order matters: brace expansion happens BEFORE variable expansion ──
-prefix="file"
-echo {$prefix,backup}          # {file,backup} — brace expansion sees literal $prefix, NOT its value
-echo ${prefix}{.txt,.log}     # file.txt file.log — brace expansion on the suffix works
-
-# ── Word splitting only happens on UNQUOTED expansions ──
-str="hello world"
-echo "$str"                   # "hello world" — quoted: no split, one word
-echo $str                     # hello world — unquoted: split into two words, then rejoined by echo
-count=$(echo $str | wc -w)    # 2 — unquoted split into 2 words
-count=$(echo "$str" | wc -w)  # 1 — quoted: one word
+n=3
+printf '%s\n' {1..$n}        # ❌ Prints literal "{1..3}" (braces ran before $n!)
+for ((i = 1; i <= n; i++)); do printf '%d\n' "$i"; done  # ✅ Clean arithmetic loop
 ```
 ::
 
+## Quoting: Stopping Steps 7 & 8 Dead in Their Tracks
+
+Leaving an expansion unquoted invites both **word splitting** (step 7) and **globbing** (step 8). Look at what happens when a filename contains spaces or wildcards:
+
+- **Single quotes `'...'`**: Freeze everything literally—zero expansions occur.
+- **Double quotes `"..."`**: Allow `$var`, `$(cmd)`, and `$((...))` (steps 3–5), **suppress** word splitting and globbing (steps 7–8).
+- **ANSI-C quotes `$'...'`**: Interpret escape sequences like `$'\n'`, `$'\t'`, and `$'\x1b'`.
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Pathname expansion (globbing) happens AFTER word splitting ──
-pattern="*.txt"
-echo "$pattern"               # *.txt — quoted: no glob
-echo $pattern                 # file1.txt file2.txt — unquoted: glob expands (if matches exist)
-# With nullglob off and no matches: echo *.txt  → *.txt (literal)
-# With nullglob on and no matches:  echo *.txt  → (empty)
+file="quarterly report *.txt"
+
+# ❌ Naive: splits into 3 args AND expands `*.txt` to every .txt file in the folder!
+rm $file
+
+# ✅ Pro: passed as 1 exact filename argument to rm; `--` stops leading-dash flag bugs
+rm -- "$file"
 ```
 ::
 
-## Quoting: The #1 Source of Bash Bugs
+Inside `[ ]` (the classic POSIX `test` command), unquoted empty variables vanish completely and break parser arity, whereas Bash's `[[ ]]` keyword parses its own expressions safely without word splitting:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Three quoting modes ──
-# Double quotes "..."  → variable expansion, NO word splitting, NO globbing
-# Single quotes '...'   → NO expansion, literal everything
-# No quotes             → expansion + word splitting + globbing (usually a bug)
-
-file="my file.txt"
+role=""
+[ $role = "admin" ]      # ❌ Syntax error! Expands to `[ = "admin" ]`
+[ "$role" = "admin" ]    # ✅ Safe in POSIX `[ ]`: `[ "" = "admin" ]`
+[[ $role == "admin" ]]   # ✅ Best in Bash: `[[ ]]` disables word splitting & globbing
 ```
 ::
 
+## Typing & Attributes with `declare`
+
+While variables store text by default, `declare` (or `local` inside functions) attaches metadata attributes that enforce immutability, environment export, or by-name references:
+
+| Flag | Purpose | Key Caveat |
+|---|---|---|
+| `readonly` / `declare -r` | Immutable constant | Cannot be `unset` for the lifetime of the shell |
+| `export` / `declare -x` | Inherited by child processes | One-way downward copy; child changes never flow back to parent |
+| `declare -A` | Associative key-value map (Bash 4+) | Without `-A`, `map[foo]=1` silently creates an indexed array at index `0`! |
+| `declare -n` | Nameref alias to another variable (Bash 4.3+) | Avoid naming the nameref the same as the caller's variable |
+| `declare -i` | Auto-evaluates assignments as integer math | Non-numeric strings like `x="abc"` silently evaluate to `0` (or `$abc`!) |
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── The word-splitting trap ──
-rm $file          # ✗ rm my file.txt — three args: "rm" "my" "file.txt" → deletes wrong things!
-rm "$file"        # ✓ rm "my file.txt" — one arg, correct
+readonly MAX_RETRIES=3
+export APP_ENV="production"
 
-# ── The globbing trap ──
-pattern="*.txt"
-ls $pattern       # ✗ globs to all .txt files (if any match) — probably not intended
-ls "$pattern"     # ✓ ls "*.txt" — literal pattern (or: no match if file named "*.txt" doesn't exist)
+declare -A ports=([api]=8080 [db]=5432)
+printf 'API runs on %s\n' "${ports[api]}"
 ```
 ::
 
+## In-Process Parameter Expansion (Zero Subprocesses)
+
+Beginners fork `sed`, `awk`, `tr`, `basename`, or `dirname` for tiny string edits. Pros use built-in parameter expansion—it runs directly inside the shell process with zero `fork`/`exec` overhead:
+
+| Expression | Result on `path="/var/log/app.tar.gz"` | Mnemonic |
+|---|---|---|
+| `${#path}` | `19` (character length) | `#` = number of chars |
+| `${path#*/}` | `var/log/app.tar.gz` (shortest prefix) | `#` is left of `$` on keyboard (strip left) |
+| `${path##*/}` | `app.tar.gz` (longest prefix — pure `basename`) | `##` = greedy strip left |
+| `${path%.*}` | `/var/log/app.tar` (shortest suffix) | `%` is right of `$` on keyboard (strip right) |
+| `${path%%.*}` | `/var/log/app` (longest suffix) | `%%` = greedy strip right |
+| `${path/log/tmp}` | `/var/tmp/app.tar.gz` (replace first; `//` for all) | Glob pattern replacement |
+| `${path^^}` / `${path,,}` | Uppercase all / lowercase all (Bash 4+) | `^` points up, `,` points down |
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── Single quotes: literal, no expansion ──
-echo '$HOME'        # $HOME — literal
-echo "$HOME"        # /home/user — expanded
-echo "It's $HOME"   # It's /home/user — apostrophe inside double quotes is fine
-echo 'It'\''s here'  # It's here — close-quote, escaped apostrophe, reopen-quote (single-quote escaping)
-
-# ── The "always quote" rule and its ONE exception ──
-# Inside [[ ]], word splitting and globbing are DISABLED — quoting is optional but harmless.
-[[ $file == *.txt ]]     # OK — no splitting inside [[ ]]
-# But still quote for consistency and safety with special chars:
-[[ "$file" == *.txt ]]   # also OK — quoted is always safe
+path="/var/log/nginx/access.log.1"
+dir="${path%/*}"          # "/var/log/nginx" (instant dirname)
+base="${path##*/}"        # "access.log.1"   (instant basename)
+printf 'dir=%s file=%s\n' "$dir" "$base"
 ```
 ::
 
-## Anti-Pattern: Unquoted Variables in `[ ]`
+Notice the subtle trap when slicing from the end of a string: `${str: -4}` **requires a space** (or parentheses) before `-4` so Bash doesn't confuse `:-` with default-value expansion!
 
 ::code-wrapper{language="bash"}
 ```bash
-# ❌ NAIVE — unquoted variable in [ ] (POSIX test)
-x=""
-if [ $x = "hello" ]; then     # [ = "hello" ] → bash: [: =: unary operator expected
-    echo "match"
-fi
-
-# ✅ CORRECT — quote the variable
-if [ "$x" = "hello" ]; then   # [ "" = "hello" ] → valid, false
-    echo "match"
-fi
-
-# ✅ BEST — use [[ ]] (no word splitting, no quoting needed)
-if [[ $x == "hello" ]]; then  # safe even with empty x
-    echo "match"
-fi
+token="sk_live_9876"
+printf '%s\n' "${token:-4}"    # ❌ Prints "sk_live_9876" (treated as default fallback!)
+printf '%s\n' "${token: -4}"   # ✅ Prints "9876" (last 4 characters)
 ```
 ::
 
+## `"$@"` vs `"$*"` and Special Variables
+
+When forwarding arguments to another command or function, `"$@"` and `"$*"` behave completely differently once quoted:
+
+- **`"$@"` (99% of cases)**: Expands each positional parameter as its own **separate, intact argument** (`"$1" "$2" ...`), preserving spaces inside arguments.
+- **`"$*"` (Joining only)**: Joins all positional parameters into **one single string** separated by the first character of `$IFS`.
+
 ::code-wrapper{language="bash"}
 ```bash
-# ── The glob expansion trap in [ ] ──
-x="*.txt"
-if [ $x = "file.txt" ]; then   # if glob matches: [ file1.txt = "file.txt" ] — might work or error
-    :
-fi
-if [[ $x == "file.txt" ]]; then # string comparison, no glob (left side is literal)
-    :
-fi
-# NOTE: in [[ ]], the RIGHT side of ==/!= is a glob pattern (unless quoted):
-[[ $x == *.txt ]]  # glob match: true if x ends with .txt
-[[ $x == "*.txt" ]] # literal match: true only if x is literally "*.txt"
+count_args() { printf 'received %d args\n' "$#"; }
+
+set -- "alpha" "beta gamma"
+count_args "$@"   # received 2 args: ["alpha", "beta gamma"]
+count_args "$*"   # received 1 args: ["alpha beta gamma"]
+count_args $@     # ❌ received 3 args: ["alpha", "beta", "gamma"] (split!)
 ```
 ::
 
-## `declare` Attributes: Integer, Readonly, Export, Nameref
+Keep these core special variables in working memory:
+- **`$#`**: Count of positional arguments (`$1`, `$2`, ..., `${10}` — note braces required for `10+`).
+- **`$?`**: Exit status (`0`–`255`) of the last foreground command.
+- **`$$` vs `$BASHPID`**: `$$` is the PID of the top-level script (even inside subshells!); `$BASHPID` is the real PID of the current subshell.
+- **`$!`**: PID of the most recently launched background process (`cmd &`).
+
+## Dynamic Scoping: Global by Default, `local` on the Call Stack
+
+Variables assigned inside a Bash function are **global by default** unless declared `local`. Furthermore, unlike Python or JavaScript's lexical scope, Bash uses **dynamic scoping**: a callee can read (and mutate!) its caller's `local` variables.
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── declare -i: integer attribute (arithmetic on assignment) ──
-declare -i x=5
-x=x+3              # 8 — RHS is arithmetically evaluated (no $ needed)
-x="hello"          # 0 — non-numeric string evaluates to 0 in arithmetic context (DANGEROUS)
-x=$1               # if $1 is "abc" → x becomes 0
+helper() { printf 'helper sees caller token=%s\n' "$token"; }
 
-# ── declare -r / readonly: immutable ──
-declare -r PI=3.14159
-# PI=3  → bash: PI: readonly variable (fatal with set -u, just an error otherwise)
-readonly EPOCH=0    # `readonly` is equivalent to `declare -r` but also works in POSIX sh
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── declare -x / export: environment variable (inherited by child processes) ──
-declare -x API_KEY="secret"   # child processes see API_KEY in their environment
-export API_KEY="secret"       # same thing — `export` is the common form
-# Without export: shell variable, NOT inherited by children:
-API_KEY="secret"
-bash -c 'echo $API_KEY'        # (empty) — child doesn't see it
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── declare -n: nameref (Bash 4.3+) — reference to another variable ──
-target="hello"
-declare -n ref=target          # ref is now an alias for target
-echo "$ref"                    # hello — reads target's value
-ref="world"                    # writes to target
-echo "$target"                 # world — target was modified via the nameref
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── declare -A: associative array (Bash 4+) — see chapter 09 ──
-declare -A config=([host]="localhost" [port]=8080)
-echo "${config[host]}:${config[port]}"  # localhost:8080
-
-# ── declare -a: indexed array (explicit, but default) ──
-declare -a files=()
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── declare -g: force global scope (even inside a function) ──
-set_global() {
-    declare -g GVAR=42   # GVAR is global, not local, despite being in a function
+run_job() {
+    local token="job-42"
+    helper                 # Prints "job-42" — dynamic scope walks the call stack!
 }
-```
-::
-
-## Parameter Expansion: The Full Arsenal
-
-::code-wrapper{language="bash"}
-```bash
-# ── Default values ──
-echo "${var:-default}"    # "default" if unset or empty (does NOT assign)
-echo "${var-default}"     # "default" if unset only (empty string passes through)
-echo "${var:=default}"    # "default" if unset/empty AND assigns to var
-echo "${var:?error msg}"  # if unset/empty: print "error msg" to stderr, EXIT (fatal)
-echo "${var:+set}"        # "set" if non-empty, else empty (opposite of :-)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── String length ──
-str="hello"
-echo "${#str}"            # 5
-
-# ── Substring ──
-echo "${str:0:3}"         # hel — offset 0, length 3
-echo "${str:2}"           # llo — offset 2 to end
-echo "${str: -2}"         # lo — last 2 (SPACE before - is required, else it's :- default!)
-echo "${str:0-2}"         # lo — alternative: 0-2 (no space needed, arithmetic offset)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Replace (glob patterns, NOT regex) ──
-str="hello world"
-echo "${str/world/WORLD}"  # hello WORLD — replace first match
-echo "${str//l/L}"         # heLLo worLd — replace all matches
-echo "${str/#hello/HELLO}" # HELLO world — replace only at start (#)
-echo "${str/%world/WORLD}" # hello WORLD — replace only at end (%)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Delete/trim (prefix/suffix) ──
-path="/usr/local/bin/bash"
-echo "${path##*/}"        # bash — remove LONGEST prefix matching */ (basename)
-echo "${path#*/}"         # usr/local/bin/bash — remove SHORTEST prefix */
-echo "${path%/*}"         # /usr/local/bin — remove SHORTEST suffix /* (dirname)
-echo "${path%%/*}"        # (empty) — remove LONGEST suffix /* (removes everything starting with /)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Case conversion (Bash 4+) ──
-str="Hello World"
-echo "${str^}"            # Hello World — first char uppercase (already is)
-echo "${str^^}"           # HELLO WORLD — all uppercase
-echo "${str,}"            # hello World — first char lowercase
-echo "${str,,}"           # hello world — all lowercase
-echo "${str~~}"           # hELLO wORLD — toggle each char
-echo "${str^^[aeiou]}"    # hEllO wOrld — uppercase only matching chars (vowels)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Variable name expansion (indirect) ──
-var_name="HOME"
-echo "${!var_name}"       # /home/user — expands the variable whose NAME is in var_name
-# Equivalently: eval "echo \$$var_name"  but eval is dangerous — prefer ${!var}
-```
-::
-
-## Anti-Pattern: Parsing `ls` Output
-
-::code-wrapper{language="bash"}
-```bash
-# ❌ NAIVE — parsing ls output (breaks on spaces, newlines, special chars)
-files=$(ls *.txt)
-for file in $files; do     # word-splits on spaces — "my file.txt" becomes "my" and "file.txt"
-    cp "$file" /backup/
-done
-
-# ✅ CORRECT — glob directly (no subprocess, no splitting)
-for file in *.txt; do      # glob expands to actual filenames, each a separate word
-    cp "$file" /backup/    # quoted — safe with spaces
-done
-
-# ✅ BEST — null-delimited find (handles spaces, newlines, ALL special chars)
-while IFS= read -r -d '' file; do
-    cp "$file" /backup/    # -d '' reads null-delimited; -print0 emits null-delimited
-done < <(find . -name '*.txt' -print0)
-
-# ── Why ls parsing fails ──
-# 1. ls escapes special chars inconsistently across implementations (GNU vs BSD).
-# 2. Filenames can contain newlines (yes, really) — ls output is line-delimited.
-# 3. $(ls) captures all output as one string — word splitting on IFS breaks multi-word filenames.
-# Globs expand in the shell — no subprocess, no parsing, each file is a separate token.
-```
-::
-
-## Special Variables: The Full Table
-
-::code-wrapper{language="bash"}
-```bash
-# ── Positional and argument variables ──
-echo "$0"          # script name (or the shell if sourced) — use BASH_SOURCE[0] instead
-echo "$1"          # first positional arg
-echo "${10}"       # 10th arg — MUST use braces ($10 is $1 followed by literal "0")
-echo "$@"          # all args, each separately word (use QUOTED: "$@")
-echo "$*"          # all args, joined by IFS into one string (use QUOTED: "$*")
-echo "$#"          # count of positional args
-
-# ── Process state ──
-echo "$?"          # exit status of last command (0-255)
-echo "$$"          # PID of current shell
-echo "$!"          # PID of last backgrounded command
-echo "$_"          # last argument of previous command (or path to script at startup)
-echo "$-"          # current shell option flags (e.g., "himsBH" — see set -o)
-
-# ── BASH-specific ──
-echo "$BASH_VERSION"          # e.g. 5.2.15(1)-release
-echo "${BASH_VERSINFO[0]}"    # major version (integer) — use for feature gating
-echo "$BASH_SOURCE"           # array of source file paths in call stack
-echo "$LINENO"                # current line number (for trap ERR, debug)
-echo "$FUNCNAME"              # array of function names in call stack
-echo "$BASH_REMATCH"          # array of regex captures from [[ =~ ]]
-echo "$BASH_SUBSHELL"         # subshell nesting level
-echo "$BASH_EXECUTION_STRING" # the string passed to `bash -c`
-```
-::
-
-## `"$@"` vs `"$*"`: The Definitive Example
-
-::code-wrapper{language="bash"}
-```bash
-show_args() {
-    echo "count: $#"
-    for arg in "$@"; do      # "$@" → each arg is a separate, quoted word
-        echo "  [$arg]"
-    done
-}
-
-show_args_joined() {
-    echo "count: $#"
-    for arg in "$*"; do      # "$*" → all args joined by IFS into ONE string
-        echo "  [$arg]"      # loop runs ONCE with the full joined string
-    done
-}
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Test with args containing spaces ──
-show_args "a" "b c" "d"
-# count: 3
-#   [a]
-#   [b c]       ← preserved as one word
-#   [d]
-
-show_args_joined "a" "b c" "d"
-# count: 3
-#   [a b c d]   ← all joined by IFS (space) into one string
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── The unquoted trap ──
-show_args_unquoted() {
-    for arg in $@; do         # ✗ unquoted: word-splits EVERY arg on IFS
-        echo "  [$arg]"       # "b c" becomes two iterations: "b" and "c"
-    done
-}
-show_args_unquoted "a" "b c" "d"
-#   [a]
-#   [b]         ← split!
-#   [c]         ← split!
-#   [d]
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Changing IFS affects "$*" but NOT "$@" ──
-save_ifs=$IFS
-IFS=':'
-echo "$*"        # with IFS=: → args joined by ":" (a:b c:d)
-IFS=$save_ifs
-echo "$@"        # unchanged — "$@" doesn't use IFS
-```
-::
-
-## Scope: Global by Default, `local` for Functions
-
-::code-wrapper{language="bash"}
-```bash
-# ── Variables are global by default — even inside functions ──
-set_global() {
-    x=42           # this is a GLOBAL assignment — leaks to caller
-}
-set_global
-echo "$x"          # 42 — x was set globally
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── `local` creates function-scoped variable ──
-set_local() {
-    local y=99     # y is local to set_local — does NOT leak
-}
-set_local
-echo "${y:-unset}"  # unset — y didn't leak
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Dynamic scoping (not lexical) ──
-# Bash uses DYNAMIC scoping: a local var in outer() is visible to functions it calls.
-outer() {
-    local x="outer's x"
-    inner          # inner can SEE outer's local x (dynamic scope!)
-}
-inner() {
-    echo "$x"      # "outer's x" — sees caller's local (surprising for C/Java devs)
-}
-outer              # outer's x
-
-# In lexical scoping (Python/JS), inner() would NOT see x (x isn't defined in inner's scope).
-# In Bash's dynamic scoping, inner() sees whatever local x the CALLER has on the stack.
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── `local` always shadows ──
-shadow_test() {
-    local x="shadowed"    # this shadows any caller's x
-    echo "$x"             # "shadowed"
-}
-caller_fn() {
-    local x="caller's"
-    shadow_test           # prints "shadowed" (shadow_test's local wins)
-    echo "$x"             # "caller's" (shadow_test's local is gone after return)
-}
-caller_fn
-```
-::
-
-## Anti-Pattern: Variable Leaks in a Loop
-
-::code-wrapper{language="bash"}
-```bash
-# ❌ NAIVE — loop variable leaks to global scope
-for i in 1 2 3; do
-    last=$i       # `last` is GLOBAL — persists after the loop
-done
-echo "$last"      # 3 — leaked
-
-# ✅ CORRECT — but usually you want the last value, so this is fine.
-# If you DON'T want the leak, run the loop in a subshell:
-(
-    for i in 1 2 3; do
-        last=$i
-    done
-    echo "inside: $last"   # 3
-)
-echo "outside: ${last:-unset}"  # unset — subshell didn't leak
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── The pipe-into-while subshell trap ──
-# ❌ NAIVE — variables set in a `while` after a pipe are lost (subshell!)
-echo "1 2 3" | while read num; do
-    total=$((total + num))   # total is set in the SUBSHELL — lost after the loop!
-done
-echo "total: ${total:-0}"    # 0 — subshell variable didn't propagate
-
-# ✅ CORRECT — process substitution avoids the subshell
-total=0
-while read -r num; do
-    total=$((total + num))   # set in the MAIN shell — persists
-done < <(echo "1 2 3")       # <() feeds the while WITHOUT a subshell
-echo "total: $total"         # 6 — correct
-```
-::
-
-## Reading Input: `read` Internals
-
-::code-wrapper{language="bash"}
-```bash
-# ── read: the canonical line reader ──
-# IFS=    → don't trim leading/trailing whitespace
-# -r      → don't interpret backslashes (literal)
-# -d ''   → read until null byte (for find -print0)
-# -a arr  → read words into array
-# -p msg  → prompt (Bash 4+)
-# -s      → silent (no echo — passwords)
-# -t N    → timeout N seconds
-# -N n    → read exactly n chars (not line-delimited)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Safe line reading ──
-while IFS= read -r line; do
-    printf '%s\n' "$line"
-done < file.txt
-
-# ── read into multiple variables ──
-# Default IFS splits on whitespace — each var gets one word, last gets the rest
-echo "Alice Smith 30 NYC" | { read -r first last age city; echo "$first $last $age $city"; }
-# Alice Smith 30 NYC — last var (city) gets "NYC" (the rest of the line)
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── read with a custom delimiter (CSV) ──
-IFS=',' read -r name,age,role <<< "Alice,30,admin"
-# ── read with timeout ──
-read -r -t 5 -p "Answer (5s): " answer || { echo "Timeout!" >&2; answer=""; }
-
-# ── read returns non-zero on EOF (ends while loop) ──
-# This is WHY `while IFS= read -r line; do ...; done < file` works:
-# read returns 1 at EOF → while condition is false → loop exits.
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── read in a pipeline runs in a subshell (variables lost!) ──
-echo "hello" | { read -r x; echo "in block: $x"; }  # in block: hello (block is a subshell)
-echo "after: ${x:-unset}"                            # after: unset — subshell didn't leak x
+run_job
+printf 'global token=%s\n' "${token:-unset}"  # "unset" — did not leak globally
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="bash"}
-```bash
-# ── Zero-allocation string ops: parameter expansion vs sed ──
-# Parameter expansion is O(n) in-process — no subprocess, no fork/exec.
-str="hello world"
-# ❌ SLOW: forks sed subprocess for a simple replacement
-new=$(echo "$str" | sed 's/world/earth/')
-# ✅ FAST: in-process parameter expansion (no subprocess)
-new="${str/world/earth}"
-```
-::
+- **Performance**: Format strings directly into a variable using `printf -v` instead of `var=$(printf ...)` to avoid forking a subshell:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── Indirect expansion for dynamic variable names ──
-# Instead of eval (dangerous), use ${!var}:
-prefix="CONFIG_DB"
-var_name="${prefix}_HOST"
-echo "${!var_name}"        # expands $CONFIG_DB_HOST — safe, no eval
-
-# ── Append without reassignment: += works on strings and arrays ──
-str="hello"
-str+=" world"              # hello world — string append
-arr=()
-arr+=("a" "b" "c")         # array append (3 elements)
-arr+="d"                   # ❌ CAREFUL: appends "d" to arr[0], NOT as a new element!
-                            # arr is now ("ad" "b" "c") — the += on a string context appends to [0].
+printf -v padded_id 'REQ-%05d' 42   # padded_id="REQ-00042" (zero subprocesses)
 ```
 ::
+
+- **Safety**: Never parse `ls` (`for f in $(ls *.txt)`)—it breaks on spaces and newlines. Iterate over globs directly (`for f in *.txt`) so each filename stays a single token.
+- **Idiom**: Use indirect expansion `${!var_name}` instead of `eval` when looking up a dynamically named variable:
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── `printf -v`: write formatted output to a variable (no subprocess!) ──
-printf -v padded '%05d' 42   # padded="00042" — no $(printf ...) subprocess
-printf -v json '{"name":"%s","age":%d}' "Alice" 30  # padded JSON string
-printf -v header '%s\n%s\n' "Title" "Subtitle"      # multi-line string
-
-# ── Uppercase/lowercase without tr (Bash 4+) ──
-# ❌ SLOW: tr subprocess
-upper=$(echo "$str" | tr 'a-z' 'A-Z')
-# ✅ FAST: parameter expansion (Bash 4+)
-upper="${str^^}"
-lower="${str,,}"
+target_var="HOME"
+printf '%s\n' "${!target_var}"      # Safely prints value of $HOME without eval
 ```
 ::
+
+- **Clarity**: When appending to an array, always wrap in parentheses `arr+=("item")`. Writing `arr+="item"` without parentheses appends `"item"` onto `arr[0]` as a string!
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="bash"}
-```bash
-# ── `declare -i` silently converts non-numeric to 0 ──
-declare -i x
-x="hello"          # x is 0 — no error, no warning (silent data loss!)
-# Always validate before arithmetic: [[ $input =~ ^[0-9]+$ ]] || die "not a number"
-
-# ── Empty array with set -u (Bash < 4.4) ──
-set -u
-declare -a arr=()
-echo "${arr[@]}"    # Bash 4.4+: OK (empty). Bash < 4.4: "unbound variable" error!
-# Fix: echo "${arr[@]:-}"  — the :- makes it safe
-```
-::
+- **`local` Masks Command Substitution Exit Codes**: `local` is itself a builtin command whose own exit status (`0`) overwrites the exit status of `$(...)` on the same line, blinding `set -e`!
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── `local` and `declare` have different return codes ──
-# `local x=$(false)` — local's exit status is 0 (not false's!) — masks failures with set -e
 set -e
-f() { local x=$(false); echo "reached"; }  # "reached" — local ate the failure!
-# Fix: separate the assignment:
-f() { local x; x=$(false); echo "reached"; }  # exits — false's status propagates
+load_cfg() {
+    local data="$(false)"      # ❌ `local` returns 0 — set -e NEVER fires!
+    local safe_data
+    safe_data="$(false)"       # ✅ Separate declaration from assignment — aborts properly
+}
 ```
 ::
 
-::code-wrapper{language="bash"}
-```bash
-# ── `${var:-default}` vs `${var-default}` ──
-unset_var=
-echo "${unset_var:-default}"  # "default" — :- triggers on unset OR empty
-echo "${unset_var-default}"   # "" — - triggers on unset ONLY (empty passes through)
-unset unset_var
-echo "${unset_var-default}"    # "default" — now it's unset, so - triggers
-```
-::
+- **`declare -i` Code Execution Hazard**: In arithmetic context (including `declare -i n`), Bash recursively evaluates variable names! If untrusted input sets `n='x[$(reboot)]'`, arithmetic evaluation executes the command substitution. Validate untrusted integers with `[[ $input =~ ^[0-9]+$ ]]` first.
+- **Subshell Variable Amnesia**: Any variable modified inside `( ... )` or on the right side of a pipe `cmd | while read -r x; do count=$((count+1)); done` dies with the subshell. Feed loops via `< <(cmd)` instead.
+- **Nameref Circular Collision**: If `fn() { local -n ref=$1; ... }` is called with `fn ref`, `ref` points to itself and triggers a circular name reference warning. Prefix nameref locals with an underscore (`local -n _out_ref=$1`).
+
+## 🔍 Spot the Bug
+
+A developer wrote this helper to delete temporary build files passed as arguments. What goes wrong when someone calls `clean_files "build output.tmp"`?
 
 ::code-wrapper{language="bash"}
 ```bash
-# ── `export` doesn't affect parent or sibling processes ──
-# export only propagates DOWN to child processes, never UP to parent.
-# In a script: export FOO=bar — the calling shell doesn't see FOO.
-# To affect the parent: `source` the script (runs in the parent shell) or use a file/env file.
-
-# ── `${var:?msg}` exits even in a subshell ──
-# ${var:?msg} sends msg to stderr and exits. If in a subshell, only the subshell exits.
-( echo "${UNSET:?need a value}" ) 2>/dev/null || echo "subshell exited"
-```
-::
-
-::code-wrapper{language="bash"}
-```bash
-# ── Nameref circular reference ──
-# local -n arr=$1  — if $1 is "arr" (same name as the nameref), circular reference!
-process() { local -n arr=$1; echo "${arr[@]}"; }
-arr=(1 2 3)
-process arr    # ✗ circular reference — arr references itself
-# Fix: use a distinct local name:
-process() { local -n _ref=$1; echo "${_ref[@]}"; }
-process arr    # ✓ _ref is different from arr
-```
-::
-
-## 🧠 Quick Quiz
-
-What does this print, and why?
-
-::code-wrapper{language="bash"}
-```bash
-set -u
-declare -a arr=()
-echo "len: ${#arr[@]}"
-for item in "${arr[@]}"; do
-    echo "item: $item"
-done
-echo "done"
+clean_files() {
+    local targets=$@
+    for f in $targets; do
+        rm -f -- "$f"
+    done
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-- **Bash 4.4+**: `len: 0`, then `done` (empty array doesn't trigger `set -u`).
-- **Bash < 4.4**: `len: 0`, then **`bash: arr[@]: unbound variable`** — `${#arr[@]}` works, but `"${arr[@]}"` on an empty array triggers `set -u` in older Bash.
+There are two compounding word-splitting bugs:
+1. `local targets=$@` collapses all arguments into a single flat string `"build output.tmp"`, losing argument boundaries immediately.
+2. `for f in $targets` splits unquoted `$targets` on whitespace, running `rm -f -- "build"` and `rm -f -- "output.tmp"` (deleting a file or folder named `build`!).
 
-**The fix for pre-4.4**: use `"${arr[@]:-}"` — the `:-` provides an empty default, preventing the unbound variable error.
+**Fix**: Iterate directly over `"$@"` (or copy into an array `local targets=("$@")` and iterate over `"${targets[@]}"`):
 
-**The lesson**: `set -u` interacts badly with empty arrays in Bash < 4.4. Always use `${arr[@]:-}` or gate on `(( ${#arr[@]} > 0 ))` before expanding.
+::code-wrapper{language="bash"}
+```bash
+clean_files() {
+    for f in "$@"; do
+        rm -f -- "$f"
+    done
+}
+```
+::
 
 </details>

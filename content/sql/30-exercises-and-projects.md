@@ -7,11 +7,13 @@ tags: ["exercises", "projects"]
 
 # 30 — Exercises & Project Ideas
 
-**Practice goal** · Show an undefined percentage without a division error.
+Reading SQL syntax builds familiarity, but wrestling with real data builds architectural instinct. Every production system eventually forces you to answer the same hard questions: how to paginate millions of rows without drifting, how to aggregate across missing dates, and how to mutate inventory under concurrent load without race conditions. A pro pictures each exercise below not just as a query that returns the right rows today, but as an execution plan with explicit row grain, lock ordering, and index boundaries.
+
+**Practice goal** · Safely compute undefined percentages and solve 24 progressive PostgreSQL challenges from basic filtering to concurrent production patterns.
 
 ## Quick prediction
 
-What happens in PostgreSQL?
+What does PostgreSQL return here instead of throwing a `division_by_zero` error?
 
 ::code-wrapper{language="sql"}
 ```sql
@@ -22,129 +24,124 @@ SELECT round(100.0 * 3 / NULLIF(0, 0), 2);
 <details>
 <summary>Check your reasoning</summary>
 
-Returns null for an undefined percentage. Report it as unavailable rather than zero.
+`NULLIF(0, 0)` evaluates to `NULL`, and dividing by `NULL` yields `NULL`. Reporting an undefined rate as `NULL` (unavailable) prevents silently disguising missing denominator traffic as `0.00%`.
 
 </details>
 
 ## Beginner
 
-### 1. Customer Lookup (SELECT, WHERE, ORDER BY)
+### 1. Customer Lookup (`SELECT`, `WHERE`, `ORDER BY`)
 
-Find all customers in NYC or LA, sorted by name. Add a column showing whether their name starts with a vowel.
+Find all customers in `NYC` or `LA`, sorted alphabetically by name, with a boolean column `starts_with_vowel`.
 
-**Expected output:**
-
-::code-wrapper{language="text"}
-```text
- name     | city | starts_with_vowel
-----------+------+-------------------
- Alice    | NYC  | t
- Bob      | LA   | f
- Eve      | NYC  | t
-```
-::
+| name | city | starts_with_vowel |
+| :--- | :--- | :--- |
+| Alice | NYC | `true` |
+| Bob | LA | `false` |
+| Eve | NYC | `true` |
 
 <details>
 <summary>Solution</summary>
 
+PostgreSQL's `~*` operator runs a case-insensitive POSIX regex match directly in one expression—no `CASE WHEN` wrapper required because boolean expressions are first-class values.
+
 ::code-wrapper{language="sql"}
 ```sql
 SELECT name, city,
-  CASE WHEN lower(name) ~ '^[aeiou]' THEN true ELSE false END AS starts_with_vowel
+  (name ~* '^[aeiou]') AS starts_with_vowel
 FROM customers
 WHERE city IN ('NYC', 'LA')
 ORDER BY name;
--- ~ is PostgreSQL regex match operator; ^[aeiou] anchors to start
--- lower() makes it case-insensitive (PostgreSQL regex is case-sensitive by default)
 ```
 ::
 
 </details>
 
-### 2. Order Summary (Aggregation, GROUP BY)
+### 2. Order Summary (`LEFT JOIN`, `GROUP BY`)
 
-For each customer, show their name, number of orders, total spent, and average order amount. Sort by total spent descending. Include customers with zero orders.
+For every customer—including those with zero orders—show their name, order count, total spent, and average order amount, sorted by total spent descending.
 
-**Expected output:**
-
-::code-wrapper{language="text"}
-```text
- name    | order_count | total_spent | avg_order
----------+-------------+-------------+----------
- Alice   |          15 |     2340.50 |   156.03
- Bob     |           3 |      450.00 |   150.00
- Charlie |           0 |        0.00 |    0.00
-```
-::
+| name | order_count | total_spent | avg_order |
+| :--- | ---: | ---: | ---: |
+| Alice | 15 | 2340.50 | 156.03 |
+| Bob | 3 | 450.00 | 150.00 |
+| Charlie | 0 | 0.00 | 0.00 |
 
 <details>
 <summary>Solution</summary>
 
+**❌ Naive**: `COUNT(*)` counts the `NULL`-padded `LEFT JOIN` row and falsely reports `1` order for Charlie.
+**✅ Pro**: Count the nullable right-side key `COUNT(o.id)` and wrap `SUM`/`AVG` in `COALESCE(..., 0)` while grouping by primary key `c.id`.
+
 ::code-wrapper{language="sql"}
 ```sql
 SELECT c.name,
-  COUNT(o.id) AS order_count,               -- COUNT(o.id) skips NULLs (unmatched LEFT JOIN)
-  COALESCE(SUM(o.amount), 0) AS total_spent, -- SUM of empty set is NULL → COALESCE to 0
-  COALESCE(AVG(o.amount), 0) AS avg_order    -- AVG of empty set is NULL → COALESCE to 0
+  COUNT(o.id) AS order_count,
+  COALESCE(SUM(o.amount), 0) AS total_spent,
+  ROUND(COALESCE(AVG(o.amount), 0), 2) AS avg_order
 FROM customers c
-LEFT JOIN orders o ON c.id = o.customer_id   -- LEFT JOIN: customers with 0 orders included
-GROUP BY c.id, c.name                         -- group by PK + name for correctness
+LEFT JOIN orders o ON o.customer_id = c.id
+GROUP BY c.id
 ORDER BY total_spent DESC;
 ```
 ::
 
 </details>
 
-### 3. City Report (GROUP BY, HAVING)
+### 3. City Report (`LATERAL`, `HAVING`)
 
-List cities with at least 2 customers, showing the count and the average customer's total spend.
+List cities with at least 2 customers, showing the customer count and the average customer's lifetime spend (treating zero-order customers as `0`).
 
 <details>
 <summary>Solution</summary>
 
+Pre-aggregate spend per customer in a `LEFT JOIN LATERAL` subquery first so a whale with 50 orders does not skew the city-level customer average.
+
 ::code-wrapper{language="sql"}
 ```sql
 SELECT c.city,
-  COUNT(DISTINCT c.id) AS customer_count,     -- DISTINCT: one customer per row even with multiple orders
-  ROUND(AVG(o.total_per_customer), 2) AS avg_customer_spend
+  COUNT(*) AS customer_count,
+  ROUND(AVG(COALESCE(s.total_spent, 0)), 2) AS avg_customer_spend
 FROM customers c
 LEFT JOIN LATERAL (
-  -- LATERAL: per-customer aggregate, then average across customers per city
-  SELECT SUM(amount) AS total_per_customer
+  SELECT SUM(o.amount) AS total_spent
   FROM orders o WHERE o.customer_id = c.id
-) o ON true
+) s ON true
 GROUP BY c.city
-HAVING COUNT(DISTINCT c.id) >= 2              -- HAVING filters on aggregates (WHERE filters per-row)
+HAVING COUNT(*) >= 2
 ORDER BY avg_customer_spend DESC;
 ```
 ::
 
 </details>
 
-### 4. Keyset Pagination (LIMIT, WHERE)
+### 4. Keyset Pagination (`LIMIT`, Row Constructors)
 
-Implement keyset pagination for orders ordered by `(ordered_on DESC, id DESC)`. Write the query for page 1, then page 2 given the last row's `(ordered_on, id)`.
+Paginate `orders` sorted by `(ordered_on DESC, id DESC)`. Write the query for page 1, then page 2 after last seen cursor `('2024-06-15', 12345)`.
 
 <details>
 <summary>Solution</summary>
 
+`OFFSET 10000` still scans and discards 10,000 rows (`O(N)`). Row-constructor comparison `(ordered_on, id) < (...)` seeks straight to the cursor via a composite B-tree index on `(ordered_on DESC, id DESC)` in `O(log N)`.
+
 ::code-wrapper{language="sql"}
 ```sql
--- Page 1: no cursor, just the first 20 rows
+-- Page 1
 SELECT id, customer_id, amount, ordered_on
 FROM orders
-ORDER BY ordered_on DESC, id DESC  -- unique tie-breaker prevents row drift
-LIMIT 20;
-
--- Page 2: use the last row from page 1 as the cursor
--- Suppose page 1 ended with ordered_on='2024-06-15', id=12345
-SELECT id, customer_id, amount, ordered_on
-FROM orders
-WHERE (ordered_on, id) < ('2024-06-15', 12345)  -- row-wise comparison: skip everything ≤ cursor
 ORDER BY ordered_on DESC, id DESC
 LIMIT 20;
--- The (ordered_on, id) < (cursor) comparison uses the index efficiently
--- O(log N) to find the start point, vs O(N) for OFFSET pagination
+```
+::
+
+::code-wrapper{language="sql"}
+```sql
+-- Page 2 (seek strictly past the last row of Page 1)
+SELECT id, customer_id, amount, ordered_on
+FROM orders
+WHERE (ordered_on, id) < ('2024-06-15', 12345)
+ORDER BY ordered_on DESC, id DESC
+LIMIT 20;
 ```
 ::
 
@@ -152,29 +149,31 @@ LIMIT 20;
 
 ### 5. Anti-Join (Customers Without Orders)
 
-Find customers who have never placed an order, using both `LEFT JOIN ... IS NULL` and `NOT EXISTS`. Compare the two approaches.
+Find customers who have never placed an order using `NOT EXISTS` and `LEFT JOIN ... IS NULL`.
 
 <details>
 <summary>Solution</summary>
 
+Both compile to a PostgreSQL `Anti Join` plan that stops scanning `orders` at the first match per customer. Never use `NOT IN (SELECT customer_id FROM orders)`—a single `NULL` in `customer_id` makes the entire `NOT IN` filter return zero rows!
+
 ::code-wrapper{language="sql"}
 ```sql
--- Approach 1: LEFT JOIN + IS NULL
-SELECT c.name
-FROM customers c
-LEFT JOIN orders o ON c.id = o.customer_id
-WHERE o.id IS NULL;  -- only unmatched rows (o.* is NULL)
--- The LEFT JOIN produces all customers; the WHERE keeps only unmatched ones
-
--- Approach 2: NOT EXISTS (NULL-safe, often faster as an Anti Join)
-SELECT c.name
+-- Idiomatic Anti-Join: NULL-safe and short-circuits on first match
+SELECT c.id, c.name
 FROM customers c
 WHERE NOT EXISTS (
   SELECT 1 FROM orders o WHERE o.customer_id = c.id
 );
--- The planner can implement this as an Anti Join: scan orders and stop
--- at the first match per customer — no need to collect all matches
--- NOT EXISTS is also NULL-safe (unlike NOT IN, which breaks on NULLs)
+```
+::
+
+::code-wrapper{language="sql"}
+```sql
+-- Equivalent LEFT JOIN + IS NULL check on a NOT NULL right-side column
+SELECT c.id, c.name
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+WHERE o.id IS NULL;
 ```
 ::
 
@@ -184,32 +183,26 @@ WHERE NOT EXISTS (
 
 ### 6. Top 3 Orders per Customer (Window Functions)
 
-For each customer, show their top 3 orders by amount. Use `ROW_NUMBER() OVER (PARTITION BY ...)`.
+Return up to 3 highest-value orders per customer.
 
-**Expected output:**
-
-::code-wrapper{language="text"}
-```text
- customer_id | order_id | amount | rank
--------------+----------+--------+------
-           1 |      245 | 500.00 |    1
-           1 |      189 | 350.00 |    2
-           1 |      412 | 280.00 |    3
-           2 |      567 | 900.00 |    1
-```
-::
+| customer_id | order_id | amount | rank |
+| ---: | ---: | ---: | ---: |
+| 1 | 245 | 500.00 | 1 |
+| 1 | 189 | 350.00 | 2 |
+| 1 | 412 | 280.00 | 3 |
+| 2 | 567 | 900.00 | 1 |
 
 <details>
 <summary>Solution</summary>
+
+Add `id DESC` to `ORDER BY` inside `OVER (...)` so tied dollar amounts get a deterministic order instead of arbitrary heap order.
 
 ::code-wrapper{language="sql"}
 ```sql
 WITH ranked AS (
   SELECT customer_id, id AS order_id, amount,
-    ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY amount DESC) AS rn
+    ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY amount DESC, id DESC) AS rn
   FROM orders
-  -- ROW_NUMBER assigns 1, 2, 3... within each customer partition
-  -- Ties get different numbers (use RANK() if ties should share a rank)
 )
 SELECT customer_id, order_id, amount, rn AS rank
 FROM ranked
@@ -220,65 +213,55 @@ ORDER BY customer_id, rn;
 
 </details>
 
-### 7. Running Total with Ties (Window Functions)
+### 7. Running Total with Same-Day Ties (Window Frames)
 
-For each customer, show each order with a running total of their spending, ordered by date. Handle ties (same-day orders) with `ROWS` (not `RANGE`).
+Show every order alongside that customer's running spend ordered by `(ordered_on, id)`. Ensure two orders on the same day accumulate row-by-row rather than jumping together.
 
 <details>
 <summary>Solution</summary>
+
+**❌ Naive**: Omitting the frame defaults to `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, merging peer ties on `ordered_on` into identical jumped totals.
+**✅ Pro**: Specify `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` with `id` as tie-breaker.
 
 ::code-wrapper{language="sql"}
 ```sql
 SELECT customer_id, id, ordered_on, amount,
   SUM(amount) OVER (
     PARTITION BY customer_id
-    ORDER BY ordered_on, id  -- unique tie-breaker for deterministic ordering
+    ORDER BY ordered_on, id
     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
   ) AS running_total
 FROM orders
 ORDER BY customer_id, ordered_on, id;
--- ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: strict per-row accumulation
--- Without ROWS, the default RANGE includes PEERS (rows with same ordered_on),
--- causing the running total to "jump" — all same-day rows get the same total
--- ROWS ensures each row's running total includes only rows up to that exact row
 ```
 ::
 
 </details>
 
-### 8. Monthly Revenue with Zero Months (date_trunc, generate_series)
+### 8. Monthly Revenue Including Zero-Order Months (`generate_series`)
 
-Build a monthly revenue report for 2024, including months with zero revenue. Use `generate_series` + `LEFT JOIN`.
+Produce a 12-row 2024 monthly revenue report where months without orders still appear with `0` revenue and `0` orders.
 
 <details>
 <summary>Solution</summary>
 
+Generate the calendar spine first with `generate_series`, pre-aggregate `orders` by month in one pass, and `LEFT JOIN` onto the spine.
+
 ::code-wrapper{language="sql"}
 ```sql
 WITH months AS (
-  -- generate_series produces one row per month, including months with no orders
-  SELECT generate_series(
-    '2024-01-01'::timestamptz,
-    '2024-12-01'::timestamptz,
-    '1 month'::interval
-  ) AS month
+  SELECT generate_series('2024-01-01'::timestamptz, '2024-12-01'::timestamptz, '1 month') AS month
 ),
-monthly_revenue AS (
-  SELECT date_trunc('month', ordered_on) AS month, SUM(amount) AS revenue
+agg AS (
+  SELECT date_trunc('month', ordered_on) AS month, SUM(amount) AS rev, COUNT(*) AS cnt
   FROM orders
   WHERE ordered_on >= '2024-01-01' AND ordered_on < '2025-01-01'
-  GROUP BY month
+  GROUP BY 1
 )
-SELECT m.month,
-  COALESCE(mr.revenue, 0) AS revenue,  -- months with no orders show 0, not NULL
-  COUNT(o.id) AS order_count            -- COUNT via a LEFT JOIN to orders
+SELECT m.month, COALESCE(a.rev, 0) AS revenue, COALESCE(a.cnt, 0) AS order_count
 FROM months m
-LEFT JOIN monthly_revenue mr ON mr.month = m.month
-LEFT JOIN orders o ON date_trunc('month', o.ordered_on) = m.month
-GROUP BY m.month, mr.revenue
+LEFT JOIN agg a USING (month)
 ORDER BY m.month;
--- The LEFT JOIN from months → revenue ensures all 12 months appear
--- COALESCE converts NULL (no match) to 0 for display
 ```
 ::
 
@@ -286,132 +269,112 @@ ORDER BY m.month;
 
 ### 9. Gaps and Islands — Longest Active Streak
 
-Given an `activity` table `(user_id, activity_date)`, find the longest streak of consecutive active days per user.
+Given `activity(user_id, activity_date)`, find each user's longest streak of consecutive active days.
 
 <details>
 <summary>Solution</summary>
 
+Deduplicate daily activity first, then subtract `ROW_NUMBER()` (as integer days) from `day`—consecutive dates advance by 1 in lockstep with `ROW_NUMBER()`, yielding a constant `grp` date per island. Finish with `DISTINCT ON (user_id)` to pick the longest streak cleanly.
+
 ::code-wrapper{language="sql"}
 ```sql
-WITH day_marks AS (
-  SELECT DISTINCT user_id, activity_date::date AS day  -- DISTINCT: deduplicate same-day events
-  FROM activity
+WITH days AS (
+  SELECT DISTINCT user_id, activity_date::date AS day FROM activity
 ),
-numbered AS (
+islands AS (
   SELECT user_id, day,
-    day - ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY day) AS grp
-    -- day - rn is constant within a run of consecutive days (gaps-and-islands trick)
-  FROM day_marks
+    day - (ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY day))::int AS grp
+  FROM days
 ),
 streaks AS (
-  SELECT user_id, grp, COUNT(*) AS streak_length,
-    MIN(day) AS streak_start, MAX(day) AS streak_end
-  FROM numbered
-  GROUP BY user_id, grp
+  SELECT user_id, COUNT(*) AS len, MIN(day) AS start_day, MAX(day) AS end_day
+  FROM islands GROUP BY user_id, grp
 )
-SELECT user_id, streak_length, streak_start, streak_end
+SELECT DISTINCT ON (user_id) user_id, len, start_day, end_day
 FROM streaks
-WHERE streak_length = (
-  -- Find the max streak per user (if there are multiple max-length streaks, pick any)
-  SELECT MAX(s2.streak_length) FROM streaks s2 WHERE s2.user_id = streaks.user_id
-)
-ORDER BY streak_length DESC;
--- Or simpler with DISTINCT ON (PostgreSQL extension):
--- SELECT DISTINCT ON (user_id) user_id, streak_length, streak_start, streak_end
--- FROM streaks ORDER BY user_id, streak_length DESC;
+ORDER BY user_id, len DESC, end_day DESC;
 ```
 ::
 
 </details>
 
-### 10. Pivot Report (Conditional Aggregation)
+### 10. Q1 Pivot Report (`FILTER`)
 
-Pivot monthly revenue into a cross-tab: one row per customer, one column per month (Jan, Feb, Mar).
+Pivot Q1 2024 revenue into one row per customer with columns `jan`, `feb`, `mar`, and `total`.
 
 <details>
 <summary>Solution</summary>
 
+`SUM(...) FILTER (WHERE ...)` pivots in a single sequential scan and stays cleaner and faster than nested `CASE WHEN` expressions.
+
 ::code-wrapper{language="sql"}
 ```sql
-SELECT
-  customer_id,
-  SUM(amount) FILTER (WHERE EXTRACT(MONTH FROM ordered_on) = 1) AS jan,
-  SUM(amount) FILTER (WHERE EXTRACT(MONTH FROM ordered_on) = 2) AS feb,
-  SUM(amount) FILTER (WHERE EXTRACT(MONTH FROM ordered_on) = 3) AS mar,
+SELECT customer_id,
+  COALESCE(SUM(amount) FILTER (WHERE EXTRACT(MONTH FROM ordered_on) = 1), 0) AS jan,
+  COALESCE(SUM(amount) FILTER (WHERE EXTRACT(MONTH FROM ordered_on) = 2), 0) AS feb,
+  COALESCE(SUM(amount) FILTER (WHERE EXTRACT(MONTH FROM ordered_on) = 3), 0) AS mar,
   SUM(amount) AS total
 FROM orders
 WHERE ordered_on >= '2024-01-01' AND ordered_on < '2024-04-01'
 GROUP BY customer_id
-ORDER BY total DESC NULLS LAST;
--- FILTER is SQL standard, one pass over the data
--- Returns NULL for months with no matching rows (SUM of empty set = NULL)
--- Use COALESCE(SUM(...) FILTER (...), 0) for 0 instead of NULL
+ORDER BY total DESC;
 ```
 ::
 
 </details>
 
-### 11. Recursive CTE — Org Chart
+### 11. Recursive CTE — Cycle-Safe Org Chart
 
-Given an `employees` table `(id, name, manager_id)`, list all descendants of employee 1 with their depth. Then, build the management chain path as an array.
+Given `employees(id, name, manager_id)`, list employee `1` and all reports down the tree with `depth` and management chain `path`, guarding against corrupt manager cycles.
 
 <details>
 <summary>Solution</summary>
+
+PostgreSQL 14+ provides built-in `CYCLE id SET is_cycle USING path`, or you can carry an explicit `ARRAY[id]` path and reject visited IDs with `NOT e.id = ANY(t.path)`.
 
 ::code-wrapper{language="sql"}
 ```sql
--- List all descendants with depth
 WITH RECURSIVE org_tree AS (
-  -- Anchor: the root employee
   SELECT id, name, manager_id, 0 AS depth, ARRAY[id] AS path
   FROM employees WHERE id = 1
   UNION ALL
-  -- Recursive: find direct reports of each employee in the tree
   SELECT e.id, e.name, e.manager_id, t.depth + 1, t.path || e.id
   FROM employees e
   JOIN org_tree t ON e.manager_id = t.id
-  -- ⚠️ Ensure there are no cycles — a cycle causes infinite recursion
-  -- Add: WHERE NOT e.id = ANY(t.path)  (prevents revisiting a node)
   WHERE NOT e.id = ANY(t.path)
 )
 SELECT id, name, depth, path FROM org_tree ORDER BY depth, id;
--- path is an array of employee IDs from root to current: {1, 5, 12, 34}
 ```
 ::
 
 </details>
 
-### 12. JSONB Events with GIN Index
+### 12. JSONB Events with `jsonb_path_ops` GIN Index
 
-Create an `events` table with a `JSONB payload`. Insert events with `{"type": "click", "user_id": 42, "amount": 10}`. Create a GIN index and query for all "click" events for user 42 with amount > 5.
+Store event payloads in `JSONB`, index them for fast containment lookups, and fetch all `"click"` events for `user_id = 42` with `amount > 5`.
 
 <details>
 <summary>Solution</summary>
+
+Use `jsonb_path_ops` when your queries rely on `@>` containment—it hashes full key-value paths into a much smaller, faster GIN index than default `jsonb_ops`, then apply the numeric range filter on the matching subset.
 
 ::code-wrapper{language="sql"}
 ```sql
 CREATE TABLE events (
-  id BIGSERIAL PRIMARY KEY,
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   payload JSONB NOT NULL,
-  created_at TIMESTAMPTZ DEFAULT now()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX events_payload_gin ON events USING gin (payload jsonb_path_ops);
+```
+::
 
--- GIN index on the entire JSONB document (supports any key lookup)
-CREATE INDEX ON events USING gin (payload);
-
-INSERT INTO events (payload) VALUES
-  ('{"type": "click", "user_id": 42, "amount": 10}'),
-  ('{"type": "click", "user_id": 42, "amount": 3}'),
-  ('{"type": "view", "user_id": 42, "amount": 0}'),
-  ('{"type": "click", "user_id": 99, "amount": 50}');
-
--- Query using the @> containment operator (GIN-indexed)
-SELECT * FROM events
+::code-wrapper{language="sql"}
+```sql
+SELECT id, payload
+FROM events
 WHERE payload @> '{"type": "click", "user_id": 42}'
   AND (payload->>'amount')::numeric > 5;
--- @> checks if the JSONB contains the given key-value pairs (index scan)
--- ->> extracts as text, ::numeric casts for numeric comparison
--- Only the first row matches (click, user 42, amount 10 > 5)
 ```
 ::
 
@@ -419,321 +382,251 @@ WHERE payload @> '{"type": "click", "user_id": 42}'
 
 ## Advanced
 
-### 13. Inventory Reservation (Transactions, FOR UPDATE)
+### 13. Atomic Inventory Reservation (Concurrency Without Overselling)
 
-Write a transaction that reserves an item: check stock, decrement if available, record the reservation. Use `SELECT ... FOR UPDATE` to prevent overselling under concurrency.
+Decrement stock for `product_id = 5` and insert a reservation row only if `qty > 0`, ensuring concurrent checkouts cannot oversell stock below zero.
 
 <details>
 <summary>Solution</summary>
 
+A single writable CTE acquires the row lock during `UPDATE ... WHERE qty > 0`, re-evaluates `qty > 0` post-lock under `READ COMMITTED`, and inserts into `reservations` only when a row was actually decremented—zero round-trip lock hold time!
+
 ::code-wrapper{language="sql"}
 ```sql
--- CONCURRENCY-SAFE: FOR UPDATE locks the row so concurrent transactions
--- wait until this transaction commits/rolls back before reading the stock
-BEGIN;
-SELECT qty FROM inventory WHERE product_id = 5 FOR UPDATE;
--- Application checks: if qty > 0, proceed; else ROLLBACK
-
--- Only execute if qty > 0 (checked in application logic):
-UPDATE inventory SET qty = qty - 1 WHERE product_id = 5;
-INSERT INTO reservations (product_id, reserved_at) VALUES (5, now());
-COMMIT;
-
--- ⚠️ Alternative: do it in one atomic statement (no race possible):
--- INSERT INTO reservations (product_id, reserved_at)
--- SELECT 5, now()
--- FROM inventory
--- WHERE product_id = 5 AND qty > 0
--- RETURNING (UPDATE inventory SET qty = qty - 1 WHERE product_id = 5) AS new_qty;
--- This uses a CTE with a writable CTE (UPDATE + INSERT in one statement)
+WITH dec AS (
+  UPDATE inventory
+  SET qty = qty - 1
+  WHERE product_id = 5 AND qty > 0
+  RETURNING product_id
+)
+INSERT INTO reservations (product_id, reserved_at)
+SELECT product_id, now() FROM dec
+RETURNING *;
 ```
 ::
 
+If you must inspect stock in application code before deciding, lock the row explicitly inside a transaction with `SELECT qty FROM inventory WHERE product_id = 5 FOR NO KEY UPDATE;`.
+
 </details>
 
-### 14. SERIALIZABLE Transfer with Retry
+### 14. Deadlock-Free `SERIALIZABLE` Transfer
 
-Implement a money transfer between two accounts at SERIALIZABLE isolation, with retry on serialization failure. Test that concurrent transfers don't lose money.
+Transfer `100.00` from account `2` to account `1` at `SERIALIZABLE` isolation without risking a lock-ordering deadlock against a concurrent transfer from `1` to `2`.
 
 <details>
 <summary>Solution</summary>
 
+Lock both accounts in deterministic ascending ID order (`ORDER BY id FOR NO KEY UPDATE`) or perform both balance updates in a single atomic `UPDATE` using `CASE`. On `SQLSTATE 40001` (`serialization_failure`), `ROLLBACK` and retry the entire transaction loop in your app driver.
+
 ::code-wrapper{language="sql"}
 ```sql
--- The transfer: atomic decrement + increment, always lock in ascending order
--- to prevent deadlocks (see pitfall #26)
 BEGIN ISOLATION LEVEL SERIALIZABLE;
--- Lock accounts in ascending id order to prevent deadlocks
--- If from_id > to_id, swap the lock order
-UPDATE accounts SET balance = balance - 100 WHERE id = LEAST(1, 2);
-UPDATE accounts SET balance = balance + 100 WHERE id = GREATEST(1, 2);
-COMMIT;
--- If this fails with SQLSTATE 40001 (serialization_failure), the application
--- must ROLLBACK and retry the entire transaction from the beginning
 
--- Application retry logic (pseudo-code):
--- max_retries = 3
--- for attempt in range(max_retries):
---     try:
---         conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
---         conn.execute("UPDATE accounts SET balance = balance - 100 WHERE id = $1", from_id)
---         conn.execute("UPDATE accounts SET balance = balance + 100 WHERE id = $1", to_id)
---         conn.execute("COMMIT")
---         break
---     except sql_error as e:
---         conn.execute("ROLLBACK")
---         if e.sqlstate == '40001' and attempt < max_retries - 1:
---             continue  # retry
---         else:
---             raise  # non-retryable error or max retries exceeded
+UPDATE accounts
+SET balance = balance + CASE WHEN id = 1 THEN 100.00 ELSE -100.00 END
+WHERE id IN (1, 2);
+
+COMMIT;
 ```
 ::
 
 </details>
 
-### 15. Audit Trigger
+### 15. Partitioned Row-Level Audit Trigger
 
-Create an audit trigger that logs every `UPDATE` and `DELETE` on `orders` to an `orders_audit` table with the old and new values, timestamp, and user.
+Log every `UPDATE` and `DELETE` on `orders` into a monthly-partitioned `orders_audit` table storing old and new `JSONB` snapshots.
 
 <details>
 <summary>Solution</summary>
 
+Partitioning `orders_audit` by `changed_at` lets you drop expired 12-month-old history instantaneously via `DROP TABLE` instead of generating massive `DELETE` + `VACUUM` bloat. Always pin `search_path` on trigger functions.
+
 ::code-wrapper{language="sql"}
 ```sql
 CREATE TABLE orders_audit (
-  id BIGSERIAL PRIMARY KEY,
-  operation CHAR(1) NOT NULL,        -- 'U' for UPDATE, 'D' for DELETE
-  old_data JSONB,                     -- entire old row as JSONB
-  new_data JSONB,                     -- entire new row as JSONB (NULL for DELETE)
-  changed_by TEXT DEFAULT current_user,
-  changed_at TIMESTAMPTZ DEFAULT now()
-);
-
-CREATE OR REPLACE FUNCTION audit_orders() RETURNS TRIGGER
-LANGUAGE plpgsql
-SET search_path = public, pg_temp  -- SECURITY: explicit search_path prevents hijacking
-AS $$
-BEGIN
-  IF TG_OP = 'DELETE' THEN
-    INSERT INTO orders_audit (operation, old_data, new_data)
-    VALUES ('D', to_jsonb(OLD), NULL);
-    RETURN OLD;
-  ELSIF TG_OP = 'UPDATE' THEN
-    INSERT INTO orders_audit (operation, old_data, new_data)
-    VALUES ('U', to_jsonb(OLD), to_jsonb(NEW));
-    RETURN NEW;
-  END IF;
-END;
-$$;
-
--- AFTER trigger: fires after the row is modified, so OLD and NEW are both available
--- ROW level: fires once per affected row
-CREATE TRIGGER orders_audit_trigger
-AFTER UPDATE OR DELETE ON orders
-FOR EACH ROW EXECUTE FUNCTION audit_orders();
-
--- ⚠️ Audit tables grow unboundedly — partition by month and add retention
-CREATE TABLE orders_audit (
-  id BIGSERIAL,
-  operation CHAR(1) NOT NULL,
+  id BIGINT GENERATED ALWAYS AS IDENTITY,
+  op CHAR(1) NOT NULL,
   old_data JSONB,
   new_data JSONB,
-  changed_by TEXT DEFAULT current_user,
-  changed_at TIMESTAMPTZ DEFAULT now()
+  changed_by TEXT NOT NULL DEFAULT session_user,
+  changed_at TIMESTAMPTZ NOT NULL DEFAULT now()
 ) PARTITION BY RANGE (changed_at);
 ```
 ::
 
+::code-wrapper{language="sql"}
+```sql
+CREATE OR REPLACE FUNCTION audit_orders() RETURNS TRIGGER
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
+BEGIN
+  INSERT INTO orders_audit (op, old_data, new_data)
+  VALUES (left(TG_OP, 1), to_jsonb(OLD), CASE WHEN TG_OP = 'UPDATE' THEN to_jsonb(NEW) END);
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+CREATE TRIGGER orders_audit_trg AFTER UPDATE OR DELETE ON orders
+FOR EACH ROW EXECUTE FUNCTION audit_orders();
+```
+::
+
 </details>
 
-### 16. Full-Text Search with Ranking
+### 16. Weighted Full-Text Search (`tsvector` + GIN)
 
-Build a search over an `articles` table: generate a `tsvector` from title + body (title weighted higher), create a GIN index, and query with ranking and highlighting.
+Index `articles(title, body)` so title matches rank higher than body matches, and query with user-safe `websearch_to_tsquery` syntax plus `<mark>` highlighting.
 
 <details>
 <summary>Solution</summary>
+
+Compute a `STORED` generated `tsvector` column weighting title as `'A'` and body as `'B'`, index it with GIN, and compute `websearch_to_tsquery` once in a `CROSS JOIN` / `FROM` alias so ranking, filtering, and highlighting share one parsed query.
 
 ::code-wrapper{language="sql"}
 ```sql
 CREATE TABLE articles (
-  id BIGSERIAL PRIMARY KEY,
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   title TEXT NOT NULL,
   body TEXT NOT NULL,
-  -- Generated column: tsvector is computed from title + body
-  -- setweight(A, 1.0) gives title higher rank than body (weight B)
-  search_vector tsvector GENERATED ALWAYS AS (
-    setweight(to_tsvector('english', title), 'A') ||
-    setweight(to_tsvector('english', body), 'B')
+  search_vec TSVECTOR GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(body, '')), 'B')
   ) STORED
 );
+CREATE INDEX articles_search_gin ON articles USING gin (search_vec);
+```
+::
 
--- GIN index on the generated tsvector column
-CREATE INDEX ON articles USING gin (search_vector);
-
--- Search with ranking and highlighting
-SELECT
-  id, title,
-  ts_rank(search_vector, websearch_to_tsquery('english', 'postgresql index')) AS rank,
-  ts_headline('english', title, websearch_to_tsquery('english', 'postgresql index'),
-    'StartSel=<mark>, StopSel=</mark>') AS highlighted_title
-FROM articles
-WHERE search_vector @@ websearch_to_tsquery('english', 'postgresql index')
-ORDER BY rank DESC
-LIMIT 20;
--- @@ is the tsvector match operator (uses the GIN index)
--- ts_rank scores by term frequency and weight (title matches rank higher)
--- ts_headline wraps matching terms in <mark> tags for display
--- websearch_to_tsquery supports boolean: 'postgresql AND index', 'postgres OR mysql'
+::code-wrapper{language="sql"}
+```sql
+SELECT a.id, ts_rank(a.search_vec, q) AS rank,
+  ts_headline('english', a.title, q, 'StartSel=<mark>, StopSel=</mark>') AS snippet
+FROM articles a, websearch_to_tsquery('english', 'postgresql index -mysql') q
+WHERE a.search_vec @@ q
+ORDER BY rank DESC LIMIT 20;
 ```
 ::
 
 </details>
 
-### 17. Materialized View with Concurrent Refresh
+### 17. Materialized View with Non-Blocking Refresh
 
-Create a materialized view for a dashboard (sales by city by month). Refresh it concurrently (add a unique index first). Schedule a refresh with `pg_cron`.
+Pre-aggregate monthly city sales into a materialized view and refresh it on an hourly `pg_cron` schedule without blocking dashboard `SELECT` queries.
 
 <details>
 <summary>Solution</summary>
 
+`REFRESH MATERIALIZED VIEW CONCURRENTLY` diffs against a temporary snapshot and swaps changes without taking an `ACCESS EXCLUSIVE` read-blocking lock—which strictly requires a `UNIQUE` index covering every grouping column (with non-null values).
+
 ::code-wrapper{language="sql"}
 ```sql
--- Materialized view: pre-computes the aggregation, stored on disk
 CREATE MATERIALIZED VIEW sales_by_city_month AS
-SELECT
-  c.city,
-  date_trunc('month', o.ordered_on) AS month,
-  SUM(o.amount) AS revenue,
-  COUNT(*) AS order_count
-FROM orders o
-JOIN customers c ON c.id = o.customer_id
-GROUP BY c.city, date_trunc('month', o.ordered_on);
+SELECT c.city, date_trunc('month', o.ordered_on) AS month,
+  SUM(o.amount) AS revenue, COUNT(*) AS order_count
+FROM orders o JOIN customers c ON c.id = o.customer_id
+GROUP BY 1, 2;
 
--- CONCURRENT refresh requires at least one UNIQUE index
--- Without it, REFRESH CONCURRENTLY fails with an error
-CREATE UNIQUE INDEX ON sales_by_city_month (city, month);
+CREATE UNIQUE INDEX sales_city_month_uq ON sales_by_city_month (city, month);
+```
+::
 
--- Refresh concurrently (doesn't block reads during refresh):
+::code-wrapper{language="sql"}
+```sql
 REFRESH MATERIALIZED VIEW CONCURRENTLY sales_by_city_month;
--- CONCURRENTLY builds a new version in the background, then swaps
--- Readers see the old version until the swap — no blocking
 
--- Schedule with pg_cron (requires the extension):
--- CREATE EXTENSION pg_cron;
--- SELECT cron.schedule('refresh_sales', '0 * * * *',
---   'REFRESH MATERIALIZED VIEW CONCURRENTLY sales_by_city_month');
--- Runs at minute 0 of every hour
+SELECT cron.schedule('refresh-sales-mv', '0 * * * *',
+  $$REFRESH MATERIALIZED VIEW CONCURRENTLY public.sales_by_city_month$$);
 ```
 ::
 
 </details>
 
-### 18. Multi-Tenant SaaS with RLS
+### 18. Multi-Tenant SaaS Isolation with Row-Level Security (RLS)
 
-Set up a multi-tenant schema: every table has `tenant_id`, RLS policies enforce `tenant_id = current_setting('app.tenant')`, and the app sets `app.tenant` per request.
+Enforce tenant isolation on `orders` so every query automatically filters and validates `tenant_id` against `app.tenant`, safe for PgBouncer transaction pooling.
 
 <details>
 <summary>Solution</summary>
 
+Pass `true` to `current_setting('app.tenant', true)` (`missing_ok`) combined with `NULLIF(..., '')` so an unset session fails closed (`0` rows) instead of throwing an unhandled string-cast crash, and always scope tenant context per transaction via `SET LOCAL`.
+
 ::code-wrapper{language="sql"}
 ```sql
-CREATE TABLE orders (
-  id BIGSERIAL PRIMARY KEY,
-  tenant_id BIGINT NOT NULL,
-  customer_id BIGINT NOT NULL,
-  amount NUMERIC(10,2) NOT NULL
-);
-
--- Enable RLS and FORCE it (so even the owner is subject to policies)
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders FORCE ROW LEVEL SECURITY;
 
--- Policy: users can only see rows matching their current tenant
 CREATE POLICY tenant_isolation ON orders
-  USING (tenant_id = current_setting('app.tenant')::bigint)
-  WITH CHECK (tenant_id = current_setting('app.tenant')::bigint);
--- USING: filters existing rows on SELECT/UPDATE/DELETE
--- WITH CHECK: validates new rows on INSERT/UPDATE
+  USING (tenant_id = NULLIF(current_setting('app.tenant', true), '')::bigint)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant', true), '')::bigint);
+```
+::
 
--- Application sets the tenant per request:
-SET app.tenant = '42';
-SELECT * FROM orders;  -- only sees tenant_id = 42 rows
--- Tenant 99's rows are invisible — no WHERE clause needed in the query
-
--- ⚠️ Test: verify cross-tenant isolation
--- SET app.tenant = '1'; SELECT count(*) FROM orders;  -- only tenant 1's rows
--- SET app.tenant = '2'; SELECT count(*) FROM orders;  -- only tenant 2's rows
+::code-wrapper{language="sql"}
+```sql
+-- Safe with PgBouncer transaction pooling: resets automatically on COMMIT
+BEGIN;
+SET LOCAL app.tenant = '42';
+SELECT id, amount FROM orders;
+COMMIT;
 ```
 ::
 
 </details>
 
-### 19. Query Optimization with EXPLAIN ANALYZE
+### 19. Query Optimization Workflow (`EXPLAIN (ANALYZE, BUFFERS)`)
 
-Take a slow query (a 3-table join with a filter), run `EXPLAIN (ANALYZE, BUFFERS)`, identify the bottleneck (seq scan, missing index, bad join order), add an index or rewrite, and measure the improvement.
+Diagnose a slow 4-table NYC revenue report since `2024-01-01` and eliminate disk-spilling scans.
 
 <details>
 <summary>Solution</summary>
 
+Run `EXPLAIN (ANALYZE, BUFFERS)` first and check three numbers: **estimated vs. actual rows** (stale statistics), **`Buffers: shared read` / `temp written`** (missing index or `work_mem` spill), and unindexed foreign keys in joins.
+
 ::code-wrapper{language="sql"}
 ```sql
--- The slow query:
-SELECT c.name, p.name AS product_name, SUM(oi.quantity * oi.price) AS revenue
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT c.name, p.name AS product, SUM(oi.quantity * oi.price) AS revenue
 FROM customers c
-JOIN orders o ON c.id = o.customer_id
-JOIN order_items oi ON o.id = oi.order_id
-JOIN products p ON oi.product_id = p.id
+JOIN orders o ON o.customer_id = c.id
+JOIN order_items oi ON oi.order_id = o.id
+JOIN products p ON p.id = oi.product_id
 WHERE c.city = 'NYC' AND o.ordered_on >= '2024-01-01'
-GROUP BY c.name, p.name;
+GROUP BY c.id, c.name, p.id, p.name;
+```
+::
 
--- Step 1: Diagnose
-EXPLAIN (ANALYZE, BUFFERS) [query above];
--- Look for: Seq Scan on a large table, Sort spilled to disk, Nested Loop with loops > 1000
-
--- Step 2: Common fixes
--- Missing index on orders.customer_id → CREATE INDEX ON orders(customer_id)
--- Missing index on order_items.order_id → CREATE INDEX ON order_items(order_id)
--- Missing index on customers.city → CREATE INDEX ON customers(city)
--- Stale stats → ANALYZE orders; ANALYZE order_items;
--- Sort spill → SET work_mem = '256MB';
-
--- Step 3: Verify
-EXPLAIN (ANALYZE, BUFFERS) [query above];
--- Compare: actual time before vs after, shared reads vs hits, sort method
+::code-wrapper{language="sql"}
+```sql
+-- Targeted composite & FK indexes that turn Seq Scans into fast Index Scans
+CREATE INDEX customers_city_idx ON customers (city);
+CREATE INDEX orders_cust_date_idx ON orders (customer_id, ordered_on);
+CREATE INDEX order_items_order_idx ON order_items (order_id) INCLUDE (product_id, quantity, price);
 ```
 ::
 
 </details>
 
-### 20. Batch UPSERT with ON CONFLICT
+### 20. Idempotent Batch `UPSERT` Counting Inserts vs. Real Updates
 
-Write a batch upsert that inserts 10,000 rows, updating existing ones if the primary key conflicts, and returns the count of inserts vs updates.
+Batch-upsert `staging_products` into `products`, skipping dead-tuple writes when values haven't changed, and return exact counts of inserted vs. updated rows.
 
 <details>
 <summary>Solution</summary>
 
+Guard `DO UPDATE` with `IS DISTINCT FROM` so unchanged rows generate zero WAL or MVCC bloat, and inspect system column `(xmax = 0)` in `RETURNING` (`true` on fresh `INSERT`, `false` on `UPDATE`).
+
 ::code-wrapper{language="sql"}
 ```sql
--- Batch upsert with conflict tracking
-WITH upsert AS (
+WITH upserted AS (
   INSERT INTO products (id, name, price, updated_at)
-  SELECT id, name, price, now()
-  FROM staging_products
+  SELECT id, name, price, now() FROM staging_products
   ON CONFLICT (id) DO UPDATE
-  SET name = EXCLUDED.name,
-      price = EXCLUDED.price,
-      updated_at = now()
-  WHERE products.name IS DISTINCT FROM EXCLUDED.name  -- only update if changed
-     OR products.price IS DISTINCT FROM EXCLUDED.price
-  RETURNING id, (xmax = 0) AS was_inserted
-  -- xmax = 0 means the row was INSERTed (not updated); xmax ≠ 0 means UPDATEd
+    SET name = EXCLUDED.name, price = EXCLUDED.price, updated_at = now()
+    WHERE (products.name, products.price) IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.price)
+  RETURNING (xmax = 0) AS inserted
 )
-SELECT
-  COUNT(*) FILTER (WHERE was_inserted) AS inserts,
-  COUNT(*) FILTER (WHERE NOT was_inserted) AS updates
-FROM upsert;
--- The RETURNING clause captures which rows were inserts vs updates
--- IS DISTINCT FROM prevents unnecessary writes (no WAL/bloat for unchanged rows)
+SELECT COUNT(*) FILTER (WHERE inserted) AS inserts,
+       COUNT(*) FILTER (WHERE NOT inserted) AS updates
+FROM upserted;
 ```
 ::
 
@@ -741,57 +634,70 @@ FROM upsert;
 
 ## Capstone Project Ideas
 
-### 21. Mini E-Commerce Analytics Database
-
-Design a normalized schema for an e-commerce analytics system: customers, orders, order_items, products, categories (hierarchical). Build a materialized view for "customer lifetime spend" with a concurrent refresh strategy. Add keyset pagination for the orders list. Create a GIN index for product name search.
-
-**Key challenges:**
-- Recursive CTE for category hierarchy (products → subcategory → category → department)
-- Materialized view refresh strategy (concurrent, scheduled via pg_cron)
-- Denormalize a hot query path (customer lifetime spend) with a trigger-maintained summary column on `customers`
-
-### 22. Multi-Tenant SaaS Schema with RLS
-
-Every table has `tenant_id`. RLS policies enforce `tenant_id = current_setting('app.tenant')`. The app sets `app.tenant` per request. Test cross-tenant isolation. Add a superadmin role that bypasses RLS via `BYPASSRLS`.
-
-**Key challenges:**
-- `FORCE ROW LEVEL SECURITY` so the owner is also subject to policies
-- `BYPASSRLS` attribute for the superadmin role
-- Verify that a bug in `SET app.tenant` doesn't leak data (test with mismatched tenant)
-- Connection pooling: PgBouncer transaction mode + per-transaction `SET LOCAL app.tenant`
-
-### 23. Audit System with Triggers
-
-Build a generic audit system: a single trigger function that logs any table's changes to a shared `audit_log` table using `to_jsonb(OLD)` and `to_jsonb(NEW)`. Partition the audit log by month. Add retention (drop partitions older than 1 year).
-
-**Key challenges:**
-- Generic trigger function using `to_jsonb(OLD)` / `to_jsonb(NEW)` (works for any table)
-- Partition by `changed_at` month — automatic partition creation via pg_partman or a cron job
-- Retention: `DROP TABLE audit_log_2023_01` is instant (no VACUUM needed)
-- Track the `search_path` and `current_user` for accountability
-
-### 24. Real-Time Dashboard with Materialized Views + Keyset Pagination
-
-Build a dashboard materialized view (revenue by day by city) refreshed every 5 minutes. Serve the dashboard with keyset pagination over the materialized view. Add a `REFRESH CONCURRENTLY` strategy with a unique index.
-
-**Key challenges:**
-- `REFRESH MATERIALIZED VIEW CONCURRENTLY` requires a unique index
-- Keyset pagination over the materialized view (sorted by revenue DESC, city, date)
-- Stale data handling: the dashboard shows "last refreshed at" timestamp
-- pg_cron schedule with error handling (what if the refresh fails?)
+| # | Capstone Project | Core Architecture & Verification Milestones |
+| :--- | :--- | :--- |
+| **21** | **E-Commerce Analytics Engine** | Normalized `customers → orders → order_items → products → categories` tree; cycle-safe recursive category rollup; `pg_trgm` GIN fuzzy product search; keyset-paginated order feed. |
+| **22** | **Pool-Safe Multi-Tenant SaaS** | `tenant_id` on every table with composite `(tenant_id, id)` indexes; `FORCE ROW LEVEL SECURITY`; PgBouncer transaction-pooled `SET LOCAL app.tenant`; separate `BYPASSRLS` migration/admin role. |
+| **23** | **Zero-Bloat Partitioned Audit Log** | Single generic `to_jsonb(OLD/NEW)` trigger attached across core tables; monthly declarative `RANGE` partitions; automated partition pre-creation and instant `DROP TABLE` 365-day retention. |
+| **24** | **Sub-50ms Live Operations Dashboard** | 5-minute `REFRESH MATERIALIZED VIEW CONCURRENTLY` rollup with embedded `now() AS refreshed_at` freshness watermark; composite index supporting keyset pagination sorted by `(revenue DESC, city, day)`. |
 
 ## 💡 Tips & Tricks
 
-**Workflow** · Reconcile report totals with a separate count at the original table grain.
+- **Grain Check**: Before joining 2+ tables in an analytical query, verify each side's row grain by reconciling `SUM(amount)` against a standalone single-table total.
+- **Performance**: Pair every foreign key column with an index (`orders(customer_id)`)—PostgreSQL automatically indexes primary keys, **never** foreign keys, causing `DELETE` on parent rows and joins to trigger full table scans.
+- **Idiom**: Use `IS DISTINCT FROM` inside `ON CONFLICT DO UPDATE ... WHERE` to avoid dirtying pages, firing `UPDATE` triggers, and bloating indexes when incoming staging values match existing rows.
+- **Debug**: Always run `EXPLAIN (ANALYZE, BUFFERS)`, not bare `EXPLAIN`—buffer hit/read counts reveal I/O bottlenecks that wall-clock milliseconds hide when OS cache is warm.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Boundary** · Joining two one-to-many relationships multiplies rows. Aggregate each side to the reporting grain before joining.
+- **Fan-Out Multiplication**: Joining two independent `1:N` child tables (e.g., `customers → orders` and `customers → support_tickets`) in the same query multiplies rows (`15 orders × 4 tickets = 60 rows`), inflating `SUM(o.amount)` 4×! Pre-aggregate each child table in its own CTE or `LATERAL` subquery before joining.
+- **Connection Pool Tenant Leak**: Running session-level `SET app.tenant = '42'` behind PgBouncer in `transaction` pool mode leaks tenant `42`'s identity to the next HTTP request sharing that backend connection. Always wrap requests in a transaction and use `SET LOCAL app.tenant = '42'`.
+- **Silent `NOT IN` Blackout**: `WHERE id NOT IN (SELECT customer_id FROM orders)` returns **zero rows** the moment a single `orders.customer_id` is `NULL`, because `x <> NULL` evaluates to `UNKNOWN`. Always write `NOT EXISTS` instead.
+- **Blocking `REFRESH MATERIALIZED VIEW`**: Forgetting `CONCURRENTLY` acquires an `ACCESS EXCLUSIVE` lock that freezes every dashboard `SELECT` query until the entire aggregation finishes rebuilding.
+
+## 🔍 Spot the Bug
+
+An analytics engineer wrote this query to report each customer's total lifetime spend and total support tickets:
+
+::code-wrapper{language="sql"}
+```sql
+SELECT c.id, c.name,
+  COALESCE(SUM(o.amount), 0) AS lifetime_spend,
+  COUNT(t.id) AS ticket_count
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+LEFT JOIN support_tickets t ON t.customer_id = c.id
+GROUP BY c.id, c.name;
+```
+::
+
+Why does Alice—who spent `$100.00` across 2 orders and opened 3 support tickets—show `$300.00` in `lifetime_spend` and `6` tickets?
+
+<details>
+<summary>Answer</summary>
+
+Joining two independent one-to-many tables (`orders` and `support_tickets`) directly to `customers` creates a per-customer Cartesian product (`2 orders × 3 tickets = 6 joined rows`). Every order amount is summed 3 times (`$100 × 3 = $300`), and every ticket ID is counted twice (`3 × 2 = 6`).
+
+**Fix**: Pre-aggregate each `1:N` child table to the `customer_id` grain before joining, or use `LEFT JOIN LATERAL` subqueries:
+
+::code-wrapper{language="sql"}
+```sql
+SELECT c.id, c.name,
+  COALESCE(o.lifetime_spend, 0) AS lifetime_spend,
+  COALESCE(t.ticket_count, 0) AS ticket_count
+FROM customers c
+LEFT JOIN (SELECT customer_id, SUM(amount) AS lifetime_spend FROM orders GROUP BY 1) o
+  ON o.customer_id = c.id
+LEFT JOIN (SELECT customer_id, COUNT(*) AS ticket_count FROM support_tickets GROUP BY 1) t
+  ON t.customer_id = c.id;
+```
+::
+
+</details>
 
 ## 📚 Further Reading
 
-- [Use The Index, Luke](https://use-the-index-luke.com) — indexing explained.
-- [The Art of PostgreSQL](https://theartofpostgresql.com) — query writing for developers.
-- [PostgreSQL Docs](https://www.postgresql.org/docs/) — the reference.
-- [PostgreSQL Wiki](https://wiki.postgresql.org/wiki/Main_Page) — performance and tuning guides.
-- [pgexercises.com](https://pgexercises.com) — interactive practice.
+- [Use The Index, Luke](https://use-the-index-luke.com) — visual guide to B-tree indexing, keyset pagination, and join plans.
+- [The Art of PostgreSQL](https://theartofpostgresql.com) — practical relational modeling and advanced SQL patterns.
+- [PostgreSQL Official Documentation](https://www.postgresql.org/docs/current/) — authoritative reference for MVCC, `EXPLAIN`, RLS, and indexing.
+- [PostgreSQL Exercises](https://pgexercises.com) — interactive browser drills from joins to recursive CTEs.

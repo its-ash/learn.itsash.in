@@ -7,7 +7,9 @@ tags: ["control", "flow"]
 
 # 04 — Pattern Matching, Exhaustiveness & Branch Elimination
 
-**Practice goal** · Include the final page in a range.
+In Scala, control flow constructs (`if`, `match`, `try`) are **expressions that return values**, not statements that mutate temporary variables from afar. Paired with `sealed` hierarchies and `enum` types, `match` turns branching into a compile-time proof: if you add a new domain state six months from now, the compiler immediately flags every unhandled branch across your entire codebase. Under the hood, `scalac` compiles pattern matches into tight JVM `tableswitch` jumps, type tests, and zero-exception `unapply` extractors.
+
+**Practice goal** · Model branching and failures as exhaustive, composable values while avoiding JVM type-erasure traps.
 
 ## Quick prediction
 
@@ -22,347 +24,197 @@ println(for i <- 1 until 3 yield i)
 <details>
 <summary>Check your reasoning</summary>
 
-Includes 1 and 2. Use to for an inclusive upper bound.
+Prints `Vector(1, 2)`. `until` creates a half-open range (`[1, 3)`) that excludes the upper bound—ideal for 0-based array indexing (`0 until arr.length`). Use `1 to 3` when you need an inclusive upper bound (`Vector(1, 2, 3)`).
 
 </details>
 
-## `if` / `else` — Expression, Not Statement
+## `if` / `then` / `else` as Pure Expressions
+
+Because `if` evaluates to a value, you never need an uninitialized mutable `var` before a branch. Note that an `if` *without* an `else` implicitly has `else ()`, forcing the expression's Least Upper Bound (LUB) type to `Unit` or `Any`:
 
 ::code-wrapper{language="scala"}
 ```scala
-// if/else evaluates to a value — the branch expression is the result
-val status = if httpCode < 400 then "ok" else "error"
+// ❌ Naive: imperative mutation risks forgotten branches
+var tier = ""
+if spend >= 1000 then tier = "gold" else tier = "standard"
 
-// All branches must have a common supertype (LUB — least upper bound)
-val result: Any = if cond then 42 else "fail"  // LUB of Int and String = Any (AnyVal in Scala 3)
-
-// if WITHOUT else returns Unit — the else branch implicitly is ()
-val sideEffect: Unit = if cond then println("yes")  // = if cond then println("yes") else ()
-
-// ❌ ANTI-PATTERN: using if for side effects when you need the value
-var result = ""
-if cond then result = "yes" else result = "no"  // mutation + if-as-statement
-
-// ✅ CORRECT: expression form, no mutation
-val result = if cond then "yes" else "no"
+// ✅ Pro: single immutable expression
+val tierPro = if spend >= 1000 then "gold" else "standard"
 ```
 ::
 
-## `match` — Exhaustiveness & Sealed Hierarchies
+## `match` & Exhaustive `sealed` / `enum` Hierarchies
+
+When a `trait` is `sealed` (or defined as a Scala 3 `enum`), all direct subtypes must live in the same source file. That closed world lets the compiler verify exhaustiveness—and warns or fails the build (`-Werror`) if any case is missing:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Sealed hierarchy: compiler knows ALL subtypes → exhaustiveness check
-sealed trait HttpStatus
-object HttpStatus:
-  case class Ok(body: String) extends HttpStatus
-  case class Error(code: Int, msg: String) extends HttpStatus
-  case object Pending extends HttpStatus
+enum PaymentResult:
+  case Captured(txId: String, cents: Long)
+  case Declined(reason: String)
+  case PendingReview
 
-import HttpStatus.*
-
-// Compiler verifies ALL cases are covered — missing case = compile ERROR (Scala 3)
-def describe(s: HttpStatus): String = s match
-  case Ok(body)        => s"OK: $body"
-  case Error(code, _)  => s"Error $code"
-  case Pending         => "Still processing"
-// If you add a new case (e.g., Redirect) → ALL match expressions break at compile time
-// This is the #1 reason to use sealed: refactoring safety.
-
-// ❌ ANTI-PATTERN: catch-all case hides missing branches
-def describeBad(s: HttpStatus): String = s match
-  case Ok(_) => "ok"
-  case _ => "other"                        // swallows Error AND Pending — silent bug on new cases
-
-// ✅ CORRECT: explicit per-case, no catch-all for sealed types
-// (unless genuinely handling unknown subtypes from unsealed hierarchies)
+def render(res: PaymentResult): String = res match
+  case PaymentResult.Captured(id, c) if c > 100_00 => s"VIP charge $id"
+  case PaymentResult.Captured(id, _)               => s"Paid $id"
+  case PaymentResult.Declined(why)                 => s"Failed: $why"
+  case PaymentResult.PendingReview                 => "Hold for review"
 ```
 ::
 
-## Pattern Types — Literal, Constructor, Type, Guard
+Avoid slapping a wildcard `case _ =>` onto a `sealed` match—doing so silences the compiler's exhaustiveness check and turns future enum additions into silent runtime bugs!
+
+## Rich Patterns: Destructuring, `@` Bindings & Guards
+
+A single `match` arm can destructure nested product types, bind the outer instance via `alias @`, match string patterns via `s"..."`, and filter via `if` guards:
 
 ::code-wrapper{language="scala"}
 ```scala
-final case class HttpRequest(method: String, path: String, headers: Map[String, String])
-final case class HttpResponse(status: Int, body: Array[Byte])
+case class Request(method: String, path: String)
 
-// 1. Literal pattern — exact value match
-def httpVerb(method: String): String = method match
-  case "GET"    => "read"
-  case "POST"   => "create"
-  case "PUT"    => "update"
-  case "DELETE" => "remove"
-  case other    => s"unknown: $other"      // variable pattern — catches anything, binds it
-
-// 2. Constructor pattern — destructure case class fields
-def route(req: HttpRequest): HttpResponse = req match
-  case HttpRequest("GET", path, _) if path.startsWith("/api/") =>
-    HttpResponse(200, handleApi(path).getBytes)
-  case HttpRequest("GET", "/", headers) =>
-    HttpResponse(200, serveIndex(headers).getBytes)
-  case HttpRequest("POST", "/users", h) if h.get("Content-Type").contains("application/json") =>
-    HttpResponse(201, createUser().getBytes)
-  case HttpRequest(method, path, _) =>
-    HttpResponse(405, s"Method $method not allowed for $path".getBytes)
-
-// 3. Type pattern — runtime type test + safe cast (no ClassCastException)
-def serialize(value: Any): String = value match
-  case s: String    => s""""$s""""          // type test + binding in one
-  case i: Int       => i.toString
-  case a: Array[Byte] => java.util.Base64.getEncoder.encodeToString(a)
-  case m: Map[?, ?] => m.map { case (k, v) => s"$k:$v" }.mkString("{", ",", "}")
-  case null         => "null"              // explicit null match (Scala 3 without -explicitNulls)
+def route(req: Request): Int = req match
+  case r @ Request("GET", s"/users/$id") if id.forall(_.isDigit) =>
+    log(r); 200
+  case Request("GET" | "HEAD", "/health") => 204
+  case _                                  => 404
 ```
 ::
 
-## Type Erasure — The Generic Pattern Trap
+## The JVM Type Erasure Trap in Pattern Matching
+
+JVM generics erase type arguments at runtime: `List[Int]` and `List[String]` both look like raw `List` to `instanceof`. Matching on a generic type parameter is **unchecked** and silently enters the wrong branch!
 
 ::code-wrapper{language="scala"}
 ```scala
-// ❌ DANGEROUS: type parameters are erased — runtime can't distinguish List[Int] from List[String]
-def headAsInt(list: List[?]): Option[Int] = list match
-  case _: List[Int]    => Some(list.head.asInstanceOf[Int])  // UNCHECKED — will match List[String]!
-  case _: List[String] => None                                // UNREACHABLE — erasure makes both identical
-  case _               => None
+// ❌ Naive: List[Int] erases to List — matches List("oops") and crashes later!
+def badSum(x: Any): Int = x match
+  case xs: List[Int] => xs.sum            // Compiler warning: unchecked by erasure!
+  case _             => 0
 
-headAsInt(List("a", "b"))                  // → Some("a".asInstanceOf[Int]) — ClassCastException at use!
-
-// Scala 3 gives a WARNING: "pattern type List[Int] is unchecked since it is eliminated by erasure"
-
-// ✅ CORRECT: match on element types at runtime, not the container's type parameter
-def headAsIntSafe(list: List[?]): Option[Int] = list.headOption match
-  case Some(i: Int) => Some(i)             // element-level type test — safe
-  case _            => None
-
-headAsIntSafe(List(1, 2, 3))               // → Some(1)
-headAsIntSafe(List("a", "b"))             // → None (String doesn't match Int)
+// ✅ Pro: match the container with wildcards (`List[?]`) and test elements
+def safeFirstInt(x: Any): Option[Int] = x match
+  case (head: Int) :: _ => Some(head)     // Element runtime class IS preserved!
+  case _                => None
 ```
 ::
 
-## Unapply / Extractors — Custom Pattern Matching
+*(Exception: `Array[T]` does **not** erase on the JVM—`Array[Int]` is `int[]` and `Array[String]` is `String[]`, so matching `case a: Array[Int]` is 100% safe at runtime.)*
+
+## Custom Extractors (`unapply`)
+
+Pattern matching is not hardwired to `case class` types. Any object implementing `unapply` (returning `Option[T]` or `Boolean`) becomes a first-class pattern extractor:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Custom extractor via unapply — enables pattern matching on non-case-class types
-object HttpStatusCode:
-  def unapply(code: Int): Option[(String, String)] =
-    val reason = code match
-      case 200 => "OK"
-      case 404 => "Not Found"
-      case 500 => "Internal Server Error"
-      case _   => return None               // early return — no match
-    val category = code / 100 match
-      case 2 => "Success"
-      case 4 => "Client Error"
-      case 5 => "Server Error"
-      case _ => "Unknown"
-    Some((category, reason))
+object ValidPort:
+  def unapply(raw: String): Option[Int] =
+    raw.toIntOption.filter(p => p >= 1 && p <= 65535)
 
-// Now usable in match:
-def describe(code: Int): String = code match
-  case HttpStatusCode(cat, reason) => s"$cat: $reason"
-  case _ => "Unknown code"
-
-// Boolean extractor — unapply returning Boolean (no captured values)
-object IsEven:
-  def unapply(n: Int): Boolean = n % 2 == 0
-
-def classify(n: Int): String = n match
-  case IsEven() => "even"                   // note: () not _ — boolean extractor
-  case _        => "odd"
-
-// Product extractor — unapply returning Option[Tuple] for destructuring
-object SplitPath:
-  def unapply(path: String): Option[(String, String)] =
-    val idx = path.indexOf('/')
-    if idx < 0 then None else Some((path.take(idx), path.drop(idx + 1)))
-
-"/api/users" match
-  case SplitPath(head, rest) => println(s"head=$head, rest=$rest")  // head="", rest="api/users"
+"8080" match
+  case ValidPort(p) => s"Listening on $p"
+  case other        => s"Invalid port: $other"
 ```
 ::
 
-## `Either` / `Try` / `Option` — Error as Values
+## Errors as Values: `Option`, `Try`, and `Either`
+
+Throwing exceptions aborts control flow invisibly and pays a steep JVM cost to capture stack traces. Pros model expected failures explicitly in return types:
+
+| Type | Carries Error Detail? | Best For |
+|---|---|---|
+| `Option[A]` | No (`None`) | Key lookup, optional config, non-error absence |
+| `Try[A]` | `Throwable` (`Failure(e)`) | Wrapping exception-throwing Java I/O or parsing boundaries |
+| `Either[E, A]` | Typed domain error `E` (`Left(e)`) | Business validation pipelines where callers inspect typed errors |
+
+Because `Either` is right-biased, `for`-comprehensions short-circuit cleanly on the first `Left`:
 
 ::code-wrapper{language="scala"}
 ```scala
-import scala.util.{Try, Success, Failure}
+def parseHost(s: String): Either[String, String] =
+  Either.cond(s.nonEmpty, s.trim, "empty host")
 
-// Either[L, R]: error on Left, success on Right. Right-biased in stdlib.
 def parsePort(s: String): Either[String, Int] =
-  Try(s.toInt).toEither                    // → Either[Throwable, Int]
-    .left.map(_.getMessage)                // → Either[String, Int]
-    .filterOrElse(p => p > 0 && p <= 65535, "port out of range 1-65535")
+  s.toIntOption.filter(p => p > 0 && p <= 65535).toRight(s"bad port: $s")
 
-// Chaining with for-comprehension — short-circuits on first Left
-def connect(host: String, portStr: String): Either[String, Connection] =
-  for
-    port <- parsePort(portStr)             // Left("...") → short-circuits entire chain
-    conn <- openConnection(host, port)     // only runs if parsePort succeeded
-  yield conn
-
-// recover / recoverWith — transform failure into success
-def fetchWithFallback(url: String): Future[String] =
-  httpClient.get(url)
-    .recoverWith:
-      case _: TimeoutException => httpClient.get(fallbackUrl(url))  // try fallback
-      case _: ConnectionRefused => Future.successful("")             // degrade gracefully
-
-// Try → Option (discard error info) or Either (preserve it)
-def parseInt(s: String): Option[Int] = Try(s.toInt).toOption
-def parseIntEither(s: String): Either[Throwable, Int] = Try(s.toInt).toEither
-
-// ❌ ANTI-PATTERN: throw exceptions in library code — breaks for-comprehension chains
-def badParse(s: String): Int = s.toInt     // throws NumberFormatException → uncomposable
-// ✅ CORRECT: return Either/Try/Option — callers can chain safely
+def parseEndpoint(h: String, p: String): Either[String, (String, Int)] =
+  for host <- parseHost(h); port <- parsePort(p) yield (host, port)
 ```
 ::
 
-## `try` / `catch` / `finally` — Expression Semantics
+When you *do* catch JVM exceptions at system boundaries, never catch `Throwable` blindly—`OutOfMemoryError` and `InterruptedException` are fatal JVM signals. Match `scala.util.control.NonFatal(e)` instead:
 
 ::code-wrapper{language="scala"}
 ```scala
-// try is an expression — evaluates to the body or the catch handler result
-val result: Int = try
-  riskyComputation()
-catch
-  case _: ArithmeticException => 0         // catch by type, no variable needed if unused
-  case e: IllegalArgumentException => -1
-finally
-  cleanup()                                // finally returns Unit — doesn't affect the value
+import scala.util.control.NonFatal
 
-// ❌ ANTI-PATTERN: returning from finally — swallows exceptions
-def bad(): Int =
-  try throw new RuntimeException("real error")
-  finally return 42                         // SILENTLY swallows the exception → returns 42
-// This is a warning in Scala 3: "return in finally is discouraged"
-
-// Non-local return inside try is deprecated in Scala 3:
-//   def find(xs: List[Int]): Int = xs.foreach(x => if x > 0 then return x)
-// → Use xs.find(_ > 0).get or a proper recursive function instead
-
-// Try-catch is EXPENSIVE on JVM (exception construction captures stack trace)
-// → Use Either/Try for expected failures, reserve try/catch for truly unexpected errors
+def safeRun[A](op: => A): Either[String, A] =
+  try Right(op)
+  catch case NonFatal(e) => Left(Option(e.getMessage).getOrElse("error"))
 ```
 ::
 
-## Match Types — Compile-Time Pattern Matching on Types
+## Compile-Time Match Types
+
+Scala 3 extends pattern matching to the **type level** itself, letting the compiler compute return types with zero runtime branching or erasure issues:
 
 ::code-wrapper{language="scala"}
 ```scala
-// Scala 3 match types — the return type is computed at compile time based on input type
-type Json[T] = T match
-  case Int     => "int"
-  case String  => "string"
-  case Boolean => "bool"
-  case List[t] => s"[${Json[t]}]"          // recursive match type
-  case Option[t] => s"opt:${Json[t]}"
-  case Map[k, v] => s"map:${Json[k]}:${Json[v]}"
+type Elem[X] = X match
+  case String      => Char
+  case Array[t]    => t
+  case Iterable[t] => t
 
-inline def toJsonType[T]: Json[T] = summon[Json[T] =:= String] match
-  case _ => ???
-
-// Practical use: type-level serialization
-type Repr[T] = T match
-  case Int    => Int
-  case String => String
-  case Double => Double
-  case Boolean => Boolean
-  case List[t] => Array[Repr[t]]           // List[Int] → Array[Int], no boxing!
-
-// The compiler reduces Repr[List[Int]] to Array[Int] at compile time
-// No runtime pattern matching, no type erasure issues
-```
-::
-
-## Loops — `while` / `for` and Their Desugaring
-
-::code-wrapper{language="scala"}
-```scala
-// while: raw loop, returns Unit, no functional sugar
-var i = 0
-while i < items.length do
-  process(items(i))
-  i += 1
-
-// for (no yield): desugars to foreach — side-effect loop, returns Unit
-for item <- items do process(item)         // → items.foreach(item => process(item))
-
-// for with yield: desugars to flatMap/map chain (see 03-functions)
-val results = for
-  a <- OptionA
-  b <- OptionB
-  if a > b                                 // guard → withFilter
-yield a + b
-
-// ❌ ANTI-PATTERN: building collections with for-loop + mutable accumulator
-val buf = scala.collection.mutable.ArrayBuffer.empty[Int]
-for x <- 1 to 1000 do buf += x * 2         // O(1) per append, but imperative + mutable
-
-// ✅ CORRECT: for-yield or direct functional call — immutable, fused
-val doubled = for x <- 1 to 1000 yield x * 2  // → Vector(2, 4, ..., 2000)
-val direct = (1 to 1000).map(_ * 2)           // same result, single pass
-
-// No break/continue — use takeWhile/dropWhile or tail recursion
-@tailrec
-def findFirstPositive(xs: List[Int]): Option[Int] = xs match
-  case Nil              => None
-  case head :: _ if head > 0 => Some(head)  // early exit via pattern match
-  case _ :: tail        => findFirstPositive(tail)  // tail call → loop
+val c: Elem[String] = 's'                 // Compiler reduces Elem[String] to Char!
+val n: Elem[List[Int]] = 42               // Compiler reduces Elem[List[Int]] to Int!
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-**`sealed` + `enum` for exhaustive state machines**: Scala 3 `enum` is automatically sealed — all variants known at compile time.
-
-::code-wrapper{language="scala"}
-```scala
-enum ConnectionState:
-  case Disconnected, Connecting, Connected, Error(msg: String)
-
-def handle(s: ConnectionState): Unit = s match
-  case Disconnected   => reconnect()
-  case Connecting     => waitForTimeout()
-  case Connected      => ()
-  case Error(msg)     => log.error(msg)
-// Add a new state → compile error on ALL match expressions → forced handling
-```
-::
-
-**Pattern match with `@` to bind the whole value while destructuring**: `case ev @ Error(code, _) =>` gives you both `ev` (the full object) and `code` (the field).
-
-**`orElse` on `PartialFunction` for composition**: `pf1.orElse(pf2)` tries `pf1` first, falls back to `pf2` if `pf1.isDefinedAt` is false.
+- **Safety**: Turn on `-Werror` so non-exhaustive pattern match warnings become hard compile errors across your CI pipeline.
+- **Idiom**: Use `Option.when(cond)(value)` and `Either.cond(cond, right, left)` for concise one-liners instead of verbose `if cond then Some(x) else None`.
+- **Performance**: String and integer literal `match` blocks compile directly to O(1) JVM `tableswitch` / `lookupswitch` jump tables rather than linear `if-else` chains.
+- **Clarity**: Replace C-style `break` / `continue` loops with `takeWhile`, `dropWhile`, `collectFirst`, or a small `@tailrec` function—cleaner and bug-free.
 
 ## ⚠️ Edge Cases & Gotchas
 
-**Variable pattern vs constant pattern**: A lowercase name is a variable (binds anything). An uppercase name or backtick-quoted name is a constant (matches by value).
+- **Trap**: In pattern matching, **lowercase identifiers bind a new variable** (matching *anything*!), whereas uppercase names or backticked `` `name` `` identifiers match an existing constant's value:
 
 ::code-wrapper{language="scala"}
 ```scala
-val MAX = 100
-def classify(n: Int): String = n match
-  case MAX => "max"                        // ✅ uppercase = constant pattern, matches 100
-  case `max` => "also max"                 // ✅ backtick = constant
-  case max => s"got $max"                  // ❌ lowercase = variable, binds n, always matches!
+val targetPort = 8080
 
-// The `case max =>` line is a catch-all that shadows MAX — no warning in Scala 2,
-// Scala 3 warns: "pattern var max shadows the same-named val"
+// ❌ Naive: `targetPort` starts lowercase -> creates a new variable matching ANY int!
+def isTargetBad(p: Int): Boolean = p match { case targetPort => true; case _ => false }
+
+// ✅ Pro: backticks force value equality against the outer `val targetPort`
+def isTarget(p: Int): Boolean = p match { case `targetPort` => true; case _ => false }
 ```
 ::
 
-**`withFilter` vs `filter` in for-comprehensions**: The compiler uses `withFilter` (lazy) for guards. If `withFilter` doesn't exist, it falls back to `filter` (strict, allocates intermediate collection). Custom monads must implement `withFilter` for efficiency.
+- **Safety**: Never put `return` inside a `finally` block—it silently discards any uncaught exception thrown inside the `try` block!
+- **Performance**: Guards inside `for`-comprehensions call `.withFilter` (lazy). Never call strict `.filter` before `.flatMap` on large collections when a `for` `if`-guard avoids intermediate allocation.
+- **Nullability**: Unless `-Yexplicit-nulls` is enabled, a `null` reference never matches `case s: String =>` (because `null instanceof String` is `false` on the JVM) and falls through to `case _` or throws `MatchError`. Handle `Option(input)` first!
 
-**Match on `null` explicitly**: In Scala 3 without `-explicitNulls`, `null` can appear anywhere. A `case null =>` guard is the only way to handle it in pattern matching.
+## 🔍 Spot the Bug
 
-## 🧠 Quick Quiz
+A developer wrote this endpoint validator expecting `checkRole("guest")` to return `"Denied"`. What does `checkRole("guest")` actually return, and why?
 
-What happens if you add `case object Redirect extends HttpStatus` to the sealed trait but don't update a match expression?
+::code-wrapper{language="scala"}
+```scala
+val adminRole = "admin"
+
+def checkRole(input: String): String = input match
+  case adminRole => "Granted"
+  case _         => "Denied"
+```
+::
 
 <details>
 <summary>Answer</summary>
 
-**Compile error** (Scala 3) or **compile warning** (Scala 2 with `-Werror`). The compiler tracks all subtypes of a sealed trait and verifies that every `match` expression handles all of them. Adding `Redirect` makes every existing `match` on `HttpStatus` non-exhaustive.
+It returns **`"Granted"`** for every possible input—including `"guest"`!
 
-This is the primary benefit of sealed hierarchies: **refactoring safety**. You cannot add a case without updating all consumers — the compiler forces you.
+Because `adminRole` starts with a lowercase letter, Scala treats `case adminRole =>` as a **variable binding pattern** that shadows the outer `val adminRole` and matches everything (making `case _` unreachable). Fix it by wrapping with backticks (`case `adminRole` => "Granted"`) or naming constants in PascalCase (`val AdminRole = "admin"`).
+
 </details>

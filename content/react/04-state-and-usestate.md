@@ -7,313 +7,200 @@ tags: ["state", "usestate"]
 
 # 04 — State & `useState`
 
-**Practice goal** · Apply three increments in one click.
+Normal variables declared inside a component vanish every time the function returns, and mutating them never notifies React to repaint the screen. `useState` gives a component **persistent memory tied to its slot in the UI tree**. A pro pictures state not as a live mutable box, but as a **photograph (snapshot) stamped onto each render**: calling `setCount` never alters `count` in the currently running function—it queues an update on the Fiber node and schedules a fresh render where `count` holds the next snapshot.
+
+**Practice goal** · Queue multiple state updates safely in one click, avoid stale closures, and reset state cleanly without `useEffect`.
 
 ## Quick prediction
 
-What happens in this component or test?
+If `count` starts at `0`, what number renders after clicking a button that runs these two lines?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-setCount(count + 1); setCount(count + 1)
+setCount(count + 1)
+setCount(count + 1)
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Requests the same value twice. Use two functional updates to increment twice.
+The screen renders **`1`**, not `2`! Within this render's closure snapshot, `count` is `0` on both lines—so both calls execute `setCount(0 + 1)`. To build each update on top of the latest queued value, pass a **functional updater**: `setCount(c => c + 1); setCount(c => c + 1)`.
 
 </details>
 
-## useState Anatomy
+## State as a Render Snapshot
 
-::code-wrapper{language="javascript" filename="usestate_anatomy.js"}
+`useState(initialValue)` returns a two-item tuple: `[currentSnapshot, setNextState]`. Even immediately after calling the setter, the local constant still holds the snapshot from when this render started:
+
+::code-wrapper{language="javascript"}
 ```javascript
-import { useState } from 'react'
-
-// useState returns [currentState, setStateFunction]
-// - currentState: the value AT THIS RENDER (snapshot, not a live reference)
-// - setStateFunction: schedules a re-render with the new value
-
-const [count, setCount] = useState(0)
-
-// WHAT THE SETTER DOES:
-// 1. Queues the new state value
-// 2. Schedules a re-render (does NOT happen synchronously)
-// 3. On next render, useState returns the NEW value
-
-// CRITICAL MENTAL MODEL:
-// `count` is a SNAPSHOT of state at the time this render happened.
-// It does NOT update in-place when you call setCount.
-// Between calling setCount and the next render, `count` is STILL the old value.
-
 function Counter() {
   const [count, setCount] = useState(0)
+
   function handleClick() {
-    setCount(count + 1)  // schedules re-render with count + 1
-    console.log(count)   // STILL logs the OLD value — count is a snapshot
+    setCount(count + 1)
+    console.log(count) // Still logs 0! The new snapshot arrives on the NEXT render.
   }
-  return <button onClick={handleClick}>{count}</button>
+
+  return <button onClick={handleClick}>Clicked {count} times</button>
 }
 ```
 ::
 
-## Functional Updates vs Direct Values
+Need the next value right away inside the same event handler (for analytics or validation)? Compute it in a local variable first (`const next = count + 1`), then pass `next` to both `setCount(next)` and `logAnalytics(next)`.
 
-::code-wrapper{language="javascript" filename="functional_updates.js"}
+## Direct Updates vs. Functional Updaters
+
+React processes a queue of state updates during the next render. Passing a raw value says *"replace queued state with X"*; passing an updater function `prev => next` says *"feed me the latest queued state and compute the next one"*.
+
+**❌ Naive Direct Value (Overwrites Queued Updates & Traps Stale Closures)**:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// ANTI-PATTERN: using the current state variable directly in the update
-function BadCounter() {
-  const [count, setCount] = useState(0)
-  function incrementThree() {
-    setCount(count + 1)  // uses count from THIS render
-    setCount(count + 1)  // uses SAME count from THIS render → all three set to count + 1
-    setCount(count + 1)  // result: count increases by 1, not 3
+function AddThreeButton() {
+  const [score, setScore] = useState(0)
+  const addThree = () => {
+    setScore(score + 1) // Queues: replace with 1
+    setScore(score + 1) // Queues: replace with 1
+    setScore(score + 1) // Queues: replace with 1 → final score: 1
   }
-  // All three calls use the same stale `count` snapshot. React batches them
-  // and applies them as three "set to count + 1" operations — net result: +1.
+  return <button onClick={addThree}>{score}</button>
 }
+```
+::
 
-// PRODUCTION: use the functional updater form when the next state depends on the previous
-function GoodCounter() {
-  const [count, setCount] = useState(0)
-  function incrementThree() {
-    setCount(prev => prev + 1)  // prev is the LATEST queued state, not the render snapshot
-    setCount(prev => prev + 1)  // prev = result of previous update
-    setCount(prev => prev + 1)  // result: count increases by 3
+**✅ Pro Functional Updater (Chains Every Queued Step)**:
+
+::code-wrapper{language="javascript"}
+```javascript
+function AddThreeButton() {
+  const [score, setScore] = useState(0)
+  const addThree = () => {
+    setScore(s => s + 1) // 0 → 1
+    setScore(s => s + 1) // 1 → 2
+    setScore(s => s + 1) // 2 → 3 → final score: 3
   }
-  // The functional form receives the LATEST state (after all queued updates),
-  // not the snapshot from the current render. Each updater builds on the previous.
+  return <button onClick={addThree}>{score}</button>
 }
 ```
 ::
 
-## React 18 Automatic Batching
+**Why**: React pushes each `(s => s + 1)` function onto the hook's update queue and pipes the return value of one directly into `s` of the next. Functional updaters also rescue long-lived `setInterval` callbacks from capturing a frozen `count = 0` from mount!
 
-::code-wrapper{language="javascript" filename="automatic_batching.js"}
+## Automatic Batching Across Async Boundaries
+
+In React 18+, **all** state updates inside the same synchronous tick—whether inside React events, `setTimeout`, `Promise.then`, or after an `await`—are batched into a **single re-render**:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// React 18 batches ALL state updates — in event handlers, timeouts, promises,
-// and native event handlers. React 17 only batched inside React event handlers.
+async function handleCheckout() {
+  setIsSubmitting(true)
+  setError(null) // Batched with line above → 1 render before await
 
-function Search({ query }) {
-  const [results, setResults] = useState([])
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState(null)
-
-  async function handleSearch() {
-    setLoading(true)     // ─┐
-    setError(null)       // ─┤ — batched: ONE re-render, not three
-    setResults([])       // ─┘
-
-    try {
-      const data = await fetchResults(query)
-      setResults(data)   // ─┐ batched: ONE re-render
-      setLoading(false)  // ─┘
-    } catch (err) {
-      setError(err.message)  // ─┐ batched: ONE re-render
-      setLoading(false)      // ─┘
-    }
-  }
-  // In React 17, the await boundary would UN-batch — setLoading(true) and
-  // setError(null) would cause separate renders. React 18 batches everything.
+  const receipt = await submitPayment()
+  setReceipt(receipt)
+  setIsSubmitting(false) // Batched after await too → 1 render, zero half-baked UI!
 }
 ```
 ::
 
-## The Stale Closure Problem
+## Lazy Initialization: `useState(fn)` vs. `useState(fn())`
 
-::code-wrapper{language="javascript" filename="stale_closure.js"}
+Passing a function *call* into `useState` executes that function on **every single render**, even though React throws away the result after mount!
+
+**❌ Naive Eager Call (Runs `JSON.parse` on Every Keystroke Render)**:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// ANTI-PATTERN: stale closure in event handlers or timers
-function Poller() {
-  const [count, setCount] = useState(0)
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      // This closure captures `count` from the FIRST render.
-      // Every interval tick uses count = 0 → setCount(0 + 1) → setCount(1) every time.
-      setCount(count + 1)
-    }, 1000)
-    return () => clearInterval(interval)
-  }, [])  // empty deps → effect runs once → closure captures count = 0 forever
-
-  return <div>{count}</div>
-}
-
-// FIX 1: functional updater (doesn't need count in the closure)
-function Poller() {
-  const [count, setCount] = useState(0)
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setCount(prev => prev + 1)  // prev is always the latest state
-    }, 1000)
-    return () => clearInterval(interval)
-  }, [])
-  return <div>{count}</div>
-}
-
-// FIX 2: include count in the dependency array (re-creates interval each change)
-function Poller() {
-  const [count, setCount] = useState(0)
-  useEffect(() => {
-    const interval = setInterval(() => setCount(count + 1), 1000)
-    return () => clearInterval(interval)
-  }, [count])  // re-runs effect when count changes → fresh closure
-  return <div>{count}</div>
-}
-// FIX 2 clears and re-creates the interval on every count change — slightly
-// less efficient but needed if the closure uses count for other logic too.
+const [draft, setDraft] = useState(JSON.parse(localStorage.getItem('draft') ?? '{}'))
 ```
 ::
 
-## Lazy Initialization
+**✅ Pro Lazy Initializer (Pass the Function Reference—Runs Once on Mount)**:
 
-::code-wrapper{language="javascript" filename="lazy_init.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-// ANTI-PATTERN: expensive computation on every render (even though useState
-// ignores the result after the first render, it STILL computes the initial value)
-function BadComponent() {
-  // computeExpensiveValue() runs on EVERY render — useState only uses the
-  // first result, but the function is still called every time.
-  const [data, setData] = useState(computeExpensiveValue())
-}
-
-// PRODUCTION: lazy initializer — the function runs ONLY on the first render
-function GoodComponent() {
-  // useState accepts a function; calls it once, uses the return value.
-  const [data, setData] = useState(() => {
-    const cached = localStorage.getItem('data')
-    return cached ? JSON.parse(cached) : computeExpensiveValue()
-  })
-  // The arrow function runs ONLY on mount. On subsequent renders, useState
-  // returns the current state without calling the initializer again.
-}
+const [draft, setDraft] = useState(() =>
+  JSON.parse(localStorage.getItem('draft') ?? '{}')
+)
 ```
 ::
 
-## Multiple State Fields: Separate vs Object
+**Why**: JavaScript evaluates function arguments eagerly before `useState` even runs. Wrapping expensive work in `() => ...` hands `useState` an uncalled function that React invokes strictly during initial mount.
 
-::code-wrapper{language="javascript" filename="state_field_patterns.js"}
+## Immutable Updates for Objects & Arrays
+
+React compares `Object.is(prevState, nextState)` before scheduling a re-render. Mutating an array or object in place leaves its memory address unchanged, so React bails out and the UI stays frozen!
+
+| Operation | ❌ Mutates In Place (UI Won't Update!) | ✅ Creates Fresh Reference (Triggers Render) |
+|---|---|---|
+| Append item | `items.push(newItem); setItems(items)` | `setItems(prev => [...prev, newItem])` |
+| Remove item | `items.splice(idx, 1); setItems(items)` | `setItems(prev => prev.filter(i => i.id !== id))` |
+| Update item | `item.done = true; setItems(items)` | `setItems(prev => prev.map(i => i.id === id ? { ...i, done: true } : i))` |
+| Update object key | `form.email = v; setForm(form)` | `setForm(prev => ({ ...prev, email: v }))` |
+
+## Derived Values & Resetting State with `key`
+
+Never copy props or existing state into another `useState` and try to keep them synced with `useEffect`. Compute derived data straight during render, and use the `key` prop when you genuinely want fresh local state for a new entity.
+
+**❌ Naive Prop-to-State `useEffect` Sync (Causes Extra Render + Stale Flash)**:
+
+::code-wrapper{language="javascript"}
 ```javascript
-// PATTERN 1: separate useState calls — independent updates, simpler mental model
-const [name, setName] = useState('')
-const [email, setEmail] = useState('')
-const [age, setAge] = useState(0)
-// Each can update independently. No accidental overwrites of other fields.
-
-// PATTERN 2: single object state — related fields that update together
-const [form, setForm] = useState({ name: '', email: '', age: 0 })
-// MUST use spread to merge — setForm({ name: 'X' }) ERASES email and age!
-function updateField(field, value) {
-  setForm(prev => ({ ...prev, [field]: value }))  // ← spread preserves other fields
+function EditDraft({ user }) {
+  const [bio, setBio] = useState(user.bio)
+  useEffect(() => { setBio(user.bio) }, [user.bio]) // Flashes old user's bio first!
+  return <textarea value={bio} onChange={e => setBio(e.target.value)} />
 }
-
-// ANTI-PATTERN: replacing the object instead of merging
-setForm({ name: 'Alice' })  // email and age are now undefined! Object replaced.
-
-// RULE OF THUMB:
-// - Fields that update independently → separate useStates
-// - Fields that update together / represent one entity → single object (or useReducer, Ch 10)
-// - For complex state logic with interdependencies → useReducer (Ch 10)
 ```
 ::
 
-## Anti-Pattern: Deriving State from Props
+**✅ Pro `key` Reset Pattern (Zero Effects, Instant Clean Slate)**:
 
-::code-wrapper{language="javascript" filename="anti_pattern_derived_state.js"}
+::code-wrapper{language="javascript"}
 ```javascript
-// ANTI-PATTERN: copying props into state and syncing manually
-function BadEmailInput({ initialEmail }) {
-  const [email, setEmail] = useState(initialEmail)
-  // If initialEmail changes after mount, this state is STALE — useState only
-  // reads the initial value once. Adding a useEffect to sync is an anti-pattern
-  // that causes an extra render and can cause "flashing" of the old value.
-  useEffect(() => {
-    setEmail(initialEmail)  // ← BAD: extra render, potential flicker
-  }, [initialEmail])
-  return <input value={email} onChange={e => setEmail(e.target.value)} />
+// Child stays simple:
+function EditDraft({ initialBio }) {
+  const [bio, setBio] = useState(initialBio)
+  return <textarea value={bio} onChange={e => setBio(e.target.value)} />
 }
 
-// PRODUCTION: use the key prop to reset the component when the prop changes
-function GoodEmailInput({ initialEmail }) {
-  const [email, setEmail] = useState(initialEmail)
-  return <input value={email} onChange={e => setEmail(e.target.value)} />
-}
-// Parent usage: <GoodEmailInput key={userId} initialEmail={user.email} />
-// Changing key unmounts and remounts the component → state resets cleanly.
-// No syncing effects, no extra renders, no flicker.
+// Parent resets state cleanly whenever user.id changes:
+// <EditDraft key={user.id} initialBio={user.bio} />
 ```
 ::
+
+**Why**: Changing a component's `key` tells React's Fiber reconciler that this is a brand-new conceptual instance, unmounting the old state slot and mounting a fresh one in a single render pass.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript" filename="tips.js"}
-```javascript
-// [Idiom] Use functional updates (prev => prev + 1) whenever the next state
-// depends on the previous. This avoids stale closures and batch-update bugs.
-
-// [Performance] Use lazy initialization useState(() => expensive()) for any
-// initial value that involves computation, parsing, or I/O. Runs once, not
-// every render.
-
-// [Debug] If state updates seem to "not apply" or only apply partially, check
-// for direct-value updates that should be functional updates. Multiple
-// setCount(count + 1) calls in the same handler all use the same snapshot.
-
-// [Idiom] For related state that updates together, use a single object with
-// spread: setForm(prev => ({ ...prev, [field]: value })). For complex logic,
-// use useReducer (Ch 10) — the reducer centralizes all state transitions.
-
-// [Idiom] To reset a component's state, change its key prop — React unmounts
-// and remounts it. Cleaner than syncing state with useEffect.
-```
-::
+- **Architecture**: Keep state minimal—if `fullName` or `filteredItems` can be computed from existing props/state (`const fullName = first + ' ' + last`), compute it directly during render instead of storing a redundant `useState` copy.
+- **Idiom**: Group fields into one object `useState` when they always transition together (e.g., `{ x, y }` coordinates), and keep independent `useState` hooks when fields change separately. Graduate to `useReducer` (Chapter 10) when one user action updates 3+ interdependent fields.
+- **Performance**: Calling `setCount(5)` when `count` is already `5` is a zero-cost bailout (`Object.is(5, 5) === true`), whereas `setUser({ ...user })` allocates a new object reference (`Object.is` is `false`) and forces an unnecessary re-render.
+- **Safety**: Keep functional updaters (`prev => next`) **100% pure**—React `StrictMode` calls your updater function twice in development to verify you aren't mutating `prev` in place!
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript" filename="edge_cases.js"}
+- **Gotcha**: Never call `useState` inside an `if`, loop, or after an early `return`! React tracks hooks by their **exact call-index order** (`hook[0]`, `hook[1]`, ...) on the component's Fiber node. Skipping a hook shifts every subsequent hook's slot and crashes with `"Rendered fewer hooks than expected"`.
+- **Gotcha**: Storing a function *inside* `useState` requires wrapping it in an extra arrow function (`useState(() => myFn)` and `setFn(() => nextFn)`). Otherwise React thinks `myFn` is a lazy initializer or functional updater and calls it immediately!
+- **Gotcha**: `Array.prototype.push()` returns the **new array length (a number)**, not the array! Writing `setItems(items.push(x))` mutates the old array *and* overwrites `items` state with the integer `4`, crashing `items.map` on the very next render.
+- **Gotcha**: Need to force React to flush a state update synchronously to the DOM *right now* (for example, scrolling to a newly added DOM node before browser paint)? `flushSync` from `'react-dom'` opts out of batching—use it only as a rare last resort.
+
+## 🔍 Spot the Bug
+
+Why does clicking "Sort A–Z" do nothing on screen the first time you click it, even though `names` is updated in memory?
+
+::code-wrapper{language="javascript"}
 ```javascript
-// [Gotcha] State is a SNAPSHOT, not a live reference. After setCount(5),
-// `count` is still the old value until the next render. Accessing count
-// immediately after setCount logs the stale value.
+function Roster() {
+  const [names, setNames] = useState(['Zoe', 'Ada', 'Max'])
 
-// [Gotcha] Object/array state requires a NEW reference to trigger re-render.
-// setItems(items.push(newItem)) → BUG: push mutates the array in place,
-// React sees the same reference → no re-render.
-// FIX: setItems([...items, newItem]) — spread creates a new array reference.
-
-// [Gotcha] useState with the SAME value (Object.is comparison) does NOT
-// trigger a re-render. setCount(5) when count is already 5 → no-op, no render.
-// But setCount({ ...count }) (new object with same content) → DOES re-render,
-// because Object.is({}, {}) is false. Don't create new objects unless you mean it.
-
-// [Gotcha] In React 17, state updates outside React event handlers (setTimeout,
-// fetch callbacks) were NOT batched → each setX caused a separate render.
-// React 18 batches ALL updates everywhere. If you relied on un-batched renders
-// for sequencing, behavior changes on upgrade.
-
-// [Gotcha] Calling a state setter during render (not in an event handler or
-// effect) throws "Cannot update a component while rendering a different component"
-// — but calling YOUR OWN setter during render IS allowed (it's the "getDerivedState
-// from props" escape hatch). Use sparingly — it causes an immediate re-render.
-```
-::
-
-## 🧠 Spot the Bug
-
-A counter should increment by 3 when clicked, but it only goes up by 1:
-
-::code-wrapper{language="javascript" filename="spot_the_bug.js"}
-```javascript
-function TripleCounter() {
-  const [count, setCount] = useState(0)
-  function handleClick() {
-    setCount(count + 1)
-    setCount(count + 1)
-    setCount(count + 1)
+  function sortAlphabetically() {
+    setNames(names.sort())
   }
-  return <button onClick={handleClick}>{count}</button>
+
+  return <button onClick={sortAlphabetically}>{names.join(', ')}</button>
 }
 ```
 ::
@@ -321,42 +208,16 @@ function TripleCounter() {
 <details>
 <summary>Answer</summary>
 
-All three `setCount(count + 1)` calls reference `count` from the **same render snapshot**. React batches the three updates, but each one computes `count + 1` using the original `count` value (0), so all three set state to `1` — net result: `+1`, not `+3`.
+`names.sort()` sorts the array **in place** and returns the **exact same array reference** (`names`). When `setNames` checks `Object.is(prevNames, nextNames)`, both references point to the same array in memory (`true`), so React assumes nothing changed and **skips re-rendering**!
 
-**Fix**: use the functional updater form, which receives the *latest* queued state:
+Copy before sorting (or use ES2023's immutable `.toSorted()`):
 
 ::code-wrapper{language="javascript"}
 ```javascript
-setCount(prev => prev + 1)  // prev = 0 → sets to 1
-setCount(prev => prev + 1)  // prev = 1 → sets to 2
-setCount(prev => prev + 1)  // prev = 2 → sets to 3
+function sortAlphabetically() {
+  setNames(prev => prev.toSorted()) // Fresh sorted array reference → triggers re-render!
+}
 ```
 ::
-
-Each updater builds on the result of the previous one, giving the correct `+3` result.
 
 </details>
-
-## Key Takeaways
-
-::code-wrapper{language="javascript" filename="key_takeaways.js"}
-```javascript
-// 1. State is a SNAPSHOT, not a live reference. `count` doesn't update until
-//    the next render. Accessing it immediately after setCount gives the old value.
-
-// 2. Use functional updates (prev => prev + 1) when the next state depends on
-//    the previous. Direct-value updates (count + 1) use the stale snapshot.
-
-// 3. React 18 batches ALL state updates (event handlers, timeouts, promises).
-//    Multiple setState calls in one handler → ONE re-render.
-
-// 4. Lazy initialization: useState(() => expensive()) runs only on mount.
-//    Without the arrow function, the initial value computes on EVERY render.
-
-// 5. Object/array state needs a NEW reference to trigger re-render:
-//    setItems([...items, newItem]) — NOT items.push(newItem) (in-place mutation).
-
-// 6. Don't derive state from props with useEffect + setState. Use the key prop
-//    to reset component state when a prop changes — cleaner, no extra render.
-```
-::

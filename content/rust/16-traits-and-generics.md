@@ -7,6 +7,8 @@ tags: ["traits", "generics"]
 
 # 16 — Traits & Generics
 
+**Traits** define shared behavior contracts across types, while **generics** let you write algorithms polymorphic over any type satisfying those contracts. Under the hood, Rust gives you deterministic control over how polymorphism compiles: **static dispatch** (`<T: Trait>` / `impl Trait`) **monomorphizes** a specialized, inlineable copy of your function for each concrete type at zero runtime cost, whereas **dynamic dispatch** (`&dyn Trait` / `Box<dyn Trait>`) pairs a data pointer with a **vtable pointer** so heterogeneous types can live together in one collection.
+
 **Practice goal** · Accept a printable value without requiring a copy.
 
 ## Quick prediction
@@ -22,317 +24,160 @@ fn print_id<T: std::fmt::Display>(id: T) { println!("{id}"); }
 <details>
 <summary>Check your reasoning</summary>
 
-Accepts strings and integers. A Debug implementation alone does not satisfy Display.
+Accepts any type implementing `std::fmt::Display` (like `&str`, `String`, `u64`), without requiring `Clone` or `Copy`. A struct that only has `#[derive(Debug)]` is rejected at compile time because `Debug` (`{:?}`) does not satisfy `Display` (`{}`).
 
 </details>
 
-A **trait** is a set of methods a type promises to have (like an interface). **Generics** let one function or struct work with many types. Together: "this works for any `T` that implements `Trait`".
+## Defining Traits, Default Methods, & `Display`
 
-## Defining and Implementing a Trait
+A trait declares required method signatures and optional default methods that call into the required ones:
 
 ::code-wrapper{language="rust"}
 ```rust
-trait Animal {
-    fn name(&self) -> String;                       // required
-    fn speak(&self) -> String {                     // default — may be overridden
-        format!("{} makes a sound", self.name())
-    }
+trait Summarize {
+    fn title(&self) -> &str;
+    fn preview(&self) -> String { format!("[{}]", self.title()) } // default method
 }
 
-struct Dog;
-struct Cat;
-
-impl Animal for Dog {
-    fn name(&self) -> String { "Dog".into() }
-    fn speak(&self) -> String { "Woof".into() }     // override
-}
-
-impl Animal for Cat {
-    fn name(&self) -> String { "Cat".into() }       // uses the default speak()
-}
-
-fn main() {
-    println!("{}", Dog.speak());   // Woof
-    println!("{}", Cat.speak());   // Cat makes a sound
+struct Post(String);
+impl Summarize for Post {
+    fn title(&self) -> &str { &self.0 }
 }
 ```
 ::
 
-## Implementing Standard Traits
+Implementing standard traits unlocks ecosystem superpowers — implementing `std::fmt::Display` gives your type `{}` formatting *and* `.to_string()` automatically (via a blanket `ToString` impl):
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::fmt;
+struct Port(u16);
 
-struct Celsius(f64);
-
-impl fmt::Display for Celsius {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{:.1}°C", self.0)
-    }
+impl fmt::Display for Port {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, ":{}", self.0) }
 }
-
-fn main() {
-    let t = Celsius(21.456);
-    println!("{t}");                  // 21.5°C
-    let s: String = t.to_string();    // Display gives you to_string() for free
-    println!("{s}");
-}
+println!("listen{} | {}", Port(8080), Port(443).to_string()); // listen:8080 | :443
 ```
 ::
 
-Many traits can be derived instead: `#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]`.
+## Generic Bounds: Checked Before Monomorphization
 
-## Generic Functions Need Bounds
-
-**Tricky**: a generic `T` can do **nothing** until you say what it supports:
+Unlike C++ templates (which type-check *after* text substitution), Rust checks a generic function **once against its trait bounds**. Inside `fn f<T>(x: T)`, you cannot use `+`, `>`, or `println!("{x}")` unless `T`'s bounds explicitly promise them:
 
 ::code-wrapper{language="rust"}
 ```rust
-// fn largest<T>(v: &[T]) -> &T {
-//     let mut m = &v[0];
-//     for x in v { if x > m { m = x; } }   // error[E0369]: binary operation `>` cannot be applied to type `&T`
-//     m                                     // help: consider restricting type parameter `T` with trait `PartialOrd`
+fn clamp_min<T: PartialOrd>(val: T, floor: T) -> T {
+    if val < floor { floor } else { val } // `<` requires `T: PartialOrd`
+}
+
+println!("{} {}", clamp_min(3, 10), clamp_min(9.5, 2.0)); // 10 9.5
+```
+::
+
+You can write trait bounds in three equivalent styles depending on complexity:
+
+::code-wrapper{language="rust"}
+```rust
+use std::fmt::{Debug, Display};
+
+fn short(x: impl Display) { println!("{x}"); }                       // concise single arg
+fn paired<T: Display>(a: T, b: T) { println!("{a} {b}"); }           // enforces SAME type T!
+fn rich<T>(x: T) where T: Display + Debug { println!("{x} {x:?}"); } // clean multi-bound
+```
+::
+
+Notice a subtle distinction: `fn f(a: impl Display, b: impl Display)` allows `f(42, "hi")` (two independent generic parameters), while `fn f<T: Display>(a: T, b: T)` forces `a` and `b` to be the **exact same** concrete type!
+
+## Static Dispatch (`impl Trait`) vs Dynamic Dispatch (`dyn Trait`)
+
+| Mechanism | Syntax | Runtime Representation | Trade-offs |
+|---|---|---|---|
+| **Static Dispatch** | `<T: Trait>` or `impl Trait` | Specialized machine code per concrete type `T` | **Zero vtable overhead**, full LLVM inlining; slightly larger binary; single concrete type per collection. |
+| **Dynamic Dispatch** | `&dyn Trait` or `Box<dyn Trait>` | 2-word **fat pointer** `(data_ptr, vtable_ptr)` | Indirect vtable call, blocks inlining; required for **heterogeneous collections** (`Vec<Box<dyn Trait>>`); trait must be *dyn-compatible*. |
+
+::code-wrapper{language="rust"}
+```rust
+trait Codec { fn name(&self) -> &'static str; }
+struct Json;
+struct MsgPack;
+impl Codec for Json    { fn name(&self) -> &'static str { "json" } }
+impl Codec for MsgPack { fn name(&self) -> &'static str { "msgpack" } }
+
+// Heterogeneous list requires `dyn Codec` behind a pointer (`&` or `Box`):
+let pipeline: Vec<Box<dyn Codec>> = vec![Box::new(Json), Box::new(MsgPack)];
+for c in &pipeline { println!("{}", c.name()); }
+```
+::
+
+**❌ Naive** — Returning `-> impl Display` when `if/else` branches return *different* concrete types fails because return-position `impl Trait` still resolves to **one** fixed concrete type:
+
+::code-wrapper{language="rust"}
+```rust
+// fn label(ok: bool) -> impl std::fmt::Display {
+//     if ok { 200 } else { "err" } // error[E0308]: `if` and `else` have incompatible types
 // }
+```
+::
 
-fn largest<T: PartialOrd>(v: &[T]) -> &T {
-    let mut m = &v[0];
-    for x in v {
-        if x > m { m = x; }
-    }
-    m
-}
+**✅ Pro** — Return `Box<dyn Display>` (or a 2-variant enum / `Cow<'static, str>`) when runtime branches produce genuinely different types:
 
-fn main() {
-    println!("{}", largest(&[3, 9, 2]));        // 9
-    println!("{}", largest(&["b", "z", "a"]));  // z
-    println!("{}", largest(&[1.5, 0.2]));       // 1.5
-    // largest::<i32>(&[]);                     // compiles, but panics: index out of bounds
+::code-wrapper{language="rust"}
+```rust
+fn label(ok: bool) -> Box<dyn std::fmt::Display> {
+    if ok { Box::new(200) } else { Box::new("err") }
 }
 ```
 ::
 
-Three ways to write the same bound:
+## Coherence (The Orphan Rule) & Disambiguation
+
+To guarantee two dependencies in Cargo can never introduce conflicting trait implementations, Rust enforces the **Orphan Rule**: you may implement `Trait` for `Type` **only if either `Trait` or `Type` is defined in your crate**. Wrap foreign types in a local newtype to bypass it cleanly:
 
 ::code-wrapper{language="rust"}
 ```rust
-use std::fmt::Display;
+struct CsvInts(Vec<i32>); // local newtype wrapping foreign `Vec<i32>`
 
-fn a<T: Display>(x: T) { println!("{x}"); }
-fn b<T>(x: T) where T: Display { println!("{x}"); }   // handy with many bounds
-fn c(x: impl Display) { println!("{x}"); }             // shortest
-```
-::
-
-## Generic Structs
-
-::code-wrapper{language="rust"}
-```rust
-#[derive(Debug)]
-struct Pair<T> { a: T, b: T }
-
-impl<T: PartialOrd + Copy> Pair<T> {
-    fn max(&self) -> T { if self.a > self.b { self.a } else { self.b } }
-}
-
-fn main() {
-    let p = Pair { a: 3, b: 7 };
-    println!("{}", p.max());          // 7
-    // let q = Pair { a: 1, b: 2.0 }; // error[E0308]: mismatched types — both fields share ONE T
-}
-```
-::
-
-## Static vs Dynamic Dispatch
-
-**`impl Trait` / generics** — the compiler makes a copy per type; calls are direct and fast.
-**`dyn Trait`** — one copy; the method is looked up at run time. Needed for mixed types in one collection.
-
-::code-wrapper{language="rust"}
-```rust
-trait Animal { fn speak(&self) -> String; }
-struct Dog;
-struct Cat;
-impl Animal for Dog { fn speak(&self) -> String { "Woof".into() } }
-impl Animal for Cat { fn speak(&self) -> String { "Meow".into() } }
-
-fn main() {
-    // let zoo = vec![Dog, Cat];                         // error: mismatched types
-    let zoo: Vec<Box<dyn Animal>> = vec![Box::new(Dog), Box::new(Cat)];
-    for a in &zoo {
-        println!("{}", a.speak());
+impl std::fmt::Display for CsvInts { // foreign `Display` on local `CsvInts` -> legal!
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "len={}", self.0.len())
     }
 }
 ```
 ::
 
-**Tricky**: `impl Trait` in a return type is still **one** concrete type:
-
-::code-wrapper{language="rust"}
-```rust
-use std::fmt::Display;
-
-// fn pick(b: bool) -> impl Display {
-//     if b { 1 } else { "one" }   // error[E0308]: `if` and `else` have incompatible types
-// }
-
-fn pick(b: bool) -> Box<dyn Display> {
-    if b { Box::new(1) } else { Box::new("one") }
-}
-
-fn main() {
-    println!("{} {}", pick(true), pick(false));
-}
-```
-::
-
-## Traits Must Be in Scope
-
-**Tricky**: a method from a trait can't be called unless the trait is imported:
-
-::code-wrapper{language="rust"}
-```rust
-mod shapes {
-    pub trait Area { fn area(&self) -> f64; }
-    pub struct Sq(pub f64);
-    impl Area for Sq { fn area(&self) -> f64 { self.0 * self.0 } }
-}
-
-// use shapes::Area;        // ← without this line:
-fn main() {
-    let s = shapes::Sq(2.0);
-    // s.area();            // error[E0599]: no method named `area` found
-    //                      // help: trait `Area` ... is implemented but not in scope
-    println!("{}", shapes::Area::area(&s));   // or call it fully qualified
-}
-```
-::
-
-This is why you often see `use std::io::Write;` or `use std::fmt::Write;` just to call `.write_all()` / `write!`.
-
-## The Orphan Rule
-
-You can implement a trait for a type only if **the trait or the type** is defined in your crate:
-
-::code-wrapper{language="rust"}
-```rust
-use std::fmt;
-
-// impl fmt::Display for Vec<i32> { ... }
-// error[E0117]: only traits defined in the current crate can be implemented for types defined outside of the crate
-
-struct Numbers(Vec<i32>);          // newtype → now the type is yours
-impl fmt::Display for Numbers {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} numbers", self.0.len())
-    }
-}
-
-fn main() {
-    println!("{}", Numbers(vec![1, 2, 3]));   // 3 numbers
-}
-```
-::
-
-## Same Method Name in Two Traits
-
-::code-wrapper{language="rust"}
-```rust
-trait Pilot { fn fly(&self) -> &str { "pilot" } }
-trait Wizard { fn fly(&self) -> &str { "wizard" } }
-struct Human;
-impl Pilot for Human {}
-impl Wizard for Human {}
-
-fn main() {
-    let h = Human;
-    // h.fly();                              // error[E0034]: multiple applicable items in scope
-    println!("{}", Pilot::fly(&h));           // pilot
-    println!("{}", <Human as Wizard>::fly(&h)); // wizard
-}
-```
-::
+Also remember two lookup rules: a trait must be **in scope** (`use std::io::Write;`) to call its methods, and colliding method names across two traits are resolved with Universal Function Call Syntax (`Pilot::fly(&human)` or `<Human as Pilot>::fly(&human)`).
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — `impl Trait` in arguments for simple cases; `<T: Trait>` when the same `T` appears twice.
-- **Idiom** — `where` clauses keep long bounds readable.
-- **Idiom** — implement `Display` instead of writing a custom `to_string()` method.
-- **Idiom** — use `dyn Trait` only when you need different types in one collection (or to cut compile time).
-- **Debug** — "method not found" on a type that clearly implements it usually means a missing `use Trait`.
+- **Performance**: Default to generics / `impl Trait` on hot paths so the compiler monomorphizes and inlines calls; reach for `Box<dyn Trait>` when storing open-ended plugin lists or cutting compile times on cold paths.
+- **Idiom**: Implement `From<A> for B` instead of `Into<B> for A` — the standard library's blanket impl automatically gives you `Into` for free!
+- **Idiom**: Implement `std::fmt::Display` rather than inventing a custom `.as_string()` method; you get `{}` formatting, `format!`, and `.to_string()` in one stroke.
+- **Clarity**: Move multi-trait bounds (`T: Clone + Send + Sync + 'static`) into a `where` clause so parameter and return types stay scannable on one line.
+- **Debug**: When `rustc` says `no method named read_to_string found` on `std::fs::File`, check the `help:` note — you almost certainly forgot `use std::io::Read;` to bring the trait into scope.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Bounds** — inside a generic function you can only use what the bounds allow (`>`, `+`, `{}`…).
-- **Scope** — trait methods need the trait imported.
-- **Orphan rule** — no `impl ForeignTrait for ForeignType`; wrap it in a newtype.
-- **impl Trait** — a return of `impl Trait` must be the same concrete type on every path.
-- **Name clash** — two traits with the same method need `Trait::method(&x)`.
-- **Generic struct** — `Pair<T> { a: T, b: T }` forces both fields to the same type.
+- **Dyn-compatibility (Object Safety)**: A trait **cannot** be turned into `dyn Trait` if any non-`Self: Sized` method returns `Self` (like `Clone`), uses generic type parameters (`fn run<U>(&self, u: U)`), or has no receiver (`fn new() -> Self`), because a fixed-layout vtable can't know `Self`'s stack size or generate infinite vtable slots for `<U>`.
+- **Single concrete return for `-> impl Trait`**: Every `return` path in `fn f() -> impl Iterator<Item = i32>` must return the exact same iterator struct type.
+- **Implicit `T: Sized` bound**: Every generic parameter `<T>` silently defaults to `<T: Sized>`, excluding unsized types like `str` and `[u8]`! Write `<T: ?Sized>` so `fn hash<T: Hash + ?Sized>(x: &T)` accepts `&str` as well as `&String`.
+- **Derived bounds quirk**: `#[derive(Clone)]` on `struct Wrap<T>(Rc<T>)` adds a `T: Clone` bound even though `Rc<T>` is cloneable for *any* `T` — implement `Clone` manually in generic pointer wrappers when `T` isn't `Clone`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-::code-wrapper{language="rust"}
-```rust
-fn print_all<T: std::fmt::Display>(items: &[T]) {
-    for i in items {
-        println!("{i}");
-    }
-}
-
-fn main() {
-    print_all(&[1, 2]);
-    print_all(&["a", "b"]);
-    print_all(&[1, "b"]);
-}
-```
-::
-
-<details>
-<summary>Answer</summary>
-
-The last call fails: `error[E0308]: mismatched types`. A slice `&[T]` holds **one** type `T`; `1` and `"b"` are different types even though both implement `Display`.
-
-For mixed types, use trait objects:
+Why does the third `log_all` call fail to compile even though both `404` and `"not found"` implement `Display`?
 
 ::code-wrapper{language="rust"}
 ```rust
 use std::fmt::Display;
 
-fn print_all(items: &[&dyn Display]) {
-    for i in items {
-        println!("{i}");
-    }
+fn log_all<T: Display>(items: &[T]) {
+    for item in items { println!("{item}"); }
 }
 
 fn main() {
-    print_all(&[&1, &"b"]);
-}
-```
-::
-
-</details>
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="rust"}
-```rust
-trait Greet {
-    fn name(&self) -> &str;
-    fn hello(&self) -> String { format!("Hello, {}", self.name()) }
-}
-
-struct En;
-struct Fr;
-impl Greet for En { fn name(&self) -> &str { "Ann" } }
-impl Greet for Fr {
-    fn name(&self) -> &str { "Zoé" }
-    fn hello(&self) -> String { format!("Bonjour, {}", self.name()) }
-}
-
-fn main() {
-    let gs: [&dyn Greet; 2] = [&En, &Fr];
-    for g in gs { println!("{}", g.hello()); }
+    log_all(&[200, 201]);
+    log_all(&["ok", "created"]);
+    log_all(&[404, "not found"]);
 }
 ```
 ::
@@ -340,19 +185,22 @@ fn main() {
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="bash"}
-```bash
-Hello, Ann
-Bonjour, Zoé
+`&[T]` is a contiguous slice of **one single concrete type `T`** (`error[E0308]: mismatched types — expected integer, found &str`). Monomorphization specializes `log_all::<i32>` and `log_all::<&str>`, but `[404, "not found"]` mixes two different types of different sizes in one array.
+
+Accept a slice of trait object references `&[&dyn Display]` when mixing heterogeneous types in one call:
+
+::code-wrapper{language="rust"}
+```rust
+use std::fmt::Display;
+
+fn log_all(items: &[&dyn Display]) {
+    for item in items { println!("{item}"); }
+}
+
+fn main() {
+    log_all(&[&404, &"not found"]);
+}
 ```
 ::
 
-`En` uses the default `hello`, which calls its own `name()`. `Fr` overrides `hello`.
-
 </details>
-
-## Summary
-
-Traits describe shared behavior; generics with trait bounds reuse code across types with zero run-time cost. Use `dyn Trait` for mixed collections. Remember: import the trait to call its methods, and the orphan rule forbids implementing foreign traits on foreign types.
-
-Next: Closures.

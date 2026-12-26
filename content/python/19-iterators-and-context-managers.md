@@ -7,7 +7,9 @@ tags: ["iterators", "context", "managers"]
 
 # 19 — Iterators & Context Managers Deep Dive
 
-**Practice goal** · Distinguish exhaustion from a final None.
+Iterators and context managers are Python's twin control-flow abstractions: iterators decouple *how values are produced* from *how loops consume them* in O(1) memory, while context managers bind *resource acquisition* to *deterministic teardown* across arbitrary exit paths. Mastering iterable-vs-iterator separation, `@contextmanager` exception semantics, `ExitStack`, and `itertools` pipelines turns brittle stateful boilerplate into composable building blocks.
+
+**Practice goal** · Distinguish exhaustion from a final `None`.
 
 ## Quick prediction
 
@@ -22,122 +24,71 @@ it = iter([None]); print(next(it, None), next(it, None))
 <details>
 <summary>Check your reasoning</summary>
 
-Prints None twice. Use a unique sentinel to distinguish a real value from exhaustion.
+Prints `None None`. When `None` is a valid element in the stream, passing `None` as the default to `next(it, default)` makes exhaustion indistinguishable from data. Allocate a private sentinel (`_END = object()`) and check `val is _END` instead.
 
 </details>
 
-## The Iterator Protocol, Precisely
+## Iterable vs Iterator (Why One Loops Twice and One Dies)
 
-Two related but distinct protocols power every `for` loop in Python: **iterable** (has `__iter__`, returns an iterator) and **iterator** (has both `__iter__` — returning itself — and `__next__`, which produces values or raises `StopIteration`).
+CPython separates two roles so containers can be looped over repeatedly by independent consumers:
+
+| Role | Required Methods | Reusable across `for` loops? | Examples |
+|---|---|---|---|
+| **Iterable** | `__iter__()` returning a *fresh* iterator | **Yes** | `list`, `dict`, `range`, custom container |
+| **Iterator** | `__iter__()` returning `self`, plus `__next__()` | **No** — single-pass cursor! | `iter([...])`, generator `(x for x in ...)`, open file |
+
+Every `for x in src:` loop compiles to calling `it = iter(src)` once, then looping `next(it)` until `StopIteration` breaks the loop. Implementing `__iter__` as a generator method on an **iterable** class gives you multi-pass reusability without writing a separate cursor class:
 
 ::code-wrapper{language="python"}
 ```python
-class CountUp:
-    """An ITERABLE — __iter__ returns a fresh iterator each time."""
-    def __init__(self, limit):
+class RangeSquares:
+    def __init__(self, limit: int) -> None:
         self.limit = limit
 
-    def __iter__(self):
-        return CountUpIterator(self.limit)
+    def __iter__(self):               # returns a brand-new generator iterator each call!
+        for n in range(self.limit):
+            yield n * n
 
-class CountUpIterator:
-    """An ITERATOR — __next__ produces values, __iter__ returns self."""
-    def __init__(self, limit):
-        self.limit = limit
-        self.current = 0
-
-    def __iter__(self):
-        return self          # an iterator is its own iterable
-
-    def __next__(self):
-        if self.current >= self.limit:
-            raise StopIteration
-        value = self.current
-        self.current += 1
-        return value
-
-counter = CountUp(3)
-print(list(counter))   # [0, 1, 2]
-print(list(counter))     # [0, 1, 2] — REUSABLE, because __iter__ creates a NEW iterator each time
+sq = RangeSquares(3)
+print(list(sq), list(sq))             # [0, 1, 4] [0, 1, 4]
 ```
 ::
 
-This is precisely why `CountUp` (an iterable factory) is reusable across multiple `for` loops, while a raw generator object (chapter 09) is not — the generator object IS its own iterator (single-use), whereas `CountUp.__iter__()` manufactures a brand-new `CountUpIterator` instance on every call.
+### Subtle iterator mechanics pros exploit (and watch out for)
 
-## What `for` Actually Does
+Passing the **same** iterator reference twice to `zip(it, it)` pulls alternating items from one shared cursor, chunking a stream into non-overlapping pairs in C speed (on Python 3.12+, prefer `itertools.batched(it, 2)` which also handles odd leftovers):
 
 ::code-wrapper{language="python"}
 ```python
-# This for loop:
-for item in some_iterable:
-    print(item)
+import itertools
 
-# is exactly equivalent to:
-_iterator = iter(some_iterable)      # calls some_iterable.__iter__()
-while True:
-    try:
-        item = next(_iterator)         # calls _iterator.__next__()
-    except StopIteration:
-        break
-    print(item)
+it = iter([1, 2, 3, 4, 5])
+print(list(zip(it, it)))                    # [(1, 2), (3, 4)] — 5 silently dropped!
+print(list(itertools.batched(range(5), 2))) # [(0, 1), (2, 3), (4,)]
 ```
 ::
 
-`iter()` and `next()` are the built-in functions that invoke `__iter__`/`__next__` — understanding a `for` loop as sugar for this exact `while`/`try`/`except StopIteration` loop demystifies why generators (which raise `StopIteration` automatically when they `return`) slot into `for` loops seamlessly.
+Always pass `strict=True` to `zip(a, b, strict=True)` when parallel streams **must** have equal lengths so truncated data raises `ValueError` instead of silently dropping tail records.
 
-## Tricky Iterator Behavior
+## `@contextmanager`: The `try` / `finally` Rule
+
+`contextlib.contextmanager` turns a single-`yield` generator into a context manager: code before `yield` is `__enter__`, the yielded value binds to `as`, and code after `yield` is `__exit__`.
+
+**❌ Naive**: Putting cleanup after `yield` **without** `try` / `finally`. If the caller's `with` body raises an exception, CPython injects that exception *into* the generator at the `yield` point (`gen.throw(...)`) — skipping every line below `yield`!
 
 ::code-wrapper{language="python"}
 ```python
-# 1. An iterator is consumed — a list is not
-nums = [1, 2]
-it = iter(nums)
-print(list(it), list(it))     # [1, 2] []
-print(list(nums), list(nums)) # [1, 2] [1, 2]
+from contextlib import contextmanager
 
-# 2. zip() on the SAME iterator twice → pairs (chunking trick)
-it = iter([1, 2, 3, 4, 5, 6])
-print(list(zip(it, it)))      # [(1, 2), (3, 4), (5, 6)]
-# both arguments pull from one shared iterator, so they take turns
-
-# 3. A list iterator sees items appended later
-nums = [1, 2, 3]
-it = iter(nums)
-next(it)
-nums.append(4)
-print(list(it))               # [2, 3, 4]
-
-# 4. zip(strict=True) (3.10+) catches length mismatches
-# list(zip([1, 2], [3], strict=True))
-# ValueError: zip() argument 2 is shorter than argument 1
+@contextmanager
+def leaky_lock(lock):
+    lock.acquire()
+    yield            # BUG: if caller raises here, lock.release() NEVER RUNS!
+    lock.release()
 ```
 ::
 
-## Generators Satisfy the Iterator Protocol Automatically
-
-::code-wrapper{language="python"}
-```python
-def count_up(limit):
-    current = 0
-    while current < limit:
-        yield current
-        current += 1
-
-gen = count_up(3)
-print(hasattr(gen, "__iter__"))    # True
-print(hasattr(gen, "__next__"))      # True
-print(iter(gen) is gen)                # True — a generator is its own iterator
-
-print(next(gen))   # 0
-print(next(gen))     # 1
-print(next(gen))       # 2
-# next(gen)             # StopIteration
-```
-::
-
-This is why implementing `__iter__` as a generator function (`def __iter__(self): yield from self._items`) — shown in chapter 14 — is almost always simpler than hand-writing a separate iterator class with manual `__next__`/state tracking: the generator's local variables and `yield` statements ARE the state machine, generated for you by the interpreter.
-
-## `contextlib.contextmanager` — Context Managers Without a Class
+**✅ Pro**: Always wrap `yield` in `try` / `finally` so teardown executes whether the `with` body succeeds, returns early, or raises:
 
 ::code-wrapper{language="python"}
 ```python
@@ -145,268 +96,140 @@ from contextlib import contextmanager
 import time
 
 @contextmanager
-def timer(label):
-    start = time.perf_counter()
-    try:
-        yield              # code inside the `with` block runs here
-    finally:
-        elapsed = time.perf_counter() - start
-        print(f"{label}: {elapsed:.4f}s")
-
-with timer("computation"):
-    total = sum(range(10_000_000))
-# computation: 0.1234s
-```
-::
-
-Everything before `yield` is the `__enter__` logic; everything after (in the `finally`) is `__exit__`. This single-generator-function style is generally preferred over writing a full `__enter__`/`__exit__` class for simple setup/teardown, exactly mirroring the "generator vs iterator class" simplification from the previous section.
-
-### Yielding a value for `as`
-
-::code-wrapper{language="python"}
-```python
-from contextlib import contextmanager
-
-@contextmanager
-def open_upper(path):
-    f = open(path, encoding="utf-8")
-    try:
-        yield f.read().upper()    # this becomes the value bound by `as`
-    finally:
-        f.close()
-
-with open_upper("notes.txt") as content:
-    print(content)   # file contents, uppercased
-```
-::
-
-### Handling exceptions inside a generator-based context manager
-
-::code-wrapper{language="python"}
-```python
-from contextlib import contextmanager
-
-@contextmanager
-def suppress_value_errors():
+def timed(label: str):
+    t0 = time.perf_counter()
     try:
         yield
-    except ValueError as e:
-        print(f"Suppressed: {e}")
-        # NOT re-raising means the exception is swallowed, equivalent to __exit__ returning True
-
-with suppress_value_errors():
-    int("not a number")
-print("continues normally")
+    finally:
+        print(f"{label}: {time.perf_counter() - t0:.4f}s")
 ```
 ::
 
-If the `try`/`except` around `yield` doesn't re-raise, the exception is suppressed — equivalent to a class-based `__exit__` returning `True`. Letting the exception propagate (by not catching it, or re-raising) is equivalent to `__exit__` returning `False`/`None`.
+## `ExitStack` and `suppress`
 
-## `contextlib.ExitStack` — Managing a Dynamic Number of Context Managers
-
-::code-wrapper{language="python"}
-```python
-from contextlib import ExitStack
-
-paths = ["a.txt", "b.txt", "c.txt"]
-
-with ExitStack() as stack:
-    files = [stack.enter_context(open(p, "w", encoding="utf-8")) for p in paths]
-    for f in files:
-        f.write("data\n")
-# ALL files are closed here, in reverse order, even if one of the writes raised partway through
-```
-::
-
-Without `ExitStack`, managing an unknown-at-write-time number of context managers requires either nested nested nested `with` statements (impossible when the count is dynamic) or manual `try`/`finally` bookkeeping. `ExitStack.enter_context()` registers each context manager and guarantees all of them exit cleanly, in reverse order, when the stack itself exits — even if opening the third file fails, the first two are still closed correctly.
+When the number of resources is only known at runtime (e.g., opening `N` files or optional locks), `contextlib.ExitStack` registers each context manager dynamically and unwinds all of them in reverse (LIFO) order — even if opening the 3rd resource fails partway through setup!
 
 ::code-wrapper{language="python"}
 ```python
-from contextlib import ExitStack
-
-def process_all(paths):
-    with ExitStack() as stack:
-        files = []
-        for p in paths:
-            f = stack.enter_context(open(p, encoding="utf-8"))   # each open() registered immediately
-            files.append(f)
-        return [f.read() for f in files]
-```
-::
-
-## `contextlib.suppress` — Silencing Specific Exceptions Cleanly
-
-::code-wrapper{language="python"}
-```python
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import os
 
-# WRONG-ish (verbose, easy to over-broaden accidentally)
-try:
-    os.remove("maybe_missing.txt")
-except FileNotFoundError:
-    pass
+def merge_files(paths: list[str], out_path: str) -> None:
+    with ExitStack() as stack:
+        sources = [stack.enter_context(open(p, encoding="utf-8")) for p in paths]
+        out = stack.enter_context(open(out_path, "w", encoding="utf-8"))
+        for src in sources:
+            out.writelines(src)
 
-# CLEANER — same exact semantics, more declarative, and impossible to accidentally widen the except clause
-with suppress(FileNotFoundError):
-    os.remove("maybe_missing.txt")
+with suppress(FileNotFoundError):  # declarative equivalent of try / except FileNotFoundError: pass
+    os.remove("temp.lock")
 ```
 ::
 
-`contextlib.suppress` is only ever a readability improvement over `try`/`except: pass` — it changes nothing about *which* exceptions are caught, but its declarative style makes "we are deliberately ignoring exactly this error" visually obvious at a glance, which a `try`/`except: pass` block can sometimes obscure if it grows additional lines.
+## `itertools` Lazy Pipelines
 
-## `itertools` Deep Dive: Building Blocks for Iterator Pipelines
+`itertools` combinators run in C and yield one element at a time without materializing intermediate lists:
 
-Chapter 09 introduced `itertools`; here are the pipeline-composition patterns that show its real power.
+::code-wrapper{language="python"}
+```python
+import itertools as it
+
+nested = [[10, 20], [30], [40, 50]]
+flat = it.chain.from_iterable(nested)            # lazy 1-level flatten: 10, 20, 30, 40, 50
+running = list(it.accumulate(flat))              # [10, 30, 60, 100, 150]
+deltas = [b - a for a, b in it.pairwise(running)] # [20, 30, 40, 50]
+top_two = list(it.islice(deltas, 2))             # [20, 30] — slices any iterator lazily
+```
+::
+
+### The `itertools.tee` memory & mutation trap
+
+`a, b = itertools.tee(src, 2)` splits one iterator into two independent cursors using an internal FIFO queue. Two caveats bite in production:
+1. **Never touch `src` directly after calling `tee(src)`** — advancing `src` steals items out from under `a` and `b`.
+2. If `a` advances 10 million items ahead of `b`, `tee` buffers all 10 million items in RAM (just materialize a `list` instead!).
 
 ::code-wrapper{language="python"}
 ```python
 import itertools
 
-# tee — split ONE iterator into N independent ones (each consumer advances independently)
-source = (x for x in range(5))
-a, b = itertools.tee(source, 2)
-print(list(a))   # [0, 1, 2, 3, 4]
-print(list(b))     # [0, 1, 2, 3, 4] — b is UNAFFECTED by a being fully consumed first
-
-# chain.from_iterable — flatten one level of nested iterables, lazily
-nested = [[1, 2], [3, 4], [5]]
-print(list(itertools.chain.from_iterable(nested)))   # [1, 2, 3, 4, 5]
-
-# accumulate — running totals (or running any binary operation)
-print(list(itertools.accumulate([1, 2, 3, 4])))                  # [1, 3, 6, 10]
-print(list(itertools.accumulate([1, 2, 3, 4], func=lambda a, b: a * b)))  # [1, 2, 6, 24]
-
-# pairwise (3.10+) — consecutive overlapping pairs
-print(list(itertools.pairwise([1, 2, 3, 4])))   # [(1, 2), (2, 3), (3, 4)]
-
-# starmap — like map, but unpacks each item as *args
-points = [(1, 2), (3, 4), (5, 6)]
-print(list(itertools.starmap(lambda x, y: x + y, points)))   # [3, 7, 11]
+src = iter([1, 2, 3])
+a, b = itertools.tee(src, 2)
+next(src)          # BUG: steals 1 behind tee's back!
+print(list(a))     # [2, 3]
 ```
 ::
 
-### The `tee` gotcha: don't use the original iterator after teeing
+## Reusable Class-Based Context Managers
 
-::code-wrapper{language="python"}
-```python
-source = iter([1, 2, 3])
-a, b = itertools.tee(source, 2)
-next(source)      # DON'T do this — advances the shared underlying iterator behind tee's back
-print(list(a))      # [2, 3] — missing 1! tee's internal buffering is now inconsistent
-```
-::
-
-Once an iterator is passed to `tee`, treat the original as consumed/off-limits — `tee` internally buffers items so each derived iterator can proceed independently, but that buffering assumes it's the *only* thing pulling from the source.
-
-## Building a Reusable, Class-Based Context Manager With `__enter__`/`__exit__`
-
-For cases needing more state or reuse across many `with` blocks with configuration, a class is still the better tool than `@contextmanager`:
+Note that a `@contextmanager` call returns a **one-shot** `_GeneratorContextManager` (`cm = timed("x")` cannot be used in two sequential `with cm:` blocks). When an object must be reused across many `with` blocks or branch on `exc_type` (like commit-vs-rollback transactions), write a class with `__enter__` / `__exit__`:
 
 ::code-wrapper{language="python"}
 ```python
 class Transaction:
-    def __init__(self, connection):
-        self.connection = connection
-
+    def __init__(self, db) -> None:
+        self.db = db
     def __enter__(self):
-        self.connection.begin()
-        return self.connection
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        if exc_type is None:
-            self.connection.commit()
-        else:
-            self.connection.rollback()
-        return False   # never suppress — let the caller see what went wrong
-
-# with Transaction(db_connection) as conn:
-#     conn.execute("UPDATE accounts SET balance = balance - 100 WHERE id = 1")
-#     conn.execute("UPDATE accounts SET balance = balance + 100 WHERE id = 2")
-# commits if both succeed, rolls back automatically if either raises
+        self.db.begin()
+        return self.db
+    def __exit__(self, exc_type, exc_val, tb) -> bool:
+        self.db.commit() if exc_type is None else self.db.rollback()
+        return False  # propagate any exception after rolling back
 ```
 ::
 
-This is the canonical database-transaction pattern: `__exit__` inspects `exc_type` to decide between commit and rollback, and returns `False` so any real error still propagates to the caller instead of being silently absorbed.
-
 ## 💡 Tips & Tricks
 
-- **Idiom**: reach for `@contextmanager` first for any new context manager — only drop to a full `__enter__`/`__exit__` class when you need to reuse the same instance across multiple `with` blocks or need extra methods/state beyond simple setup/teardown.
-- **Debug**: `next(iterator, default)` — the two-argument form of `next()` — returns `default` instead of raising `StopIteration` when exhausted, useful for "peek and maybe stop" logic without a `try`/`except`.
-- **Performance**: `itertools` functions are implemented in C and are lazy — chaining several of them (`filter` → `map` → `itertools.islice`) processes one item at a time through the whole pipeline, using far less memory than building intermediate lists at each stage.
-- **Idiom**: `contextlib.suppress(*exceptions)` accepts multiple exception types just like a tuple in `except` — `suppress(FileNotFoundError, PermissionError)` — for concisely ignoring more than one specific, expected failure.
-- **Debug**: if a `for` loop over a custom object raises `TypeError: object is not iterable`, check for a missing `__iter__` (and, if hand-rolling an iterator instead of a generator, a missing `__next__` that raises `StopIteration`) — both protocol methods are required and Python doesn't infer one from the other.
+- **Idiom**: Use a unique `MISSING = object()` sentinel with `next(it, MISSING)` whenever `None`, `0`, or `""` are legitimate items in an iterator.
+- **Performance**: Slice generators and large file streams with `itertools.islice(stream, start, stop)` rather than `list(stream)[start:stop]` to avoid allocating the entire prefix/suffix in RAM.
+- **Idiom**: On Python 3.12+, replace `zip(it, it)` and custom chunking helpers with stdlib `itertools.batched(iterable, n)`.
+- **Safety**: Use `ExitStack.callback(fn, *args)` to register cleanup actions for C/SDK APIs that do not implement `__enter__`/`__exit__` natively.
+- **Idiom**: Need an async version? `contextlib.asynccontextmanager` and `contextlib.AsyncExitStack` apply the exact same patterns to `async with` blocks.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **A generator IS its own iterator (`iter(gen) is gen`), which is exactly why it's single-use** — a plain iterable class with `__iter__` returning a *new* iterator instance each call is reusable across multiple `for` loops; conflating the two is a common source of the "why did my second loop get nothing" bug from chapter 09.
-- **Using the original iterator after passing it to `itertools.tee` silently corrupts the derived iterators' output**, since `tee`'s internal buffering assumes exclusive access to the source from that point forward — always stop using the original reference once `tee` has been called on it.
-- **A `contextmanager`-decorated generator function that doesn't wrap `yield` in `try`/`finally` will skip its cleanup code entirely if the `with` block raises** — unlike a plain function, an unhandled exception propagating through the `yield` point means the code after `yield` never executes unless it's specifically inside a `finally`.
-- **Calling `next()` on an exhausted iterator raises `StopIteration` every time, not just once** — code that calls `next()` directly (rather than iterating via `for`, which catches `StopIteration` automatically) must handle this explicitly, or the exception will propagate as an apparent bug.
-- **A `contextmanager`-decorated generator must `yield` exactly once — yielding zero times or more than once raises `RuntimeError` at `with`-statement time**, a mistake that's easy to introduce by accident inside a loop or conditional inside the generator body.
+- **Safety**: Omitting `try` / `finally` around `yield` in a `@contextmanager` generator skips teardown completely whenever an exception occurs inside the `with` block!
+- **Gotcha**: A `@contextmanager` generator must execute `yield` **exactly once**. Yielding zero times or twice raises `RuntimeError: generator didn't yield` / `generator didn't stop`.
+- **Gotcha**: Catching broad `except Exception:` around `yield` inside `@contextmanager` without re-raising **swallows** caller exceptions (including `GeneratorExit` if bare `except:` is used!).
+- **Gotcha**: `itertools.groupby(data, key=...)` only groups **consecutive** runs of equal keys (like Unix `uniq`), not the whole stream — always `sorted(data, key=...)` first if equal keys are scattered!
+- **Gotcha**: Accepting `items: Iterable[int]` in a function that loops over `items` **twice** silently processes zero items on the second pass when callers pass a generator! Guard with `if iter(items) is items:` or convert to a sequence if small.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-A file-processing utility wraps cleanup logic in a custom context manager, but resources leak under certain failure conditions. Find the bug.
+A report function computes an average and then counts how many values beat that average. It works on `[10, 20, 30]` in unit tests, yet raises `ZeroDivisionError` or returns `0` in production when fed a generator expression. Why?
 
 ::code-wrapper{language="python"}
 ```python
-from contextlib import contextmanager
+from collections.abc import Iterable
 
-@contextmanager
-def open_many(paths):
-    files = [open(p, encoding="utf-8") for p in paths]
-    yield files
-    for f in files:
-        f.close()
+def count_above_mean(values: Iterable[float]) -> int:
+    vals = list(values) if False else values
+    total = sum(vals)
+    count = sum(1 for _ in vals)
+    mean = total / count
+    return sum(1 for v in vals if v > mean)
 
-with open_many(["a.txt", "b.txt", "c.txt"]) as files:
-    for f in files:
-        process(f)   # suppose process() raises on the second file
+print(count_above_mean(x * 10 for x in [1, 2, 3]))
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-If `process(f)` raises while iterating `files` inside the `with` block, the exception propagates up through the `yield files` line inside `open_many` — but the cleanup loop (`for f in files: f.close()`) is written *after* `yield`, with no `try`/`finally` around it. Since the exception isn't caught, execution never reaches the `for f in files: f.close()` line at all — every opened file handle leaks (stays open) for the duration of the process, only eventually cleaned up (if ever) by garbage collection or process exit, not deterministically.
+A generator expression `(x * 10 for x in ...)` is a **single-use iterator** (`iter(g) is g`). `total = sum(vals)` consumes every element to exhaustion! On the very next line, `count = sum(1 for _ in vals)` iterates over the already-empty generator and returns `0`, crashing `total / count` with `ZeroDivisionError`.
 
-The fix is the same rule as any `@contextmanager`: wrap `yield` in `try`/`finally` so cleanup always runs, exception or not:
+Fix: if a function needs multiple passes (or `len()`), either accept `Sequence[float]` / materialize `vals = tuple(values)` upfront, or compute `total` and `count` in one pass when streaming. For multi-pass in-memory calculation:
+
 ::code-wrapper{language="python"}
 ```python
-@contextmanager
-def open_many(paths):
-    files = [open(p, encoding="utf-8") for p in paths]
-    try:
-        yield files
-    finally:
-        for f in files:
-            f.close()
+from collections.abc import Iterable
+
+def count_above_mean(values: Iterable[float]) -> int:
+    vals = tuple(values)  # materialize once so generators survive multiple passes
+    if not vals:
+        return 0
+    mean = sum(vals) / len(vals)
+    return sum(1 for v in vals if v > mean)
 ```
 ::
-
-An even more robust version uses `ExitStack` so that a failure partway through *opening* the files (not just processing them) still closes whichever ones did open successfully:
-::code-wrapper{language="python"}
-```python
-from contextlib import ExitStack, contextmanager
-
-@contextmanager
-def open_many(paths):
-    with ExitStack() as stack:
-        files = [stack.enter_context(open(p, encoding="utf-8")) for p in paths]
-        yield files
-```
-::
-
-**The lesson**: any code after a `contextmanager` generator's `yield` is only cleanup logic if it's guaranteed to run — and the only way to guarantee that in the presence of exceptions is `try`/`finally` (or delegating to `ExitStack`), exactly as with a plain function's cleanup code.
 
 </details>
-
-## Key Takeaways
-
-- The iterator protocol is `__iter__` (returns an iterator) plus `__next__` (returns the next value or raises `StopIteration`) — a `for` loop is sugar for calling `iter()` once and `next()` repeatedly inside a `try`/`except StopIteration`.
-- A generator is its own iterator, which is exactly why it's single-use; an iterable class whose `__iter__` returns a fresh iterator object each call is reusable across multiple `for` loops.
-- `contextlib.contextmanager` turns a single generator function into a context manager — code before `yield` is `__enter__`, code after (inside `finally`) is `__exit__`; omitting the `try`/`finally` around `yield` means cleanup silently doesn't run on exceptions.
-- `contextlib.ExitStack` manages a dynamic, runtime-determined number of context managers, guaranteeing all of them clean up in reverse order even if one fails partway through setup.
-- `contextlib.suppress(...)` is a declarative, harder-to-accidentally-broaden alternative to `try`/`except: pass` for deliberately ignoring specific, expected exceptions.
-- `itertools.tee` splits one iterator into independent ones, but only if you stop using the original iterator afterward — pulling from it directly corrupts the derived iterators' buffering.

@@ -7,7 +7,9 @@ tags: ["testing", "benchmarking"]
 
 # 25 — Testing & Benchmarking
 
-**Practice goal** · Measure allocations for empty and full inputs.
+Go builds unit testing, micro-benchmarking, coverage analysis, race detection, and coverage-guided fuzzing straight into the `go test` toolchain—zero third-party test runners required. Under the hood, `go test` compiles a dedicated test binary per package, runs package binaries in parallel across CPU cores, and caches results based on source and environment hashes. A pro writes fast table-driven subtests, prevents dead-code elimination in benchmarks, and treats heap allocations per op (`allocs/op`) as a first-class metric.
+
+**Practice goal** · Measure execution time and heap allocations for empty vs populated inputs without compiler dead-code elimination skewing the numbers.
 
 ## Quick prediction
 
@@ -22,365 +24,212 @@ go test -count=1 ./...
 <details>
 <summary>Check your reasoning</summary>
 
-Reruns tests even after a cached success. A single passing run cannot exclude intermittent failures.
+Forces every test package to execute fresh by bypassing Go's test result cache. Without `-count=1` (the idiomatic cache-busting flag), `go test ./pkg` prints `(cached)` if neither the code nor tracked environment variables changed—hiding flaky or time-dependent bugs.
 
 </details>
 
-## Table-Driven Tests — The Production Pattern
+## Table-Driven Subtests — The Production Standard
+
+Instead of duplicating assertion boilerplate across ten functions, pros declare a slice of anonymous structs and run each case inside `t.Run`. This gives every case an addressable path (`go test -run TestValidate/empty_email`) and isolated parallel execution.
 
 ::code-wrapper{language="go"}
 ```go
-package user
-
-import "testing"
-
 func TestValidate(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   User
-		wantErr string  // empty = no error expected
-	}{
-		{"valid user", User{Email: "a@b.com", Age: 25}, ""},
-		{"empty email", User{Age: 25}, "email required"},
-		{"invalid email", User{Email: "no-at-sign", Age: 25}, "email invalid"},
-		{"negative age", User{Email: "a@b.com", Age: -1}, "age must be non-negative"},
-		{"zero age (valid)", User{Email: "a@b.com", Age: 0}, ""},  // 0 is valid
+	t.Parallel()
+	cases := []struct{ name, email string; wantErr bool }{
+		{"valid", "a@b.com", false},
+		{"empty_email", "", true},
+		{"missing_at", "invalid.com", true},
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()  // ✅ parallel subtests — faster
-
-			err := Validate(tt.input)
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Errorf("Validate(%+v) = %v, want nil", tt.input, err)
-				}
-			} else {
-				if err == nil {
-					t.Errorf("Validate(%+v) = nil, want error containing %q", tt.input, tt.wantErr)
-				} else if !strings.Contains(err.Error(), tt.wantErr) {
-					t.Errorf("Validate(%+v) = %q, want error containing %q", tt.input, err.Error(), tt.wantErr)
-				}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := Validate(tc.email); (err != nil) != tc.wantErr {
+				t.Fatalf("Validate(%q) err = %v, wantErr %v", tc.email, err, tc.wantErr)
 			}
 		})
 	}
 }
-
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ Table-driven test rules:                                            │
-// │   1. Each case has a name (shown in `go test -v` output)             │
-// │   2. Use t.Run for subtests — enables t.Parallel and filtering       │
-// │   3. Include edge cases (zero, negative, empty, boundary values)     │
-// │   4. Test the error MESSAGE, not just "error != nil"                 │
-// └──────────────────────────────────────────────────────────────────────┘
 ```
 ::
 
-## Benchmarking — Allocation Analysis
+### Clean Helpers with `t.Helper()` & `t.Cleanup()`
+
+Without `t.Helper()`, failure logs point to the line inside your helper function instead of the failing test case. Pair it with `t.Cleanup()` for teardown that runs automatically even if a subtest calls `t.Fatal`:
 
 ::code-wrapper{language="go"}
 ```go
-package user
-
-import "testing"
-
-func BenchmarkValidate(b *testing.B) {
-	// b.N is adjusted by the framework until the run takes ~1 second.
-	// The loop body must be the operation under test — no setup inside.
-
-	user := User{Email: "test@example.com", Age: 30}
-
-	b.ReportAllocs()  // ✅ show allocs/op — the key metric
-	b.ResetTimer()    // ✅ exclude setup from the benchmark
-
-	for i := 0; i < b.N; i++ {
-		_ = Validate(user)  // discard result — don't let the compiler optimize it away
-	}
+func mustOpenTempDB(t *testing.T) *DB {
+	t.Helper() // failure line numbers report the caller, not this line!
+	db := openTestDB(t.Context())
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
-
-// Run:
-//   go test -bench=BenchmarkValidate -benchmem -count=5
-//
-// Output:
-//   BenchmarkValidate-8   10000000   112 ns/op   0 B/op   0 allocs/op
-//
-// Key metrics:
-//   ns/op    — nanoseconds per operation (lower = faster)
-//   B/op     — bytes allocated per operation (lower = less GC pressure)
-//   allocs/op — heap allocations per operation (lower = less GC pressure)
-//
-// ⚠️ allocs/op is the most important — heap allocations trigger GC.
-//   Reducing allocs often improves performance more than micro-optimizing.
 ```
 ::
 
-### Benchmark Comparison — `benchstat`
+## Benchmarking & Statistical Comparison
+
+Go benchmarks measure three core metrics when run with `-benchmem`:
+
+| Metric | Meaning | Why Pros Watch It |
+| :--- | :--- | :--- |
+| `ns/op` | Wall nanoseconds per iteration | Measures raw latency; noisy on shared CI runners. |
+| `B/op` | Heap bytes allocated per iteration | Directly drives GC scan frequency and memory footprint. |
+| `allocs/op` | Distinct heap allocations per iteration | The #1 stable signal; dropping `allocs/op` cuts GC tail latency. |
+
+### ❌ Naive Benchmark (Setup Included + Dead-Code Risk)
+
+::code-wrapper{language="go"}
+```go
+func BenchmarkParseNaive(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		input := loadFixture() // ❌ benchmarks fixture setup on every iteration!
+		Parse(input)           // ❌ pure call result discarded; compiler may optimize away
+	}
+}
+```
+::
+
+### ✅ Pro Benchmark (`b.Loop` in Go 1.24+ / Package Sink)
+
+Go 1.24 introduced `b.Loop()`, which automatically resets the timer after setup, runs the target cleanly, and prevents the compiler from optimizing away the loop body:
+
+::code-wrapper{language="go"}
+```go
+var sink Result
+
+func BenchmarkParse(b *testing.B) {
+	input := loadFixture() // excluded automatically before first b.Loop() call
+	b.ReportAllocs()
+	for b.Loop() {
+		sink, _ = Parse(input)
+	}
+}
+```
+::
+
+**Why**: Assigning to a package-level `sink` (alongside `b.Loop()`) guarantees escape/liveness so the compiler cannot elide pure functions, and `b.Loop()` evaluates setup only once instead of re-running the whole function while calibrating `b.N`.
+
+Compare before/after changes across 10 runs with `benchstat` so CPU thermal throttling doesn't fool you:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Compare two implementations statistically (eliminates noise):
-# 1. Benchmark the old version:
-git stash
-go test -bench=BenchmarkValidate -benchmem -count=10 > old.txt
-
-# 2. Benchmark the new version:
-git stash pop
-go test -bench=BenchmarkValidate -benchmem -count=10 > new.txt
-
-# 3. Compare:
+go test -run '^$' -bench=BenchmarkParse -benchmem -count=10 > old.txt
+# apply optimization, then rerun into new.txt
 benchstat old.txt new.txt
-# goos: darwin
-# goarch: arm64
-#                      │   old.txt   │               new.txt               │
-#                      │   sec/op    │  sec/op     vs base                │
-# Validate-8             112.2n ± 1%   85.4n ± 2%  -23.89% (p=0.000 n=10)
-#
-# The p-value < 0.05 means the difference is statistically significant.
-# "vs base -23.89%" means the new version is 23.89% faster.
 ```
 ::
 
-## Fuzzing — Go 1.18+
+## Coverage-Guided Fuzzing
+
+Unit tests only check inputs you imagined; `Fuzz*` targets mutate a seed corpus using branch-coverage feedback to uncover panics, out-of-bounds slices, and round-trip invariant bugs:
 
 ::code-wrapper{language="go"}
 ```go
-package parser
-
-import "testing"
-
-// Fuzz target — the engine generates random inputs to find panics.
 func FuzzParse(f *testing.F) {
-	// Seed corpus — initial examples for the fuzzer to mutate:
-	f.Add("hello")
+	f.Add("id=42&role=admin")
 	f.Add("")
-	f.Add("123")
-	f.Add("hello world 123")
-
-	f.Fuzz(func(t *testing.T, input string) {
-		// The function should not panic on any input:
-		result, err := Parse(input)
+	f.Fuzz(func(t *testing.T, raw string) {
+		kv, err := ParseQuery(raw)
 		if err != nil {
-			return  // errors are fine — we're looking for panics
+			return // expected parse errors are fine; panics fail immediately
 		}
-
-		// Invariant: Parse(result) should give back something valid:
-		if result != "" && result != input {
-			t.Errorf("Parse(%q) = %q, round-trip mismatch", input, result)
+		if len(kv) == 0 && strings.Contains(raw, "=") {
+			t.Fatalf("lost key-value pair for %q", raw)
 		}
 	})
 }
-
-// Run:
-//   go test -fuzz=FuzzParse -fuzztime=1m
-//   go test -fuzz=FuzzParse -fuzztime=30m  # longer for more coverage
-//
-// Fuzz findings are saved to testdata/fuzz/FuzzParse/<hash> — these
-// become regression tests automatically (run by `go test`).
 ```
 ::
 
-## `httptest` — Testing HTTP Handlers
+Any crashing input is automatically written to `testdata/fuzz/FuzzParse/<hash>` and replayed as a fast deterministic regression test on every future `go test` run!
+
+## `httptest` & Deterministic Concurrency (`testing/synctest`)
+
+Test `http.Handler` logic directly in memory without opening TCP ports using `httptest.NewRecorder` (use `httptest.NewServer` only when testing real wire timeouts or TLS/client stacks):
 
 ::code-wrapper{language="go"}
 ```go
-package handler
-
-import (
-	"net/http"
-	"net/http/httptest"
-	"testing"
-)
-
 func TestGetUser(t *testing.T) {
-	// Create a mock store (interface-based — see chapter 12):
-	store := &MockUserStore{users: map[int64]*User{1: {ID: 1, Name: "Alice"}}}
-	handler := NewUserHandler(store)
-
-	// Build a request:
-	req := httptest.NewRequest("GET", "/users/1", nil)
-	req = req.WithContext(context.Background())
-
-	// Record the response (no real HTTP server):
-	rr := httptest.NewRecorder()
-
-	// Call the handler:
-	handler.GetUser(rr, req)
-
-	// Assert:
-	if rr.Code != http.StatusOK {
-		t.Errorf("status = %d, want %d", rr.Code, http.StatusOK)
-	}
-
-	// Check the body:
-	body := strings.TrimSpace(rr.Body.String())
-	if !strings.Contains(body, `"name":"Alice"`) {
-		t.Errorf("body = %q, want name Alice", body)
-	}
-
-	// Check headers:
-	if ct := rr.Header().Get("Content-Type"); ct != "application/json" {
-		t.Errorf("Content-Type = %q, want application/json", ct)
+	req := httptest.NewRequest(http.MethodGet, "/users/1", nil)
+	rec := httptest.NewRecorder()
+	NewUserHandler(fakeStore).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 }
 ```
 ::
+
+For concurrent or timer-driven code, avoid flaky `time.Sleep(50 * time.Millisecond)` waits—use Go's `testing/synctest` virtual-clock bubble (stabilized in Go 1.25+):
 
 ::code-wrapper{language="go"}
 ```go
-// ─── Testing a full HTTP server ───
-func TestServerIntegration(t *testing.T) {
-	srv := httptest.NewServer(NewHandler())
-	defer srv.Close()
-
-	resp, err := http.Get(srv.URL + "/users/1")
-	if err != nil { t.Fatal(err) }
-	defer resp.Body.Close()
-	// assert on resp
+func TestTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(5 * time.Hour) // advances instantly on fake clock when bubble blocks!
+	})
 }
 ```
 ::
 
-## Coverage — Gating CI
+## Coverage & Race Gating in CI
+
+Always run the race detector and enforce coverage profiles in CI:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Generate coverage profile:
-go test -coverprofile=coverage.out ./...
-
-# Summary (per function):
-go tool cover -func=coverage.out
-
-# HTML report:
-go tool cover -html=coverage.out -o coverage.html
-
-# ✅ CI gate — fail if any function has < 80% coverage:
-go test -coverprofile=c.out ./...
-go tool cover -func=c.out | grep -v 100.0% | grep -v "total:" && exit 1
-
-# ✅ Better — fail if total coverage < threshold:
-TOTAL=$(go tool cover -func=c.out | grep total | awk '{print $3}' | tr -d '%')
-if (( $(echo "$TOTAL < 80" | bc -l) )); then
-  echo "Coverage $TOTAL% < 80%"
-  exit 1
-fi
-```
-::
-
-## Test Helpers — `t.Helper`
-
-::code-wrapper{language="go"}
-```go
-// t.Helper() marks a function as a test helper — its line is excluded
-// from error output, pointing to the CALLER's line instead.
-
-func assertUserEqual(t *testing.T, got, want *User) {
-	t.Helper()  // ✅ errors point to the caller, not this helper
-	if got.ID != want.ID {
-		t.Errorf("ID = %d, want %d", got.ID, want.ID)
-	}
-	if got.Name != want.Name {
-		t.Errorf("Name = %q, want %q", got.Name, want.Name)
-	}
-}
-
-func TestGetUser(t *testing.T) {
-	got := getUser(1)
-	want := &User{ID: 1, Name: "Alice"}
-	assertUserEqual(t, got, want)  // error points HERE, not to assertUserEqual
-}
-```
-::
-
-## `testify` — Assertions Library (Optional)
-
-::code-wrapper{language="go"}
-```go
-// import "github.com/stretchr/testify/assert"
-// import "github.com/stretchr/testify/require"
-
-func TestWithTestify(t *testing.T) {
-	// assert — reports failure, continues:
-	assert.Equal(t, 5, Add(2, 3))
-	assert.NoError(t, err)
-	assert.NotNil(t, user)
-	assert.Contains(t, "hello world", "world")
-
-	// require — reports failure, STOPS the test (for fatal setup):
-	require.NoError(t, err, "database connection failed")
-	// If err != nil, test stops here — don't continue with nil db
-	user := getUser(1)
-	assert.Equal(t, "Alice", user.Name)
-}
-
-// testify is popular but optional — stdlib `t.Errorf` is fine.
-// Use testify for readability in large test suites.
+go test -race -shuffle=on -coverprofile=cover.out ./...
+go tool cover -func=cover.out | tail -n 1
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: table-driven tests with `t.Run` and `t.Parallel` — each case is a subtest (filterable with `-run`), runs concurrently (faster). Include edge cases: zero, negative, empty, boundary values.
-- **Idiom**: `b.ReportAllocs()` + `b.ResetTimer()` in benchmarks — allocs/op is the key metric (heap allocations → GC pressure). ResetTimer excludes setup from timing.
-- **Idiom**: use `benchstat` to compare benchmark results statistically — run `-count=10` for both versions, benchstat gives a p-value. Differences < 5% are noise.
-- **Idiom**: fuzz targets find panics the test suite misses — `f.Add(seed)` for initial cases, `f.Fuzz` for the test. Findings auto-save as regression tests.
-- **Idiom**: `t.Helper()` in test helpers — error line numbers point to the caller, not the helper. Makes debugging easier.
-- **Idiom**: `httptest.NewRequest` + `httptest.NewRecorder` for testing HTTP handlers without a real server — fast, no port allocation, no network. For full integration, `httptest.NewServer`.
+- **Safety**: Pass `-race -shuffle=on` in CI — `-race` catches unsynchronized shared-memory writes at runtime, while `-shuffle=on` randomizes test execution order to expose hidden global-state coupling.
+- **Idiom**: Use `t.Context()` (Go 1.24+) instead of `context.Background()` in tests — it cancels automatically just before `t.Cleanup` functions run, preventing leaked background goroutines.
+- **Performance**: Pass `-run '^$'` when running `-bench` so `go test` skips slow unit tests and goes straight to your benchmarks.
+- **Clarity**: Prefer stdlib `slices.Equal`, `maps.Equal`, or `google/go-cmp/cmp` (`cmp.Diff(want, got)`) over `reflect.DeepEqual`, which fails awkwardly on nil-vs-empty slices and unexported fields.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`go test` caches results**: if nothing changed, `go test` prints "ok (cached)" and doesn't re-run. Use `-count=1` to force re-run (essential for flaky tests).
-- **`b.N` is framework-controlled**: don't set it yourself — the framework adjusts it. Just use `for i := 0; i < b.N; i++`.
-- **Compiler optimizes away the result**: `_ = Validate(user)` — if the compiler sees the result is unused, it may skip the call. Use a package-level `var sink int` and `sink = result` to prevent optimization.
-- **`t.Parallel()` inside subtests**: call it first inside `t.Run`. Pre-1.22, capture the loop variable (`tt := tt`) before the parallel subtest.
-- **`httptest.NewRecorder` doesn't support real HTTP**: it records what the handler writes — no real connection, no client disconnect. For real HTTP, use `httptest.NewServer`.
-- **Coverage doesn't test all paths**: 100% coverage means every line was executed, not that every branch was tested. Use fuzzing and property tests for deeper coverage.
-- **`testify/require` stops the test**: use `require` for setup (if DB connection fails, stop). Use `assert` for checks (if one assertion fails, continue checking others).
-- **Fuzz findings saved to `testdata/`**: the `testdata/` directory is excluded from `go build` but included in `go test`. Don't put test-only code anywhere else.
+- **Parallel Subtests + Shared `t.Cleanup`**: A parent test's `t.Cleanup` waits until **all** `t.Parallel()` child subtests finish, whereas a `defer` in the parent function runs **before** parallel subtests even start! Always use `t.Cleanup` for shared fixtures.
+- **`t.Fatal` Inside a Child Goroutine**: Calling `t.Fatal` or `t.FailNow` from a non-test goroutine calls `runtime.Goexit()` on *that* goroutine rather than stopping the test, causing mysterious hangs or panics. Call `t.Error` + cancel context instead.
+- **`httptest.NewRequest` Panics on Bad URLs**: `httptest.NewRequest` panics on malformed URLs (convenient for hardcoded test literals); use `http.NewRequest` if testing malformed URL handling itself.
+- **100% Line Coverage ≠ Race-Free**: Line coverage only proves statements executed sequentially once; always pair unit tests with `-race` and fuzz targets on parsers/decoders.
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+Why do the parallel subtests below crash with `"database closed"` before executing a single query?
 
 ::code-wrapper{language="go"}
 ```go
-func BenchmarkBad(b *testing.B) {
-	user := User{Email: "test@example.com"}
-	for i := 0; i < b.N; i++ {
-		Validate(user)  // result discarded
+func TestQueries(t *testing.T) {
+	db := openTestDB()
+	defer db.Close()
+
+	for _, q := range []string{"SELECT 1", "SELECT 2"} {
+		t.Run(q, func(t *testing.T) {
+			t.Parallel()
+			if err := db.Exec(q); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 ```
 ::
 
-What's wrong with this benchmark?
-::
 <details>
 <summary>Answer</summary>
 
-The compiler may optimize away the `Validate(user)` call because the result is discarded (unused). The benchmark may show 0 ns/op — the function was never called.
+When a subtest calls `t.Parallel()`, it pauses immediately and lets `TestQueries` continue iterating and return. As soon as `TestQueries` returns, **`defer db.Close()` executes immediately**—before the paused parallel subtests are resumed by the test runner!
 
-The fix — use a package-level sink to prevent the compiler from eliminating the call:
-
-::code-wrapper{language="go"}
-```go
-var sink error  // package-level
-
-func BenchmarkGood(b *testing.B) {
-	b.ReportAllocs()
-	b.ResetTimer()
-	user := User{Email: "test@example.com"}
-	var err error
-	for i := 0; i < b.N; i++ {
-		err = Validate(user)  // assign to a variable
-	}
-	sink = err  // prevent compiler from optimizing away the loop
-}
-```
-::
-
-`b.ReportAllocs()` and `b.ResetTimer()` are also missing — without them, you don't see allocation counts, and setup time is included in the benchmark.
+Replace `defer db.Close()` with `t.Cleanup(func() { db.Close() })`, which Go guarantees will run only after `TestQueries` **and all of its parallel subtests** have completed.
 
 </details>
 
 ## 📚 What's Next
 
-→ [26 — Concurrency Patterns](/go/26-concurrency-patterns) — worker pool, pipeline, fan-out/fan-in, generator, and graceful shutdown patterns.
+→ [26 — Concurrency Patterns](/go/26-concurrency-patterns) — worker pools, bounded `errgroup`, backpressure pipelines, fan-out/fan-in, and leak-free shutdown.

@@ -7,7 +7,9 @@ tags: ["functional", "programming"]
 
 # 10 — Functional Programming
 
-**Practice goal** · Remove absent readings while keeping zero.
+In CPython, functions are first-class heap objects (`PyFunctionObject`) just like integers or dictionaries — you can store them in dispatch tables, pass them as sort keys, pre-bind their arguments, or wrap them with memoization caches. Python blends functional tools (`lambda`, `functools`, `operator`) with comprehensions rather than forcing pure functional chains everywhere. A seasoned engineer knows where `partial` and `lru_cache` eliminate pages of boilerplate — and where caching an instance method silently pins thousands of dead objects in RAM.
+
+**Practice goal** · Filter missing sensor readings without discarding valid `0` measurements, and memoize pure functions safely.
 
 ## Quick prediction
 
@@ -15,335 +17,225 @@ What happens here, and why?
 
 ::code-wrapper{language="python"}
 ```python
-print(list(filter(None, [0, False, None, 2])))
+print(list(filter(None, [0, False, None, "", 2])))
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Keeps only 2. Filter with an explicit identity check to remove only None.
+Prints `[2]`. Passing `None` as the first argument to `filter(None, iterable)` does **not** mean "remove `None` values" — it means "keep only items whose `bool(item)` is `True`," silently stripping valid `0`, `0.0`, `False`, and `""` entries! Use `[x for x in items if x is not None]` to drop only `None`.
 
 </details>
 
-## Functions Are Values
+## Functions as First-Class Values
+
+Referencing `shout` hands around the function object itself; adding `()` invokes it. Storing callables in a `dict` replaces brittle `if`/`elif` chains with an $O(1)$ dispatch table:
 
 ::code-wrapper{language="python"}
 ```python
-def shout(s):
-    return s.upper() + "!"
+def shout(text: str) -> str:
+    return f"{text.upper()}!"
 
-ops = {"loud": shout, "quiet": str.lower}   # store functions in a dict
-print(ops["loud"]("hi"))     # HI!
-print(ops["quiet"]("HI"))    # hi
-
-def apply_twice(f, x):        # take a function as an argument
-    return f(f(x))
-
-print(apply_twice(lambda n: n * 3, 2))   # 18
+ops = {"loud": shout, "quiet": str.lower}
+print(ops["loud"]("hi"), ops["quiet"]("HI"))  # HI! hi
+print(sorted(["b", "A"], key=str.lower))      # ['A', 'b'] — pass callable, NOT str.lower()!
 ```
 ::
 
-**Tricky**: `shout` is the function, `shout()` calls it. Forgetting `()` gives no error:
+## `lambda` & Custom Sort Keys
+
+`lambda` creates an anonymous single-expression function — ideal for inline `key=` arguments in `sorted()`, `min()`, and `max()`. Because Python's Timsort is **stable**, items with tied keys preserve their original relative order:
 
 ::code-wrapper{language="python"}
 ```python
-if shout:                    # always True — a function object is truthy
-    print("oops")
-
-print(sorted(["b", "A"], key=str.lower))    # ['A', 'b'] — pass the function
-# sorted(["b", "A"], key=str.lower())       # TypeError — you called it with no args
+rows = [(1, "b"), (2, "a"), (1, "a")]
+print(sorted(rows, key=lambda r: r[1]))         # [(2, 'a'), (1, 'a'), (1, 'b')] — stable tie
+print(sorted(rows, key=lambda r: (-r[0], r[1])))  # [(2, 'a'), (1, 'a'), (1, 'b')] — desc, asc
 ```
 ::
 
-## `lambda` — One-Expression Functions
+Never assign a `lambda` to a variable (`f = lambda x: x + 1` violates PEP 8 E731). Use `def` so tracebacks show a real function name instead of `<lambda>`.
+
+## `map` & `filter` vs Comprehensions
+
+Both `map` and `filter` return **lazy, single-use iterators** in Python 3. When you already have a named function (`int`, `str.strip`), `map(fn, data)` is crisp; the moment you need a `lambda`, a comprehension reads cleaner:
 
 ::code-wrapper{language="python"}
 ```python
-square = lambda x: x * x
-print(square(4))             # 16
-print(square.__name__)       # '<lambda>' — no real name in tracebacks
-
-pairs = [(1, "b"), (2, "a"), (1, "a")]
-print(sorted(pairs, key=lambda p: p[1]))           # [(2, 'a'), (1, 'a'), (1, 'b')]
-print(sorted(pairs, key=lambda p: (p[0], p[1])))   # [(1, 'a'), (1, 'b'), (2, 'a')]
-print(sorted(pairs, key=lambda p: (-p[0], p[1])))  # [(2, 'a'), (1, 'a'), (1, 'b')] — desc, then asc
+raw = [" 10 ", " 20 ", " 30 "]
+parsed = list(map(int, map(str.strip, raw)))     # clean with existing functions
+# ❌ Clunky with lambda: list(filter(lambda n: n > 15, map(lambda n: n * 2, parsed)))
+# ✅ Pro comprehension:
+scaled = [n * 2 for n in parsed if n * 2 > 25]
+print(parsed, scaled)                            # [10, 20, 30] [40, 60]
 ```
 ::
 
-**Tricky**: the sort is **stable** — equal keys keep their original order. That is why `(2, 'a')` stays before `(1, 'a')` in the first result.
+## `functools.reduce` & Built-in Alternatives
 
-`max()`/`min()` return the **first** item on a tie:
-
-::code-wrapper{language="python"}
-```python
-words = ["bb", "aa", "c"]
-print(max(words, key=len))   # 'bb' — first of the longest
-```
-::
-
-::code-wrapper{language="python"}
-```python
-# Discouraged — assigning a lambda to a name; just use def
-bad = lambda x, y: x + y
-
-# Preferred — a def with the same behavior gets a real name and can have a docstring
-def add(x, y):
-    """Return the sum of x and y."""
-    return x + y
-```
-::
-
-## `map`, `filter`, and Why Comprehensions Usually Win
-
-::code-wrapper{language="python"}
-```python
-numbers = [1, 2, 3, 4, 5, 6]
-
-# map — apply a function to every element (returns a lazy iterator, like a generator)
-doubled = map(lambda x: x * 2, numbers)
-print(list(doubled))   # [2, 4, 6, 8, 10, 12]
-
-# filter — keep elements where the function returns truthy
-evens = filter(lambda x: x % 2 == 0, numbers)
-print(list(evens))       # [2, 4, 6]
-
-# The equivalent, generally preferred, comprehension forms:
-doubled_comp = [x * 2 for x in numbers]
-evens_comp = [x for x in numbers if x % 2 == 0]
-```
-::
-
-Python's own style guide and most experienced Python developers prefer comprehensions over `map`/`filter` with lambdas — they read left-to-right in plain English ("x times 2 for x in numbers") rather than requiring you to mentally unwrap nested function calls. `map`/`filter` remain useful when you already have a **named** function (no lambda needed) to pass directly:
-
-::code-wrapper{language="python"}
-```python
-# Genuinely clean use of map — no lambda, an existing named function
-strings = ["1", "2", "3"]
-numbers = list(map(int, strings))
-print(numbers)   # [1, 2, 3]
-
-# Tricky: map/filter are one-shot iterators, like generators
-m = map(int, strings)
-print(list(m))   # [1, 2, 3]
-print(list(m))   # []  ← already used up
-
-# Tricky: filter(None, ...) removes every FALSY item, not just None
-print(list(filter(None, [0, 1, "", "a", None, []])))   # [1, 'a']
-
-# vs. the comprehension equivalent — about equally readable here
-numbers_comp = [int(s) for s in strings]
-```
-::
-
-## `functools.reduce` — Fold a Sequence Into a Single Value
+`reduce(fn, iterable, initial)` folds a sequence left-to-right into a single accumulated value. Always pass an explicit `initial` value so empty inputs return `initial` instead of crashing with `TypeError`!
 
 ::code-wrapper{language="python"}
 ```python
 from functools import reduce
+import operator
 
-numbers = [1, 2, 3, 4, 5]
-
-total = reduce(lambda acc, x: acc + x, numbers)
-print(total)   # 15 — equivalent to sum(numbers), shown here for illustration
-
-product = reduce(lambda acc, x: acc * x, numbers, 1)   # 1 is the initial accumulator
-print(product)   # 120
-
-# A more realistic use: reducing to a non-numeric structure
-words = ["the", "quick", "brown", "fox"]
-longest = reduce(lambda a, b: a if len(a) >= len(b) else b, words)
-print(longest)   # "quick" (first of the tied-longest, due to >=)
-
-# Edge case: empty input
-# reduce(lambda a, b: a + b, [])    # TypeError: reduce() of empty iterable with no initial value
-print(reduce(lambda a, b: a + b, [], 0))   # 0 — always pass an initial value
+nums = [2, 3, 4]
+print(reduce(operator.mul, nums, 1))   # 24 (or better: math.prod(nums))
+print(reduce(operator.add, [], 0))     # 0 — safe on empty input thanks to initial=0
 ```
 ::
 
-Guido van Rossum has been on record disliking `reduce` for exactly the reason shown above: nested lambda-based folds read poorly compared to an explicit loop or a purpose-built function (`sum`, `math.prod`, `max`/`min` with `key`). `reduce` was demoted from a builtin to `functools` in Python 3 for this reason. Use it when there's genuinely no built-in equivalent; otherwise prefer the specific tool (`sum`, `any`, `all`, `math.prod`).
+## `functools.partial` — Freezing Arguments Safely
 
-## `functools.partial` — Pre-Filling Arguments
+`partial(fn, *args, **kwargs)` returns a new callable with pre-filled parameters. Unlike `lambda` inside a loop, `partial` evaluates and freezes its bound arguments immediately at call time:
 
 ::code-wrapper{language="python"}
 ```python
 from functools import partial
 
-def power(base, exponent):
-    return base ** exponent
+def power(base: int, exp: int) -> int:
+    return base ** exp
 
-square = partial(power, exponent=2)
-cube = partial(power, exponent=3)
-
-print(square(5))   # 25
-print(cube(5))        # 125
-
-# Real-world use: adapting a callback's signature to what an API expects
-import logging
-
-log_error = partial(logging.log, logging.ERROR)
-log_error("Something broke: %s", "disk full")
+square = partial(power, exp=2)
+cube = partial(power, exp=3)
+print(square(5), cube(5))              # 25 125
 ```
 ::
 
-`partial` is especially useful when passing callbacks into APIs (GUI frameworks, `signal.signal`, `concurrent.futures.Executor.submit`) that expect a fixed-arity callable but you need to bake in extra context without wrapping in a full `lambda` or nested `def`.
+## `@lru_cache` & `@cache` — Memoization & Its Memory Trap
 
-## `functools.lru_cache` — Memoization in One Line
+`@functools.cache` (unbounded, Python 3.9+) and `@functools.lru_cache(maxsize=128)` memoize pure functions by mapping `(args, kwargs)` tuples to cached outputs — turning $O(2^n)$ recursion into $O(n)$:
 
 ::code-wrapper{language="python"}
 ```python
 from functools import lru_cache
-import time
 
-@lru_cache(maxsize=None)
-def fibonacci(n):
-    if n < 2:
-        return n
-    return fibonacci(n - 1) + fibonacci(n - 2)
+@lru_cache(maxsize=256)
+def fib(n: int) -> int:
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
 
-start = time.perf_counter()
-print(fibonacci(35))              # fast — cached subresults
-print(f"{time.perf_counter() - start:.4f}s")
-
-print(fibonacci.cache_info())       # CacheInfo(hits=33, misses=36, maxsize=None, currsize=36)
-fibonacci.cache_clear()                # wipe the cache manually if needed
+print(fib(30), fib.cache_info().hits)  # 832040 28
 ```
 ::
 
-Without `@lru_cache`, naive recursive Fibonacci is O(2ⁿ) — recomputing the same subproblems exponentially many times. `lru_cache` turns it into O(n) by remembering every unique `(args) -> result` pair it has already computed, at the cost of memory proportional to the number of distinct calls (bounded by `maxsize`, or unbounded if `maxsize=None`).
+### The Instance-Method `@lru_cache` Memory Leak
 
-### The gotcha: `lru_cache` requires hashable arguments, and ignores default-vs-explicit distinctions loosely
+Never slap `@lru_cache` onto a regular method of short-lived objects! Because `self` becomes part of the cache key dictionary, the cache holds a **strong reference** to every instance that calls the method, preventing garbage collection:
 
 ::code-wrapper{language="python"}
 ```python
-@lru_cache(maxsize=None)
-def process(items):
-    return sum(items)
+from functools import cached_property, lru_cache
 
-# process([1, 2, 3])   # TypeError: unhashable type: 'list'
-process((1, 2, 3))       # OK — tuples are hashable
+class Invoice:
+    def __init__(self, amounts: tuple[int, ...]) -> None:
+        self.amounts = amounts
+
+    # ❌ Leak: pins Invoice instances inside the class-level method cache!
+    # @lru_cache(maxsize=1024)
+    # def total(self) -> int: return sum(self.amounts)
+
+    # ✅ Pro: cached_property stores the result on self.__dict__ and dies with self
+    @cached_property
+    def total(self) -> int:
+        return sum(self.amounts)
 ```
 ::
 
-### The gotcha: caching methods on instances leaks memory
+## `functools.wraps` — Preserving Function Identity
 
-::code-wrapper{language="python"}
-```python
-class Report:
-    def __init__(self, data):
-        self.data = data
-
-    @lru_cache(maxsize=None)         # DANGEROUS on an instance method!
-    def summary(self):
-        return sum(self.data)
-```
-::
-
-`@lru_cache` on an instance method caches keyed on `(self, ...)` — since `self` is part of the cache key, **every distinct instance that ever calls this method stays alive forever**, held by a strong reference inside the cache, even after all other references to it are dropped. This is a real, subtle memory leak pattern seen in production code. The fix is typically to cache a module-level function that takes only hashable, non-instance arguments, or to use a bespoke per-instance cache (e.g., `functools.cached_property`, covered in chapter 15) instead.
-
-## `functools.wraps` — Preserving Metadata Through Decorators
+Wrapping a function in a decorator without `@wraps(fn)` overwrites `__name__`, `__doc__`, and type annotations with the inner wrapper's metadata, breaking Sphinx docs, FastAPI schemas, and `pytest` introspection:
 
 ::code-wrapper{language="python"}
 ```python
 from functools import wraps
 
-def logged(func):
-    @wraps(func)          # copies __name__, __doc__, __module__ from func onto wrapper
+def trace(fn):
+    @wraps(fn)                         # copies __name__, __doc__, __wrapped__
     def wrapper(*args, **kwargs):
-        print(f"Calling {func.__name__}")
-        return func(*args, **kwargs)
+        return fn(*args, **kwargs)
     return wrapper
 
-@logged
-def greet(name):
-    """Return a greeting."""
-    return f"Hello, {name}!"
+@trace
+def ping() -> str:
+    """Health check."""
+    return "ok"
 
-print(greet.__name__)   # "greet" — WITH @wraps
-print(greet.__doc__)      # "Return a greeting." — WITH @wraps
-
-# Without @wraps, both would incorrectly report "wrapper" and None respectively —
-# breaking introspection, help(), and any tooling that inspects function metadata.
+print(ping.__name__, ping.__doc__)     # ping Health check.
 ```
 ::
-
-Chapter 11 covers writing decorators from scratch in depth; `@wraps` is introduced here because it's a `functools` tool, and omitting it is one of the most common decorator-authoring mistakes.
-
-## Higher-Order Functions and Function Composition
-
-::code-wrapper{language="python"}
-```python
-def compose(*functions):
-    def composed(x):
-        for f in reversed(functions):
-            x = f(x)
-        return x
-    return composed
-
-add_one = lambda x: x + 1
-double = lambda x: x * 2
-
-pipeline = compose(double, add_one)   # double(add_one(x)) — right-to-left, math convention
-print(pipeline(5))   # double(add_one(5)) = double(6) = 12
-```
-::
-
-Python doesn't have a built-in `compose`, unlike some functional languages — this pattern is hand-rolled or imported from third-party libraries (`toolz`, `funcy`) when a codebase leans heavily functional.
 
 ## 💡 Tips & Tricks
 
-- **Prefer named functions over lambdas the moment logic exceeds one clear expression** — the improved traceback (`greet` instead of `<lambda>`), docstring support, and testability of `def` outweigh the brevity of `lambda` past trivial cases.
-- **`operator` module functions replace common lambdas in `key=`/`reduce`** — `sorted(people, key=operator.itemgetter("age"))` and `reduce(operator.mul, numbers, 1)` avoid lambda overhead and read as clearly (often more so) than the lambda equivalent.
-- **`math.prod` replaces the classic `reduce(lambda a, b: a*b, ...)` idiom** — since Python 3.8, use the built-in for products the same way `sum()` has always existed for sums.
-- **`functools.cache` (3.9+) is `lru_cache(maxsize=None)` spelled shorter** — use it for unbounded memoization when you don't need to tune eviction.
-- **Check `.cache_info()` on suspiciously slow cached functions** — a low hit ratio (`hits` much smaller than `misses`) usually means the arguments aren't actually repeating, and `lru_cache` is providing no benefit while still paying memory/hashing overhead.
+- **Performance**: Replace trivial `lambda` accessors in tight sorts with C-speed helpers from `operator`: `itemgetter("score")`, `attrgetter("created_at")`, and `methodcaller("lower")`.
+
+::code-wrapper{language="python"}
+```python
+from operator import itemgetter
+
+users = [{"name": "Bo", "xp": 50}, {"name": "Cy", "xp": 90}]
+print(sorted(users, key=itemgetter("xp"), reverse=True))
+```
+::
+
+- **Idiom**: Reach for `math.prod(nums)` instead of `reduce(operator.mul, nums, 1)` for numeric products, and `any()` / `all()` instead of `reduce(operator.or_, ...)`.
+- **Debug**: Call `my_fn.cache_info()` in staging to verify `@lru_cache` hit rates — near-zero hits mean unique arguments are thrashing memory with zero speedup.
+- **Safety**: Remember `@lru_cache` returns the **exact cached object reference** — if a cached function returns a `list` or `dict` and a caller mutates it, every future cache hit receives the corrupted container! Return immutable `tuple` or `frozenset` outputs from cached functions.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`lambda` bodies can only be a single expression — no statements, no multiple lines of logic** — attempting `if`/`for`/assignment as statements inside a lambda is a `SyntaxError`; only the ternary conditional *expression* form is legal.
-- **`@lru_cache` on instance methods keeps every instance that's ever called it alive forever** — because `self` is part of the cache key and the cache holds a strong reference, this is a real memory leak in long-running processes (web servers, workers) — prefer module-level cached functions or `functools.cached_property` for per-instance caching.
-- **`lru_cache`/`cache` require ALL arguments to be hashable** — passing a `list`, `dict`, or `set` argument raises `TypeError: unhashable type`, which surprises developers who don't think of "cacheability" and "hashability" as the same constraint.
-- **`map`/`filter` return lazy iterators in Python 3 (unlike Python 2, where they returned lists)** — `map(f, data)` must be wrapped in `list(...)` to materialize or iterated directly; passing the raw `map` object where a list is expected (e.g., checking `len()`) fails.
-- **Closures inside `functools.partial`-wrapped or lambda-based loop bodies inherit the same late-binding trap as chapter 05's closures** — `partial` bakes in argument *values* at the time you call `partial(...)` (so it does NOT suffer late binding), but a `lambda` created fresh inside a loop still does — don't confuse the two just because both "capture" something.
-
-## 🧠 Spot the Bug
-
-A report generator caches expensive computations per-report-object. Why does memory usage keep climbing in a long-running service that generates thousands of reports?
+- **Unhashable Cache Arguments**: Passing a `list`, `dict`, or `set` to an `@lru_cache` function raises `TypeError: unhashable type` immediately — convert inputs to `tuple` or `frozenset` at the boundary.
+- **Positional vs Keyword Cache Keys**: `fn(1, b=2)` and `fn(1, 2)` hash as **two distinct cache entries** in `lru_cache`, and `typed=False` (the default) treats `fn(1)` and `fn(1.0)` as the **same** cache hit!
 
 ::code-wrapper{language="python"}
 ```python
 from functools import lru_cache
 
-class Report:
-    def __init__(self, report_id, rows):
-        self.report_id = report_id
-        self.rows = rows
+@lru_cache(maxsize=32)                 # default typed=False: 1 == 1.0!
+def describe(x: int | float) -> str:
+    return f"{type(x).__name__}:{x}"
 
-    @lru_cache(maxsize=128)
-    def total(self):
-        return sum(row["amount"] for row in self.rows)
+print(describe(1), describe(1.0))      # int:1 int:1 — 1.0 reused 1's cached result!
+```
+::
 
-def generate_report(report_id, rows):
-    report = Report(report_id, rows)
-    return report.total()
+- **Truthy Function Reference Trap**: Writing `if user.is_active:` instead of `if user.is_active():` never fails loudly — bound method objects are always truthy, so the `if` branch runs unconditionally!
+- **One-Shot `map`/`filter`**: Like generators, iterating a `map` or `filter` object a second time silently yields nothing.
+
+## 🔍 Spot the Bug
+
+A permissions helper caches default role lists for speed. Why does granting `"audit"` to Alice accidentally make Bob an auditor too?
+
+::code-wrapper{language="python"}
+```python
+from functools import cache
+
+@cache
+def roles_for(tier: str) -> list[str]:
+    return ["read", "write"] if tier == "pro" else ["read"]
+
+alice_roles = roles_for("pro")
+alice_roles.append("audit")
+
+bob_roles = roles_for("pro")
+print(bob_roles)
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Every call to `generate_report` creates a brand-new `Report` instance and calls `.total()` on it exactly once — there's no realistic reuse to memoize. But `@lru_cache` on the `total` method caches by `(self, )` as the key, and the cache holds a **strong reference** to each `Report` instance it has ever seen, up to `maxsize=128` entries — meaning up to 128 `Report` objects (and everything they transitively reference, including potentially large `rows` lists) are kept alive indefinitely, purely because they're pinned inside the cache's internal dict, long after `generate_report` has returned and any other reference to `report` has gone out of scope.
+Prints `['read', 'write', 'audit']`. `@cache` stores and hands back the **exact same `list` pointer** on every `"pro"` cache hit. When `alice_roles.append("audit")` mutates that list in place, the cached entry itself is mutated for all future callers.
 
-The fix: don't cache instance methods that are called once per instance — either remove the cache entirely (there's no repeated call to memoize), or cache a free function keyed on hashable, meaningful arguments (e.g., `report_id` if totals are genuinely re-requested for the same id), not `self`.
+Return an immutable `tuple[str, ...]` from cached functions so callers must copy (`list(roles_for("pro"))`) before mutating:
 
-**The lesson**: `@lru_cache` caching `self` as part of its key is only safe when instances are long-lived and genuinely reused across many calls — otherwise it silently converts a per-call cache into a memory leak, since the cache is what keeps those "one-off" instances from ever being garbage collected.
+::code-wrapper{language="python"}
+```python
+@cache
+def roles_for(tier: str) -> tuple[str, ...]:
+    return ("read", "write") if tier == "pro" else ("read",)
+```
+::
 
 </details>
-
-## Key Takeaways
-
-- Functions are first-class objects in Python — they can be stored, passed, and returned like any other value, which is the foundation for all functional-style code.
-- `lambda` is restricted to a single expression; reach for a named `def` the moment logic needs more than one line or a docstring.
-- Prefer list/dict/set comprehensions over `map`/`filter` with lambdas for readability — but `map`/`filter` remain clean when passing an existing named function with no lambda needed.
-- `functools.partial` pre-fills arguments; `functools.lru_cache`/`cache` memoizes pure functions — but never cache instance methods keyed on `self` unless the instances are meant to be long-lived, or you'll create a silent memory leak.
-- Always apply `@functools.wraps(func)` inside a decorator's inner wrapper — otherwise you lose the wrapped function's `__name__`, `__doc__`, and introspectability.

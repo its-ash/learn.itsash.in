@@ -7,11 +7,13 @@ tags: ["responsive", "design"]
 
 # 09 — Responsive Design: Media Queries, Container Queries & Fluid CSS
 
+Responsive CSS adapts one codebase from a 320px watch or phone up to a 5K ultrawide display—and across touch pointers, dark mode, and reduced-motion preferences. Under the hood, modern engines evaluate layout responsiveness in three tiers: **intrinsic fluid math** (`clamp()`, `auto-fit`, `flex-wrap`), **component container queries** (`@container` measuring an ancestor box), and **viewport media queries** (`@media` measuring the browser window and OS capabilities). Pros exhaust fluid math and container queries first, reserving `@media` strictly for page-shell topology shifts and user-preference gates.
+
 **Practice goal** · Test one pixel below the breakpoint and exactly at it.
 
 ## Quick prediction
 
-Which style takes effect, and why?
+At a `768px` viewport when `:root { font-size: 10px; }` is declared in your stylesheet, does this query match?
 
 ::code-wrapper{language="css"}
 ```css
@@ -22,144 +24,148 @@ Which style takes effect, and why?
 <details>
 <summary>Check your reasoning</summary>
 
-Includes exactly 768px with a 16px initial font. Changing the root CSS font size does not move this breakpoint.
+**Yes, it matches at 768px.** Inside `@media` and `@container` conditions, `rem` and `em` always resolve against the browser's **initial user-preference font size** (typically `16px`, so `48 * 16px = 768px`), completely ignoring `:root { font-size: 10px }`. Using `rem` in breakpoints ensures users who raise their browser default font size to `24px` trigger roomy single-column mobile layouts earlier (`48 * 24px = 1152px`).
 
 </details>
 
-Responsive design has three layers: **fluid CSS** (no breakpoints — `clamp`, `auto-fit`, `flex-wrap`), **viewport media queries** (`@media (min-width: …)` — page-level changes), and **container queries** (`@container` — component-level changes). Use them in that order of preference: reach for a media query only when the layout *fundamentally* changes.
+## Viewport Meta & Mobile-First Range Syntax
 
-## The Viewport Meta Tag — required
+Without the viewport meta tag, mobile browsers emulate a ~980px desktop canvas and shrink text down to unreadable miniatures:
 
 ::code-wrapper{language="html"}
 ```html
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<!-- Without this, mobile browsers render at 980px and zoom out. ALWAYS include. -->
 ```
 ::
 
-## Media Queries — mobile-first
+Modern Media Queries Level 4 range operators (`>=`, `<`, `<=`) eliminate off-by-one `767px` vs `768px` overlaps where a fractional DPI viewport (`767.5px`) fell into a dead zone between `max-width: 767px` and `min-width: 768px`.
+
+### ❌ Naive: Overlapping Desktop-First `min`/`max` Pairs
 
 ::code-wrapper{language="css"}
 ```css
-/* Mobile-first: base = mobile, min-width adds for larger screens (progressive enhancement). */
-.container { padding: 1rem; }
-
-@media (min-width: 768px) { .container { padding: 2rem; } }
-@media (min-width: 1024px) { .container { padding: 3rem; max-width: 1200px; margin-inline: auto; } }
-
-/* Media features (not just width): */
-@media (prefers-color-scheme: dark) { :root { --c-bg: #1a1a1a; --c-fg: #eee; } }
-@media (prefers-reduced-motion: reduce) { * { animation: none; transition: none; } }
-@media (hover: hover) { .card:hover { transform: scale(1.05); } }
-@media print { .no-print { display: none; } }
+@media (max-width: 767px) { .nav { display: none; } }
+@media (min-width: 768px) { .nav { display: flex; } } /* 767.5px matches NEITHER rule! */
 ```
 ::
 
-### Anti-pattern: desktop-first max-width confusion
+### ✅ Pro: Mobile-First Range Syntax in `rem`
 
 ::code-wrapper{language="css"}
 ```css
-/* ❌ max-width = desktop-first. Boundary confusion + tablet at 800px misses the breakpoint. */
-.container { padding: 2rem; max-width: 1200px; }
-@media (max-width: 768px) { .container { padding: 1rem; } }
+.shell { padding: 1rem; }
+@media (width >= 48rem) { .shell { padding: 2rem; } }
+@media (48rem <= width < 64rem) { .sidebar { inline-size: 14rem; } }
 ```
 ::
 
-::code-wrapper{language="css"}
-```css
-/* ✓ mobile-first (min-width): base = mobile, accumulate for larger. Clear, preferred. */
-.container { padding: 1rem; }
-@media (min-width: 769px) { .container { padding: 2rem; max-width: 1200px; margin-inline: auto; } }
-```
-::
+**Why**: Mobile-first base styles ship minimal single-column layout rules to constrained devices, while half-open intervals (`48rem <= width < 64rem`) guarantee every fractional pixel matches one deterministic branch.
 
-## Fluid CSS — responsive without breakpoints
+## Tier 1: Fluid CSS Without Breakpoints
+
+Continuous scaling via `clamp(min, preferred, max)` removes abrupt jumps between arbitrary breakpoints. Always blend a `rem` base with `vw` or `cqi` in the middle argument so browser zoom (`Cmd +`) still scales text proportionally (pure `font-size: 4vw` fails WCAG 1.4.4 zoom requirements).
 
 ::code-wrapper{language="css"}
 ```css
 :root {
-  --font-body: clamp(1rem, 0.9rem + 0.5vw, 1.25rem);   /* fluid, bounded, no media query */
-  --space: clamp(1rem, 2vw + 1rem, 3rem);
+  --text-h1: clamp(1.75rem, 1.2rem + 2.5vw, 3.25rem); /* zooms cleanly via 1.2rem base */
+  --space-section: clamp(2rem, 1rem + 4vw, 5rem);
 }
-.cards { grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }  /* responsive grid */
-.row { flex-wrap: wrap; }  /* wrap when no room */
 ```
 ::
 
-## Container Queries — component-level responsiveness
+## Tier 2: Container Queries (`@container`)
 
-A card in a 200px sidebar and an 800px main area should adapt to its *container*, not the viewport. Container queries make the same component reusable across contexts.
+A reusable card placed inside both a `240px` sidebar and an `800px` main feed cannot rely on `@media`, because the viewport is wide in both cases. `container-type: inline-size` turns the parent wrapper into an independent measurement boundary and unlocks `cqi` (`1%` of the container's inline width).
 
 ::code-wrapper{language="css"}
 ```css
-.sidebar { container-type: inline-size; }  /* query container (inline = horizontal) */
+.slot { container: card-slot / inline-size; } /* shorthand: container-name / container-type */
 
-.card { /* default: compact */ }
-@container (min-width: 400px) {
-  .card { display: grid; grid-template-columns: 1fr 2fr; }  /* wider → horizontal */
+@container card-slot (width >= 26rem) {
+  .media-card { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: 1rem; }
 }
-/* Container query units: cqi = 1% of container inline size. Like vw but for the container. */
-.card__title { font-size: clamp(1rem, 3cqi, 2rem); }
+.media-card__title { font-size: clamp(1rem, 0.75rem + 2cqi, 1.5rem); }
+```
+::
 
-/* Container style queries (2023+): query a container's custom properties. */
-@container style(--theme: dark) {
-  .card { background: #222; color: #eee; }
+## Tier 3: User-Preference & Pointer Capability Queries
+
+Width is only one dimension of responsiveness. Query input hardware and OS accessibility preferences directly instead of guessing "mobile = touch" from pixel width:
+
+| Media Query | What It Detects | Pro Action |
+| :--- | :--- | :--- |
+| `(hover: hover) and (pointer: fine)` | True mouse/trackpad cursor | Gate `:hover` transforms & tooltips so touch taps don't stick |
+| `(pointer: coarse)` | Finger touch input | Expand interactive hit targets to `>= 44px` |
+| `(prefers-reduced-motion: reduce)` | OS vestibular motion opt-out | Replace travel/zoom animations with short opacity cross-fades |
+| `(prefers-color-scheme: dark)` | OS dark appearance | Resolve semantic tokens via `light-dark()` or dark token overrides |
+
+::code-wrapper{language="css"}
+```css
+@media (hover: hover) and (pointer: fine) {
+  .card:hover { translate: 0 -2px; } /* never sticks after a tap on touchscreens */
 }
 ```
 ::
 
-## Responsive Images — let the browser choose
+## Responsive Media & Dynamic Viewport Units
+
+Mobile browser address bars slide in and out during scroll, making `100vh` clip bottom buttons behind browser chrome. Modern viewport units reflect live toolbar state:
+
+- **`100svh`** (small viewport): height with browser bars expanded—safe minimum without overflow.
+- **`100dvh`** (dynamic viewport): updates live as toolbars collapse; ideal for full-screen shells (`min-block-size: 100dvh`).
+- **`100lvh`** (large viewport): height with browser bars retracted (matches classic `100vh`).
+
+Pair `srcset` + `sizes` in HTML with `aspect-ratio` in CSS so the browser reserves exact layout space *before* downloading the optimal resolution file (zero Cumulative Layout Shift):
 
 ::code-wrapper{language="html"}
 ```html
-<!-- srcset + sizes: browser picks the right image by viewport + device pixel ratio. No CSS. -->
-<img src="small.jpg"
-     srcset="small.jpg 480w, medium.jpg 800w, large.jpg 1200w"
-     sizes="(max-width: 600px) 480px, 800px"
-     alt="...">
+<img src="hero-800.avif"
+     srcset="hero-480.avif 480w, hero-800.avif 800w, hero-1600.avif 1600w"
+     sizes="(width < 48rem) 100vw, 50vw"
+     width="1600" height="900" alt="Product workspace overview">
 ```
 ::
 
 ::code-wrapper{language="css"}
 ```css
-img {
-  inline-size: 100%;
-  aspect-ratio: 16 / 9;   /* maintain ratio without padding hacks */
-  object-fit: cover;      /* fill the box, crop overflow */
-  object-position: center;
-}
+img { max-inline-size: 100%; block-size: auto; aspect-ratio: 16 / 9; object-fit: cover; }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use fluid CSS (`clamp`, `auto-fit`, `flex-wrap`) before media queries — most responsive needs need no breakpoints. Reach for `@media` only when the layout *fundamentally changes*.
-- **Idiom**: container queries for components in different contexts — `container-type: inline-size` + `@container (min-width: …)` makes a card adapt to its container, not the viewport.
-- **Idiom**: `prefers-reduced-motion` is mandatory for accessibility — disable motion for vestibular-sensitive users.
-- **Idiom**: `@media (hover: hover)` to avoid sticky hover on touch — touch devices don't hover; `:hover` sticks after tap.
-- **Idiom**: `srcset` + `sizes` for responsive images — the browser picks the right file. Use `<picture>` for art direction.
+- **Idiom**: Order responsiveness from inside out: intrinsic fluid CSS (`clamp`, `auto-fit`) → component `@container` queries → macro `@media` queries.
+- **Safety**: Always pair `vw` or `cqi` with a `rem` term inside `clamp()` typography (`0.9rem + 1.5vw`) so users zooming to 200% aren't locked to fixed viewport proportions.
+- **Performance**: Always provide HTML `width` and `height` attributes (or CSS `aspect-ratio`) on responsive images so the layout engine reserves the exact aspect box prior to network decode.
+- **Idiom**: Name containers explicitly (`container: sidebar / inline-size`) when nesting components so inner `@container` rules query the intended ancestor rather than the nearest unnamed wrapper.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **`@media` doesn't add specificity**: a rule inside `@media` has the same specificity as outside. Source order decides — put media queries *after* the base.
-- **Container queries need `container-type`**: `@container` only works on descendants of an element with `container-type: inline-size`. Forgetting it → the query never matches.
-- **`container-type: size` disables content-based sizing**: `inline-size` (horizontal) is usually what you want; `size` (both axes) needs explicit height.
-- **Breakpoints should be content-based, not device-based**: "if the layout breaks at 720px, use 720px" — not "use 768px because iPad."
-- **`100vw` includes the scrollbar on desktop** → horizontal overflow. Use `100%` or `dvw`.
-- **`prefers-color-scheme` is system-wide**: for a manual toggle, use `data-theme` + CSS variables.
+- **An element cannot query itself**: `@container` always measures the nearest *ancestor* with `container-type`, never the element matching the inner selector. Wrap components or declare `container-type: inline-size` on the slot parent.
+- **`container-type: size` collapses auto height**: `size` enables block-axis containment, causing a container without an explicit `block-size` to collapse to `0px`. Use `inline-size` in 99% of layouts.
+- **`container-type` creates a stacking context and fixed containing block**: Like `transform`, size containment traps `position: fixed` descendants inside the container box.
+- **`@media` and `@container` add zero specificity**: If a base rule appears *after* a `@media` block with identical selector specificity, the base rule wins regardless of screen width.
+- **`100vw` includes desktop classic scrollbars**: Setting `inline-size: 100vw` on a section inside a vertically scrolling page adds ~15px of horizontal overflow on Windows/Linux; use `100%` instead.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
+
+Why does `.card` stay in a single column even when `.card` is `600px` wide?
 
 ::code-wrapper{language="css"}
 ```css
-.container { padding: 2rem; max-width: 1200px; }
-@media (max-width: 768px) { .container { padding: 1rem; } }
+.card {
+  container-type: inline-size;
+}
+@container (width >= 400px) {
+  .card { display: grid; grid-template-columns: 1fr 2fr; }
+}
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-Desktop-first (`max-width`). A tablet reporting 800px CSS width misses `max-width: 768px` → gets desktop padding. Fix: mobile-first (`min-width`) — base is mobile, larger screens override. Mobile-first avoids the "does exactly 768px match?" boundary confusion and is the preferred pattern (progressive enhancement).
+A container cannot query **itself**—if `.card` could change its own `display` or width based on its own `inline-size`, it could trigger infinite layout loops. `@container` always looks **up the ancestor chain** for the nearest parent with `container-type: inline-size`. Move `container-type: inline-size` onto `.card`'s parent wrapper (e.g., `.card-wrapper`), or style an inner child wrapper (`.card__inner`) inside `.card`.
 
 </details>

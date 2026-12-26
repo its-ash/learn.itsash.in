@@ -7,541 +7,195 @@ tags: ["views", "materialized", "views"]
 
 # 16 — Views & Materialized Views
 
-**Practice goal** · Compare a live view with a stale materialized result.
+A regular view is a zero-storage saved query — like a named SQL macro that the planner expands and fuses with your outer `WHERE` filters on every read. A materialized view flips that trade-off: it executes an expensive join or aggregation once, writes the result rows to physical disk pages like a real table, and serves sub-millisecond reads from that snapshot until you refresh it. A pro uses regular views to centralize business logic and security projections, and pairs materialized views with unique indexes so `REFRESH MATERIALIZED VIEW CONCURRENTLY` updates dashboards with zero reader downtime.
+
+**Practice goal** · Compare a live view with a cached materialized result.
 
 ## Quick prediction
 
-What happens in PostgreSQL?
+Suppose you query `stamp_view` twice 10 seconds apart, and `stamp_mat` twice 10 seconds apart without refreshing. Which value changes?
 
 ::code-wrapper{language="sql"}
 ```sql
-CREATE TEMP VIEW stamp AS SELECT clock_timestamp() AS seen;
+CREATE TEMP VIEW stamp_view AS SELECT clock_timestamp() AS seen;
+CREATE MATERIALIZED VIEW stamp_mat AS SELECT clock_timestamp() AS seen;
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Evaluates the expression when queried. A materialized view stores results until refreshed.
+`stamp_view` returns a **new timestamp** on every `SELECT` because it re-runs `clock_timestamp()` live. `stamp_mat` returns the **exact frozen timestamp** from creation time until `REFRESH MATERIALIZED VIEW stamp_mat` is executed.
 
 </details>
 
-Views are saved queries that act as virtual tables — they encapsulate complexity, enforce consistency, and control access. Materialized views persist the query result, trading freshness for speed. Both are essential tools in a production schema, but they have fundamentally different storage, refresh, and concurrency semantics.
+## Regular Views & Predicate Pushdown
 
----
-
-## Regular Views: Stored Query, No Storage
-
-A view is a **named, stored query** — it holds no data of its own. When you query a view, the planner macro-expands it into its defining query, then optimizes the whole thing. Predicates from the outer query are pushed into the view's scan:
+Because a regular view stores only query text (in `pg_views`), PostgreSQL expands the view inline and pushes outer `WHERE` clauses straight down to base-table indexes:
 
 ::code-wrapper{language="sql"}
 ```sql
--- Define a view: a named, reusable query definition
 CREATE VIEW active_customers AS
-  SELECT id, name, city, active
+  SELECT id, name, city
   FROM customers
-  WHERE active = true;          -- WHERE clause becomes part of every query through the view
+  WHERE active = true;
 
--- Querying the view is transparent — the planner expands it:
---   SELECT id, name, city, active FROM customers WHERE active = true AND city = 'NYC'
-SELECT * FROM active_customers WHERE city = 'NYC';
-
--- EXPLAIN shows the base table scan with both predicates pushed down
-EXPLAIN SELECT * FROM active_customers WHERE city = 'NYC';
---  Index Scan on customers_city_idx
---    Index Cond: (city = 'NYC'::text)
---    Filter: (active = true)
+-- Planner fuses both filters: WHERE active = true AND city = 'NYC'
+SELECT id, name FROM active_customers WHERE city = 'NYC';
 ```
 ::
 
-The view definition is stored in `pg_views` — the query text, not data. The planner re-optimizes every time, so a view's performance depends on the underlying tables' indexes and the query's complexity.
-
-### Why Use Views?
-
-1. **Encapsulation** — hide a 20-line join behind a single name.
-2. **Consistency** — one definition of "active customer" used everywhere, updated in one place.
-3. **Security** — grant access to a view (subset of columns/rows) without granting access to the base table.
-4. **API stability** — present a stable schema even as underlying tables evolve (add a column, keep the view unchanged).
+Views are also a clean security boundary — expose safe columns to reporting roles while revoking direct access to sensitive base tables:
 
 ::code-wrapper{language="sql"}
 ```sql
--- Security view: hide the salary column from non-HR users
 CREATE VIEW employee_directory AS
-  SELECT id, name, department       -- salary intentionally excluded
-  FROM employees;
+  SELECT id, name, department FROM employees; -- excludes salary & tax_id
 
-GRANT SELECT ON employee_directory TO public;   -- public sees the view
-REVOKE SELECT ON employees FROM public;          -- but not the base table
-
--- Row-level view: per-tenant isolation via a security function
-CREATE VIEW my_orders AS
-  SELECT * FROM orders
-  WHERE customer_id = current_user_id();         -- custom function returns the caller's tenant ID
-GRANT SELECT ON my_orders TO public;
+GRANT SELECT ON employee_directory TO analyst_role;
+REVOKE ALL ON employees FROM analyst_role;
 ```
 ::
 
-Views are the classic way to expose a limited projection of a table to less-privileged roles — simpler to reason about than per-column grants, and they survive base-table column renames better.
+> **Security note (`security_invoker`)**: By default, a PostgreSQL view accesses underlying tables using the **view owner's** permissions. In PostgreSQL 15+, add `WITH (security_invoker = true)` whenever underlying tables enforce Row-Level Security (RLS) for the querying user!
 
----
+## Updatable Views & `WITH CHECK OPTION`
 
-## Updatable Views
+Single-table views without `DISTINCT`, `GROUP BY`, `JOIN`, or window functions are automatically updatable in PostgreSQL — `INSERT`, `UPDATE`, and `DELETE` pass straight through to the base table.
 
-Simple views (single base table, no aggregation/distinct/grouping/join/window) are **automatically updatable** in PostgreSQL — `INSERT`/`UPDATE`/`DELETE` on the view propagate to the base table:
+**❌ Naive**: Without `WITH CHECK OPTION`, a user granted write access to `active_customers` can insert or update a row with `active = false` — creating a "phantom write" that lands in the base table while vanishing from their view!
 
 ::code-wrapper{language="sql"}
 ```sql
 CREATE VIEW active_customers AS
-  SELECT id, name, city, active
-  FROM customers
-  WHERE active = true;          -- filter: only active rows are visible
+  SELECT id, name, active FROM customers WHERE active = true;
 
--- INSERT through the view → inserts into the base table
-INSERT INTO active_customers (name, city) VALUES ('Eve', 'LA');
--- INSERT INTO customers (name, city, active) VALUES ('Eve', 'LA', true)
--- Note: the view's WHERE active = true is NOT enforced on insert — only on reads
-
--- UPDATE through the view → updates the base table, only visible rows
-UPDATE active_customers SET city = 'SF' WHERE id = 2;
-
--- DELETE through the view → deletes from the base table, only visible rows
-DELETE FROM active_customers WHERE id = 3;
+-- Succeeds! Row lands in customers, even though active_customers hides it:
+INSERT INTO active_customers (name, active) VALUES ('Eve', false);
 ```
 ::
 
-**The gap**: the view's `WHERE active = true` is a read filter. Inserting a row with `active = false` through the view succeeds — the row lands in the base table, but it's invisible to the view. This is a subtle authorization hole: a user inserts through a view, the row is in the base table but not the view, the user can't see it, but it exists.
-
-### WITH CHECK OPTION
-
-`WITH CHECK OPTION` closes that gap — it enforces that inserts/updates must satisfy the view's `WHERE`:
+**✅ Pro**: Add `WITH CASCADED CHECK OPTION` so every `INSERT` or `UPDATE` must satisfy the view's `WHERE` filter (and any underlying views' filters):
 
 ::code-wrapper{language="sql"}
 ```sql
-CREATE VIEW active_customers AS
-  SELECT id, name, city, active
+CREATE OR REPLACE VIEW active_customers AS
+  SELECT id, name, active
   FROM customers
   WHERE active = true
-  WITH CHECK OPTION;            -- inserts/updates must satisfy WHERE active = true
+  WITH CASCADED CHECK OPTION;
 
--- This now fails — the row wouldn't be visible in the view
-INSERT INTO active_customers (name, city, active) VALUES ('Eve', 'LA', false);
--- ERROR: new row violates check option for view "active_customers"
-
--- This also fails — updating a visible row to become invisible
-UPDATE active_customers SET active = false WHERE id = 2;
--- ERROR: new row violates check option for view "active_customers"
+-- Now rejected: ERROR: new row violates check option for view "active_customers"
+INSERT INTO active_customers (name, active) VALUES ('Eve', false);
 ```
 ::
 
-### LOCAL vs CASCADED check scope
-
-::code-wrapper{language="sql"}
-```sql
--- CASCADED (default): checks this view's WHERE AND all underlying views' WHERE
-CREATE VIEW vip_active_customers AS
-  SELECT * FROM active_customers WHERE city = 'NYC'
-  WITH CASCADED CHECK OPTION;   -- must satisfy active = true AND city = 'NYC'
-
--- LOCAL: checks only this view's WHERE, not underlying views
-CREATE VIEW vip_nyc_local AS
-  SELECT * FROM active_customers WHERE city = 'NYC'
-  WITH LOCAL CHECK OPTION;      -- must satisfy city = 'NYC' (but not active = true)
-```
-::
-
-Use `CASCADED` for layered security views — it ensures all upstream filters are enforced.
-
-### What Makes a View Non-Updatable?
-
-| Construct | Updatable? | Why |
+| View Construct | Auto-Updatable? | How to Support Writes |
 |---|---|---|
-| Single base table, simple SELECT | ✅ | Direct 1:1 mapping to base rows |
-| `DISTINCT` | ❌ | Can't map result rows to unique base rows |
-| `GROUP BY` / aggregates | ❌ | Multiple base rows → one result row |
-| Window functions | ❌ | No 1:1 row mapping |
-| `UNION` / `UNION ALL` | ❌ | Ambiguous which base table to update |
-| `JOIN` (multi-table) | ❌ (mostly) | Can't determine which table to write to |
-| `LIMIT` / `OFFSET` | ❌ | Row identity lost |
+| Single table, simple `SELECT` / `WHERE` | ✅ Yes | Native pass-through (+ `WITH CHECK OPTION`). |
+| `JOIN`, `UNION`, `GROUP BY`, `DISTINCT`, Window | ❌ No | Attach an `INSTEAD OF INSERT/UPDATE/DELETE` trigger. |
+| `MATERIALIZED VIEW` | ❌ Never | Read-only snapshot; mutate base tables + `REFRESH`. |
 
-For non-updatable views, create `INSTEAD OF` triggers (on views) or `INSTEAD` rules to handle writes manually.
+## Materialized Views & Zero-Downtime Refresh
 
-::code-wrapper{language="sql"}
-```sql
--- Make a join view updatable with an INSTEAD OF trigger
-CREATE VIEW order_summary AS
-  SELECT o.id, o.amount, c.name AS customer_name
-  FROM orders o JOIN customers c ON o.customer_id = c.id;
+**❌ Naive**: Using a regular view over a 50-million-row aggregation recomputes the entire join and `GROUP BY` on every dashboard page load.
 
-CREATE FUNCTION update_order_summary() RETURNS trigger AS $$
-BEGIN
-  -- Only the orders table is updated — customer_name is read-only through the view
-  UPDATE orders SET amount = NEW.amount WHERE id = NEW.id;
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER update_order_summary
-  INSTEAD OF UPDATE ON order_summary
-  FOR EACH ROW EXECUTE FUNCTION update_order_summary();
-```
-::
-
----
-
-## Materialized Views: Stored Results
-
-A materialized view (MV) **stores the query result** — it's a cross between a view and a table. Querying it reads the stored data (fast, no re-computation), but it's **stale until refreshed**:
+**✅ Pro**: Persist pre-computed aggregates in a `MATERIALIZED VIEW`, index it like a table, and refresh it with `CONCURRENTLY`:
 
 ::code-wrapper{language="sql"}
 ```sql
--- Create: runs the query once, stores the result as a physical table-like object
-CREATE MATERIALIZED VIEW sales_by_city AS
-  SELECT c.city,
-         SUM(o.amount) AS total,
-         COUNT(*)      AS order_count
-  FROM customers c
-  JOIN orders o ON c.id = o.customer_id
-  GROUP BY c.city;
-
--- Query: reads stored data — O(result size), no join, no aggregation
-SELECT * FROM sales_by_city ORDER BY total DESC;
-
--- Refresh: re-runs the query, replaces the stored data
-REFRESH MATERIALIZED VIEW sales_by_city;
-
--- Refresh without blocking readers (CONCURRENTLY requires a unique index)
-CREATE UNIQUE INDEX sales_by_city_city_idx ON sales_by_city(city);
-REFRESH MATERIALIZED VIEW CONCURRENTLY sales_by_city;
-```
-::
-
-### Refresh Strategies
-
-| Strategy | Lock | Readers Blocked? | Requirement | Use Case |
-|---|---|---|---|---|
-| `REFRESH MATERIALIZED VIEW` | `ACCESS EXCLUSIVE` | ✅ Yes | None | Maintenance window, dev |
-| `REFRESH ... CONCURRENTLY` | `SHARE` | ❌ No | `UNIQUE` index | Production, zero-downtime |
-| Scheduled (`pg_cron`) | As above | As above | `pg_cron` extension | Periodic refresh |
-| On-demand (ETL trigger) | As above | As above | App/ETL logic | After data loads |
-
-::code-wrapper{language="sql"}
-```sql
--- Schedule hourly refresh with pg_cron (extension must be enabled)
--- SELECT cron.schedule(
---   'refresh-sales-hourly',
---   '0 * * * *',                                  -- cron: every hour at minute 0
---   'REFRESH MATERIALIZED VIEW CONCURRENTLY sales_by_city'
--- );
-
--- On-demand refresh at the end of an ETL pipeline
--- (in your ETL script, after loading new orders):
--- REFRESH MATERIALIZED VIEW CONCURRENTLY sales_by_city;
-```
-::
-
-### CONCURRENTLY: The Unique Index Requirement
-
-`REFRESH MATERIALIZED VIEW CONCURRENTLY` builds a new version of the data in the background, then swaps atomically. To do this, it needs to **identify which rows to update in place** — which requires a `UNIQUE` index:
-
-::code-wrapper{language="sql"}
-```sql
--- Without a unique index → error
-REFRESH MATERIALIZED VIEW CONCURRENTLY sales_by_city;
--- ERROR: cannot refresh materialized view "sales_by_city" concurrently
--- because it does not have a UNIQUE index that refutes updates
-
--- Fix: create a unique index on a column (or composite) that uniquely identifies each row
-CREATE UNIQUE INDEX sales_by_city_city_idx ON sales_by_city(city);
-
--- Now CONCURRENTLY works — readers never block
-REFRESH MATERIALIZED VIEW CONCURRENTLY sales_by_city;
-```
-::
-
-The unique index must cover a set of columns that uniquely identify each MV row. If the MV groups by `(city, month)`, the index must be on `(city, month)`.
-
----
-
-## Complex Implementation: Dual-View Reporting Architecture
-
-A production analytics system that needs both real-time detail and fast pre-computed aggregates:
-
-::code-wrapper{language="sql"}
-```sql
--- ============================================================================
--- Schema: orders and customers for a retail analytics platform
--- ============================================================================
-CREATE TABLE customers (
-  id BIGSERIAL PRIMARY KEY,
-  name TEXT NOT NULL,
-  city TEXT NOT NULL,
-  active BOOLEAN NOT NULL DEFAULT true
-);
-
-CREATE TABLE orders (
-  id BIGSERIAL PRIMARY KEY,
-  customer_id BIGINT NOT NULL REFERENCES customers(id),
-  amount NUMERIC(12,2) NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',   -- pending | shipped | delivered | cancelled
-  ordered_on TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX orders_customer_idx ON orders(customer_id);
-CREATE INDEX orders_ordered_on_idx ON orders(ordered_on);
-CREATE INDEX orders_status_idx ON orders(status);
-
--- ============================================================================
--- Regular view: real-time order detail (always current, no storage cost)
--- Use for: operational dashboards that need up-to-the-minute data
--- ============================================================================
-CREATE VIEW order_detail AS
-  SELECT o.id,
-         o.amount,
-         o.status,
-         o.ordered_on,
-         c.name  AS customer_name,
-         c.city  AS customer_city
-  FROM orders o
-  JOIN customers c ON o.customer_id = c.id
-  WHERE c.active = true;          -- only active customers visible in operational views
-
--- Query the view — planner expands and pushes down predicates
-SELECT * FROM order_detail WHERE status = 'shipped' ORDER BY ordered_on DESC LIMIT 20;
-
--- ============================================================================
--- Materialized view: pre-computed monthly sales aggregates (fast, slightly stale)
--- Use for: executive dashboard, revenue reports — queried frequently, expensive to compute
--- ============================================================================
-CREATE MATERIALIZED VIEW monthly_sales AS
+CREATE MATERIALIZED VIEW monthly_city_sales AS
   SELECT date_trunc('month', o.ordered_on) AS month,
          c.city,
-         COUNT(*)                       AS order_count,
-         SUM(o.amount)                  AS revenue,
-         AVG(o.amount)                  AS avg_order_value,
-         COUNT(*) FILTER (WHERE o.status = 'cancelled') AS cancelled_count
+         count(*)      AS order_count,
+         sum(o.amount) AS revenue
   FROM orders o
-  JOIN customers c ON o.customer_id = c.id
-  WHERE c.active = true
-    AND o.status IN ('shipped', 'delivered')   -- only completed sales count in revenue
-  GROUP BY date_trunc('month', o.ordered_on), c.city;
+  JOIN customers c ON c.id = o.customer_id
+  WHERE o.status IN ('shipped', 'delivered')
+  GROUP BY 1, 2;
 
--- Unique index: required for CONCURRENTLY refresh, also speeds up point lookups
-CREATE UNIQUE INDEX monthly_sales_month_city_idx ON monthly_sales(month, city);
-
--- Secondary index: speeds up city-filtered queries on the MV
-CREATE INDEX monthly_sales_city_idx ON monthly_sales(city);
-
--- Query the MV — sub-millisecond, no aggregation at query time
-SELECT month, city, revenue
-FROM monthly_sales
-WHERE city = 'NYC'
-ORDER BY month DESC;
-
--- ============================================================================
--- Refresh strategy: CONCURRENTLY every hour via pg_cron
--- ============================================================================
--- SELECT cron.schedule(
---   'refresh-monthly-sales',
---   '0 * * * *',                                                      -- every hour
---   'REFRESH MATERIALIZED VIEW CONCURRENTLY monthly_sales'
--- );
-
--- ============================================================================
--- Security view: row-level isolation per tenant (with WITH CHECK OPTION)
--- ============================================================================
-CREATE VIEW tenant_orders AS
-  SELECT * FROM orders
-  WHERE customer_id IN (SELECT id FROM customers WHERE tenant_id = current_tenant_id())
-  WITH CHECK OPTION;              -- prevents inserting orders for other tenants
-
-GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_orders TO app_user;
-REVOKE ALL ON orders FROM app_user;   -- app_user can only access orders through the view
+-- REQUIRED for CONCURRENTLY: must uniquely identify every row in the MV!
+CREATE UNIQUE INDEX monthly_city_sales_pk_idx ON monthly_city_sales (month, city);
 ```
 ::
 
-**Why this architecture**: the regular view gives real-time detail (no staleness, no storage), while the materialized view gives fast aggregates (pre-computed, CONCURRENTLY refreshed). Using a regular view for the aggregates would recompute the full join + aggregation on every query — fine for 100 rows, catastrophic for 10M.
-
----
-
-## Anti-Pattern: Regular View for Expensive Aggregates
+Compare the two refresh modes in production:
 
 ::code-wrapper{language="sql"}
 ```sql
--- ❌ WRONG: regular view for a dashboard query that runs on every page load
-CREATE VIEW dashboard_sales AS
-  SELECT c.city, SUM(o.amount) AS total
-  FROM customers c
-  JOIN orders o ON c.id = o.customer_id   -- join of 1M orders + 100K customers
-  GROUP BY c.city;                        -- full aggregation every single query
+-- ❌ Takes ACCESS EXCLUSIVE lock: blocks ALL dashboard SELECTs until rebuild finishes!
+REFRESH MATERIALIZED VIEW monthly_city_sales;
 
--- Every SELECT * FROM dashboard_sales recomputes the entire join + aggregation
--- 10-second query on every dashboard load → unusable
-
--- ✅ RIGHT: materialized view with CONCURRENTLY refresh
-CREATE MATERIALIZED VIEW dashboard_sales AS
-  SELECT c.city, SUM(o.amount) AS total
-  FROM customers c
-  JOIN orders o ON c.id = o.customer_id
-  GROUP BY c.city;
-
-CREATE UNIQUE INDEX dashboard_sales_city_idx ON dashboard_sales(city);  -- required for CONCURRENTLY
-
--- Refresh hourly (or after ETL loads)
-REFRESH MATERIALIZED VIEW CONCURRENTLY dashboard_sales;
-
--- Dashboard query is now sub-millisecond — reads pre-computed data
-SELECT * FROM dashboard_sales ORDER BY total DESC;
+-- ✅ Diffs against the unique index in the background; readers NEVER block!
+REFRESH MATERIALIZED VIEW CONCURRENTLY monthly_city_sales;
 ```
 ::
 
-**Why the wrong way fails**: a regular view has no storage — every query re-runs the full join and aggregation. For a dashboard loaded 1000×/day over millions of rows, this is a CPU and I/O disaster.
+## Regular View vs Materialized View
 
----
-
-## Anti-Pattern: Materialized View Without Refresh Strategy
-
-::code-wrapper{language="sql"}
-```sql
--- ❌ WRONG: MV created but never refreshed → data goes stale forever
-CREATE MATERIALIZED VIEW user_stats AS
-  SELECT user_id, COUNT(*) AS login_count, MAX(login_at) AS last_login
-  FROM logins GROUP BY user_id;
--- No index, no refresh schedule, no trigger → data frozen at creation time
-
--- ✅ RIGHT: MV with unique index + scheduled CONCURRENTLY refresh
-CREATE MATERIALIZED VIEW user_stats AS
-  SELECT user_id, COUNT(*) AS login_count, MAX(login_at) AS last_login
-  FROM logins GROUP BY user_id;
-
-CREATE UNIQUE INDEX user_stats_user_idx ON user_stats(user_id);
-
--- Schedule daily refresh
--- SELECT cron.schedule('refresh-user-stats', '0 2 * * *',
---   'REFRESH MATERIALIZED VIEW CONCURRENTLY user_stats');
-
--- Or trigger after ETL: REFRESH MATERIALIZED VIEW CONCURRENTLY user_stats;
-```
-::
-
----
-
-## Materialized View vs Regular View: Decision Matrix
-
-| Requirement | Regular View | Materialized View |
+| Criterion | Regular View (`CREATE VIEW`) | Materialized View (`CREATE MATERIALIZED VIEW`) |
 |---|---|---|
-| Real-time data | ✅ Always current | ❌ Stale until refresh |
-| Expensive query, queried often | ❌ Recomputes every time | ✅ Pre-computed, fast read |
-| Storage cost | ✅ Zero | ❌ Proportional to result set |
-| Updatable | ✅ (if simple) | ❌ Only REFRESH |
-| Indexes | On base tables | On the MV itself |
-| Schema flexibility | ✅ CREATE OR REPLACE | ❌ DROP + CREATE to change query |
-| Zero-downtime refresh | N/A | ✅ CONCURRENTLY (needs unique index) |
+| **Data freshness** | Real-time (always 0ms lag). | Stale snapshot until next `REFRESH`. |
+| **Read latency** | Same cost as running the underlying query. | Sub-millisecond scan of pre-computed rows. |
+| **Disk storage** | Zero bytes of tuple storage. | Full physical table + its own indexes. |
+| **Indexing** | Index the underlying **base tables**. | Create indexes **directly on the MV**. |
 
----
+### Cross-Engine Support
 
-## Cross-Engine Support
-
-| Engine | Materialized Views | Refresh |
-|---|---|---|
-| PostgreSQL | `CREATE MATERIALIZED VIEW` | Manual: `REFRESH [CONCURRENTLY]` |
-| Oracle | Mature MVs | Fast (incremental) or complete, auto on commit |
-| SQL Server | Indexed views | Auto-maintained on base-table changes |
-| MySQL | No native MVs | Emulate: table + scheduled job |
-| SQLite | No MVs | Emulate: table + triggers |
-
-::code-wrapper{language="sql"}
-```sql
--- Emulating an MV in MySQL/SQLite (no native MV support)
-CREATE TABLE sales_by_city_mv AS
-  SELECT c.city, SUM(o.amount) AS total
-  FROM customers c JOIN orders o ON c.id = o.customer_id
-  GROUP BY c.city;
-
--- Refresh: truncate + re-insert (brief staleness window, or lock during refresh)
-TRUNCATE sales_by_city_mv;
-INSERT INTO sales_by_city_mv
-  SELECT c.city, SUM(o.amount) AS total
-  FROM customers c JOIN orders o ON c.id = o.customer_id
-  GROUP BY c.city;
-```
-::
-
----
+PostgreSQL requires explicit `REFRESH` (typically scheduled via `pg_cron` or triggered at the end of an ETL batch). Oracle supports incremental fast refresh, SQL Server calls them *Indexed Views* (auto-updated synchronously on write), and MySQL/SQLite emulate them using a physical summary table refreshed in a transaction.
 
 ## 💡 Tips & Tricks
 
-- **Idiom** — use views to **name and centralize business definitions**: "active customer," "high-value order," "current inventory" — every query uses the same definition instead of each re-implementing the filter (and drifting). A view is a single source of truth for a derived concept.
-- **Performance** — use materialized views for **expensive aggregations queried often**: an MV refreshed hourly turns a 10-second aggregation into a 1ms read. Always pair with `CONCURRENTLY` (and a unique index) for zero-downtime refresh in production.
-- **Safety** — use `WITH CHECK OPTION` on updatable views that expose a subset of rows: it prevents inserts/updates that create rows invisible to the view, closing a subtle authorization gap.
-- **Security** — prefer **security views** (expose a projection, grant on the view, revoke on the base table) over column-level privileges on the base table: views are simpler to reason about, compose, and survive base-table column renames.
-- **Debug** — when a view query is slow, check whether predicate pushdown is working: `EXPLAIN` the view query with an outer `WHERE`; if the outer predicate doesn't appear in the base-table scan, the view has a construct (`DISTINCT`, `GROUP BY`, window function, `UNION`) that blocks pushdown.
-- **Scheduling** — use `pg_cron` for scheduled `REFRESH CONCURRENTLY` jobs: `cron.schedule('name', '0 * * * *', 'REFRESH MATERIALIZED VIEW CONCURRENTLY mv_name')`. Always create the unique index *before* scheduling the first concurrent refresh.
-
----
+- **Operations**: Always create a `UNIQUE` index immediately after `CREATE MATERIALIZED VIEW` so you can always use `REFRESH MATERIALIZED VIEW CONCURRENTLY` without blocking live traffic.
+- **Performance**: Add secondary B-tree indexes directly onto a materialized view for columns your dashboard filters or sorts on (`WHERE city = 'NYC' ORDER BY month DESC`).
+- **Debug**: Run `EXPLAIN (ANALYZE, BUFFERS)` on queries filtering a regular view; if your outer `WHERE` isn't pushed into the base-table index scan, a `GROUP BY`, `DISTINCT`, or window function inside the view is acting as an optimization fence.
+- **Safety**: Add `WITH (security_invoker = true)` (PostgreSQL 15+) on views over Row-Level Security tables so callers don't accidentally bypass RLS via the view owner's privileges.
+- **Idiom**: Use `CREATE MATERIALIZED VIEW ... WITH NO DATA` in schema migrations so deployments complete in milliseconds, then run `REFRESH MATERIALIZED VIEW` asynchronously in a background job.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Views aren't indexed**: a view has no storage, so you can't index it. Indexes go on the **base tables**; the planner uses them when expanding the view. If a view query is slow, index the base table's columns.
-- **Materialized views are stale until refreshed**: readers see the last-refreshed snapshot. If freshness matters, refresh frequently or trigger a refresh after data loads.
-- **`REFRESH` (non-concurrent) blocks readers**: it takes an `ACCESS EXCLUSIVE` lock. Use `CONCURRENTLY` (requires a unique index) for production MVs.
-- **`CONCURRENTLY` requires a unique index**: `REFRESH MATERIALIZED VIEW CONCURRENTLY` needs at least one `UNIQUE` index. Without it: `ERROR: cannot refresh materialized view concurrently without a unique index`.
-- **Non-updatable views**: views with `DISTINCT`, `GROUP BY`, aggregation, window functions, `UNION`, or joins aren't auto-updatable. Use `INSTEAD OF` triggers or `INSTEAD` rules.
-- **`WITH CHECK OPTION` scope**: `LOCAL` checks only the view's own `WHERE`; `CASCADED` (default) checks this view *and* all views it's built on. Use `CASCADED` for layered security views.
-- **View dependency**: `DROP TABLE customers CASCADE` drops dependent views too — sometimes surprising. Check `pg_depend` before cascading drops.
-- **View schema is frozen at creation**: if the base table adds a column, the view doesn't automatically include it. `CREATE OR REPLACE VIEW` can change the definition but can't remove/reorder existing columns — only add new ones at the end.
-- **MV storage**: an MV takes space proportional to its result set. A large MV with many indexes can be bigger than the base table. Monitor disk usage with `pg_total_relation_relation_size('mv_name')`.
-- **MV refresh failure is atomic**: if `REFRESH` fails (e.g., a constraint violation in the new data), the MV keeps its old data. But the error must be fixed before the MV updates.
-- **`CREATE OR REPLACE VIEW` limitations**: can't remove or reorder columns, can't change column types — only add new columns at the end. For structural changes, `DROP VIEW` + `CREATE VIEW`.
+- **`CONCURRENTLY` Fails on NULLs or Duplicates**: `REFRESH MATERIALIZED VIEW CONCURRENTLY` requires a `UNIQUE` index **without** a `WHERE` clause, and fails if the refreshed query emits duplicate keys (or multiple `NULL`s in the unique key columns).
+- **Schema Freeze on `SELECT *`**: `CREATE VIEW v AS SELECT * FROM users` freezes the column list at view creation time; columns added to `users` later do **not** appear in `v` until you recreate the view.
+- **`CREATE OR REPLACE VIEW` Column Rules**: You can append *new* columns to the end of an existing regular view, whereas renaming, reordering, dropping, or changing types of existing columns requires `DROP VIEW` + `CREATE VIEW`.
+- **Cascading Drops**: Running `DROP TABLE orders CASCADE` silently drops every view and materialized view built on top of `orders` — always check dependent objects before using `CASCADE` in migrations!
+- **`CONCURRENTLY` Cannot Run Inside a Transaction**: Like `VACUUM`, `REFRESH MATERIALIZED VIEW CONCURRENTLY` errors if called inside an explicit `BEGIN ... COMMIT` block (use non-concurrent `REFRESH` or run outside a transaction).
 
----
+## 🔍 Spot the Bug
 
-## 🧠 Spot the Bug
-
-A team creates a materialized view for a dashboard, refreshed nightly. The dashboard shows data up to 24 hours stale, and a stakeholder complains morning data isn't visible. The team tries `REFRESH MATERIALIZED VIEW CONCURRENTLY` and gets an error.
+An engineer deploys this materialized view and schedules `REFRESH MATERIALIZED VIEW CONCURRENTLY` every 15 minutes, yet every single scheduled refresh crashes with an error. What are the two bugs?
 
 ::code-wrapper{language="sql"}
 ```sql
-CREATE MATERIALIZED VIEW dashboard_sales AS
-  SELECT city, SUM(amount) AS total FROM orders GROUP BY city;
+CREATE MATERIALIZED VIEW active_rep_totals AS
+  SELECT region, sales_rep_id, sum(amount) AS total
+  FROM deals
+  WHERE region IS NOT NULL
+  GROUP BY region, sales_rep_id;
 
--- 24h later...
-REFRESH MATERIALIZED VIEW CONCURRENTLY dashboard_sales;
--- ERROR: cannot refresh materialized view "dashboard_sales" concurrently
--- because it does not have a UNIQUE index that refutes updates
+CREATE UNIQUE INDEX active_rep_region_idx
+  ON active_rep_totals (region) WHERE total > 0;
+
+REFRESH MATERIALIZED VIEW CONCURRENTLY active_rep_totals;
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-**Two issues**:
+Two rules of `REFRESH MATERIALIZED VIEW CONCURRENTLY` are broken:
 
-1. **Staleness** — the MV is only refreshed nightly, so it's up to 24 hours stale. The team needs to refresh more frequently (hourly) or trigger a refresh after data loads.
-
-2. **`CONCURRENTLY` error** — `REFRESH MATERIALIZED VIEW CONCURRENTLY` requires a **unique index** on the MV. `dashboard_sales` has none.
+1. **Wrong granularity**: The query groups by `(region, sales_rep_id)`, so `region` alone is **not unique** whenever two reps share a region.
+2. **Partial index forbidden**: PostgreSQL forbids partial indexes (`WHERE total > 0`) from serving as the row-identity index for `CONCURRENTLY` — the unique index must cover *every* row in the materialized view. And if `sales_rep_id` can be `NULL`, coalesce or filter it because `CONCURRENTLY` cannot diff two `NULL` key rows.
 
 ::code-wrapper{language="sql"}
 ```sql
--- Fix 1: add a unique index on the grouping column(s)
-CREATE UNIQUE INDEX dashboard_sales_city_idx ON dashboard_sales(city);
+DROP INDEX active_rep_region_idx;
 
--- Fix 2: now concurrent refresh works without blocking readers
-REFRESH MATERIALIZED VIEW CONCURRENTLY dashboard_sales;
+CREATE UNIQUE INDEX active_rep_totals_pk_idx
+  ON active_rep_totals (region, sales_rep_id);
 
--- Fix 3: schedule hourly refresh via pg_cron
--- SELECT cron.schedule('refresh-dashboard', '0 * * * *',
---   'REFRESH MATERIALIZED VIEW CONCURRENTLY dashboard_sales');
+REFRESH MATERIALIZED VIEW CONCURRENTLY active_rep_totals;
 ```
 ::
 
-If `city` isn't unique in the result (e.g., the query groups by more columns), add all grouping columns to the unique index. The unique index must cover a set of columns that uniquely identify each MV row — `CONCURRENTLY` needs to identify rows to update them in place.
-
-**The lesson**: `CONCURRENTLY` requires a unique index (it needs to identify rows during a concurrent refresh). Create the unique index right after creating the MV, before the first concurrent refresh. And match the refresh frequency to the freshness requirement.
-
 </details>
-
----
-
-## Summary
-
-You can now create views for encapsulation/security/consistency, make them updatable with `WITH CHECK OPTION`, and build materialized views for expensive-query acceleration — with `CONCURRENTLY` refresh (and its unique-index requirement) for zero-downtime. Next: date and time handling, with its time-zone traps.

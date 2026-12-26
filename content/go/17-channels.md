@@ -7,7 +7,9 @@ tags: ["channels"]
 
 # 17 — Channels
 
-**Practice goal** · Drain a closed channel that still contains zero.
+Go's concurrency proverb — *"Don't communicate by sharing memory; share memory by communicating"* — comes alive through **channels**: typed, goroutine-safe conduits that combine data transfer with synchronization. Under the hood, `make(chan T, cap)` allocates a heap `runtime.hchan` struct (~96 bytes) containing a mutex, an optional circular ring buffer, and two wait queues (`sendq` and `recvq`) of parked goroutines (`sudog`). When a sender meets an already-waiting receiver, the runtime copies the value **directly from one goroutine's stack into the other's** without even touching the ring buffer!
+
+**Practice goal** · Master every send/receive/close state transition, enforce ownership with directional channel types, and distinguish buffered zero values from a closed channel.
 
 ## Quick prediction
 
@@ -15,386 +17,196 @@ What happens here, and why?
 
 ::code-wrapper{language="go"}
 ```go
-ch := make(chan int); close(ch); v, ok := <-ch
+ch := make(chan int, 1)
+ch <- 0
+close(ch)
+v1, ok1 := <-ch
+v2, ok2 := <-ch
+fmt.Println(v1, ok1, "|", v2, ok2)
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Gives zero and false. A closed drained channel returns immediately.
+Prints `0 true | 0 false`. Closing a channel does **not** discard buffered items: `v1` receives the real buffered `0` (`ok1 == true`), and only once the buffer is drained does `v2` return the type's zero value with `ok2 == false`.
 
 </details>
 
-## Channel Semantics — The Complete Table
+## The Channel State Matrix (Memorize This!)
+
+Every channel bug in production comes down to forgetting how **nil**, **open**, and **closed** channels behave under send, receive, and `close`:
+
+| Operation | `nil` Channel (`var ch chan T`) | Open Channel | Closed Channel |
+|---|---|---|---|
+| **Send** (`ch <- v`) | **Blocks forever** | Sends into buffer or blocks until receiver arrives | **PANICS** (`send on closed channel`) |
+| **Receive** (`v, ok := <-ch`) | **Blocks forever** | Pops FIFO value (`ok=true`) or blocks until sender arrives | Drains remaining buffer (`ok=true`), then returns `(zero, false)` immediately forever |
+| **Close** (`close(ch)`) | **PANICS** (`close of nil channel`) | Marks closed & wakes **all** waiting receivers | **PANICS** (`close of closed channel`) |
+
+Unbuffered channels (`make(chan T)`) guarantee a **synchronous rendezvous**: the send completes *happens-before* the receive returns (or simultaneous handoff), meaning the sender knows a receiver actually took the item. Buffered channels (`make(chan T, N)`) decouple bursty producers from steady consumers up to `N` items before back-pressure kicks in.
+
+## Closing Ownership & Directional Signatures
+
+Because sending to a closed channel **panics**, Go enforces one golden ownership rule: **only the sender (or a coordinator waiting on all senders) ever closes a channel — never a receiver.** Encode that contract in function signatures using directional types (`chan<- T` send-only, `<-chan T` receive-only):
 
 ::code-wrapper{language="go"}
 ```go
-// ┌──────────────────────────────────────────────────────────────────────────┐
-// │ Operation         │ State                │ Behavior                      │
-// │ ──────────────────│ ─────────────────── │ ────────────────────────────── │
-// │ Send (ch <- v)    │ unbuffered, no rx    │ blocks until receiver ready   │
-// │ Send              │ buffered, buffer full│ blocks until space available  │
-// │ Send              │ closed               │ PANIC                         │
-// │ Send              │ nil                  │ blocks forever                │
-// │ Receive (v := <-ch)│ unbuffered, no tx   │ blocks until sender ready      │
-// │ Receive            │ buffered, empty     │ blocks until value available   │
-// │ Receive            │ closed, drained      │ returns zero value, ok=false  │
-// │ Receive            │ nil                  │ blocks forever                │
-// │ close(ch)          │ open                 │ closes; receivers unblock     │
-// │ close(ch)          │ closed               │ PANIC                         │
-// │ close(ch)          │ nil                  │ PANIC                         │
-// │ len(ch)             │ any                  │ # of buffered elements         │
-// │ cap(ch)             │ any                  │ buffer capacity               │
-// └──────────────────────────────────────────────────────────────────────────┘
-
-func basics() {
-	// Unbuffered — synchronous rendezvous (send blocks until receive):
-	ch := make(chan int)
-	go func() { ch <- 42 }()  // blocks until someone receives
-	v := <-ch                 // receives 42, unblocks the sender
-	fmt.Println(v)            // 42
-
-	// Buffered — asynchronous up to capacity:
-	bch := make(chan int, 3)
-	bch <- 1  // doesn't block (buffer has space)
-	bch <- 2
-	bch <- 3
-	// bch <- 4  // blocks (buffer full) until someone receives
-	fmt.Println(<-bch)  // 1 (FIFO)
+func generate(nums ...int) <-chan int {
+	out := make(chan int, len(nums))
+	for _, n := range nums {
+		out <- n
+	}
+	close(out) // safe: sole producer owns and closes out
+	return out // caller receives <-chan int; compiler forbids close(out) or out <- x!
 }
 ```
 ::
 
-## Closing Channels — Rules and Ownership
+When **multiple** worker goroutines send into one shared output channel, none of the workers may call `close(out)` individually. Spawn one coordinator goroutine that closes `out` after `wg.Wait()` returns:
 
 ::code-wrapper{language="go"}
 ```go
-// RULE: only the SENDER closes the channel. The receiver never closes
-// (it doesn't know if other senders exist).
-//
-// Closing signals "no more values will be sent."
-// Receiving from a closed channel returns the zero value with ok=false.
-
-func producer(out chan<- int) {  // send-only
-	for i := 0; i < 5; i++ {
-		out <- i
-	}
-	close(out)  // ✅ sender closes — signals "done"
-}
-
-func consumer(in <-chan int) {  // receive-only
-	for v := range in {  // range stops when channel is closed and drained
-		fmt.Println(v)  // 0 1 2 3 4
-	}
-}
-
-func main() {
-	ch := make(chan int)
-	go producer(ch)
-	consumer(ch)
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── Multiple senders — the coordinator pattern ───
-// If multiple goroutines send, none should close directly (another might send).
-// Use a coordinator goroutine that closes after all senders are done.
-
-func multiSender(jobs []int) <-chan int {
+func fanInWorkers(jobs []int) <-chan int {
 	out := make(chan int)
 	var wg sync.WaitGroup
-
-	for _, job := range jobs {
-		wg.Add(1)
-		go func(j int) {
-			defer wg.Done()
-			out <- j  // send
-		}(job)
+	for _, j := range jobs {
+		wg.Go(func() { out <- j * 2 }) // Go 1.25+ WaitGroup.Go
 	}
-
-	// Coordinator: close after all senders finish
 	go func() {
 		wg.Wait()
-		close(out)  // ✅ safe — all sends are done
+		close(out) // safe: every send has completed before close!
 	}()
-
 	return out
 }
 ```
 ::
 
-## Directional Channels — Compiler-Enforced Intent
+## Zero-Byte Broadcast Signals — `chan struct{}`
+
+Sending one value (`done <- struct{}{}`) wakes **at most one** waiting goroutine. Calling `close(done)` on a `chan struct{}` unblocks **every** goroutine waiting on `<-done` simultaneously — with zero byte payload allocation (`unsafe.Sizeof(struct{}{}) == 0`):
 
 ::code-wrapper{language="go"}
 ```go
-// chan<- T  — send-only (can send, can't receive)
-// <-chan T  — receive-only (can receive, can't send)
-// chan T    — bidirectional (can send and receive)
-
-// Use directional types in function signatures to document intent
-// and let the compiler enforce it.
-
-func producer(out chan<- int) {  // can only send to out
-	for i := 0; i < 3; i++ {
-		out <- i
-	}
-	// v := <-out  // compile error: cannot receive from send-only channel
-	close(out)
+done := make(chan struct{})
+for id := range 3 {
+	go func() {
+		<-done // blocks until close(done)
+		fmt.Println("stopping worker", id)
+	}()
 }
-
-func consumer(in <-chan int) {  // can only receive from in
-	for v := range in {
-		fmt.Println(v)
-	}
-	// in <- 42  // compile error: cannot send to receive-only channel
-}
-
-func main() {
-	ch := make(chan int)      // bidirectional
-	go producer(ch)           // implicitly converts to chan<- int
-	consumer(ch)              // implicitly converts to <-chan int
-}
+close(done) // broadcasts shutdown to ALL 3 workers at once
 ```
 ::
 
-## Nil Channels in `select` — Dynamic Case Control
+*(In request pipelines, `ctx, cancel := context.WithCancel(parent)` uses this exact `close(chan struct{})` mechanism inside `ctx.Done()`.)*
+
+## Nil Channels in `select` — Dynamic Case Gating
+
+Why does receiving or sending on a `nil` channel block forever instead of panicking? So you can **turn `select` branches on and off at runtime** by toggling a channel variable between a real channel and `nil`!
+
+❌ **Naive (reading a closed channel inside a `select` loop spins at 100% CPU!)**:
 
 ::code-wrapper{language="go"}
 ```go
-// A nil channel in select blocks that case FOREVER — effectively disabling it.
-// This is a pattern for dynamically enabling/disabling select cases.
-
-func dynamicSelect() {
-	var send chan<- int = nil  // disabled — this case never fires
-	var recv <-chan int = nil
-
-	if shouldSend {
-		send = someChannel  // enabled
-	}
-	if shouldReceive {
-		recv = someOtherChannel
-	}
-
+for {
 	select {
-	case send <- 42:     // only fires if send != nil
-	case v := <-recv:    // only fires if recv != nil
-		_ = v
-	case <-time.After(time.Second):
-		fmt.Println("timeout")
+	case v := <-a: // BUG: once `a` closes, this fires immediately with 0 forever!
+		process(v)
+	case v := <-b:
+		process(v)
 	}
 }
 ```
 ::
 
+✅ **Pro Fix (check `ok` and set drained channel variable to `nil` to disable it)**:
+
 ::code-wrapper{language="go"}
 ```go
-// ─── Production pattern: state machine with nil channels ───
-func stateMachine(input <-chan int, output chan<- int) {
-	var pending int
-	var hasPending bool
-	var out chan<- int = nil  // disabled until we have something to send
+for a != nil || b != nil {
+	select {
+	case v, ok := <-a:
+		if !ok { a = nil; continue } // nil disables `case <-a` cleanly!
+		process(v)
+	case v, ok := <-b:
+		if !ok { b = nil; continue }
+		process(v)
+	}
+}
+```
+::
 
+**Why**: A closed channel is **always ready** in `select` (returning `(zero, false)` in a hot infinite loop), whereas a `nil` channel is **never ready** and cleanly drops out of `select` contention until both `a` and `b` reach `nil`.
+
+## Deliberate Buffer Sizing & Memory Footprint
+
+Buffer capacity is an architectural back-pressure choice, **never** a band-aid to hide a deadlock. Inside `runtime.hchan`, Go allocates `cap * sizeof(T)` upfront:
+
+| Channel Declaration | Upfront RAM | Best Use Case |
+|---|---|---|
+| `make(chan Job)` | ~96 B | Strict handoff / back-pressure immediately on producer |
+| `make(chan Result, 1)` | ~96 B + `1×sizeof(Result)` | Async future/promise so 1 background sender never leaks |
+| `make(chan Event, 256)` | ~96 B + `256×sizeof(Event)` | Smoothing short I/O bursts between pipeline stages |
+| `make(chan [64]KB, 100_000)` | **~6.4 GB!** | Anti-pattern: pass pointers (`*Chunk`) or smaller buffers! |
+
+## 💡 Tips & Tricks
+
+- **Idiom**: Always ask *"Who owns closing this channel?"* — make that owner return `<-chan T` so no consumer can accidentally `close()` or send to it.
+- **Idiom**: You do **not** need to `close()` every channel before discarding it; channels are garbage-collected like any other struct once unreachable. Only call `close(ch)` when receivers explicitly wait for an EOF/broadcast signal (`range ch` or `<-done`).
+- **Performance**: For large struct payloads (> 64–128 bytes), send pointers (`chan *Order`) rather than values (`chan Order`) to avoid copying kilobytes across `hchan` buffers — just treat the struct as immutable after sending to avoid data races!
+- **Sizing**: Never check `if len(ch) < cap(ch) { ch <- v }` — under concurrency, another goroutine will fill the slot between `len(ch)` and the send. Use a non-blocking `select { case ch <- v: default: }` instead.
+
+## ⚠️ Edge Cases & Gotchas
+
+- **`for v := range ch` hangs forever if the sender never closes `ch`**: `range` loops until `ch` is closed and drained; if a producer returns early on an error without `defer close(out)`, downstream `range` consumers leak forever.
+- **Closing a channel inside `select` receivers**: If a consumer gives up early (`ctx.Done()`), do **not** have the consumer close `ch` — the producer will panic on its next `ch <- v`! Signal the producer via `ctx` so the **producer** stops and closes `ch`.
+- **Double-close panic on shutdown methods**: If `Stop()` might be called twice by callers, guard `close(s.quit)` with `sync.Once` (`s.stopOnce.Do(func() { close(s.quit) })`).
+- **Buffered channels hide deadlocks until traffic spikes**: `ch := make(chan int, 100)` on a single goroutine that sends before starting a receiver works in unit tests of 5 items — and deadlocks in production at item 101!
+
+## 🔍 Spot the Bug
+
+Why does `mergeTwo` spike a CPU core to 100% and print endless zeros as soon as `a` closes before `b`?
+
+::code-wrapper{language="go"}
+```go
+func mergeTwo(a, b <-chan int) {
 	for {
 		select {
-		case v, ok := <-input:
-			if !ok {
-				return  // input closed
-			}
-			pending = v
-			hasPending = true
-			out = output  // enable the send case
-		case out <- pending:  // only fires when out != nil (we have pending)
-			hasPending = false
-			out = nil  // disable the send case until next input
+		case v := <-a:
+			fmt.Println("from a:", v)
+		case v := <-b:
+			fmt.Println("from b:", v)
 		}
 	}
 }
 ```
 ::
 
-## Signal/Done Channels — `chan struct{}`
-
-::code-wrapper{language="go"}
-```go
-// chan struct{} is the idiom for a signal channel — carries no data,
-// zero bytes. close(done) signals to ALL receivers (unlike a send which
-// only unblocks one receiver).
-
-func signalPattern() {
-	done := make(chan struct{})
-
-	// Worker goroutines listen for done:
-	for i := 0; i < 3; i++ {
-		go func(id int) {
-			select {
-			case <-done:
-				fmt.Printf("worker %d: shutting down\n", id)
-				return
-			case <-time.After(10 * time.Second):
-				fmt.Printf("worker %d: work done\n", id)
-			}
-		}(i)
-	}
-
-	// Signal all workers to stop:
-	close(done)  // ALL three <-done unblock simultaneously
-	time.Sleep(time.Second)
-}
-
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ close(done) vs done <- struct{}{}                                     │
-// │   close: unblocks ALL receivers simultaneously (broadcast)           │
-// │   send:  unblocks ONE receiver (if multiple are waiting, random)     │
-// │                                                                        │
-// │ For "stop" signals, always use close — it's a broadcast.             │
-// │ For "pass a value", use send — it's point-to-point.                  │
-// └──────────────────────────────────────────────────────────────────────┘
-```
-::
-
-## Buffer Sizing — Deliberate, Not Default
-
-::code-wrapper{language="go"}
-```go
-// Buffer size is a CONCURRENCY DECISION, not a performance optimization.
-//
-// Unbuffered (size 0): synchronous — sender and receiver rendezvous.
-//   Use when the sender must know the receiver got the value (handoff).
-//
-// Buffered (size N): asynchronous up to N — decouples sender/receiver.
-//   Use when rates differ (producer bursts, consumer processes steadily).
-//   Size = the burst size or the number of workers.
-
-// ❌ ANTI-PATTERN: using a buffer to "fix" a deadlock
-//   ch := make(chan int, 100)  // "it was deadlocking, so I buffered"
-//   The buffer DELAYS the deadlock, doesn't prevent it. Fix the design.
-
-// ✅ CORRECT: buffer sized to match workers
-func workerPool(jobs []Job, numWorkers int) {
-	jobsCh := make(chan Job, numWorkers)     // buffer = worker count
-	resultsCh := make(chan Result, numWorkers)
-
-	// Start workers
-	var wg sync.WaitGroup
-	for i := 0; i < numWorkers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range jobsCh {
-				resultsCh <- process(j)
-			}
-		}()
-	}
-
-	// Feed jobs (buffer prevents blocking if workers are slow)
-	for _, j := range jobs {
-		jobsCh <- j
-	}
-	close(jobsCh)
-
-	// Collect results
-	go func() {
-		wg.Wait()
-		close(resultsCh)
-	}()
-	for r := range resultsCh {
-		_ = r
-	}
-}
-```
-::
-
-## Channel Memory Mechanics
-
-::code-wrapper{language="go"}
-```go
-// A channel is a pointer to a runtime hchan struct:
-//   type hchan struct {
-//       qcount   uint           // number of buffered elements
-//       dataqsiz uint           // buffer capacity
-//       buf      unsafe.Pointer // circular buffer (for buffered channels)
-//       elemsize uint16         // element size in bytes
-//       sendx    uint           // send index in circular buffer
-//       recvx    uint           // receive index in circular buffer
-//       recvq    waitq          // list of goroutines waiting to receive
-//       sendq    waitq          // list of goroutines waiting to send
-//       lock     mutex          // protects the hchan struct
-//   }
-//
-// Memory per channel:
-//   - hchan struct: ~96 bytes
-//   - Buffer (buffered): capacity × elementSize bytes
-//   - Each blocked goroutine: ~2KB stack (on the sendq/recvq)
-//
-// A channel with 1000 ints: 96 + 1000×8 = ~8KB
-// A channel with 1M structs (100 bytes each): 96 + 1M×100 = ~100MB
-//   — be careful with large buffers for big element types
-```
-::
-
-## 💡 Tips & Tricks
-
-- **Idiom**: use `chan struct{}` for signal/done channels — zero bytes, signals "event only, no data." `close(done)` broadcasts to all receivers simultaneously.
-- **Idiom**: the sender closes the channel — the receiver never closes (it doesn't know if other senders exist). For multiple senders, use a coordinator (WaitGroup + close after all done).
-- **Idiom**: use directional channel types in function signatures (`func f(in <-chan int, out chan<- int)`) — documents intent, compiler enforces. Convert bidirectional to directional implicitly on call.
-- **Idiom**: use a nil channel in `select` to disable a case dynamically — assigning `nil` makes that case block forever (never fires). Pattern for state machines and conditional send/receive.
-- **Idiom**: use buffered channels to decouple producer/consumer when rates differ — a buffer absorbs bursts. Don't use buffering to "fix" a deadlock; size the buffer deliberately (worker count or expected burst).
-- **Debug**: `len(ch)` and `cap(ch)` are rarely useful for synchronization — the values change immediately as goroutines send/receive. Don't use them for sync logic. Use them only for monitoring/metrics.
-
-## ⚠️ Edge Cases & Gotchas
-
-- **Sending to a closed channel panics**: only the sender closes, and only after all sends. Receiving from a closed channel is fine (zero value, ok=false).
-- **Closing a closed channel panics**: double-close is a runtime panic. Use `sync.Once` if closing might be called multiple times.
-- **Closing a nil channel panics**: `var ch chan int; close(ch)` → panic.
-- **Receiving from a nil channel blocks forever**: `var ch chan int; <-ch` hangs. Useful in `select` (disables the case), a bug if unintended.
-- **Unbuffered channels are synchronous**: `ch <- v` blocks until a receiver is ready. A sender with no receiver deadlocks. Ensure a receiver is running or use a buffer.
-- **Buffered channels hide deadlocks temporarily**: a buffer full of sends with no receiver eventually deadlocks. The buffer delays, not prevents.
-- **`range` over a channel blocks until close**: `for v := range ch` never returns unless `ch` is closed. Forgetting to close leaves the range goroutine stuck.
-- **Multiple senders, one closer**: if multiple goroutines send, none should close directly. Use a coordinator or `context` to signal shutdown.
-- **`len(ch)`/`cap(ch)` changes immediately**: the values are stale by the time you use them. Don't use for synchronization.
-- **Channel capacity is fixed**: `make(chan T, n)` — can't resize. Pick the right capacity at creation.
-
-## 🧠 Quick Quiz
-
-::code-wrapper{language="go"}
-```go
-func main() {
-	ch := make(chan int, 2)
-	ch <- 1
-	ch <- 2
-	close(ch)
-	v1, ok1 := <-ch
-	v2, ok2 := <-ch
-	v3, ok3 := <-ch
-	fmt.Println(v1, ok1)
-	fmt.Println(v2, ok2)
-	fmt.Println(v3, ok3)
-}
-```
-::
-
-What's printed?
-::
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
-1 true
-2 true
-0 false
+Two bugs:
+1. **Closed channels never block**: As soon as `a` closes, `<-a` immediately yields `0` on **every** iteration without blocking, starving `b` or spinning endlessly printing `from a: 0`.
+2. **No termination condition**: Even after both `a` and `b` close, `for {}` never exits.
+
+Fix: capture `v, ok`, set each closed channel variable to `nil` (disabling its `select` case), and loop while `a != nil || b != nil`:
+
+::code-wrapper{language="go"}
+```go
+func mergeTwo(a, b <-chan int) {
+	for a != nil || b != nil {
+		select {
+		case v, ok := <-a:
+			if !ok { a = nil; continue }
+			fmt.Println("from a:", v)
+		case v, ok := <-b:
+			if !ok { b = nil; continue }
+			fmt.Println("from b:", v)
+		}
+	}
+}
 ```
 ::
-
-The channel has 2 buffered values. After `close(ch)`:
-- First receive: `v1=1, ok1=true` (buffered value)
-- Second receive: `v2=2, ok2=true` (buffered value)
-- Third receive: `v3=0, ok3=false` (buffer drained, channel closed → zero value, ok=false)
-
-`ok=false` is how you detect "channel closed and drained." This is why `range` over a channel works — it receives until `ok` is false, then stops.
 
 </details>
 

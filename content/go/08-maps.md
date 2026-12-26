@@ -7,6 +7,8 @@ tags: ["maps"]
 
 # 08 — Maps
 
+Go's built-in `map[K]V` gives you fast $O(1)$ average hash lookups, per-instance randomized hash seeds against hash-flooding DoS attacks, and zero-boilerplate syntax. At the same time, maps enforce two unforgiving runtime invariants: map slots move in memory as tables grow (making values unaddressable), and unsynchronized concurrent writes crash the entire process without recovery. A senior Go engineer pictures a `map` variable as an 8-byte pointer to a dynamic runtime hash table (`SwissTable` in Go 1.24+, bucketed `hmap` in earlier releases) whose entries may relocate on any insert.
+
 **Practice goal** · Separate absent inventory from zero inventory.
 
 ## Quick prediction
@@ -22,374 +24,224 @@ v, ok := map[string]int{"used": 0}["used"]
 <details>
 <summary>Check your reasoning</summary>
 
-Gives 0 and true. A missing key also reads as zero. Check membership separately.
+Sets `v = 0` and `ok = true`. Indexing a missing key also returns the value type's zero value (`0`), so the two-value "comma-ok" lookup is the only way to tell a stored `0` apart from an absent key.
 
 </details>
 
-## Hash Map Internals
+## Hash Table Internals & Pre-Sizing
+
+Under the hood, a `map[K]V` variable is a pointer to a runtime hash table header:
+- **Randomized Seed**: Every map gets a fresh random hash seed at creation so attackers cannot craft collision-heavy payloads—and iteration order is randomized intentionally on every loop.
+- **SIMD Metadata & Rehashing**: Go 1.24+ uses a **SwissTable** design (groups of 8 slots with 1-byte control metadata matched in parallel via SIMD/bitwise instructions; pre-1.24 used 8-slot `hmap` buckets with `tophash` arrays and overflow chains). When load thresholds are crossed, table capacity grows and entries migrate to new memory addresses.
+
+Because rehashing allocates and copies slots repeatedly as a map grows from empty, pass a capacity hint whenever you know the approximate entry count:
 
 ::code-wrapper{language="go"}
 ```go
-// Go's map is a hash table with overflow buckets.
-// ┌──────────────────────────────────────────────────────────────────┐
-// │  hmap struct (runtime/map.go)                                   │
-// │   ├── count     int      — number of entries                    │
-// │   ├── B         uint8    — log2 of bucket count (2^B buckets)   │
-// │   ├── hash0      uint32   — hash seed (randomized per map)       │
-// │   ├── buckets    unsafe.Pointer — array of 2^B buckets          │
-// │   └── oldbuckets unsafe.Pointer — pre-growth buckets (for evac) │
-// │                                                                  │
-// │  Bucket (8 entries max):                                        │
-// │   ├── tophash [8]uint8  — top byte of each key's hash            │
-// │   ├── keys    [8]KeyType                                       │
-// │   ├── values  [8]ValueType                                      │
-// │   └── overflow *bucket  — linked list for >8 collisions         │
-// │                                                                  │
-// │  Lookup: hash(key) → bucket = hash & (2^B - 1)                  │
-// │          scan tophash array for top byte match → full key compare│
-// │          if bucket full, follow overflow pointer                 │
-// │                                                                  │
-// │  Growth: when load factor > 6.5 or too many overflow buckets:   │
-// │          allocate 2x buckets, evacuate incrementally (not all   │
-// │          at once — amortized, prevents latency spikes)          │
-// └──────────────────────────────────────────────────────────────────┘
-
-func internals() {
-	m := make(map[string]int, 1000)  // hint: pre-allocate ~1000 buckets
-	// The hint is NOT a limit — the map grows as needed.
-	// But pre-sizing avoids the incremental growth phase (rehashing).
-	// Actual bucket count = next power of 2 >= hint.
-
-	// Each bucket holds 8 entries. With 1000 entries and 8 per bucket:
-	//   128 buckets minimum (2^7 = 128). The hint causes B=7.
-	// Without the hint, the map starts with B=0 (1 bucket) and grows
-	// incrementally, rehashing multiple times to reach B=7.
+index := make(map[string]int64, len(records)) // pre-allocates table space upfront
+for _, r := range records {
+	index[r.ID] = r.Offset
 }
 ```
 ::
 
-## Declaration and the Comma-OK Idiom
+## Nil Maps vs Empty Maps & Comma-OK
+
+Reading or deleting from a `nil` map is completely safe, **writing** to a `nil` map panics immediately.
+
+| Declaration | `m == nil` | Read (`m[k]`) / `delete` | Write (`m[k] = v`) |
+| :--- | :--- | :--- | :--- |
+| `var m map[string]int` | `true` | Returns `0` / no-op (safe) | ❌ **Runtime panic!** |
+| `m := map[string]int{}` | `false` | Returns `0` / safe | ✅ Works |
+| `m := make(map[string]int, 64)` | `false` | Returns `0` / safe | ✅ Works (pre-sized) |
+
+❌ **Naive (Writing into an uninitialized `nil` map field)**:
 
 ::code-wrapper{language="go"}
 ```go
-// ┌────────────────────────────────────────────────────────────┐
-// │ Declaration              │ Nil?    │ Can Write?            │
-// │ ──────────────────────── │ ─────── │ ────────────────────── │
-// │ var m map[K]V           │ yes     │ ❌ panic on write     │
-// │ m = map[K]V{}           │ no      │ ✅                    │
-// │ m = make(map[K]V)       │ no      │ ✅                    │
-// │ m = make(map[K]V, n)   │ no      │ ✅ (pre-sized)        │
-// └────────────────────────────────────────────────────────────┘
+var counts map[string]int
+counts["hits"]++ // panic: assignment to entry in nil map!
+```
+::
 
-func basics() {
-	m := map[string]int{"a": 1, "b": 2}
-	m["c"] = 3
-	delete(m, "a")
+✅ **Pro Fix (Initialize with literal or `make`, check presence with `v, ok`)**:
 
-	// Comma-ok: distinguish "absent" from "zero value"
-	v, ok := m["x"]
-	if !ok {
-		// "x" is not in the map
-		fmt.Println("missing")
-	} else {
-		fmt.Println("value:", v)
-	}
-
-	// ⚠️ Without comma-ok, m["missing"] returns the ZERO VALUE:
-	fmt.Println(m["nonexistent"])  // 0 — indistinguishable from a stored 0
-
-	// Reading a nil map is safe (returns zero value):
-	var nilMap map[string]int
-	fmt.Println(nilMap["a"])  // 0 — no panic
-
-	// Writing to a nil map PANICS:
-	// nilMap["a"] = 1  // panic: assignment to entry in nil map
+::code-wrapper{language="go"}
+```go
+counts := make(map[string]int)
+counts["hits"]++
+if hits, ok := counts["misses"]; !ok {
+	fmt.Println("no misses recorded:", hits) // hits=0, ok=false
 }
 ```
 ::
+
+**Why**: `var m map[K]V` allocates only a `nil` pointer with no backing table; `make` or `{}` allocates the runtime map header so writes have storage.
 
 ## The Non-Addressable Value Trap
+
+Map entries are **not addressable**: you cannot write `&m[k]` or mutate a struct field in place (`m[k].Field = x`) because a subsequent map insert could rehash the table and relocate that slot, leaving a dangling pointer!
+
+❌ **Naive (Mutating a struct field directly inside a map)**:
 
 ::code-wrapper{language="go"}
 ```go
 type User struct{ Name string; Active bool }
+users := map[int]User{1: {Name: "Ada"}}
+users[1].Active = true // ❌ compile error: cannot assign to struct field in map
+```
+::
 
-func mapFieldTrap() {
-	users := map[int]User{1: {"Alice", false}}
+✅ **Pro Fix A (Read-modify-write for value maps — zero extra heap pointers)**:
 
-	// ❌ Compile error: cannot assign to struct field users[1].Active
-	// users[1].Active = true
-	//
-	// WHY: map entries are NOT addressable — they can move during
-	// rehashing. &users[1] would be a dangling pointer after a growth.
+::code-wrapper{language="go"}
+```go
+u := users[1]
+u.Active = true
+users[1] = u
+```
+::
 
-	// ✅ Fix 1: copy out, modify, assign back:
-	u := users[1]
-	u.Active = true
-	users[1] = u
+✅ **Pro Fix B (Store `*User` pointers when mutating fields frequently)**:
 
-	// ✅ Fix 2: store pointers (the struct lives on the heap, the map
-	//    holds pointers — pointers are addressable):
-	usersPtr := map[int]*User{1: {"Alice", false}}
-	usersPtr[1].Active = true  // ✅ usersPtr[1] is *User, modifiable
-	// Trade-off: extra allocation per struct, must nil-check pointers
-}
-
-// ✅ Production pattern: map of pointers for mutable structs:
-type Session struct {
-	ID     string
-	UserID int64
-	Expiry time.Time
-}
-
-type SessionStore struct {
-	mu       sync.RWMutex
-	sessions map[string]*Session  // pointers — fields modifiable in place
-}
-
-func (s *SessionStore) Touch(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if sess, ok := s.sessions[id]; ok {  // nil-check the pointer
-		sess.Expiry = time.Now().Add(30 * time.Minute)
-	}
+::code-wrapper{language="go"}
+```go
+usersPtr := map[int]*User{1: {Name: "Ada"}}
+if u, ok := usersPtr[1]; ok && u != nil {
+	u.Active = true // ✅ dereferences *User on the heap
 }
 ```
 ::
 
-## Concurrent Map Access — The Fatal Error
+**Why**: In `map[int]*User`, the map value is an 8-byte pointer; reading `usersPtr[1]` returns that pointer value, allowing direct mutation of the heap-allocated `User` struct.
+
+## Concurrent Map Access — Unrecoverable Fatal Crash
+
+Go's map runtime sets an internal write flag during mutations. If another goroutine reads or writes concurrently, the runtime triggers a **fatal crash** (`fatal error: concurrent map read and map write`) that **cannot be caught by `recover()`**!
+
+| Concurrency Pattern | Best Fit | Trade-off |
+| :--- | :--- | :--- |
+| **`sync.RWMutex` + `map[K]V`** | General concurrent workloads | Full compile-time type safety; write lock contends under heavy writes |
+| **`sync.Map`** | Write-once/rarely, read-many across many cores | Lock-free read cache, but values are `any` (requires type assertions) |
+| **Sharded `RWMutex` maps** | High-write multi-core caches | Splits lock contention across $N$ shards (e.g., 64 buckets) |
 
 ::code-wrapper{language="go"}
 ```go
-// ❌ ANTI-PATTERN: concurrent map writes — FATAL (not recoverable)
-func concurrentMapBad() {
-	m := map[int]int{}
-	go func() { m[1] = 1 }()
-	go func() { m[2] = 2 }()
-	// fatal error: concurrent map writes
-	// The runtime detects this and aborts — you CANNOT recover.
-	// This is not a panic; it's a direct crash.
-	time.Sleep(time.Second)
-}
-
-// ✅ Pattern 1: sync.RWMutex + map (general purpose, type-safe)
-type SafeMap[K comparable, V any] struct {
+type SafeStore[K comparable, V any] struct {
 	mu sync.RWMutex
 	m  map[K]V
 }
 
-func NewSafeMap[K comparable, V any]() *SafeMap[K, V] {
-	return &SafeMap[K, V]{m: make(map[K]V)}
-}
-
-func (sm *SafeMap[K, V]) Get(key K) (V, bool) {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	v, ok := sm.m[key]
+func (s *SafeStore[K, V]) Get(k K) (V, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.m[k]
 	return v, ok
 }
 
-func (sm *SafeMap[K, V]) Set(key K, val V) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	sm.m[key] = val
+func (s *SafeStore[K, V]) Set(k K, v V) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[k] = v
 }
-
-func (sm *SafeMap[K, V]) Delete(key K) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	delete(sm.m, key)
-}
-
-// ✅ Pattern 2: sync.Map (write-rarely, read-many)
-// import "sync"
-var cache sync.Map
-cache.Store("key", "value")
-v, ok := cache.Load("key")
-cache.Delete("key")
-cache.Range(func(k, v any) bool {
-	return true  // continue iteration
-})
-// Trade-off: uses `any` (no generics — must type-assert), slower than
-// map+RWMutex for balanced read/write, but faster for write-rarely.
-
-// ✅ Pattern 3: channel-owned map (owner goroutine pattern)
-// See chapter 26 — one goroutine owns the map, others send commands.
 ```
 ::
 
-## Ordered Map — Production Implementation
+## Map Key Rules — Compound Struct Keys Over Nested Maps
+
+Any **comparable** type (`bool`, numbers, `string`, pointers, channels, fixed arrays `[N]T`, and structs whose fields are all comparable) can be a map key. Slices, maps, and functions are not comparable.
+
+❌ **Naive (Nested maps requiring nil checks and double hashing)**:
 
 ::code-wrapper{language="go"}
 ```go
-// Go's map is unordered (intentionally randomized). When you need
-// insertion-order iteration, build an ordered map:
+grid := map[int]map[int]string{}
+if grid[x] == nil { grid[x] = map[int]string{} }
+grid[x][y] = "target" // 2 map allocations, 2 hash lookups
+```
+::
 
+✅ **Pro Fix (Flat comparable struct key)**:
+
+::code-wrapper{language="go"}
+```go
+type Cell struct{ X, Y int }
+grid := map[Cell]string{{X: x, Y: y}: "target"} // 1 map, 1 hash lookup!
+```
+::
+
+**Why**: The compiler hashes `Cell{X, Y}` as a single contiguous value in one table lookup with zero inner-map `nil` boilerplate.
+
+## Ordered Maps & Safe Iteration Mutations
+
+Deleting keys while ranging over a map is explicitly guaranteed safe by the Go specification:
+
+::code-wrapper{language="go"}
+```go
+for k, v := range sessions {
+	if v.Expired() { delete(sessions, k) } // ✅ 100% safe during range
+}
+```
+::
+
+When you need deterministic **insertion-order** iteration, pair a lookup map with a key slice:
+
+::code-wrapper{language="go"}
+```go
 type OrderedMap[K comparable, V any] struct {
-	keys []K          // insertion order
-	data map[K]V      // fast lookup
+	keys []K
+	data map[K]V
 }
 
-func NewOrderedMap[K comparable, V any]() *OrderedMap[K, V] {
-	return &OrderedMap[K, V]{data: make(map[K]V)}
-}
-
-func (m *OrderedMap[K, V]) Set(key K, val V) {
-	if _, exists := m.data[key]; !exists {
-		m.keys = append(m.keys, key)  // only add to keys on first insertion
+func (m *OrderedMap[K, V]) Set(k K, v V) {
+	if _, exists := m.data[k]; !exists {
+		m.keys = append(m.keys, k)
 	}
-	m.data[key] = val
-}
-
-func (m *OrderedMap[K, V]) Get(key K) (V, bool) {
-	v, ok := m.data[key]
-	return v, ok
-}
-
-func (m *OrderedMap[K, V]) Delete(key K) {
-	if _, exists := m.data[key]; !exists {
-		return
-	}
-	delete(m.data, key)
-	// Remove from keys slice (O(n) — use a linked list for O(1) deletion):
-	for i, k := range m.keys {
-		if k == key {
-			m.keys = append(m.keys[:i], m.keys[i+1:]...)
-			break
-		}
-	}
-}
-
-func (m *OrderedMap[K, V]) Range(fn func(K, V) bool) {
-	for _, k := range m.keys {
-		if !fn(k, m.data[k]) {
-			break
-		}
-	}
-}
-```
-::
-
-## Key Types — What Can Be a Map Key
-
-::code-wrapper{language="go"}
-```go
-// Keys must be COMPARABLE (support == and !=):
-//   ✅ bool, int, float, string, rune, pointer, channel, interface
-//   ✅ array (if element type is comparable)
-//   ✅ struct (if all fields are comparable)
-//   ❌ slice, map, function — NOT comparable (can't be keys)
-
-// Struct key — compound key (cleaner than nested maps):
-type Point struct{ X, Y int }
-grid := map[Point]string{
-	{0, 0}: "origin",
-	{1, 2}: "target",
-}
-
-// ❌ Nested map is slower (two hash lookups) and less clear:
-// grid := map[int]map[int]string{}  // grid[1][2] — two lookups
-
-// Array key — fixed-size byte sequence as key:
-paths := map[[32]byte]*Node{}  // SHA-256 hash → node
-
-// For a "string key" that's a byte slice — convert to string:
-// m[string(byteSlice)] = value
-// ⚠️ This allocates (string(bytes) copies). For high-frequency keys,
-// use a string from the start (avoid the conversion).
-```
-::
-
-## Iteration — Randomized Order and Safe Deletion
-
-::code-wrapper{language="go"}
-```go
-func iteration() {
-	m := map[string]int{"a": 1, "b": 2, "c": 3, "d": 4}
-
-	// Iteration order is RANDOMIZED (intentionally — prevents code
-	// from depending on order, which would break on different Go versions):
-	for k, v := range m {
-		fmt.Println(k, v)  // order varies each run
-	}
-
-	// Ordered iteration — extract and sort keys:
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		fmt.Println(k, m[k])  // deterministic: a, b, c, d
-	}
-
-	// Safe deletion during iteration:
-	for k := range m {
-		delete(m, k)  // ✅ safe — Go explicitly allows this
-	}
-	fmt.Println(len(m))  // 0
-
-	// ⚠️ Adding keys during iteration is UNspecified:
-	// new keys may or may not be iterated — don't rely on this behavior
+	m.data[k] = v
 }
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Performance**: `make(map[K]V, hint)` pre-allocates buckets when you know the approximate size — avoids the incremental growth/rehashing phase. The hint is not a limit; the map grows as needed.
-- **Safety**: never use a plain map across goroutines — concurrent writes cause a **fatal** (unrecoverable) error. Use `sync.RWMutex` + map for the general case, `sync.Map` for write-rarely/read-many.
-- **Idiom**: use struct keys for compound keys — `map[struct{ X, Y int }]Cell` is cleaner and faster (one hash lookup) than nested maps `map[int]map[int]Cell` (two lookups).
-- **Idiom**: the comma-ok idiom (`v, ok := m[key]`) is essential when the zero value is a valid stored value — `m["missing"]` returns `0`, indistinguishable from a stored `0`. Always use comma-ok when absence is meaningful.
-- **Performance**: store `*Struct` in maps when you need to mutate fields — map values aren't addressable, so `map[int]Struct` requires copy-out/modify/assign-back for each field update. `map[int]*Struct` allows in-place mutation.
-- **Idiom**: clear a map with `clear(m)` (Go 1.21+) — deletes all entries in one call. Faster than re-allocating with `m = make(map[K]V)`, and keeps the same underlying buckets.
+- **Performance**: Pre-size maps with `make(map[K]V, expectedCount)` to avoid repeated table allocations and rehashing spikes on hot paths.
+- **Memory (`clear` vs `make`)**: `clear(m)` (Go 1.21+) removes all entries while **keeping** the allocated bucket memory for fast reuse; reassigning `m = make(map[K]V)` lets the GC reclaim massive shrunk maps!
+- **Performance (Compiler Zero-Alloc Lookup)**: Writing `v := m[string(byteSlice)]` does **not** allocate a string on the heap—the Go compiler recognizes `m[string(b)]` and hashes the `[]byte` directly!
+- **Idiom**: Use the standard library `maps` package (`maps.Clone`, `maps.Equal`, `maps.Copy`, `maps.Keys`, `maps.DeleteFunc`) instead of writing manual copy/compare loops.
+- **Performance (GC Scanning)**: Maps whose keys and values contain **no pointers** (e.g., `map[[16]byte]int64` instead of `map[string]*Item`) are marked `noscan` by the GC, eliminating garbage collection pause overhead on multi-million-entry caches.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Writing to nil map panics**: `var m map[string]int; m["a"] = 1` → `panic: assignment to entry in nil map`. Always `make` or use a literal.
-- **Reading nil map returns zero value**: `var m map[string]int; v := m["a"]` → `0` (no panic). Can mask uninitialized-map bugs.
-- **Concurrent map access is fatal**: not a recoverable panic — the program crashes. The runtime detects concurrent writes and aborts immediately.
-- **Map values are not addressable**: `&m["a"]` is illegal (entries can move during rehashing). Copy out, modify, assign back — or store `*Struct`.
-- **`m[key].field = value` is a compile error**: can't take the address of a map value. Use the copy-out pattern or store pointers.
-- **Map iteration order is randomized**: never depend on iteration order — it changes between runs. Sort keys for stable output.
-- **Deleting during iteration is safe**: `for k := range m { delete(m, k) }` is explicitly allowed. Adding keys during iteration is unspecified.
-- **Slices, maps, functions can't be keys**: they're not comparable. Use a string or struct representation as the key.
-- **`clear(m)` (Go 1.21+)**: deletes all entries but keeps the map allocated (buckets retained). `m = make(map[K]V)` creates a new map (old GC'd). `clear` is faster if you'll reuse the map.
-- **`make(map, hint)` hint is not exact**: the actual bucket count is the next power of 2 ≥ hint. `make(map[K]V, 100)` → 128 buckets.
-- **Pointer keys compare by address, not value**: `map[*int]string` — two `&x` and `&y` where `x == y` are different keys (different addresses). Use `int` as the key, not `*int`.
+- **Trap (Maps never shrink their bucket arrays after `delete`)**: Inserting 5 million keys into a map and calling `delete` on all 5 million leaves the underlying multi-megabyte bucket array allocated forever! Fix: periodically copy remaining live keys into a freshly allocated `make(map[K]V, len(old))` and replace the old map reference.
+- **Trap (`NaN` float keys become unretrievable ghosts)**: Because IEEE-754 defines `math.NaN() != math.NaN()`, inserting `m[math.NaN()] = 1` creates an entry that can **never** be fetched (`m[math.NaN()]` misses) or deleted with `delete(m, math.NaN())`—only `clear(m)` removes it! Never use unsanitized `float64` values as map keys.
+- **Trap (Pointer keys compare memory addresses, not values)**: In `map[*string]int`, two distinct `*string` pointers holding `"admin"` are **two different keys**. Use value keys (`map[string]int`).
+- **Trap (Inserting new keys during `range` has unspecified visibility)**: Unlike `delete` (which guarantees deleted keys won't appear later in the loop), keys inserted during `for k := range m` may or may not be visited during that pass.
+- **Trap (Concurrent read + write crashes even if keys don't overlap)**: Goroutine A reading `m["a"]` while Goroutine B writes `m["b"]` is still a fatal data race because B's write can trigger a table rehash underneath A's read!
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+This cache worker periodically purges expired items, yet production memory usage climbs monotonically after traffic spikes and never drops back down. Why?
 
 ::code-wrapper{language="go"}
 ```go
-m := map[string]*int{}
-x := 1
-y := 1
-m["a"] = &x
-m["b"] = &y
-fmt.Println(*m["a"] == *m["b"])
-fmt.Println(m["a"] == m["b"])
+var spikeCache = make(map[string][4096]byte)
+
+func purgeExpired(expiredKeys []string) {
+	for _, k := range expiredKeys {
+		delete(spikeCache, k)
+	}
+}
 ```
 ::
 
-What's printed?
-::
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
-true
-false
-```
-::
+Go maps **never shrink** their allocated hash table backing storage after `delete` (or `clear`)!
 
-- `*m["a"] == *m["b"]` → `true` — the pointed-to values are both 1.
-- `m["a"] == m["b"]` → `false` — the pointers are different (`&x` ≠ `&y`, different addresses).
+When a traffic spike inserts hundreds of thousands of 4 KB entries into `spikeCache`, the runtime allocates a massive backing table to hold them. Calling `delete(spikeCache, k)` zeroes the slots so referenced heap objects can be GC'd, **but the table's own bucket array (holding inline `[4096]byte` slots!) stays permanently allocated at peak watermark**.
 
-This is the key distinction for pointer-keyed maps: `map[*int]string` uses pointer **address** for equality, not the pointed-to value. Two distinct `*int` variables pointing to equal values are **different keys**.
-
-If you want value-based equality, use the value as the key: `map[int]string` (not `map[*int]string`).
+**Fix**: Store pointers for large values (`map[string]*[4096]byte`) or rebuild the map when `len(spikeCache)` drops far below peak size by copying remaining live entries via `maps.Clone` into a newly sized map.
 
 </details>
 

@@ -7,6 +7,8 @@ tags: ["objects", "properties"]
 
 # 07 — Object Internals: Property Descriptors, Prototypes & Immutability
 
+Every JavaScript object looks like a simple key-value dictionary on the surface, yet V8 backs it with hidden classes (Shapes/Maps), four-bit property descriptors, and a live `[[Prototype]]` delegation link. Understanding how property lookup walks that chain — and why `Object.freeze()`, spread `{ ...obj }`, and `in` behave differently on own versus inherited or nested properties — prevents prototype pollution, accidental state mutation, and V8 deoptimizations. A pro pictures every property not as `key: value`, but as a **descriptor record** attached to a specific node in a prototype graph.
+
 **Practice goal** · Compare a missing key with an inherited key.
 
 ## Quick prediction
@@ -22,7 +24,7 @@ console.log(Object.hasOwn({ id: undefined }, 'id'))
 <details>
 <summary>Check your reasoning</summary>
 
-Prints true. Presence and value are independent. Compare with an empty object.
+Prints `true`. Property *existence* and property *value* are independent: `{ id: undefined }` has an own property slot named `'id'` whose value happens to be `undefined`. Checking `obj.id !== undefined` cannot tell `{}` apart from `{ id: undefined }`.
 
 </details>
 
@@ -31,395 +33,212 @@ Prints true. Presence and value are independent. Compare with an empty object.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const obj = Object.create({ id: 1 }); console.log('id' in obj, Object.hasOwn(obj, 'id'))
+const obj = Object.create({ id: 1 });
+console.log('id' in obj, Object.hasOwn(obj, 'id')); // true false
 ```
 ::
 
-The checks return true and false. The first walks the prototype chain.
+The `in` operator walks the entire prototype chain (`true`), whereas `Object.hasOwn()` inspects only the object's own property table (`false`).
 
 </details>
 
 ## Property Descriptors: The Full Control Surface
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Every property has a descriptor with 6 attributes ──
-// Data descriptor: { value, writable, enumerable, configurable }
-// Accessor descriptor: { get, set, enumerable, configurable }
+Every property in JavaScript is either a **Data Descriptor** (`value`, `writable`, `enumerable`, `configurable`) or an **Accessor Descriptor** (`get`, `set`, `enumerable`, `configurable`). How you create the property flips all boolean flags:
 
-// ── Default descriptor values (when creating via =) ──
-const obj = {};
-obj.x = 1;
-console.log(Object.getOwnPropertyDescriptor(obj, "x"));
-// { value: 1, writable: true, enumerable: true, configurable: true }
-// ┚ All default to true when assigned via `=` or object literal.
-```
-::
+| Creation Method | `writable` | `enumerable` | `configurable` | Typical Use Case |
+| :--- | :--- | :--- | :--- | :--- |
+| `obj.x = 1` or `{ x: 1 }` | `true` | `true` | `true` | Normal mutable application data |
+| `Object.defineProperty(obj, "x", { value: 1 })` | **`false`** | **`false`** | **`false`** | Hidden/locked library metadata & constants |
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Object.defineProperty: explicit descriptor (defaults are FALSE) ──
-Object.defineProperty(obj, "y", {
-    value: 2,
-    // writable: false,    ← defaults to false (immutable)
-    // enumerable: false,  ← defaults to false (hidden from for...in)
-    // configurable: false ← defaults to false (can't delete or redefine)
-});
-console.log(Object.getOwnPropertyDescriptor(obj, "y"));
-// { value: 2, writable: false, enumerable: false, configurable: false }
-// ⚠️ The default for defineProperty is FALSE (opposite of `=` assignment!)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── writable: false prevents reassignment (silently in sloppy, throws in strict) ──
 "use strict";
-const obj2 = {};
-Object.defineProperty(obj2, "x", { value: 1, writable: false });
-// obj2.x = 2;  // TypeError: Cannot assign to read only property 'x'
-// In sloppy mode: fails silently (no error, value unchanged)
+const user = { name: "Ada" };
+Object.defineProperty(user, "id", { value: 42 }); // writable/enumerable/configurable all FALSE!
+
+console.log(Object.keys(user)); // ["name"] ('id' is non-enumerable)
+console.log(Reflect.ownKeys(user)); // ["name", "id"] (reveals all own string + symbol keys)
+// user.id = 99; // TypeError: Cannot assign to read only property 'id'
 ```
 ::
 
+Accessor descriptors run getter/setter functions transparently on property read/write without parentheses:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── enumerable: false hides from for...in and Object.keys ──
-const obj3 = { a: 1 };
-Object.defineProperty(obj3, "b", { value: 2, enumerable: false });
-for (const key in obj3) console.log(key);  // "a" only (b is hidden)
-console.log(Object.keys(obj3));  // ["a"] (b not enumerable)
-console.log(Object.getOwnPropertyNames(obj3));  // ["a", "b"] (includes non-enumerable)
-console.log(Reflect.ownKeys(obj3));  // ["a", "b"] (includes symbols + non-enumerable)
+const account = {
+  _cents: 0,
+  get balance() { return this._cents / 100; },
+  set balance(dollars) {
+    if (dollars < 0) throw new RangeError("Negative balance");
+    this._cents = Math.round(dollars * 100);
+  },
+};
+account.balance = 19.99;
+console.log(account.balance); // 19.99
 ```
 ::
 
+## Shallow vs Deep Immutability
+
+`Object.seal()` sets `configurable: false` on own properties and blocks adding keys. `Object.freeze()` goes one step further and sets `writable: false` on data properties — **at the top level only**.
+
+**❌ Naive Freeze**: Freezing a config object leaves every nested object and array wide open to mutation.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── configurable: false prevents deletion and descriptor changes ──
-const obj4 = {};
-Object.defineProperty(obj4, "x", { value: 1, configurable: false });
-// delete obj4.x;  // TypeError: Cannot delete property (in strict mode)
-// Object.defineProperty(obj4, "x", { value: 2 });  // TypeError (can't redefine)
-// EXCEPTION: writable can be changed from true → false (but not back) even if configurable: false
+const cfg = Object.freeze({ db: { port: 5432 }, flags: ["tls"] });
+cfg.db.port = 9999;
+cfg.flags.push("debug");
+console.log(cfg.db.port, cfg.flags); // 9999 ["tls", "debug"] — silently mutated!
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Accessor properties (getters/setters) ──
-const obj5 = {};
-let _private = 0;
-Object.defineProperty(obj5, "value", {
-    get() { return _private; },
-    set(v) { if (v < 0) throw new Error("negative"); _private = v; },
-    enumerable: true,
-    configurable: true,
-});
-obj5.value = 10;
-console.log(obj5.value);  // 10
-// obj5.value = -1;  // throws (setter validates)
-```
-::
+**Why**: `Object.freeze()` marks `cfg.db` so it cannot be reassigned to a different object reference, but the nested object pointed to by `cfg.db` still has `writable: true` descriptors.
 
-## Anti-Pattern: Shallow Freeze Doesn't Prevent Nested Mutation
+**✅ Pro Fix (Recursive Deep Freeze or Lazy Read-Only Proxy)**: Recursively freeze small static trees, or wrap large trees lazily in a `Proxy` so only accessed branches pay an allocation cost.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ❌ NAIVE — Object.freeze is shallow (only freezes the top level)
-const config = Object.freeze({
-    server: { host: "localhost", port: 3000 },
-});
-config.server.port = 9999;  // ✓ works! (server is NOT frozen — only the top object is)
-console.log(config.server.port);  // 9999 — mutated despite the freeze
-// Object.freeze prevents reassignment of top-level properties and top-level mutation,
-// but nested objects are still mutable.
-
-// ✅ CORRECT — deep freeze (recursively freeze all nested objects)
 function deepFreeze(obj) {
-    // Get all property names (including non-enumerable)
-    const propNames = Object.getOwnPropertyNames(obj);
-    // Freeze each nested object first (depth-first)
-    for (const name of propNames) {
-        const value = obj[name];
-        if (value && typeof value === "object") {
-            deepFreeze(value);  // recurse
-        }
-    }
-    return Object.freeze(obj);  // freeze the top level last
+  if (obj && typeof obj === "object" && !Object.isFrozen(obj)) {
+    Object.freeze(obj); // Freeze first to guard against circular references!
+    for (const key of Reflect.ownKeys(obj)) deepFreeze(obj[key]);
+  }
+  return obj;
 }
+```
+::
 
-const config2 = deepFreeze({
-    server: { host: "localhost", port: 3000 },
+For dynamic runtime objects where eager recursion is too expensive, a lazy `Proxy` blocks writes at every depth on demand:
+
+::code-wrapper{language="javascript"}
+```javascript
+const readonly = (target) => new Proxy(target, {
+  get(obj, key, recv) {
+    const val = Reflect.get(obj, key, recv);
+    return val !== null && typeof val === "object" ? readonly(val) : val;
+  },
+  set() { throw new TypeError("Read-only view"); },
+  deleteProperty() { throw new TypeError("Read-only view"); },
 });
-// config2.server.port = 9999;  // TypeError: Cannot assign (frozen at all levels)
 ```
 ::
 
-## The Prototype Chain
+## The Prototype Chain & Pure Dictionaries
+
+Every standard object `{}` links its internal `[[Prototype]]` to `Object.prototype`. When V8 evaluates `obj.key`, it checks `obj` first, then walks `Object.getPrototypeOf(cur)` until it finds `key` or hits `null`.
+
+**❌ Naive Dictionary Lookup**: Using `{}` as a user-controlled lookup map leaks inherited `Object.prototype` keys.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Every object has an internal [[Prototype]] link (accessible via __proto__ or Object.getPrototypeOf) ──
-// Property lookup follows the prototype chain until found or null is reached.
-
-const animal = { breathe() { return "breathing"; } };
-const dog = Object.create(animal);  // dog.__proto__ = animal
-dog.bark = function() { return "woof"; };
-
-console.log(dog.bark());    // "woof" (own property)
-console.log(dog.breathe());  // "breathing" (inherited from animal via prototype chain)
-// Lookup: dog.breathe → dog (not found) → animal (found!) → return
+const counts = {};
+console.log(Boolean(counts["toString"]));    // true! (function inherited from Object.prototype)
+console.log("constructor" in counts);        // true!
 ```
 ::
 
+**✅ Pro Fix**: Use `Object.create(null)` for prototype-free dictionaries (or `new Map()`), and check own keys with `Object.hasOwn()`.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Object.create: explicit prototype ──
-const obj = Object.create({ inherited: "yes" });
-console.log(obj.inherited);  // "yes" (from prototype)
-console.log(Object.hasOwn(obj, "inherited"));  // false (inherited, not own)
-console.log("inherited" in obj);  // true (in includes prototype chain)
-
-// ── __proto__ vs Object.getPrototypeOf ──
-const proto = { x: 1 };
-const child = Object.create(proto);
-console.log(child.__proto__ === proto);  // true (__proto__ is the getter)
-console.log(Object.getPrototypeOf(child) === proto);  // true (preferred API)
-// ⚠️ __proto__ is deprecated (use Object.getPrototypeOf / Object.setPrototypeOf)
-// ⚠️ __proto__ on object literals: { __proto__: proto } sets the prototype (ES2015+)
+const dict = Object.create(null); // [[Prototype]] is null — zero inherited keys
+console.log("toString" in dict);  // false
+dict["__proto__"] = "safe string"; // Treated as a plain data property, never mutates prototype!
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Object.create(null): no prototype (pure dictionary) ──
-const dict = Object.create(null);  // [[Prototype]] is null
-// dict.hasOwnProperty → undefined (no Object.prototype methods!)
-// Useful for hash maps without prototype pollution:
-dict.key = "value";
-// dict.constructor;  // undefined (no Object.prototype)
-// dict.toString();  // TypeError: dict.toString is not a function
-```
-::
+## Cloning Objects: Shallow vs Deep
 
-## Production Pattern: Immutable Configuration with Proxies
+| Method | Depth | Handles `Date` / `Map` / `Set` / Cycles | Copies Functions / Prototypes |
+| :--- | :--- | :--- | :--- |
+| `{ ...obj }` / `Object.assign({}, obj)` | Shallow | Shares nested references | Copies function refs; resets prototype to `Object.prototype` |
+| `JSON.parse(JSON.stringify(obj))` | Deep | ❌ Stringifies `Date`, wipes `Map`/`Set`, throws on cycles | ❌ Drops functions, `undefined`, and `Symbol` keys |
+| `structuredClone(obj)` | Deep | ✅ Preserves `Date`, `RegExp`, `Map`, `Set`, TypedArrays, cycles | ❌ Throws `DataCloneError` on functions or DOM nodes |
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Deep immutability via Proxy (prevents any mutation, including nested) ──
-function immutable(target) {
-    return new Proxy(target, {
-        get(obj, prop, receiver) {
-            // Return proxied nested objects (so they're also immutable)
-            const value = Reflect.get(obj, prop, receiver);
-            if (value && typeof value === "object") {
-                return immutable(value);  // wrap nested objects
-            }
-            return value;
-        },
-        set() {
-            throw new TypeError("Cannot modify immutable object");
-        },
-        deleteProperty() {
-            throw new TypeError("Cannot delete from immutable object");
-        },
-        defineProperty() {
-            throw new TypeError("Cannot define property on immutable object");
-        },
-    });
-}
-
-const config = immutable({
-    server: { host: "localhost", port: 3000 },
-    features: ["auth", "logging"],
-});
-
-// config.server.port = 9999;  // TypeError: Cannot modify immutable object
-// config.features.push("x");  // TypeError (push tries to set index — blocked by proxy)
-console.log(config.server.port);  // 3000 (read works, write blocked)
-```
-::
-
-## Object Cloning: Shallow vs Deep
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Shallow copy: copies top-level properties, shares nested references ──
-const original = { a: 1, nested: { b: 2 } };
-
-// Method 1: spread (shallow)
-const shallow1 = { ...original };
-shallow1.a = 99;           // doesn't affect original (top-level copy)
-shallow1.nested.b = 99;   // DOES affect original (shared reference!)
-console.log(original.nested.b);  // 99 — shared mutation!
-
-// Method 2: Object.assign (shallow)
-const shallow2 = Object.assign({}, original);
-// Same issue: nested objects are shared.
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Deep copy: recursively copies all nested objects ──
-// Method 1: structuredClone (modern, handles most types, NOT functions)
-const deep1 = structuredClone(original);
-deep1.nested.b = 99;
-console.log(original.nested.b);  // 2 — unaffected (true deep copy)
-
-// Method 2: JSON.parse(JSON.stringify()) (legacy — loses functions, dates, Maps, etc.)
-const deep2 = JSON.parse(JSON.stringify(original));
-// ⚠️ Lossy: undefined → omitted, Date → string, Map/Set → {}, NaN → null, functions → omitted
-
-// Method 3: manual recursive clone (full control)
-function deepClone(obj, cache = new WeakMap()) {
-    if (obj === null || typeof obj !== "object") return obj;  // primitives
-    if (obj instanceof Date) return new Date(obj);
-    if (obj instanceof RegExp) return new RegExp(obj);
-    if (obj instanceof Map) return new Map([...obj].map(([k, v]) => [deepClone(k), deepClone(v)]));
-    if (obj instanceof Set) return new Set([...obj].map(deepClone));
-    if (cache.has(obj)) return cache.get(obj);  // circular reference guard
-
-    const clone = Array.isArray(obj) ? [] : Object.create(Object.getPrototypeOf(obj));
-    cache.set(obj, clone);  // store before recursing (handle circular refs)
-    for (const key of Reflect.ownKeys(obj)) {
-        clone[key] = deepClone(obj[key], cache);
-    }
-    return clone;
-}
+const state = { created: new Date(), tags: new Set(["v1"]), meta: { retries: 0 } };
+const copy = structuredClone(state);
+copy.meta.retries = 3;
+copy.tags.add("v2");
+console.log(state.meta.retries, state.tags.size); // 0 1 (completely isolated)
 ```
 ::
 
 ## 💡 Tips & Tricks
 
+- **Safety**: Prefer `Object.hasOwn(obj, key)` (ES2022) over `obj.hasOwnProperty(key)` — the latter throws a `TypeError` on `Object.create(null)` objects and can be shadowed if `obj` has an own `"hasOwnProperty"` key.
+- **Idiom**: Group arrays into categorized lookup objects in one pass with `Object.groupBy()` (ES2024), which returns a null-prototype object automatically:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Object.keys / values / entries (own enumerable string-keyed only) ──
-const obj = { a: 1, b: 2, [Symbol("c")]: 3 };
-Object.keys(obj);     // ["a", "b"] (string keys only, own, enumerable)
-Object.values(obj);   // [1, 2]
-Object.entries(obj);  // [["a", 1], ["b", 2]]
-// Symbols and non-enumerable properties are excluded.
-// Use Reflect.ownKeys(obj) for ALL keys (strings + symbols, enumerable + non-enumerable).
+const tasks = [{ status: "open", id: 1 }, { status: "done", id: 2 }];
+const byStatus = Object.groupBy(tasks, (t) => t.status);
+console.log(byStatus.open); // [{ status: "open", id: 1 }]
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Computed property names (ES2015) ──
-const key = "dynamic";
-const obj2 = { [key]: 1, [`${key}Prop`]: 2 };
-// { dynamic: 1, dynamicProp: 2 }
-
-// ── Object shorthand (ES2015) ──
-const x = 1, y = 2;
-const obj3 = { x, y };  // { x: 1, y: 2 } (shorthand: key = variable name)
-```
-::
+- **Performance**: Never call `Object.setPrototypeOf()` or mutate `__proto__` on live objects — it forces V8 to abandon inline caches and deoptimize every function touching that object hierarchy.
+- **Performance**: Initialize all properties in the same order inside constructors or factory literals (`{ a, b }`) instead of adding ad-hoc keys later (`delete obj.a`), keeping V8 hidden classes monomorphic.
+- **Clarity**: Transform object values cleanly by pairing `Object.entries()` with `Object.fromEntries()`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Method shorthand ──
-const obj4 = {
-    method() { return "hello"; },  // shorthand: no `function` keyword
-    // equivalent to: method: function() { ... }
-};
-
-// ── Optional chaining for safe property access ──
-const value = obj?.nested?.deep?.value ?? "default";
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Object.groupBy (ES2024) ──
-const items = [
-    { category: "fruit", name: "apple" },
-    { category: "fruit", name: "banana" },
-    { category: "veg", name: "carrot" },
-];
-const grouped = Object.groupBy(items, item => item.category);
-// { fruit: [{...}, {...}], veg: [{...}] }
+const prices = { pro: 20, team: 50 };
+const discounted = Object.fromEntries(Object.entries(prices).map(([k, v]) => [k, v * 0.8]));
 ```
 ::
 
 ## ⚠️ Edge Cases & Gotchas
 
+- **Gotcha (Integer Key Ordering)**: `Object.keys()`, `Object.entries()`, and `for...in` do **not** purely follow insertion order! Array-index string keys (`"0"`, `"1"`, `"42"`) are always sorted numerically *first*, followed by remaining string keys in insertion order:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Object.defineProperty defaults to false (not true) ──
-// Assigning via `=` → all descriptors default to true.
-// Defining via defineProperty → all descriptors default to FALSE.
-Object.defineProperty({}, "x", { value: 1 });
-// writable: false, enumerable: false, configurable: false (all default to false!)
-
-// ── `in` operator includes the prototype chain ──
-const obj = Object.create({ inherited: true });
-console.log("inherited" in obj);  // true (checks prototype chain!)
-console.log(Object.hasOwn(obj, "inherited"));  // false (own only)
-// Use Object.hasOwn (or the deprecated obj.hasOwnProperty) to check own properties only.
+console.log(Object.keys({ b: 1, "10": 2, a: 3, "2": 4 })); // ["2", "10", "b", "a"]
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── `Object.freeze` is shallow ──
-const frozen = Object.freeze({ nested: { x: 1 } });
-frozen.nested.x = 2;  // works! (nested is not frozen)
+- **Gotcha (`Object.assign` Triggers Setters & Strips Descriptors)**: `{ ...src }` and `Object.assign(dest, src)` invoke getters on `src` and setters on `dest`, converting getter properties into plain data values while ignoring non-enumerable properties. Use `Object.defineProperties(dest, Object.getOwnPropertyDescriptors(src))` to preserve getters/setters.
+- **Gotcha (`JSON.stringify` Invokes Getters)**: Enumerable getters execute during `JSON.stringify(obj)`. Putting state mutations (like `++this._reads`) inside a getter causes serialization or logging to corrupt state.
+- **Gotcha (Sloppy Mode Silent Write Failures)**: Assigning to a `writable: false` or frozen property fails **silently** without throwing unless `"use strict"` or ES modules are active.
+- **Gotcha (`typeof null === "object"`)**: Always guard recursive object walkers with `val !== null && typeof val === "object"` before calling `Object.keys(val)` or `Reflect.ownKeys(val)`.
 
-// ── `JSON.stringify` skips non-enumerable and function-valued properties ──
-const obj = { a: 1, fn() {} };
-Object.defineProperty(obj, "hidden", { value: 2, enumerable: false });
-JSON.stringify(obj);  // '{"a":1}' — fn and hidden are excluded
-```
-::
+## 🔍 Spot the Bug
+
+Why does `cloneCounter` lose its live increment behavior here, and how do you fix it in one expression?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Getters are called by JSON.stringify (side effects) ──
-const obj = {
-    _count: 0,
-    get count() { return ++this._count; },  // each access increments!
+const counter = {
+  _n: 0,
+  get next() { return ++this._n; },
 };
-JSON.stringify(obj);  // calls count getter → _count becomes 1
-JSON.stringify(obj);  // calls again → _count becomes 2
-// Don't put side effects in getters!
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── `Object.keys` order: integer-like keys first (sorted), then insertion order ──
-const obj = { b: 1, 2: 2, a: 3, 1: 4 };
-Object.keys(obj);  // ["1", "2", "b", "a"] — integer keys sorted first, then strings in insertion order
-// (ES2020 guarantees this order for for...in, Object.keys, Object.values, Object.entries)
-```
-::
-
-## 🧠 Quick Quiz
-
-What's the prototype chain of `obj`, and what does `obj.toString()` return?
-
-::code-wrapper{language="javascript"}
-```javascript
-const obj = Object.create(null);
-obj.x = 1;
-console.log(obj.toString());
+const clone = { ...counter };
+console.log(clone.next, clone.next);
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`TypeError: obj.toString is not a function`
+It logs **`1 1`** instead of `1 2`!
 
-`Object.create(null)` creates an object with **no prototype** — its `[[Prototype]]` is `null`. This means it doesn't inherit from `Object.prototype`, so it has no `toString()`, `hasOwnProperty()`, `constructor`, or any other built-in methods.
+Object spread (`{ ...counter }`) reads the *evaluated value* of every own enumerable property during copying. Evaluating `counter.next` runs the getter once (mutating `counter._n` to `1`!) and writes a static data property `{ _n: 1, next: 1 }` onto `clone`.
 
-Normal objects (`{}` or `new Object()`) have `Object.prototype` as their prototype, which provides `toString()`. But `Object.create(null)` bypasses this entirely.
+**The Fix**: Copy full property descriptors so the `get next()` accessor itself is preserved without invoking it:
 
-**Use case**: `Object.create(null)` is useful for creating pure hash maps/dictionaries where you don't want any inherited properties (no risk of prototype pollution, no `constructor` key, no `toString` interfering with lookups).
-
-**The lesson**: `Object.create(null)` creates objects with no prototype chain — they have zero inherited methods. If you need `toString`, `hasOwnProperty`, etc., either use `{}` or add the methods manually.
+::code-wrapper{language="javascript"}
+```javascript
+const clone = Object.create(
+  Object.getPrototypeOf(counter),
+  Object.getOwnPropertyDescriptors(counter)
+);
+console.log(clone.next, clone.next); // 1 2 (and counter._n remains 0!)
+```
+::
 
 </details>

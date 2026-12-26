@@ -7,7 +7,9 @@ tags: ["error", "handling"]
 
 # 18 — Error Handling Architecture: Custom Errors, Async & Stack Traces
 
-**Practice goal** · Recover the original cause after wrapping twice.
+When code fails in production, throwing raw strings or swallowing exceptions destroys the only trail engineers have to diagnose the outage. JavaScript errors carry structured metadata and V8 call-frame snapshots across synchronous stacks and asynchronous Promise boundaries. A pro designs a typed `Error` hierarchy chained via `{ cause }` so upper layers can map failures cleanly to HTTP responses while keeping the root stack trace intact.
+
+**Practice goal** · Recover the original cause after wrapping an error twice.
 
 ## Quick prediction
 
@@ -15,14 +17,15 @@ What happens here, and why?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const cause = new Error('disk'); console.log(new Error('save', { cause }).cause === cause)
+const cause = new Error("disk");
+console.log(new Error("save", { cause }).cause === cause);
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Prints true. The wrapper preserves the original error object for diagnostics.
+Prints `true`. Passing `{ cause }` attaches the exact original `Error` reference as a non-enumerable property on the wrapper error, preserving its full stack trace for diagnostics.
 
 </details>
 
@@ -31,442 +34,308 @@ Prints true. The wrapper preserves the original error object for diagnostics.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const wrap = cause => new Error('context', { cause }); console.log(wrap(wrap(new Error('disk'))).cause.cause.message)
+const wrap = (cause) => new Error("context", { cause });
+let cur = wrap(wrap(new Error("disk")));
+while (cur.cause) cur = cur.cause;
+console.log(cur.message); // "disk"
 ```
 ::
 
-The deepest message is disk. Production code should stop when a cause is missing.
+Walking `cur.cause` until `undefined` safely uncovers the deepest root failure (`"disk"`).
 
 </details>
 
-## The `Error` Object Internals
+## `Error` Object Internals & Chaining
+
+Every `Error` instance exposes `name`, `message`, and `stack` (plus an optional ES2022 `cause`). In V8, capturing call frames happens at `new Error()` instantiation time, while formatting `err.stack` into a string is deferred lazily via a property getter until someone actually reads `.stack`.
+
+| Built-in Subclass | When V8 Throws It | Example Trigger |
+|---|---|---|
+| `TypeError` | Value is not of the expected type | `null.x` or calling a non-function |
+| `RangeError` | Numeric value is outside allowed bounds | `[].length = -1` or deep recursion |
+| `ReferenceError` | Reading an undeclared identifier or TDZ binding | `console.log(undeclaredVar)` |
+| `SyntaxError` | Source or JSON fails grammar parsing | `JSON.parse("{bad}")` |
+| `AggregateError` | Multiple failures wrapped together | `Promise.any([])` when all reject |
+
+When catching low-level failures, re-throwing a brand-new message without `{ cause }` erases the original failure site:
+
+**❌ Naive — Destroying the Original Stack Trace**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── The Error object has: name, message, stack (and optionally cause) ──
-const err = new Error("something went wrong");
-console.log(err.name);    // "Error"
-console.log(err.message); // "something went wrong"
-console.log(err.stack);   // "Error: something went wrong\n    at file.js:1:13\n    at ..."
-// stack is a string (non-standard format, varies by engine)
-// In V8: includes the call stack frames
-// In modern engines: stack is a getter (lazily computed, can be modified)
-
-// ── Error subclasses (built-in) ──
-// TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError
-try { null.x } catch (e) { console.log(e instanceof TypeError); }  // true
-try { [].length = -1 } catch (e) { console.log(e instanceof RangeError); }  // true
-try { eval("if (true) {") } catch (e) { console.log(e instanceof SyntaxError); }  // true
-try { undeclaredVar } catch (e) { console.log(e instanceof ReferenceError); }  // true
-
-// ── Error.cause (ES2022) — chain errors for better debugging ──
 try {
-    JSON.parse(invalidJson);
-} catch (originalError) {
-    throw new Error("Failed to parse config file", { cause: originalError });
-    // cause preserves the original error (stack trace chain)
+  JSON.parse(rawConfig);
+} catch (err) {
+  throw new Error(`Invalid config: ${err.message}`); // loses JSON.parse stack & SyntaxError type!
 }
-// Caller can access: err.cause → the original SyntaxError
 ```
 ::
 
-## Custom Error Hierarchy
+**✅ Pro Fix — Chaining with `{ cause }`**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Custom error classes for domain-specific errors ──
-class AppError extends Error {
-    constructor(message, { code, statusCode, cause } = {}) {
-        super(message, { cause });
-        this.name = this.constructor.name;  // set name to the subclass name
-        this.code = code;                    // machine-readable error code
-        this.statusCode = statusCode;        // HTTP status code (for APIs)
-        Error.captureStackTrace?.(this, this.constructor);  // V8: clean stack (skip this frame)
-    }
+try {
+  JSON.parse(rawConfig);
+} catch (err) {
+  throw new Error("Failed to load config", { cause: err });
 }
+```
+::
 
+**Why**: Attaching `{ cause: err }` retains the original `SyntaxError` object and its V8 stack frames, which Node.js, Chrome DevTools, and Sentry automatically print as a linked `[cause]:` trace.
+
+## Custom Domain Error Hierarchy
+
+Domain errors let HTTP routers or UI boundaries react to machine-readable codes (`statusCode`, `code`, `field`) via `instanceof` instead of brittle regexes on `err.message`.
+
+::code-wrapper{language="javascript"}
+```javascript
+class AppError extends Error {
+  constructor(message, { code = "INTERNAL", statusCode = 500, cause } = {}) {
+    super(message, { cause });
+    this.name = new.target.name;
+    this.code = code;
+    this.statusCode = statusCode;
+    Error.captureStackTrace?.(this, new.target); // V8: omit constructor frame
+  }
+}
+```
+::
+
+Subclasses specialize metadata for specific failure modes:
+
+::code-wrapper{language="javascript"}
+```javascript
 class ValidationError extends AppError {
-    constructor(message, { field, cause } = {}) {
-        super(message, { code: "VALIDATION_ERROR", statusCode: 400, cause });
-        this.field = field;  // which field failed validation
-    }
+  constructor(message, { field, cause } = {}) {
+    super(message, { code: "VALIDATION_ERROR", statusCode: 400, cause });
+    this.field = field;
+  }
 }
 
 class NotFoundError extends AppError {
-    constructor(resource, id) {
-        super(`${resource} not found: ${id}`, {
-            code: "NOT_FOUND",
-            statusCode: 404,
-        });
-        this.resource = resource;
-        this.id = id;
-    }
-}
-
-class DatabaseError extends AppError {
-    constructor(message, { query, cause } = {}) {
-        super(message, { code: "DATABASE_ERROR", statusCode: 500, cause });
-        this.query = query;
-    }
+  constructor(resource, id) {
+    super(`${resource} ${id} not found`, { code: "NOT_FOUND", statusCode: 404 });
+  }
 }
 ```
 ::
 
+At your API boundary, `instanceof` narrows each subclass cleanly while masking internal 500 details from external clients:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Usage with instanceof (hierarchical error handling) ──
-function handleApiError(error) {
-    if (error instanceof ValidationError) {
-        return { status: 400, error: { code: error.code, message: error.message, field: error.field } };
-    }
-    if (error instanceof NotFoundError) {
-        return { status: 404, error: { code: error.code, message: error.message } };
-    }
-    if (error instanceof DatabaseError) {
-        console.error("DB error:", error.cause);  // log the original cause
-        return { status: 500, error: { code: "INTERNAL_ERROR", message: "database error" } };
-    }
-    // Fallback for unknown errors
-    console.error("unexpected error:", error);
-    return { status: 500, error: { code: "INTERNAL_ERROR", message: "unexpected error" } };
+function toHttpResponse(err) {
+  if (err instanceof ValidationError) {
+    return { status: 400, body: { code: err.code, field: err.field, message: err.message } };
+  }
+  if (err instanceof AppError && err.statusCode < 500) {
+    return { status: err.statusCode, body: { code: err.code, message: err.message } };
+  }
+  console.error("Unhandled failure:", err);
+  return { status: 500, body: { code: "INTERNAL_ERROR", message: "Unexpected error" } };
 }
 ```
 ::
 
+## Async Error Propagation & `return await`
+
+Inside `async` functions, `try / catch` intercepts rejected Promises—**only if you `await` them**. Returning an un-awaited Promise skips the local `catch` block completely.
+
+**❌ Naive — `return` Without `await` Inside `try`**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Throwing and catching ──
-try {
-    throw new ValidationError("invalid email", { field: "email" });
-} catch (error) {
-    if (error instanceof ValidationError) {
-        console.log("validation failed:", error.field);  // "email"
-    }
+async function loadUser(id) {
+  try {
+    return fetchUserFromDb(id); // returns pending Promise immediately!
+  } catch (err) {
+    throw new AppError("DB read failed", { cause: err }); // NEVER runs on rejection!
+  }
 }
 ```
 ::
 
-## Async Error Handling
+**✅ Pro Fix — `return await` Inside `try / catch / finally`**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── try/catch with await (catches async errors) ──
-async function fetchData(url) {
-    try {
-        const response = await fetch(url);
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-        }
-        return await response.json();
-    } catch (error) {
-        if (error instanceof TypeError) {
-            // Network error (fetch failed entirely — CORS, DNS, offline)
-            throw new AppError("Network request failed", { code: "NETWORK_ERROR", cause: error });
-        }
-        throw error;  // re-throw HTTP errors and parse errors
-    }
+async function loadUser(id) {
+  try {
+    return await fetchUserFromDb(id); // suspends frame so rejection enters catch
+  } catch (err) {
+    throw new AppError("DB read failed", { cause: err });
+  }
 }
 ```
 ::
 
+**Why**: Without `await`, `loadUser` hands the unresolved Promise straight to its caller and pops its own `try` block off the execution stack before the rejection microtask ever fires. Also remember that `fetch()` only rejects on network failures (`TypeError`), so always guard `!res.ok` explicitly:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Promise.catch for error handling (alternative to try/catch) ──
-fetchData(url)
-    .then(data => console.log(data))
-    .catch(error => console.error("failed:", error));
-
-// ── Multiple error types in one catch ──
-async function processData() {
-    try {
-        const data = await fetchData("/api/data");
-        const validated = validate(data);  // might throw ValidationError
-        const saved = await save(validated);  // might throw DatabaseError
-        return saved;
-    } catch (error) {
-        if (error instanceof ValidationError) {
-            // Validation error — 400
-            throw error;
-        }
-        if (error instanceof DatabaseError) {
-            // DB error — 500
-            throw error;
-        }
-        if (error instanceof TypeError) {
-            // Network error — 503
-            throw new AppError("service unavailable", { code: "NETWORK_ERROR", statusCode: 503, cause: error });
-        }
-        // Unknown error — re-throw
-        throw error;
-    }
+async function fetchJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new AppError(`HTTP ${res.status}`, { statusCode: res.status });
+  return res.json();
 }
 ```
 ::
 
+Use `finally` to guarantee resource cleanup (like releasing a pooled DB client) whether `try` resolves or rejects:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `finally` with async (cleanup that always runs) ──
-async function withDatabase() {
-    const client = await connectDB();
-    try {
-        return await client.query("SELECT * FROM users");
-    } finally {
-        await client.disconnect();  // always runs (even if query throws)
-    }
+async function queryWithClient(sql) {
+  const client = await pool.connect();
+  try {
+    return await client.query(sql);
+  } finally {
+    client.release(); // always executes before promise settles
+  }
 }
 ```
 ::
 
 ## Anti-Pattern: Swallowing Errors
 
+Empty `catch` blocks—or `catch` blocks that only `console.log` and let execution continue with `undefined`—turn loud crashes into silent data corruption downstream.
+
+**❌ Naive — Log-and-Continue Corruption**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ❌ NAIVE — empty catch swallows errors (makes debugging impossible)
+let profile;
 try {
-    JSON.parse(data);
+  profile = JSON.parse(payload);
 } catch (e) {
-    // silently ignored — no log, no re-throw, no handling
+  console.log("bad json", e); // continues with profile === undefined!
 }
-// If the parse fails, the caller has no idea something went wrong.
+saveUser(profile.id); // TypeError lines later, far from the real bug
+```
+::
 
-// ❌ ALSO BAD — catch with console.log but no re-throw
-try {
-    JSON.parse(data);
-} catch (e) {
-    console.log("error:", e);  // logs but continues with undefined data
-}
-// The function continues with `data` being undefined — downstream code breaks.
+**✅ Pro Fix — Fallback Explicitly or Re-Throw with Context**
 
-// ✅ CORRECT — handle, re-throw, or provide a fallback
-try {
-    return JSON.parse(data);
-} catch (e) {
-    // Option 1: re-throw with context
-    throw new Error("Failed to parse data", { cause: e });
-    // Option 2: return a safe default
-    // return {};
-    // Option 3: log and re-throw
-    // console.error("parse failed:", e); throw e;
+::code-wrapper{language="javascript"}
+```javascript
+function parseProfile(payload) {
+  try {
+    return JSON.parse(payload);
+  } catch (cause) {
+    throw new ValidationError("Malformed JSON payload", { field: "body", cause });
+  }
 }
 ```
 ::
 
-## Global Error Handlers
+**Why**: Either recover to a valid typed fallback value right at the boundary, or wrap and re-throw immediately so invalid state never leaks deeper into business logic.
+
+## Global Error Safety Nets
+
+Global listeners act as last-resort telemetry hooks for crashes that escaped local handlers. In browsers, listen to both synchronous `error` and async `unhandledrejection`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Browser: window.onerror (catches uncaught synchronous errors) ──
-window.addEventListener("error", (event) => {
-    // event.error: the Error object
-    // event.message, event.filename, event.lineno, event.colno
-    console.error("Uncaught error:", event.error);
-    // Send to error reporting service (Sentry, etc.)
-    reportError(event.error);
-    event.preventDefault();  // prevent the default error console output
+window.addEventListener("error", (e) => reportTelemetry(e.error));
+window.addEventListener("unhandledrejection", (e) => reportTelemetry(e.reason));
+```
+::
+
+In Node.js, an `uncaughtException` means in-memory state may be half-mutated; flush logs, close server sockets, and terminate cleanly so your process supervisor restarts a fresh worker:
+
+::code-wrapper{language="javascript"}
+```javascript
+process.on("uncaughtException", (err) => {
+  console.error("Fatal uncaught exception:", err);
+  process.exit(1);
 });
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Browser: unhandledrejection (catches uncaught Promise rejections) ──
-window.addEventListener("unhandledrejection", (event) => {
-    console.error("Unhandled rejection:", event.reason);
-    reportError(event.reason);
-    event.preventDefault();  // prevent console warning
-});
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Node.js: process error events ──
-// process.on("uncaughtException", (error) => {
-//     console.error("uncaught:", error);
-//     // ⚠️ Don't continue running — the app is in an inconsistent state.
-//     // Best practice: log, cleanup, and exit.
-//     process.exit(1);
-// });
-// process.on("unhandledRejection", (reason) => {
-//     console.error("unhandled rejection:", reason);
-//     process.exit(1);
-// });
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Error boundary pattern (React-style) ──
-class ErrorBoundary {
-    constructor() {
-        this.handlers = [];
-    }
-    catch(fn) {
-        try {
-            return fn();
-        } catch (error) {
-            for (const handler of this.handlers) {
-                if (handler.canHandle(error)) return handler.handle(error);
-            }
-            throw error;
-        }
-    }
-    addHandler(handler) { this.handlers.push(handler); }
-}
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Error.cause for error chains (ES2022) ──
-try {
-    await fetch(url);
-} catch (networkError) {
-    throw new Error("API call failed", { cause: networkError });
-    // The original error is preserved in .cause — full debug trail
-}
-```
-::
+- **Debug**: Always throw `Error` instances (never strings or plain objects like `throw "bad"`), because V8 only attaches call-stack frames to `Error` objects.
+- **Idiom**: Use `AggregateError` when running parallel tasks where multiple operations can fail simultaneously and callers need every failure preserved:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Error.captureStackTrace (V8/Node) for clean stack traces ──
-class MyError extends Error {
-    constructor(message) {
-        super(message);
-        Error.captureStackTrace(this, MyError);  // skips the MyError constructor frame
-    }
-}
+const err = new AggregateError([new Error("DB down"), new Error("Cache down")], "Boot failed");
+console.log(err.errors.length); // 2
 ```
 ::
+
+- **Clarity**: Omit the unused binding with optional catch syntax (`catch { ... }`) when implementing an intentional boolean probe or safe fallback:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `throw` can throw anything (not just Error objects) ──
-// throw "string error";   // works but bad practice (no stack trace)
-// throw { code: 42 };     // works but bad practice
-// ALWAYS throw an Error (or subclass) — it has a stack trace.
-// If you catch non-Error throws: try { ... } catch (e) { if (e instanceof Error) ... }
-
-// ── AggregateError (ES2021) — multiple errors in one ──
-const errors = [
-    new Error("error 1"),
-    new Error("error 2"),
-];
-throw new AggregateError(errors, "multiple failures");
-// catch: err.errors → [Error("error 1"), Error("error 2")]
+const canParseUrl = (str) => { try { new URL(str); return true; } catch { return false; } };
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Structured error for API responses ──
-function toApiError(error) {
-    return {
-        error: {
-            code: error.code ?? "UNKNOWN",
-            message: error.message ?? "An error occurred",
-            field: error.field,
-            ...(process.env.NODE_ENV === "development" && { stack: error.stack }),
-        },
-    };
-}
-```
-::
+- **Safety**: Never leak `err.stack` or raw SQL error messages in production API payloads; gate debug traces behind `process.env.NODE_ENV === "development"`.
+- **Performance**: Constructing `new Error()` walks the V8 call stack, which is relatively expensive on hot paths—never use `throw` for normal control flow like loop exits or expected cache misses.
 
 ## ⚠️ Edge Cases & Gotchas
 
+- **Gotcha**: Returning a value inside `finally` silently overwrites both the `try` return value **and** any thrown exception!
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `throw` can throw any value (not just Error) ──
-// throw "string";  // catch(e) → e is "string" (no .stack, no .message)
-// Always throw new Error() or a subclass — for stack traces and consistency.
-// In catch: if (e instanceof Error) ... else // handle non-Error throws
-
-// ── `finally` runs even after return (and can override the return value) ──
-function f() {
-    try { return "try"; }
-    finally { return "finally"; }  // overrides "try" — returns "finally"
+function trap() {
+  try { throw new Error("boom"); }
+  finally { return "all good"; } // swallows Error("boom") completely!
 }
-// Don't return from finally — it silently swallows errors and return values.
+console.log(trap()); // "all good"
 ```
 ::
+
+- **Gotcha**: Calling an `async` function without `await` inside a synchronous `try / catch` will **not** catch its rejection—it returns a rejected Promise that triggers `unhandledrejection`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Async errors don't propagate to the caller's try/catch without await ──
-async function f() { throw new Error("async error"); }
-try {
-    f();  // doesn't throw — returns a rejected Promise (not awaited)
-} catch (e) {
-    console.log("caught");  // NOT reached — the rejection is unhandled
-}
-// Fix: await f() or f().catch(...)
+async function fail() { throw new Error("async boom"); }
+try { fail(); } catch { console.log("never reached"); }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── `catch` without a parameter (ES2019) ──
-try { JSON.parse(data) } catch { console.log("parse failed") }  // no (e) needed
-
-// ── Error.stack is non-standard (format varies by engine) ──
-// V8 (Chrome/Node): multi-line string with function names and positions
-// SpiderMonkey (Firefox): different format
-// Don't parse .stack programmatically — use Error.prepareStackTrace (V8) or source maps.
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── `Error.captureStackTrace` is V8-only (not in Firefox/Safari) ──
-// Use optional chaining: Error.captureStackTrace?.(this, constructor)
-
-// ── `instanceof Error` is false for non-Error throws ──
-try { throw "string" } catch (e) { console.log(e instanceof Error); }  // false
-```
-::
+- **Engine Compatibility**: `Error.captureStackTrace` is a V8 extension (Chrome, Node.js, Deno, Bun) and is absent in older SpiderMonkey/JavaScriptCore builds—always invoke it with optional chaining (`Error.captureStackTrace?.(this, new.target)`).
+- **Cross-Realm `instanceof`**: Errors thrown across iframes or Node `vm` contexts have a different `Error.prototype`, making `err instanceof Error` evaluate to `false`. Use `Error.isError?.(err)` (ES2026) or duck-check `typeof err?.message === "string"`.
 
 ## 🧠 Quick Quiz
 
-What's the output?
+What does this snippet print, and in what exact order?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-async function test() {
-    try {
-        throw new Error("A");
-    } catch (e) {
-        console.log("B", e.message);
-        throw new Error("C");
-    } finally {
-        console.log("D");
-    }
+async function run() {
+  try {
+    throw new Error("A");
+  } catch (e) {
+    console.log("B", e.message);
+    throw new Error("C");
+  } finally {
+    console.log("D");
+  }
 }
-test().catch(e => console.log("E", e.message));
+run().catch((e) => console.log("E", e.message));
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
+::code-wrapper{language="shell"}
+```shell
 B A
 D
 E C
 ```
 ::
 
-1. `test()` is called. Inside: `throw new Error("A")` → caught by `catch`.
-2. `B A` — catch logs `"B"` and the error message `"A"`.
-3. `throw new Error("C")` — re-throws a new error.
-4. `finally` runs (always): logs `"D"`.
-5. The function returns a rejected Promise (Error("C") was thrown).
-6. `.catch(e => ...)` catches the rejection: logs `"E C"`.
-
-**The lesson**: `finally` always runs (even after a `throw` in `catch`). The `throw new Error("C")` in `catch` propagates as a rejected Promise, caught by `.catch()` in the caller.
+1. `throw new Error("A")` jumps synchronously into `catch`, printing `B A`.
+2. `throw new Error("C")` queues a pending abrupt completion, pausing so `finally` can execute first and print `D`.
+3. Because `finally` does not `return` or `throw`, `Error("C")` rejects the Promise returned by `run()`, scheduling the `.catch()` microtask which prints `E C`.
 
 </details>

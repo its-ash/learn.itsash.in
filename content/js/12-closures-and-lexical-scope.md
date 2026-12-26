@@ -7,6 +7,8 @@ tags: ["closures", "lexical", "scope"]
 
 # 12 — Closure Internals: Lexical Environment, Capture & Memory Leaks
 
+Every time you create an event handler, React hook, or debounced search box, JavaScript secretly bundles your function with a live backpack of surrounding variables. Under the hood, V8 allocates a heap-backed `Context` (Lexical Environment) linked to the function's internal `[[Environment]]` slot so inner functions can read and mutate outer bindings long after the parent stack frame pops. Understanding what enters that backpack separates clean stateful abstractions from invisible multi-megabyte memory leaks.
+
 **Practice goal** · Build three callbacks that retain distinct IDs.
 
 ## Quick prediction
@@ -22,7 +24,7 @@ const readers = []; for (let i = 0; i < 2; i++) readers.push(() => i); console.l
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 0. Each iteration gets its own binding. A shared outer counter would end at 2.
+Prints `0`. In a `for (let i ...)` loop, V8 creates a fresh Lexical Environment binding per iteration. With `var`, a single shared binding would remain `2`.
 
 </details>
 
@@ -31,410 +33,253 @@ Prints 0. Each iteration gets its own binding. A shared outer counter would end 
 
 ::code-wrapper{language="javascript"}
 ```javascript
-const readers = Array.from({ length: 3 }, (_, id) => () => id)
+const readers = Array.from({ length: 3 }, (_, id) => () => id);
 ```
 ::
 
-Calling the three readers gives 0, 1 and 2. Each callback invocation gets a new parameter binding.
+Calling the three readers gives `0`, `1`, and `2`. Each callback invocation creates its own parameter binding `id`.
 
 </details>
 
 ## Lexical Environment and the Scope Chain
 
+A **closure** is a function paired with a reference to the **Lexical Environment** where it was defined. Normally, local variables disappear when a function returns; when an inner function references an outer variable, V8 promotes that binding from the call stack to a heap `Context` so it survives after `outer()` finishes.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Every function captures its lexical environment (the scope where it was defined) ──
-// A closure is a function + its captured lexical environment.
-// Even after the outer function returns, the inner function retains access to the outer's variables.
-
 function outer() {
-    const message = "hello from outer";  // captured by the inner closure
-
-    function inner() {
-        // `inner` has a reference to outer's lexical environment
-        console.log(message);  // still accessible after outer returns
-    }
-
-    return inner;  // return the closure
+  const message = "hello from outer";
+  return () => console.log(message); // [[Environment]] retains outer's Context
 }
 
-const closure = outer();  // outer returns, but `message` is captured
-closure();  // "hello from outer" — `message` is alive (not garbage collected)
+const greet = outer(); // outer() finishes, stack frame pops
+greet();               // "hello from outer" — heap Context stays alive
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── The scope chain: nested lexical environments ──
-function a() {
-    const x = 1;
-    function b() {
-        const y = 2;
-        function c() {
-            const z = 3;
-            // c's scope chain: c → b → a → global
-            // c can access z (own), y (b's), x (a's), and globals
-            console.log(x, y, z);  // 1 2 3
-        }
-        c();
-    }
-    b();
-}
-```
-::
+When functions nest across multiple levels, each Lexical Environment holds an `outer` pointer forming a **scope chain**. Identifier resolution walks outward link by link (`c → b → a → global`) until it finds the first matching binding.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── How the engine stores closures ──
-// Each execution context has a Lexical Environment (a record of variable bindings + a link to the outer environment).
-// When a function is created, it captures a reference to the current lexical environment.
-// The function's [[Environment]] internal slot points to this environment.
-// When the function is called, a new environment is created with the outer link = the captured environment.
-// Variable lookup follows the chain: own env → outer env → ... → global env.
+const a = (x = 1) => {
+  const b = (y = 2) => {
+    const c = (z = 3) => console.log(x, y, z); // walks c -> b -> a
+    c();
+  };
+  b();
+};
+a(); // 1 2 3
 ```
 ::
 
 ## The Classic Loop Closure Bug
 
+Closures capture **live variable bindings**, not frozen snapshots of values at creation time.
+
+**❌ Naive (`var` shares one function-scoped binding across every iteration):**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── The #1 closure gotcha: var in a loop captures the SAME variable ──
-// ❌ NAIVE — all closures share the same `i` (var is function-scoped, not block-scoped)
 for (var i = 0; i < 3; i++) {
-    setTimeout(() => console.log(i), 0);
+  setTimeout(() => console.log(i), 0); // all 3 callbacks point to the same `i`
 }
-// Output: 3, 3, 3 — by the time the callbacks run, `i` is 3 (all share the same binding)
+// Output: 3, 3, 3
+```
+::
 
-// ✅ CORRECT — let creates a new binding per iteration (block scope)
+**✅ Pro Fix (`let` allocates a fresh block binding per loop turn):**
+
+::code-wrapper{language="javascript"}
+```javascript
 for (let i = 0; i < 3; i++) {
-    setTimeout(() => console.log(i), 0);
-}
-// Output: 0, 1, 2 — each iteration's `i` is a separate binding (per-iteration scope)
-
-// ✅ IIFE workaround (pre-ES6, before let)
-for (var i = 0; i < 3; i++) {
-    (function(j) {  // IIFE creates a new scope, captures the current value of i
-        setTimeout(() => console.log(j), 0);
-    })(i);  // pass i as an argument → j is a copy
+  setTimeout(() => console.log(i), 0); // each turn clones a distinct `i` binding
 }
 // Output: 0, 1, 2
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── How `let` in loops works internally ──
-// `for (let i = 0; i < 3; i++)` is desugared to create a NEW binding per iteration:
-//   { let i = 0; setTimeout(() => console.log(i), 0); }
-//   { let i = 1; setTimeout(() => console.log(i), 0); }
-//   { let i = 2; setTimeout(() => console.log(i), 0); }
-// Each iteration block has its own `i` — closures capture different bindings.
-```
-::
+**Why**: The ECMAScript `ForLoopEvaluation` step explicitly creates a new `DeclarativeEnvironmentRecord` before each `let` iteration and copies the incremented value into it, whereas `var` hoists one binding to the enclosing function scope.
+
+## Closure for Encapsulation & Memoization
+
+Before `#private` class fields existed, closures were JavaScript's primary mechanism for true data privacy. Outside code cannot inspect or tamper with `count` because no reference to the Lexical Environment record is exposed directly.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── With `var`, it's one binding for the entire loop ──
-//   var i; i = 0; setTimeout(() => console.log(i), 0); i++; ...
-// All three setTimeout callbacks capture the SAME `i` — which is 3 by the time they run.
-```
-::
-
-## Closure for Encapsulation (Module Pattern)
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Closures provide private state (encapsulation without classes) ──
 function createCounter(initial = 0) {
-    let count = initial;  // private (closure-captured, not accessible outside)
-
-    return {
-        increment() { return ++count; },  // closure over `count`
-        decrement() { return --count; },
-        getCount() { return count; },     // read-only access via method
-        reset() { count = initial; },
-    };
+  let count = initial; // private to this Lexical Environment
+  return {
+    inc: () => ++count,
+    dec: () => --count,
+    value: () => count,
+  };
 }
-
-const counter = createCounter(10);
-counter.increment();  // 11
-counter.increment();  // 12
-console.log(counter.getCount());  // 12
-// counter.count;  // undefined — `count` is private (not a property, it's a closure variable)
-// The only way to access `count` is through the methods (encapsulation).
+const c1 = createCounter(10), c2 = createCounter(0);
+console.log(c1.inc(), c2.inc(), c1.count); // 11 1 undefined
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Multiple independent instances (each closure has its own `count`) ──
-const c1 = createCounter(0);
-const c2 = createCounter(100);
-c1.increment();  // 1
-c2.decrement();  // 99
-console.log(c1.getCount(), c2.getCount());  // 1 99 (independent private state)
-```
-::
+You can apply the exact same private-state mechanism to build a generic `memoize` wrapper that caches expensive computations inside a hidden `Map`:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Closure-based memoization (cache function results) ──
-function memoize(fn) {
-    const cache = new Map();  // private cache (closure-captured)
-    return function(...args) {
-        const key = JSON.stringify(args);
-        if (cache.has(key)) return cache.get(key);  // cache hit
-        const result = fn.apply(this, args);
-        cache.set(key, result);  // cache miss → store
-        return result;
-    };
+function memoize(fn, keyOf = (...args) => JSON.stringify(args)) {
+  const cache = new Map();
+  return function (...args) {
+    const k = keyOf(...args);
+    if (!cache.has(k)) cache.set(k, fn.apply(this, args));
+    return cache.get(k);
+  };
 }
-const slowFib = (n) => n <= 1 ? n : slowFib(n - 1) + slowFib(n - 2);
-const fastFib = memoize(slowFib);
-// fastFib(40);  // fast (cached) — O(n) instead of O(2^n)
 ```
 ::
 
 ## Closure-Induced Memory Leaks
 
+Because V8 allocates a single shared `Context` object per scope for all closures created inside that scope, retaining a tiny callback can accidentally pin megabytes of sibling data in RAM.
+
+**❌ Naive (capturing an entire megabyte buffer just to read `.length`):**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Closures keep captured variables alive — can cause memory leaks ──
 function createLeak() {
-    const hugeArray = new Array(1_000_000).fill("*");  // 1M elements (8MB)
-    return {
-        // Only return a function that uses `length` — but the ENTIRE array is captured!
-        getLength: () => hugeArray.length,
-    };
+  const hugeBuffer = new Array(1_000_000).fill("*"); // ~8 MB on heap
+  return () => hugeBuffer.length; // pins hugeBuffer forever!
 }
-const leak = createLeak();  // hugeArray stays alive as long as `leak` exists
-leak.getLength();  // 1000000
-// The entire 1M array is kept alive because the closure captures it.
-// Even though we only use `.length`, the engine keeps the whole array.
+```
+::
 
-// ✅ CORRECT — extract what you need, let the rest be garbage collected
+**✅ Pro Fix (extract primitive values before returning the closure):**
+
+::code-wrapper{language="javascript"}
+```javascript
 function createSafe() {
-    const hugeArray = new Array(1_000_000).fill("*");
-    const length = hugeArray.length;  // extract the value
-    // hugeArray can now be GC'd (no longer referenced by the closure)
-    return {
-        getLength: () => length,  // closure captures `length` (a number), not `hugeArray`
-    };
+  const hugeBuffer = new Array(1_000_000).fill("*");
+  const len = hugeBuffer.length; // primitive number
+  return () => len; // hugeBuffer is unreferenced and eligible for GC
 }
-const safe = createSafe();  // hugeArray is GC'd after createSafe returns
-safe.getLength();  // 1000000 (only `length` is kept alive — a number, not the array)
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── DOM event handler leak (old pattern) ──
-function setupHandler() {
-    const element = document.getElementById("button");
-    const heavyData = fetchHeavyData();  // large object
+**Why**: The garbage collector marks everything reachable from `[[Environment]]`. If `hugeBuffer` is referenced inside the returned arrow function, V8 stores it in the heap `Context` until the returned function itself becomes unreachable.
 
-    element.addEventListener("click", () => {
-        console.log(heavyData);  // closure captures heavyData → can't be GC'd
-    });
-    // Even if element is removed from the DOM, the listener (and heavyData) stays alive
-    // until the listener is removed or the element is GC'd.
-}
-// ✅ Fix: remove the listener when no longer needed (or use AbortController)
-```
-::
+## Production Patterns: `once`, `debounce`, and `throttle`
 
-## Production Pattern: Once and Memoize
+Three workhorse UI utilities rely entirely on closure-captured state across calls:
+
+- **`once`**: Caches the first return value and short-circuits every subsequent call.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── once: ensure a function runs only once (cached result) ──
 function once(fn) {
-    let called = false;
-    let result;
-    return function(...args) {
-        if (called) return result;  // return cached result on subsequent calls
-        called = true;
-        result = fn.apply(this, args);
-        return result;
-    };
+  let called = false, res;
+  return function (...args) {
+    return called ? res : ((called = true), (res = fn.apply(this, args)));
+  };
 }
-const init = once(() => { console.log("initializing"); return "done"; });
-init();  // logs "initializing", returns "done"
-init();  // returns "done" (cached, no log)
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── debounce: delay execution until calls stop (closure over timeout) ──
-function debounce(fn, delay) {
-    let timer;  // closure-captured timer ID
-    return function(...args) {
-        clearTimeout(timer);  // clear previous timer (if any)
-        timer = setTimeout(() => fn.apply(this, args), delay);
-    };
-}
-const search = debounce(query => console.log("searching:", query), 300);
-// search("a"); search("ab"); search("abc");
-// Only "searching: abc" runs (after 300ms of no typing)
-```
-::
+- **`debounce`**: Resets a captured timer ID on every keystroke so `fn` fires only after `ms` of silence.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── throttle: limit execution rate (closure over last-run time) ──
-function throttle(fn, limit) {
-    let lastRun = 0;
-    return function(...args) {
-        const now = Date.now();
-        if (now - lastRun >= limit) {
-            lastRun = now;
-            fn.apply(this, args);
-        }
-    };
+function debounce(fn, ms) {
+  let timer;
+  return function (...args) {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(this, args), ms);
+  };
 }
-const onScroll = throttle(() => console.log("scrolled"), 100);
-// window.addEventListener("scroll", onScroll);  // runs at most every 100ms
+```
+::
+
+- **`throttle`**: Stores the `last` timestamp so scroll/resize handlers run at most once every `ms`.
+
+::code-wrapper{language="javascript"}
+```javascript
+function throttle(fn, ms) {
+  let last = 0;
+  return function (...args) {
+    const now = Date.now();
+    if (now - last >= ms) { last = now; fn.apply(this, args); }
+  };
+}
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Closure for partial application (curry) ──
-const curry = (fn) => {
-    return function curried(...args) {
-        if (args.length >= fn.length) {  // enough args → call
-            return fn.apply(this, args);
-        }
-        return (...more) => curried(...args, ...more);  // not enough → return new closure
-    };
-};
-const add = curry((a, b, c) => a + b + c);
-add(1)(2)(3);   // 6 (fully curried)
-add(1, 2)(3);   // 6 (partial application)
-add(1, 2, 3);   // 6 (all at once)
-```
-::
+- **Cleanup**: Return an unregister closure directly from event subscription helpers so callers never have to track listener references manually.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Closure for a state machine ──
-function createTrafficLight() {
-    const states = ["red", "green", "yellow"];
-    let index = 0;
-    return {
-        next() { index = (index + 1) % states.length; return states[index]; },
-        current() { return states[index]; },
-    };
-}
+const on = (el, ev, fn) => (el.addEventListener(ev, fn), () => el.removeEventListener(ev, fn));
 ```
 ::
 
+- **Idiom**: Use small closures for finite state machines instead of verbose classes when you only need a transition method.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Closure for event unregistration (cleanup) ──
-function onEvent(element, event, handler) {
-    element.addEventListener(event, handler);
-    return () => element.removeEventListener(event, handler);  // return cleanup function
-}
-const cleanup = onEvent(button, "click", () => console.log("clicked"));
-// Later: cleanup();  // removes the listener (closure captures element, event, handler)
+const cycle = (list, i = -1) => () => list[(i = (i + 1) % list.length)];
+const nextLight = cycle(["red", "green", "yellow"]);
 ```
 ::
+
+- **Performance**: Prefer passing an explicit `keyOf` function to `memoize` (like `x => x` for single primitive arguments) instead of `JSON.stringify`, which allocates strings and fails on circular objects.
+- **Debug**: In Chrome DevTools Memory tab, inspect a function's `[[Scopes]]` array in a Heap Snapshot to see every variable retained inside V8's `Context`.
 
 ## ⚠️ Edge Cases & Gotchas
 
+- **Live Reference Trap**: Closures capture the **variable binding**, not the value at the moment the closure was created. Reassigning the variable mutates what existing closures read.
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Closures capture the VARIABLE, not the VALUE ──
-let x = 1;
-const getX = () => x;  // captures the variable `x`, not the value 1
-x = 2;
-console.log(getX());  // 2 (reflects the latest value of x)
-
-// ── Closures capture by reference, not by copy ──
-let obj = { count: 0 };
-const getObj = () => obj;  // captures the variable `obj`
-obj = { count: 99 };
-console.log(getObj());  // { count: 99 } (new object — the variable was reassigned)
+let token = "v1";
+const readToken = () => token;
+token = "v2";
+console.log(readToken()); // "v2" (not "v1"!)
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── `let` in loops creates a new binding per iteration (fixes the closure bug) ──
-// `var` in loops: all closures share the same binding → classic bug (3, 3, 3)
-// `let` in loops: each iteration has its own binding → correct (0, 1, 2)
-
-// ── Closures can cause memory leaks (captured variables stay alive) ──
-// If a closure captures a large object, the object stays alive as long as the closure exists.
-// Fix: extract only what you need (primitives), let the large object be GC'd.
-```
-::
+- **Shared Context Pinning in V8**: If two functions are declared in the same scope, they share **one** V8 `Context`. Even if the surviving function never touches `bigData`, `bigData` stays pinned if a dead sibling function closed over it!
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Closures over `this` (save reference) ──
-const obj = {
-    items: [],
-    init() {
-        const self = this;  // save `this` reference for closures
-        document.querySelectorAll(".item").forEach(function(el) {
-            self.items.push(el);  // closure captures `self` (not `this`)
-        });
-    },
-};
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Closures in async: captured values may change before the async callback runs ──
-for (let i = 0; i < 3; i++) {
-    setTimeout(() => console.log(i), 0);  // ✓ let: 0, 1, 2 (each has own binding)
-}
-for (var i = 0; i < 3; i++) {
-    setTimeout(() => console.log(i), 0);  // ✗ var: 3, 3, 3 (shared binding)
+function sharedScopeTrap() {
+  const bigData = new Uint8Array(10_000_000);
+  const unused = () => bigData[0]; // forces bigData into shared Context!
+  return () => "tiny";             // retains shared Context -> leaks 10 MB!
 }
 ```
 ::
 
-## 🧠 Quick Quiz
+- **`this` Is Not Lexically Captured by `function`**: Regular `function` expressions bind their own dynamic `this` on call; use arrow functions so `this` resolves lexically up the closure chain.
+- **Unbounded Memoization Caches**: A closure-backed `new Map()` cache that never evicts entries becomes a memory leak on high-cardinality inputs (like user IDs or timestamps). Bound caches with an LRU limit or use `WeakMap` for object keys.
 
-What does this output?
+## 🔍 Spot the Bug
+
+Why does clicking the button log stale `count = 0` forever even after `increment()` runs?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-function createFunctions() {
-    const fns = [];
-    for (let i = 0; i < 3; i++) {
-        fns.push(() => i);
-    }
-    return fns;
+function createWidget() {
+  let state = { count: 0 };
+  const { count } = state;
+  return {
+    increment: () => { state.count++; },
+    logClick: () => console.log(count),
+  };
 }
-const [a, b, c] = createFunctions();
-console.log(a(), b(), c());
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-::code-wrapper{language="text"}
-```text
-0 1 2
-```
-::
+`const { count } = state` destructures the primitive number `0` into a separate local constant `count` at setup time. `logClick` closes over `count` (`0`), while `increment` mutates `state.count`.
 
-With `let` in the loop, each iteration creates a **new binding** for `i`. Each closure captures its own `i`:
-- `a` captures `i = 0` (first iteration's binding)
-- `b` captures `i = 1` (second iteration's binding)
-- `c` captures `i = 2` (third iteration's binding)
-
-If `var` were used instead of `let`, all three closures would share the same `i` (which is 3 by the time the loop ends), and the output would be `3 3 3`.
-
-**The lesson**: `let` in a `for` loop creates a per-iteration binding. Each closure captures a different `i`. `var` creates a single function-scoped binding — all closures share the same `i` (which ends at 3).
+Read the property through the captured object binding (`() => console.log(state.count)`) or close directly over `let count = 0` and increment `count++`.
 
 </details>

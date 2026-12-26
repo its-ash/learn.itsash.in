@@ -7,7 +7,9 @@ tags: ["packages", "modules"]
 
 # 21 — Packages & Modules
 
-**Practice goal** · Locate the module providing a transitive import.
+Packages and modules are how Go scales a codebase across hundreds of engineers without circular dependency tangles or "dependency hell" lockfile roulette. Every directory of `.go` files compiles as one unit (a **package**), and a `go.mod` file groups a tree of packages into a versioned, cryptographically verified release unit (a **module**). Under the hood, Go resolves dependency graphs deterministically using **Minimal Version Selection (MVS)** — always picking the *oldest* allowed minor/patch version that satisfies every `go.mod` requirement rather than silently floating to the newest release on the internet.
+
+**Practice goal** · Enforce compile-time package boundaries and inspect module resolution deterministically.
 
 ## Quick prediction
 
@@ -22,266 +24,145 @@ go list -m all
 <details>
 <summary>Check your reasoning</summary>
 
-Lists selected modules, including indirect ones. Compare with go list ./... for packages.
+Prints the active root module followed by every direct and transitive module version selected by Minimal Version Selection (MVS). By contrast, `go list ./...` lists **packages** inside the current directory tree.
 
 </details>
 
-## Package Organization
+## Package Layout & `internal/` Enforcement
 
-::code-wrapper{language="go"}
-```go
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ Package  = directory of .go files with the same `package` clause     │
-// │ Module   = versioned collection of packages, defined by go.mod      │
-// │ Import   = module path + subdirectory path                           │
-// │                                                                      │
-// │ Visibility:                                                          │
-// │   PascalCase = exported (public)                                     │
-// │   camelCase  = unexported (package-private)                          │
-// │   internal/  = toolchain-enforced private (only within parent)       │
-// └──────────────────────────────────────────────────────────────────────┘
+Go enforces visibility purely through identifier casing and directory ancestry — zero header files or `public`/`private`/`friend` keywords:
 
-// File structure:
-//   example.com/myapp/
-//   ├── go.mod                      # module example.com/myapp
-//   ├── go.sum                      # dependency hashes
-//   ├── cmd/myapp/main.go           # package main — entry point
-//   ├── internal/
-//   │   ├── config/config.go        # package config — private to myapp
-//   │   ├── domain/user.go           # package domain — business types
-//   │   └── store/postgres/         # package postgres — DB impl
-//   └── pkg/
-//       └── ratelimiter/            # package ratelimiter — public, reusable
-```
-::
+| Mechanism | Scope | Enforced By |
+|---|---|---|
+| `ExportedName` (uppercase initial) | Importing packages allowed by directory path | Compiler symbol visibility |
+| `unexportedName` (lowercase initial) | All `.go` files in the **same directory/package** | Compiler symbol visibility |
+| `.../internal/...` directory | Only packages rooted at the **immediate parent** of `internal/` | `cmd/go` toolchain at compile time |
 
-## The `internal/` Enforcement
-
-::code-wrapper{language="go"}
-```go
-// Packages under internal/ can ONLY be imported by code within the
-// parent of internal/. The Go TOOLCHAIN enforces this at compile time.
-
-// example.com/myapp/internal/config/config.go
-package config
-
-type Config struct {
-	DSN string
-}
-
-// This can be imported by:
-//   ✅ example.com/myapp/cmd/myapp/main.go
-//   ✅ example.com/myapp/internal/store/store.go
-//   ❌ example.com/other-app/main.go  — compile error: "use of internal package not allowed"
-//   ❌ github.com/some/lib/lib.go      — compile error
-```
-::
-
-## Module Versioning Semantics
+Keep project trees flat and purpose-driven — avoid Java-style `src/` or catch-all `utils/` folders:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Go uses Semantic Versioning: vMAJOR.MINOR.PATCH
-#   v1.2.3 → major=1, minor=2, patch=3
-#
-# Import paths for v2+ include the major version:
-#   v1: github.com/lib/pq          → import "github.com/lib/pq"
-#   v2: github.com/foo/bar/v2      → import "github.com/foo/bar/v2"
-#   v3: github.com/foo/bar/v3      → import "github.com/foo/bar/v3"
-#
-# v0.x and v1.x don't have a version suffix in the import path.
-# v2+ MUST have /v2, /v3, etc. in the module path and import path.
-
-# Add/update dependencies:
-go get github.com/lib/pq@latest           # latest stable
-go get github.com/lib/pq@v1.10.9           # exact version
-go get github.com/lib/pq@v1.10.0-beta.1    # pre-release
-go get github.com/some/repo@main           # ⚠️ pseudo-version (unstable)
-
-# Tidy — add missing, remove unused, update go.sum:
-go mod tidy
-
-# Upgrade a dependency:
-go get github.com/lib/pq@latest
-go mod tidy
-
-# Downgrade:
-go get github.com/lib/pq@v1.9.0
+example.com/billing/
+├── go.mod                   # module example.com/billing
+├── go.sum                   # SHA-256 cryptographic checksums
+├── cmd/billingd/main.go     # package main (thin wiring entrypoint)
+└── internal/
+    ├── invoice/invoice.go   # package invoice (domain logic, private to billing)
+    └── pgstore/store.go     # package pgstore (DB adapter, private to billing)
 ```
 ::
 
-## `replace` Directives — Local Development
+If an external module writes `import "example.com/billing/internal/invoice"`, compilation fails immediately with `use of internal package example.com/billing/internal/invoice not allowed`.
+
+## Semantic Import Versioning (`/v2+`) & MVS
+
+Go's **Import Compatibility Rule** states: if an old package and a new package share the same import path, the new package must be backwards-compatible. Therefore, major versions `v2` and higher **must** include `/vN` in both `go.mod` and every `import` statement:
+
+**❌ Naive Major Bump (Breaks Go Module Resolution)**
+
+::code-wrapper{language="go"}
+```go
+// go.mod tagged at git tag v2.0.0 WITHOUT /v2 suffix:
+module github.com/acme/sdk
+```
+::
+
+**✅ Pro Fix (`/v2` Suffix in `go.mod` + Imports)**
 
 ::code-wrapper{language="go"}
 ```go
 // go.mod:
-//   replace example.com/mylib => ../mylib
-//   replace github.com/lib/pq => github.com/myfork/pq v1.10.1
+module github.com/acme/sdk/v2
 
-// ❌ ANTI-PATTERN: using replace in a PUBLISHED library's go.mod
-// Consumers inherit the replace — breaks if they don't have the local path.
-// Never commit replace directives in library go.mod files.
-
-// ✅ CORRECT: use go.work for local dev (gitignored)
-// go.work (developer-local):
-//   use ./myapp
-//   use ../mylib
-// go.mod stays clean (no replace) for CI and publishing.
-
-// ✅ Legitimate replace: security fork in an APPLICATION (not library):
-//   replace github.com/vulnerable/dep => github.com/patched/dep v1.2.1
+// consumer.go — can even import v1 and v2 side-by-side during migration!
+import sdkv2 "github.com/acme/sdk/v2"
 ```
 ::
 
-## Private Modules
+**Why**: Embedding `/v2` in the module path treats breaking versions as distinct namespaces, allowing gradual diamond-dependency migrations within a single binary without SAT-solver conflicts.
+
+### Common Dependency Commands & Tool Dependencies (Go 1.24+)
 
 ::code-wrapper{language="bash"}
 ```bash
-# Private modules need GOPRIVATE so the Go tool doesn't try the public proxy:
-go env -w GOPRIVATE=github.com/yourorg/*
-
-# Or for a specific host:
-go env -w GOPRIVATE=gitlab.com/yourcompany/*
-
-# Without GOPRIVATE, `go get` from a private repo fails with 404
-# (the Go proxy can't access private repos).
-
-# Auth: configure git credentials:
-#   ~/.netrc:
-#     machine github.com
-#     login your-token
-#     password ghp_xxxxx
-#   Or use SSH keys (go uses git for fetching).
-
-# GOINSECURE for self-hosted HTTP (no TLS):
-go env -w GOINSECURE=internal.company.git/*
+go get github.com/jackc/pgx/v5@v5.7.2     # pin exact version
+go get -tool golang.org/x/vuln/cmd/govulncheck@latest # record CLI tool in go.mod (1.24+)
+go tool govulncheck ./...                 # run tracked tool version reproducibly
+go mod tidy                               # prune unused & add missing requirements
 ```
 ::
 
-## `go.sum` — Supply Chain Verification
+Go 1.24's `tool` directive in `go.mod` replaces the old `tools.go` blank-import hack (`_ "pkg/cmd"`).
+
+## Local Multi-Module Dev: `replace` vs `go.work`
+
+**❌ Naive Committed `replace` in a Library `go.mod`**
+
+::code-wrapper{language="go"}
+```go
+module github.com/acme/payments
+
+replace github.com/acme/core => ../core // ❌ breaks CI and external consumers!
+```
+::
+
+**✅ Pro Fix (`go.work` Gitignored Locally)**
 
 ::code-wrapper{language="bash"}
 ```bash
-# go.sum records SHA-256 hashes of every dependency's zip + go.mod.
-# The Go tool verifies these on download — if a registry serves a
-# different hash, the build FAILS. This is supply-chain protection.
-
-# Verify all cached modules match go.sum:
-go mod verify
-
-# Why go.sum matters:
-#   1. Reproducibility — same go.sum → same dependencies
-#   2. Security — tampered dependencies fail to build
-#   3. Auditing — you can see exactly what versions were used
-
-# ⚠️ go.sum should be COMMITTED to version control.
-# go.mod and go.sum together define the build — both must be in git.
+go work init ./payments ../core  # creates local go.work without dirtying go.mod
 ```
 ::
 
-## Workspaces (`go work`)
+**Why**: Go ignores `replace` and `exclude` directives in transitive dependencies (causing version mismatch surprises for downstream users) and fails builds in CI when `../core` does not exist; `go.work` layers a local workspace view above clean `go.mod` files.
+
+## Private Modules & `go.sum` Supply-Chain Integrity
+
+By default, `go get` fetches modules via `proxy.golang.org` and verifies cryptographic hashes against `sum.golang.org` (a tamper-evident transparency log) plus your local `go.sum`:
 
 ::code-wrapper{language="bash"}
 ```bash
-# go work lets you develop multiple modules simultaneously, with local
-# edits taking effect without replace directives.
-
-mkdir workspace && cd workspace
-go work init ./myapp ./lib/mylib
-# go.work:
-#   go 1.22
-#   use ./myapp
-#   use ./lib/mylib
-
-# Now `go build` in ./myapp resolves imports of example.com/mylib
-# to the LOCAL ./lib/mylib — no replace directive needed.
-# go.work is developer-local — gitignore it (don't commit).
-
-# Sync go.work module versions back to go.mod:
-go work sync
+go env -w GOPRIVATE="github.com/your-org/*,internal.corp.dev/*"
+go mod verify  # checks local module cache zips against SHA-256 hashes in go.sum
 ```
 ::
 
-## Version Upgrades — Breaking Changes
-
-::code-wrapper{language="bash"}
-```bash
-# Check for outdated dependencies:
-go list -m -u all  # shows current and latest versions
-
-# Upgrade a single dependency:
-go get github.com/lib/pq@latest
-go mod tidy
-go test ./...  # ⚠️ always test after upgrading
-
-# Upgrade ALL dependencies (careful — may break things):
-go get -u ./...
-go mod tidy
-go test ./...
-
-# Major version upgrade (v1 → v2):
-#   1. Change the import path: "github.com/foo/bar" → "github.com/foo/bar/v2"
-#   2. go mod tidy
-#   3. Fix breaking API changes (v2 may have different signatures)
-#   4. go test ./...
-
-# ⚠️ `go get -u` in CI is dangerous — it can break the build if a
-# dependency releases a breaking change. Pin versions in go.mod and
-# upgrade deliberately.
-```
-::
+Setting `GOPRIVATE` automatically sets both `GONOPROXY` and `GONOSUMDB` for matching prefixes so private repository paths never leak to public Google proxies and fall back straight to authenticated Git (`SSH` or `~/.netrc`).
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `internal/` for packages that shouldn't be imported outside your module — the toolchain enforces the boundary. Reserve `pkg/` for genuinely public, reusable packages.
-- **Idiom**: `go mod tidy` before every commit — it adds missing deps and removes unused ones, keeping go.mod/go.sum accurate. A CI check `go mod tidy && git diff --exit-code` prevents drift.
-- **Idiom**: use `go work` (Go 1.18+) for local multi-module development — it lets local edits to a library take effect in the app without `replace` directives in go.mod (which break CI).
-- **Idiom**: pin dependencies to specific versions in go.mod (committed) — `go get @latest` in CI can break the build. Upgrade deliberately, test after.
-- **Safety**: commit both go.mod AND go.sum — they together define the build. go.sum provides supply-chain verification (hashes). Don't gitignore go.sum.
-- **Idiom**: use GOPRIVATE for private repos so the Go tool uses git auth instead of the public proxy. Without it, `go get` fails with 404.
+- **Safety**: Enforce `go mod tidy -diff` (Go 1.23+) and `go test -mod=readonly ./...` in CI so uncommitted dependency edits fail fast instead of mutating `go.mod` silently.
+- **Idiom**: Default new packages to `internal/` first; promote a package outside `internal/` only when external repositories actually need a stability guarantee.
+- **Idiom**: Use `go get -tool <pkg>` + `go tool <name>` (Go 1.24+) to lock linters, `sqlc`, and code generators to reproducible versions in `go.mod`.
+- **Debug**: Run `go mod why -m <module>` and `go mod graph | grep <module>` to trace the exact import chain pulling in an unexpected transitive dependency.
+- **Safety**: Always commit **both** `go.mod` and `go.sum` to Git (even for libraries) — `go.sum` is not a lockfile (MVS already makes `go.mod` deterministic!), it is a cryptographic tamper-detection ledger.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **v2+ import paths require `/v2`**: `import "github.com/foo/bar/v2"` — without the suffix, you get v1. The module's go.mod must also have `module github.com/foo/bar/v2`.
-- **`replace` in a library breaks consumers**: never commit `replace` in a library's go.mod — consumers inherit it and break if they lack the local path. Use `go.work` instead.
-- **Pseudo-versions are unstable**: `go get foo@main` creates a pseudo-version tied to a commit hash. The commit changes → different build. Pin to tags for reproducibility.
-- **`go mod tidy` may remove deps**: if you remove an import but don't run tidy, go.mod still lists the dep. Tidy cleans up — but also adds missing ones. Run it before committing.
-- **`go.sum` can have extra entries**: after an upgrade, go.sum may have hashes for multiple versions. `go mod tidy` cleans up unused entries.
-- **Private modules need GOPRIVATE**: without it, `go get` tries the public proxy (returns 404 for private repos). Set `go env -w GOPRIVATE=github.com/yourorg/*`.
-- **`GOFLAGS=-mod=readonly` prevents accidental go.mod changes**: in CI, use this to fail the build if go.mod needs modification. In dev, `-mod=mod` allows auto-updates.
-- **`internal/` is enforced by the toolchain, not the filesystem**: the boundary is based on the module path, not the directory. A symlink outside the module can still import internal/.
+- **Gotcha (Cyclic package imports)**: Go forbids import cycles at compile time (`import cycle not allowed`). Break cycles by extracting small consumer-side interfaces or moving shared value types into a leaf domain package.
+- **Gotcha (`init()` execution order & side effects)**: Every `func init()` in an imported dependency graph runs synchronously on a single goroutine before `main()` starts, ordered by dependency depth and lexical filename. Hidden network calls or flag mutations inside `init()` break tests and slow startup — prefer explicit constructors.
+- **Gotcha (Transitive `replace` ignored)**: `replace` and `exclude` directives ONLY apply when building the **main (top-level) module**. If library `A` uses `replace` to patch `B`, application `C` importing `A` completely ignores `A`'s `replace`!
+- **Gotcha (`+incompatible` suffix)**: Tagging `v2.0.0` on a legacy non-module repo (or forgetting `/v2` in `go.mod`) can produce `v2.0.0+incompatible` or fail `go get`. Always add `/v2` to `module ...` before tagging `v2.0.0`.
+- **Gotcha (Forgotten `go.work` masking `go.mod` bugs)**: If a local `go.work` supplies a newer sibling module version than `go.mod` lists, `go test` passes locally and breaks in CI. Run `GOWORK=off go test ./...` or `go work sync` before pushing.
 
 ## 🧠 Quick Quiz
 
-::code-wrapper{language="bash"}
-```bash
-# go.mod:
-#   module example.com/myapp
-#   require github.com/lib/pq v1.10.0
-#
-# go get github.com/lib/pq@latest  # v1.10.9 is latest
-# What does go.mod say now?
-```
-::
+Module `app` requires `libA v1.1.0` and `libB v1.0.0`:
+- `libA v1.1.0` requires `util v1.2.0`
+- `libB v1.0.0` requires `util v1.4.0`
+- Upstream `util` has published `v1.2.0`, `v1.4.0`, and `v1.6.0` on GitHub today.
+
+Without running `go get -u`, which version of `util` does Go compile into `app`?
+
 <details>
 <summary>Answer</summary>
 
-go.mod now says:
+**`util v1.4.0`**.
 
-::code-wrapper{language="text"}
-```text
-require github.com/lib/pq v1.10.9
-```
-::
-
-`go get @latest` updates the require directive to the latest version. `go.sum` is also updated with the v1.10.9 hash.
-
-But this is a **minor version upgrade** (v1.10.0 → v1.10.9) — within the same major version (v1), so no import path change is needed.
-
-If the latest were v2.0.0, the import path would need to change to `github.com/lib/pq/v2` — a breaking upgrade requiring code changes.
+Under **Minimal Version Selection (MVS)**, Go collects the minimum required version across the module graph (`max(v1.2.0, v1.4.0) = v1.4.0`) and **never** queries the registry for newer untargeted releases (`v1.6.0`). Builds tomorrow or next year compile the exact same `v1.4.0` without needing a separate version lockfile.
 
 </details>
 
 ## 📚 What's Next
 
-→ [22 — I/O, Files & the io Package](/go/22-io-and-files) — Reader/Writer composition, `io.Copy`, buffered I/O, and streaming patterns.
+→ [22 — I/O, Files & the io Package](/go/22-io-and-files) — `io.Reader`/`Writer` contracts, `io.Copy`, `bufio.Scanner` limits, `os.Root` path confinement, and file durability.

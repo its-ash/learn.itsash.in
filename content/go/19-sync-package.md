@@ -7,7 +7,9 @@ tags: ["sync", "package"]
 
 # 19 — sync Package
 
-**Practice goal** · Verify one initialization under concurrent callers.
+Channels shine when transferring ownership of data or orchestrating workflows, while the `sync` package rules when multiple goroutines must guard shared in-memory state with minimal overhead. High-throughput caches, connection pools, and lazy singletons rely on `sync` primitives to protect critical sections and recycle allocations without GC churn. Under the hood, Go's mutexes combine fast atomic compare-and-swap (CAS) paths with runtime semaphore parking (`futex` on Linux) so uncontended locks stay purely in user space.
+
+**Practice goal** · Guarantee single initialization across concurrent callers without race conditions.
 
 ## Quick prediction
 
@@ -22,387 +24,217 @@ var once sync.Once; once.Do(func(){}); once.Do(func(){fmt.Print(1)})
 <details>
 <summary>Check your reasoning</summary>
 
-Prints nothing. The first call consumes the only execution.
+Prints nothing. `sync.Once` tracks completion per `Once` instance, not per function pointer — the first `Do` marks the instance done, so every subsequent `Do` is a no-op.
 
 </details>
 
-Channels are for "communicate by sharing"; `sync` provides lower-level primitives when you need mutexes, coordination, and object reuse.
+## `sync.Mutex` vs `sync.RWMutex`
 
-## `sync.Mutex` and `sync.RWMutex` — Internals
+Go's `sync.Mutex` is **non-reentrant** (no goroutine ownership tracking — locking twice from the same goroutine deadlocks immediately). Embed or store it directly alongside the fields it guards:
 
 ::code-wrapper{language="go"}
 ```go
-// Mutex is a binary semaphore — only one goroutine in the critical section.
-// Internally it's an atomic int with a waiter queue (futex-based on Linux).
-// Go's Mutex is NOT reentrant — locking twice from the same goroutine deadlocks.
-
 type Counter struct {
-	mu    sync.Mutex
-	count int
+	mu sync.Mutex
+	n  int
 }
 
 func (c *Counter) Inc() {
 	c.mu.Lock()
-	defer c.mu.Unlock()  // ✅ always defer Unlock — runs even on panic
-	c.count++
-}
-
-func (c *Counter) Get() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.count
+	defer c.mu.Unlock() // safe even if critical section panics
+	c.n++
 }
 ```
 ::
 
+Choose between `Mutex` and `RWMutex` based on contention profile, not habit:
+
+| Primitive | Lock Cost | Best For | Pitfall |
+|---|---|---|---|
+| `sync.Mutex` | 1 atomic CAS (fast path) | Short critical sections, balanced reads/writes | Serializes concurrent readers |
+| `sync.RWMutex` | Atomic reader counter on every `RLock`/`RUnlock` | Read-heavy (>90% reads) + non-trivial read work | Cache-line bouncing across cores on tiny reads makes it slower than `Mutex` |
+
 ::code-wrapper{language="go"}
 ```go
-// ─── RWMutex — multiple readers OR one writer ───
-type Cache struct {
-	mu    sync.RWMutex
-	data  map[string]string
-}
-
-func (c *Cache) Get(key string) (string, bool) {
-	c.mu.RLock()         // ✅ multiple readers can hold RLock simultaneously
+func (c *Cache) Get(k string) (string, bool) {
+	c.mu.RLock()
 	defer c.mu.RUnlock()
-	val, ok := c.data[key]
-	return val, ok
-}
-
-func (c *Cache) Set(key, val string) {
-	c.mu.Lock()          // ✅ exclusive — blocks all readers and writers
-	defer c.mu.Unlock()
-	c.data[key] = val
-}
-
-// ┌──────────────────────────────────────────────────────────────────────┐
-// │ When to use RWMutex vs Mutex:                                        │
-// │   RWMutex: reads vastly outnumber writes AND the critical section     │
-// │            is non-trivial (the RLock overhead is higher than Mutex)  │
-// │   Mutex:   balanced read/write or short critical sections             │
-// │   RWMutex overhead: 2 atomic ops per RLock (vs 1 for Lock)            │
-// │   For write-heavy or short sections, Mutex is faster.                 │
-// └──────────────────────────────────────────────────────────────────────┘
-```
-::
-
-## `sync.WaitGroup` — The Race-Free Pattern
-
-::code-wrapper{language="go"}
-```go
-// ❌ ANTI-PATTERN: Add inside the goroutine — races with Wait
-func badWait() {
-	var wg sync.WaitGroup
-	for i := 0; i < 5; i++ {
-		go func() {
-			wg.Add(1)     // ❌ Wait may see counter=0 before Add runs
-			defer wg.Done()
-			work(i)
-		}()
-	}
-	wg.Wait()  // may return prematurely
-}
-
-// ✅ CORRECT: Add BEFORE starting the goroutine
-func goodWait() {
-	var wg sync.WaitGroup
-	for i := 0; i < 5; i++ {
-		wg.Add(1)       // ✅ Add before go — Wait won't see 0 prematurely
-		go func(i int) {
-			defer wg.Done()
-			work(i)
-		}(i)
-	}
-	wg.Wait()  // blocks until all 5 call Done
-}
-
-// ✅ Batch Add — add all at once, then start goroutines
-func batchAdd() {
-	var wg sync.WaitGroup
-	items := make([]int, 100)
-	wg.Add(len(items))  // add all upfront
-	for i := range items {
-		go func(i int) {
-			defer wg.Done()
-			work(i)
-		}(i)
-	}
-	wg.Wait()
+	v, ok := c.data[k]
+	return v, ok
 }
 ```
 ::
 
-## `sync.Once` — Lazy Initialization
+## `sync.WaitGroup` — Race-Free Goroutine Joins
+
+**❌ Naive Beginner Pattern (Races with `Wait`)**
 
 ::code-wrapper{language="go"}
 ```go
-// Once.Do runs the function exactly once across ALL goroutines.
-// Subsequent calls (even concurrent) skip it. The canonical lazy singleton.
-
-type Database struct {
-	conn *sql.DB
+var wg sync.WaitGroup
+for i := range 5 {
+	go func() {
+		wg.Add(1) // ❌ Wait() can run and see counter == 0 before this executes!
+		defer wg.Done()
+		work(i)
+	}()
 }
+wg.Wait()
+```
+::
 
-var (
-	dbOnce sync.Once
-	db     *Database
-)
+**✅ Pro Fix (`wg.Go` in Go 1.25+, or `Add` Before `go`)**
 
-func GetDB() *Database {
-	dbOnce.Do(func() {
-		// This runs exactly once, even if 100 goroutines call GetDB simultaneously.
-		conn, err := sql.Open("postgres", os.Getenv("DSN"))
-		if err != nil {
-			panic(fmt.Sprintf("database init: %v", err))
-		}
-		db = &Database{conn: conn}
+::code-wrapper{language="go"}
+```go
+var wg sync.WaitGroup
+for i := range 5 {
+	wg.Go(func() { // Go 1.25+: calls Add(1) synchronously, then Done() via defer
+		work(i)
 	})
-	return db
+}
+wg.Wait()
+```
+::
+
+**Why**: Calling `wg.Add(1)` on the parent goroutine *before* spawning ensures the internal atomic counter is strictly positive when `wg.Wait()` executes; Go 1.25's `wg.Go` encapsulates both `Add(1)` and `defer Done()` so mismatched counts are impossible.
+
+## `sync.Once`, `OnceValue`, and `OnceValues`
+
+Instead of package-level globals paired with boilerplate `sync.Once`, Go 1.21+ provides `sync.OnceValue` and `sync.OnceValues` for type-safe lazy initialization with error propagation:
+
+::code-wrapper{language="go"}
+```go
+var loadDB = sync.OnceValues(func() (*sql.DB, error) {
+	return sql.Open("pgx", os.Getenv("DATABASE_URL"))
+})
+
+func GetDB() (*sql.DB, error) {
+	return loadDB() // runs once; caches and replays (*sql.DB, error) to all callers
 }
 ```
 ::
 
-::code-wrapper{language="go"}
-```go
-// ─── Once with error handling ───
-// Once.Do doesn't support return values. For init that can fail, use a
-// separate variable:
-var (
-	initOnce sync.Once
-	initErr  error
-)
+Why it works: an atomic fast-path flag checks completion in ~1 ns after initialization, while slow-path callers block on an internal mutex until the first execution finishes.
 
-func InitConfig() error {
-	initOnce.Do(func() {
-		initErr = loadConfig()
-	})
-	return initErr  // returns the error from the first call (all callers see same)
-}
-```
-::
+## `sync.Cond` — Condition Waiting
 
-## `sync.Cond` — Condition Variables
+Use `sync.Cond` when goroutines must sleep until an arbitrary shared predicate becomes true (especially with `Broadcast` waking multiple waiters at once):
 
 ::code-wrapper{language="go"}
 ```go
-// Cond is for "wait until a condition is true." Less common than channels
-// but useful for bounded-buffer / producer-consumer patterns.
-
-type Queue struct {
-	mu    sync.Mutex
-	cond  *sync.Cond
-	items []int
-}
-
-func NewQueue() *Queue {
-	q := &Queue{}
-	q.cond = sync.NewCond(&q.mu)  // Cond is bound to a Mutex
-	return q
-}
-
-func (q *Queue) Put(item int) {
-	q.mu.Lock()
-	q.items = append(q.items, item)
-	q.cond.Signal()  // wake ONE waiting consumer
-	q.mu.Unlock()
-}
-
-func (q *Queue) Get() int {
+func (q *Queue) Pop() Item {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-
-	// ⚠️ MUST loop — spurious wakeups can occur
-	for len(q.items) == 0 {
-		q.cond.Wait()  // atomically: unlock mu, block, re-lock on wake
+	for len(q.items) == 0 { // MUST use `for`, never `if`!
+		q.cond.Wait() // atomically unlocks q.mu, parks, and re-locks on wake
 	}
-	item := q.items[0]
+	it := q.items[0]
 	q.items = q.items[1:]
-	return item
+	return it
 }
 ```
 ::
 
-::code-wrapper{language="go"}
-```go
-// ─── Broadcast vs Signal ───
-// Signal: wake ONE waiter (use when one item is added)
-// Broadcast: wake ALL waiters (use when the condition changes for everyone)
-```
-::
+Always re-check the predicate in a `for` loop: another goroutine can steal the item between `Signal()` and `Wait()` re-acquiring `q.mu`.
 
-## `sync.Pool` — Object Reuse to Reduce GC Pressure
+## `sync.Pool` — Temporary Allocation Recycling
+
+`sync.Pool` caches short-lived scratch objects (like `*bytes.Buffer`) per `P` (logical processor) to slash heap allocations and GC pressure on hot paths:
 
 ::code-wrapper{language="go"}
 ```go
-// Pool reuses objects to reduce allocations. Get returns a pooled object
-// (or calls New if pool is empty); Put returns it for reuse.
-// ⚠️ Pooled objects can be reclaimed at ANY time (between GC cycles) —
-// don't store state you need to persist. Reset objects before Put.
+var bufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
-var bufPool = sync.Pool{
-	New: func() any {
-		return new(bytes.Buffer)
-	},
-}
-
-func processRequest(data []byte) string {
-	buf := bufPool.Get().(*bytes.Buffer)
+func render(src []byte) string {
+	b := bufPool.Get().(*bytes.Buffer)
+	b.Reset() // always clear dirty state!
 	defer func() {
-		buf.Reset()           // ⚠️ reset before returning to pool
-		bufPool.Put(buf)
+		if b.Cap() <= 64<<10 { bufPool.Put(b) } // drop oversized buffers
 	}()
-
-	buf.Write(data)
-	return buf.String()
+	b.Write(src)
+	return b.String()
 }
 ```
 ::
 
-::code-wrapper{language="go"}
-```go
-// ─── When sync.Pool helps ───
-//   - Short-lived, allocation-heavy objects (buffers, temp structs)
-//   - High-frequency allocation (thousands per second)
-//   - The object is the same size/shape each time
-//
-// ─── When it doesn't ───
-//   - Long-lived objects (pool reclaims them between GCs)
-//   - Objects that grow (a buffer that grew to 1MB stays 1MB — memory leak)
-//   - Low-frequency allocation (pool overhead > allocation cost)
-```
-::
+Cap pooled capacities (e.g., `<= 64 KiB`): if one spike grows a buffer to 50 MB and you return it to `sync.Pool`, that 50 MB backing array stays pinned in memory across requests.
 
-## `sync.Map` — Concurrent Map (Use Sparingly)
+## `sync.Map` vs Generic `RWMutex` Map
+
+`sync.Map` is specialized for two narrow workloads: write-once/read-many caches and disjoint key sets across many cores. For general use, a generic `RWMutex` wrapper wins on type safety and balanced write throughput:
 
 ::code-wrapper{language="go"}
 ```go
-// sync.Map is safe for concurrent use without a mutex.
-// Optimized for write-rarely/read-many (caches with few updates).
-// Uses `any` (no generics — must type-assert on Load).
-
-func syncMapDemo() {
-	var m sync.Map
-	m.Store("key", "value")
-
-	v, ok := m.Load("key")  // v is any — must assert: v.(string)
-	if ok {
-		fmt.Println(v.(string))
-	}
-
-	// LoadOrStore — atomic "get or set":
-	actual, loaded := m.LoadOrStore("key", "default")
-	// loaded=false if newly stored, true if existing value returned
-
-	m.Delete("key")
-
-	m.Range(func(k, v any) bool {
-		fmt.Println(k, v)
-		return true  // continue iteration
-	})
-}
-```
-::
-
-::code-wrapper{language="go"}
-```go
-// ─── Generic concurrent map (usually better than sync.Map) ───
-type ConcurrentMap[K comparable, V any] struct {
+type SafeMap[K comparable, V any] struct {
 	mu sync.RWMutex
 	m  map[K]V
 }
 
-func (c *ConcurrentMap[K, V]) Get(key K) (V, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	v, ok := c.m[key]
-	return v, ok
+func (s *SafeMap[K, V]) Set(k K, v V) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[k] = v
 }
-
-func (c *ConcurrentMap[K, V]) Set(key K, val V) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.m[key] = val
-}
-// Type-safe, often faster than sync.Map for balanced read/write workloads.
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: always pair `Lock`/`Unlock` with `defer` — `mu.Lock(); defer mu.Unlock()` guarantees the unlock runs even on panic. A missing `Unlock` (early return) deadlocks all other goroutines.
-- **Idiom**: use `RWMutex` only when reads vastly outnumber writes and the critical section is non-trivial — the RWMutex has higher overhead than a Mutex (two atomic ops per RLock). For short sections or write-heavy workloads, a plain Mutex is faster.
-- **Idiom**: `wg.Add(n)` before `go f()`, not inside `f` — there's a race where `Wait` sees counter 0 before `Add` runs. `defer wg.Done()` inside `f` ensures it runs even on panic.
-- **Idiom**: use `sync.Once` for lazy initialization — runs exactly once across all goroutines, without double-checked locking boilerplate. The canonical singleton pattern.
-- **Idiom**: prefer a `map` + `RWMutex` over `sync.Map` for general concurrent maps — `sync.Map` is optimized for write-rarely/read-many (caches) and uses `any` (no type safety). A generic map + RWMutex is type-safe and often faster.
-- **Performance**: `sync.Pool` for short-lived allocation-heavy objects (buffers) — reset before Put, don't store long-lived state. Objects can be reclaimed between GC cycles.
+- **Idiom**: Prefer `wg.Go(fn)` (Go 1.25+) over manual `wg.Add(1)` / `defer wg.Done()` so early returns or panics can never leave a `WaitGroup` counter stranded.
+- **Idiom**: Use `sync.OnceValues` instead of raw `sync.Once` whenever lazy setup returns `(T, error)`.
+- **Performance**: Unlock a `Mutex` explicitly (instead of `defer`) only when significant non-critical I/O follows in the same function; otherwise `defer mu.Unlock()` has negligible cost (stack-inlined since Go 1.14).
+- **Performance**: Cap buffer sizes returned to `sync.Pool` (`b.Cap() <= maxCap`) to prevent rare large payloads from permanently inflating RSS memory.
+- **Safety**: Run `go vet ./...` and `go test -race ./...` in CI — `vet` flags copied locks at compile time and `-race` catches unsynchronized memory accesses at runtime.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Copying a Mutex/WaitGroup/Once is a bug**: these have internal state. `go vet` catches this ("assignment copies lock value"). Pass by pointer, never by value.
-- **Mutex is not reentrant**: locking twice from the same goroutine deadlocks (Go's Mutex has no concept of "owner").
-- **Forgetting `Unlock`**: a `Lock` without `Unlock` (early return) deadlocks. Use `defer`.
-- **`RWMutex` can starve writers**: if readers continuously hold `RLock`, a writer may wait indefinitely (Go has anti-starvation, but be aware). For write-heavy, use Mutex.
-- **`WaitGroup.Add` inside the goroutine is a race**: `go func() { wg.Add(1); ... }()` — `Wait` may see counter 0. `Add` before `go`.
-- **`Once.Do` blocks concurrent callers**: the first call runs `f`; other callers block until it completes. If `f` is slow, all concurrent `Do` calls wait.
-- **`sync.Pool` objects can be reclaimed**: between GC cycles, pooled objects may be freed. Don't store state you need to persist. Reset before Put.
-- **`sync.Map` is not generic**: uses `any` — type-assert on `Load`. For type safety, use `map` + `RWMutex`.
-- **`Cond.Wait` must be called with the mutex locked**: `Wait` unlocks, waits, re-locks. Calling without the lock is a runtime error.
-- **`Cond` spurious wakeups**: `Wait` can wake without `Signal`/`Broadcast`. Always loop: `for !condition { cond.Wait() }`.
+- **Gotcha (Copying a lock by value)**: `Mutex`, `RWMutex`, `WaitGroup`, `Once`, and `Cond` contain internal pointers/counters and `noCopy` sentinels. Passing a struct containing one by value duplicates the lock state and breaks mutual exclusion! Always use pointer receivers (`func (c *Counter)`).
+- **Gotcha (Recursive `RLock` deadlock)**: Calling `mu.RLock()` twice in the *same* goroutine deadlocks if another goroutine calls `mu.Lock()` in between! `RWMutex` blocks new `RLock` calls once a writer queues up (to prevent writer starvation), so the second `RLock` waits on the writer while the writer waits on the first `RLock`.
+- **Gotcha (`Once.Do` recursion deadlock)**: Calling `once.Do(g)` from inside `once.Do(f)` deadlocks forever because `Do` holds an internal mutex until `f` returns.
+- **Gotcha (`sync.Pool` eviction)**: The Go garbage collector clears `sync.Pool` items across GC cycles (using a two-cycle victim cache). Never store stateful resources like open sockets or DB connections that require deterministic `.Close()` calls in `sync.Pool`.
 
-## 🧠 Quick Quiz
+## 🔍 Spot the Bug
+
+Why does this struct occasionally corrupt `s.hits` under concurrent traffic even though `Record()` locks `s.mu`?
 
 ::code-wrapper{language="go"}
 ```go
-type S struct {
-	mu sync.Mutex
-	v  int
+type Stats struct {
+	mu   sync.Mutex
+	hits int
 }
 
-func f(s S) {  // ⚠️ s is passed BY VALUE
+func (s Stats) Record() {
 	s.mu.Lock()
-	s.v++
-	s.mu.Unlock()
-}
-
-func main() {
-	s := S{}
-	f(s)
+	defer s.mu.Unlock()
+	s.hits++
 }
 ```
 ::
 
-What does `go vet` report?
-::
 <details>
 <summary>Answer</summary>
 
-`go vet` reports:
+`Record()` has a **value receiver** (`s Stats`) instead of a pointer receiver (`s *Stats`)!
 
-::code-wrapper{language="text"}
-```text
-f passes lock by value: S contains sync.Mutex
-```
-::
+1. Every call copies `Stats`, locking a brand-new local `sync.Mutex` copy instead of a shared lock (`go vet` flags `Record passes lock by value: Stats`).
+2. `s.hits++` mutates the discarded copy, so the caller's `Stats.hits` stays `0` (or races if pointers are mixed elsewhere).
 
-Passing `S` by value copies the `sync.Mutex` — the copied mutex has its own (uninitialized) internal state. Locking the copy doesn't protect the original. This is a bug that `go vet` catches.
-
-The fix — pass by pointer:
+Fix with a pointer receiver:
 
 ::code-wrapper{language="go"}
 ```go
-func f(s *S) {
+func (s *Stats) Record() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.v++
+	s.hits++
 }
 ```
 ::
-
-**The lesson**: types containing `sync.Mutex`, `sync.WaitGroup`, `sync.Once`, etc. must be passed by pointer, never by value. `go vet` catches this automatically.
 
 </details>
 
 ## 📚 What's Next
 
-→ [20 — Context](/go/20-context) — cancellation trees, deadlines, request-scoped values, and the `cancel` leak.
+→ [20 — Context](/go/20-context) — cancellation trees, deadlines, request-scoped values, `WithoutCancel`, and `errgroup`.

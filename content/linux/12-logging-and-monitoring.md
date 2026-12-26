@@ -7,348 +7,198 @@ tags: ["logging", "monitoring"]
 
 # 12 — Logging & Monitoring
 
-**Practice goal** · Locate the last available boot before the current one.
+During a 3 AM outage, two kinds of telemetry separate root-cause clarity from blind rebooting: **structured event logs** (`systemd-journald`, kernel ring buffer, `/var/log`) telling you *what threw an error*, and **historical resource counters** (`vmstat`, `iostat`, `sar`, `atop`) telling you *which hardware resource saturated before the crash*. Pros configure persistent journals, size caps, safe log rotation, and historical collection *before* an incident ever happens — because telemetry enabled after a reboot cannot reconstruct the past.
+
+**Practice goal** · Query previous-boot logs and verify whether `journald` actually persists across reboots.
 
 ## Quick prediction
 
-What happens here, and why?
+A production VM mysteriously rebooted overnight. You SSH in and run this command to see what crashed right before the reboot — what surprise might await you?
 
 ::code-wrapper{language="bash"}
 ```bash
-journalctl -b -1 -n 5
+journalctl -b -1 -p err -n 20
 ```
 ::
 
 <details>
 <summary>Check your reasoning</summary>
 
-Selects the previous boot. Missing persistent journals can leave no records.
+`-b -1` queries the **previous boot**. However, if `/var/log/journal` does not exist and `Storage=auto` is left at its default on minimal cloud/distro images, `journald` stores logs purely in volatile RAM (`/run/log/journal`) — returning `Specifying boot ID or boot offset has no effect, no persistent journal was found` and wiping all pre-crash evidence!
 
 </details>
 
-Logs are how you know what's happening on your system. This chapter covers systemd-journald (the modern default), traditional syslog, `logrotate`, kernel logs, and real-time monitoring tools — through the lens of production diagnostics and post-incident forensics.
+## `journald` & `journalctl` Forensics
 
-## The Logging Landscape
-
-::code-wrapper{language="bash"}
-```bash
-┌────────────────────────────────────────────────┐
-│  Application / Service                          │
-│     ↓ (stdout/stderr → journald, or syslog API) │
-├────────────────────────────────────────────────┤
-│  journald (systemd)   ← /var/log/journal/       │
-│     ↓ (can forward to rsyslog)                  │
-├────────────────────────────────────────────────┤
-│  rsyslog (traditional) ← /var/log/*.log         │
-│     ↓ (can forward to remote)                   │
-├────────────────────────────────────────────────┤
-│  logrotate (rotates/archives old logs)          │
-└────────────────────────────────────────────────┘
-```
-::
-
-## `journalctl` — The Log Viewer
+`systemd-journald` indexes every log line with tamper-evident binary metadata (`_PID`, `_UID`, `_SYSTEMD_UNIT`, `_BOOT_ID`, syslog priority `0..7`), letting you slice gigabytes of logs in milliseconds without slow text regexes:
 
 ::code-wrapper{language="bash"}
 ```bash
-# Complex Implementation: targeted post-incident log analysis
-journalctl -b -p err                            # current boot, errors only
-journalctl -b -1 -p err                         # PREVIOUS boot, errors (after crash/reboot)
-journalctl --list-boots                         # all boots with timestamps
-journalctl -u nginx -f                          # follow nginx logs (like tail -f)
-journalctl --since "2026-09-10 10:00" --until "2026-09-10 12:00"
-journalctl -k                                    # kernel logs only (like dmesg)
-journalctl -p warning..err                      # priority range
-journalctl --vacuum-size=500M                    # keep logs under 500 MB
-journalctl -o json -u myapp                      # JSON output (for log shippers)
+journalctl -u nginx -f                           # live stream for one unit
+journalctl -b -p err..emerg                      # current boot, error (3) through emerg (0)
+journalctl -u myapp --since "20 min ago" -o json # structured JSON for jq / log shippers
+journalctl -k --since "1 hour ago"               # kernel messages only (persistent dmesg!)
 ```
 ::
 
-### Priority Levels
+### ❌ Naive vs ✅ Pro: Persistent & Bounded Journals
 
-| Code | Level |
-|---|---|
-| 0 | emerg |
-| 1 | alert |
-| 2 | crit |
-| 3 | err |
-| 4 | warning |
-| 5 | notice |
-| 6 | info |
-| 7 | debug |
-
-### Edge Case: journald Logs Are Lost on Reboot by Default
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: expect pre-crash logs to survive reboot
-# By default, logs are in /run/log/journal/ (RAM, volatile)
-# After a crash + reboot, pre-crash logs are GONE
-
-# PRODUCTION: make logs persistent
-sudo mkdir -p /var/log/journal
-sudo systemd-tmpfiles --create --prefix /var/log/journal
-sudo systemctl restart systemd-journald
-# Or set Storage=persistent in /etc/systemd/journald.conf
-```
-::
-
-## Traditional Syslog (`/var/log/`)
-
-| File | Contents |
-|---|---|
-| `/var/log/syslog` or `/var/log/messages` | General system log (Debian: `syslog`, RHEL: `messages`) |
-| `/var/log/auth.log` or `/var/log/secure` | Auth: logins, sudo, su (Debian: `auth.log`, RHEL: `secure`) |
-| `/var/log/kern.log` | Kernel messages |
-| `/var/log/cron` | Cron job execution |
-| `/var/log/wtmp` | Login records (binary — use `last`) |
-| `/var/log/btmp` | Failed login attempts (binary — use `lastb`) |
-
-### Edge Case: Auth Log Locations Differ by Distro
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: script hardcodes /var/log/auth.log
-# → fails on RHEL (which uses /var/log/secure)
-grep "Failed password" /var/log/auth.log
-
-# PRODUCTION: use journalctl (portable across distros)
-journalctl -u ssh -u sudo --since today
-# Or: journalctl _COMM=sudo
-```
-::
-
-### Reading Binary Logs
-
-::code-wrapper{language="bash"}
-```bash
-last                  # login history (from wtmp)
-last -n 20            # last 20 logins
-last reboot           # reboot history
-lastb                 # failed login attempts (from btmp)
-who                   # currently logged in (from utmp)
-w                     # who + what they're doing
-```
-::
-
-## `logrotate` — Manage Log Size
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: logrotate config for nginx
-# /etc/logrotate.d/nginx
-sudo tee /etc/logrotate.d/nginx <<'EOF'
-/var/log/nginx/*.log {
-    daily
-    rotate 14
-    missingok
-    compress
-    delaycompress
-    notifempty
-    create 640 www-data adm
-    sharedscripts
-    postrotate
-        systemctl reload nginx >/dev/null 2>&1 || true
-    endscript
-}
-EOF
-
-# Dry-run (debug) before relying on it:
-sudo logrotate -d /etc/logrotate.d/nginx    # shows what WOULD happen (no changes)
-sudo logrotate -f /etc/logrotate.d/nginx    # force rotation now
-```
-::
-
-### Caveat: `copytruncate` Loses Lines
-
-::code-wrapper{language="bash"}
-```bash
-# NAIVE: copytruncate for apps that hold the file open
-# copytruncate copies the log then truncates the original (app keeps writing to same fd)
-# BUT: lines written between copy and truncate are LOST
-copytruncate
-
-# PRODUCTION: use create + postrotate (app reopens the new file)
-create 640 www-data adm
-postrotate
-    systemctl reload nginx >/dev/null 2>&1 || true
-endscript
-```
-::
-
-## Kernel Logs — `dmesg`
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: kernel error diagnosis
-dmesg -T --level=err,warn         # with timestamps, errors + warnings only
-dmesg | grep -i "error\|fail"    # filter for errors
-journalctl -k -p err             # same, from journald (persists if journald is persistent)
-```
-::
-
-### Common `dmesg` Messages
-
-| Message | Meaning |
-|---|---|
-| `EXT4-fs error` | Filesystem corruption — check with `fsck` |
-| `Out of memory: Killed process` | OOM killer activated |
-| `segfault at ...` | A program crashed (bad memory access) |
-| `I/O error, dev sda` | Disk failing or bad sector |
-| `hung_task` | A process is stuck waiting for I/O |
-
-## Real-Time Monitoring
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: multi-tool diagnostic dashboard
-top -b -n 1 | head -20           # process snapshot
-vmstat 1 5                       # 5 samples, 1s apart (r=runnable, b=blocked, wa=I/O wait)
-iostat -x 1 3                    # disk I/O, 3 samples (%util, await)
-sar -u 1 3                       # CPU usage over time
-mpstat -P ALL 1                  # per-CPU
-iftop                             # per-connection bandwidth
-watch -n 1 'ss -tlnp | grep :80' # watch port 80 every 1s
-```
-::
-
-### `sar` — Historical Performance
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: post-incident "what was the load at 3 AM?"
-# sar data is only collected if sysstat is ENABLED — install before you need it
-sudo apt install sysstat
-sudo systemctl enable --now sysstat   # start data collection
-
-# Query historical data:
-sar -u -f /var/log/sysstat/sa10 -s 03:00:00 -e 03:30:00   # 10th of month, 3:00-3:30
-sar -r   # memory
-sar -d   # disk
-sar -n DEV  # network
-```
-::
-
-### Edge Case: `sar` Shows "No Data" If Not Enabled
-
-::code-wrapper{language="bash"}
-```bash
-# Installing sysstat isn't enough — you must enable data collection
-# NAIVE: apt install sysstat → sar shows "No data"
-# PRODUCTION:
-sudo systemctl enable --now sysstat
-# On Debian, also set ENABLED="true" in /etc/default/sysstat
-```
-::
-
-## `atop` — Historical Per-Process
-
-::code-wrapper{language="bash"}
-```bash
-# Complex Implementation: "what was running at time X?"
-# atop logs per-process snapshots to /var/log/atop/
-sudo apt install atop
-sudo systemctl enable --now atop
-# Replay:
-atop -r /var/log/atop/atop_20260910   # press t (forward), T (backward) to navigate
-```
-::
-
-## Writing Logs from Your Services
-
-systemd captures stdout/stderr automatically:
+Left unconfigured, a host either **loses logs on reboot** (volatile `/run/log/journal`) or **fills the root disk** over months of chatter. Fix both explicitly with a drop-in config:
 
 ::code-wrapper{language="ini"}
 ```ini
-[Service]
-StandardOutput=journal      # default
-StandardError=journal       # default
+# /etc/systemd/journald.conf.d/99-production.conf
+[Journal]
+Storage=persistent
+SystemMaxUse=1G
+SystemKeepFree=2G
+MaxRetentionSec=14day
 ```
 ::
 
+Apply immediately and reclaim excess disk space on the spot if `/var/log/journal` is already bloated:
+
 ::code-wrapper{language="bash"}
 ```bash
-# From shell:
-logger -t myapp "Starting up"                    # to syslog (user facility)
-logger -p local0.info "Info message"             # custom facility + priority
+sudo systemctl restart systemd-journald
+sudo journalctl --disk-usage
+sudo journalctl --vacuum-size=500M
 ```
 ::
 
-## Centralized Logging
+## Traditional `/var/log`, Distro Differences & Binary Login Logs
+
+Many apps (`nginx`, `postgresql`) and `rsyslog` write plain files under `/var/log`, while Linux tracks login sessions in binary accounting files:
+
+| Purpose | Debian / Ubuntu Path | RHEL / Rocky Path | Portable Query Tool |
+|---|---|---|---|
+| General system log | `/var/log/syslog` | `/var/log/messages` | `journalctl` |
+| Auth / `sudo` / SSH | `/var/log/auth.log` | `/var/log/secure` | `journalctl -u ssh -t sudo` |
+| Successful logins & reboots | `/var/log/wtmp` (binary) | `/var/log/wtmp` (binary) | `last -a -n 15` / `last reboot` |
+| Failed brute-force logins | `/var/log/btmp` (binary) | `/var/log/btmp` (binary) | `sudo lastb -a -n 15` |
+
+Never `cat` `/var/log/wtmp` or `btmp` (they corrupt your terminal with raw binary structs) — always read them via `last` and `lastb`.
+
+## `logrotate` — Preventing Disk Full Without Losing Lines
+
+`logrotate` runs daily via `logrotate.timer` to rotate, compress, and prune plain-text log files under `/etc/logrotate.d/*`.
+
+### ❌ Naive vs ✅ Pro: `copytruncate` Drops Log Lines Under Load
+
+When an app holds `/var/log/myapp/access.log` open, beginners reach for `copytruncate` — which copies the 2 GB file and then truncates the original in place. **Every log line written during the multi-second copy window is permanently wiped!**
 
 ::code-wrapper{language="bash"}
 ```bash
-# rsyslog forward to remote (TCP, reliable):
-# /etc/rsyslog.d/60-forward.conf
-*.*  @@logserver.example.com:514    # TCP (@@ = TCP, @ = UDP)
+# /etc/logrotate.d/myapp — ✅ PRO: atomic rename + create + signal daemon to reopen fd
+/var/log/myapp/*.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 appuser adm
+    sharedscripts
+    postrotate
+        systemctl kill -s USR1 myapp.service >/dev/null 2>&1 || true
+    endscript
+}
+```
+::
+
+Always dry-run new rules (`-d`) before forcing a real rotation:
+
+::code-wrapper{language="bash"}
+```bash
+sudo logrotate -d /etc/logrotate.d/myapp
+```
+::
+
+## Kernel Ring Buffer (`dmesg`)
+
+Hardware errors, filesystem corruption, TCP SYN flood cookies, segfaults, and **OOM kills** appear in the kernel ring buffer even when userspace logging daemons freeze:
+
+::code-wrapper{language="bash"}
+```bash
+sudo dmesg -T --level=err,crit,alert,emerg
+sudo dmesg -T | grep -iE 'oom|killed process|i/o error|ext4-fs error|segfault'
+```
+::
+
+> Watch out: `dmesg -T` human timestamps are calculated from current uptime and **drift slightly if the system suspended or adjusted NTP** — cross-check exact wall-clock incident timestamps with `journalctl -k`.
+
+## The 60-Second Live Triage (`vmstat` & `iostat`)
+
+When a server feels sluggish, run `vmstat 1 5` and `iostat -xz 1 3` — **always ignore sample #1**, which averages statistics since boot, and read samples #2 onward!
+
+::code-wrapper{language="bash"}
+```bash
+vmstat 1 5                       # skip line 1! Watch r (run queue), b (blocked I/O), si/so (swap), wa (I/O wait)
+iostat -xz 1 3                   # skip report 1! Watch r_await/w_await (ms latency) & %util
+```
+::
+
+| Metric Column | Healthy Baseline | Bottleneck Signature |
+|---|---|---|
+| `vmstat` `si` / `so` | `0` / `0` | Non-zero sustained `si`/`so` = active memory thrashing to swap! |
+| `vmstat` `wa` | `< 5%` | High `wa` (`> 20%`) + `b > 0` = CPUs stalled waiting on storage I/O |
+| `iostat` `r_await` / `w_await` | `< 2 ms` (NVMe), `< 10 ms` (SSD) | `> 25 ms` on SSD/NVMe = saturated disk queue or throttled cloud EBS IOPS |
+
+## Historical Black-Box Recorders (`sar` & `atop`)
+
+`top` only shows *right now*. To answer *"what saturated at 03:14 AM before the alert cleared?"*, install and **explicitly enable** `sysstat` (`sar`) or `atop` during base server provisioning:
+
+::code-wrapper{language="bash"}
+```bash
+# On Debian/Ubuntu, installing sysstat leaves collection DISABLED unless enabled!
+sudo sed -i 's/ENABLED="false"/ENABLED="true"/' /etc/default/sysstat
+sudo systemctl enable --now sysstat
+
+# Query today's CPU (-u), RAM (-r), or Disk (-d) between 03:00 and 03:30:
+sar -u -s 03:00:00 -e 03:30:00
 ```
 ::
 
 ## 💡 Tips & Tricks
 
-- **Idiom**: use `journalctl -u <service> -f` for live log tailing — the `-f` flag follows (like `tail -f`). Pair with `--since "10 min ago"` to skip old context.
-- **Idiom**: use `journalctl -b -p err` to find boot errors fast — `-b` limits to current boot, `-p err` shows errors and worse.
-- **Idiom**: use `journalctl --list-boots` + `journalctl -b -1` for previous-boot debugging — when a reboot happened, `-b -1` shows the last boot's logs.
-- **Idiom**: use `last` and `lastb` for login forensics — `last` shows who logged in (from `wtmp`); `lastb` shows failed attempts (from `btmp`).
-- **Idiom**: use `logrotate -d` to dry-run before relying on it — catches config errors without losing logs.
-- **Idiom**: install `sysstat` and enable it *before* you need it — `sar` data is only collected if `sysstat` is running. If you install it after an incident, there's no historical data.
-- **Debug**: use `atop` for historical "what was running at time X?" — replay with `atop -r /var/log/atop/atop_YYYYMMDD`.
-- **Debug**: use `iostat -x 1` and watch `%util` and `await` — `%util` near 100% = disk saturated. The most common cause of "the app is slow" is disk I/O, not CPU.
+- **Idiom**: Emit structured logs straight to `stdout`/`stderr` from your services instead of managing app-level file paths and custom rotation — `journald` captures, timestamps, rate-limits, and forwards them automatically.
+- **Idiom**: Inject deployment markers into system logs from deploy scripts via `logger -t deploy "Released v2.4.1 (commit a81f3c)"` so `journalctl` correlates error spikes with exact release timestamps.
+- **Debug**: Filter noisy `journalctl` output by executable binary (`journalctl /usr/sbin/sshd`) or exact PID (`journalctl _PID=4182`).
+- **Operations**: When forwarding `rsyslog` to a central collector over untrusted networks, use TLS (`gtls` driver) or an encrypted WireGuard mesh — classic TCP/UDP port 514 syslog transmits log payloads in cleartext.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **journald logs are lost on reboot by default**: if `/var/log/journal/` doesn't exist, logs are in `/run/log/journal/` (RAM, volatile). Create `/var/log/journal/` or set `Storage=persistent` in `journald.conf`.
-- **`dmesg` is cleared on reboot**: the kernel ring buffer is in RAM. For persistent kernel logs, rely on `journalctl -k`.
-- **`logrotate` with `copytruncate` loses lines**: lines written between the copy and truncate are lost. Prefer `create` + `postrotate` (app reopens the new file).
-- **`/var/log` can fill up**: if logs aren't rotated or journald isn't size-limited, `/var/log` fills up. Set `SystemMaxUse=` in `journald.conf` and configure `logrotate`.
-- **`sar` data is only collected if `sysstat` is enabled**: installing isn't enough — you must enable data collection. If you forget, `sar` shows "No data."
-- **Auth log locations differ by distro**: Debian/Ubuntu uses `/var/log/auth.log`; RHEL/Rocky uses `/var/log/secure`. Use `journalctl -u ssh` for portability.
-- **Remote syslog can leak sensitive data**: syslog is plain text over the network (unless you use TLS). Use TLS (`rsyslog` supports it) or a VPN for log forwarding.
-- **High-frequency logging can overwhelm journald**: journald rate-limits by default. If a service logs thousands of lines/sec, you may see "Suppressed X messages."
+- **First line of `vmstat` / `iostat` is a lie for live incidents**: Sample 1 reports the cumulative average **since the machine booted** months ago, hiding a 100% spike happening right now! Always run `vmstat 1 5` and read lines 2–5.
+- **`journald` rate-limiting drops bursts (`Suppressed N messages`)**: By default (`RateLimitIntervalSec=30s`, `RateLimitBurst=10000`), a chatty debug loop causes `journald` to drop subsequent lines from that service for 30 seconds — hiding the stack trace that follows! Fix the log spam or tune `LogRateLimitBurst=` per unit.
+- **`iostat %util=100%` misleads on NVMe & RAID**: `%util` only measures whether *at least one* I/O request was in flight; modern NVMe drives serve 64+ parallel queues simultaneously! Judge NVMe saturation by latency (`r_await`/`w_await`) and queue depth (`aqu-sz`), not `%util` alone.
+- **`delaycompress` required with `postrotate` reload**: In `logrotate`, always pair `compress` with `delaycompress` so `gzip` doesn't compress `.log.1` while worker threads are still finishing writes right after receiving `USR1`/`HUP`.
 
-## 🧠 Spot the Bug
+## 🔍 Spot the Bug
 
-An admin sets up a web app as a systemd service. Logs are visible via `journalctl -u myapp`. They want logs in a file too, so they add to the unit:
+During a latency spike, an engineer runs `vmstat` once, sees `0` swap activity and `96%` idle CPU, and declares the host completely healthy:
 
-::code-wrapper{language="ini"}
-```ini
-[Service]
-ExecStart=/usr/bin/node /opt/myapp/server.js >> /var/log/myapp.log 2>&1
+::code-wrapper{language="bash"}
+```bash
+vmstat
+# procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+#  r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+#  1  0 524288 184320  41200 612400    0    0    12    18  240  410  3  1 96  0  0
 ```
 ::
 
-After restart, `journalctl -u myapp` shows nothing, and `/var/log/myapp.log` is owned by root. What went wrong?
+Why can this single `vmstat` output completely miss a 100% CPU or swap meltdown happening right now?
 
 <details>
 <summary>Answer</summary>
 
-Two issues:
+Running `vmstat` with no interval (or reading line 1 of `vmstat 1`) prints **boot-to-present averages**! If the server was idle for 90 days and hit 100% CPU + heavy swapping 2 minutes ago, the 90-day average still rounds to `96% id` and `0 si/so`.
 
-1. **The `>>` redirect consumed stdout/stderr.** systemd captures stdout/stderr and sends them to journald. By redirecting `>> /var/log/myapp.log 2>&1`, nothing goes to stdout (it all goes to the file), so journald gets nothing.
+Always sample over live 1-second intervals and **discard the first row**:
 
-2. **The file is owned by root.** The `>>` redirect is performed by the shell systemd spawns (running as root or the specified user). If the app runs as `appuser` but the redirect created the file as root, the app can't write to it later.
-
-**Better approach — use systemd's built-in redirection:**
-
-::code-wrapper{language="ini"}
-```ini
-[Service]
-ExecStart=/usr/bin/node /opt/myapp/server.js
-StandardOutput=journal
-StandardError=journal
-# Also append to a file:
-StandardOutput=append:/var/log/myapp.log
+::code-wrapper{language="bash"}
+```bash
+vmstat 1 4
 ```
 ::
 
-Or use `tee` to split the stream:
-
-::code-wrapper{language="ini"}
-```ini
-[Service]
-ExecStart=/bin/sh -c '/usr/bin/node /opt/myapp/server.js 2>&1 | tee -a /var/log/myapp.log'
-```
-::
-
-But the cleanest production approach is to let journald handle logging and use `journalctl -u myapp -f` for live viewing, `journalctl -u myapp --since today -o cat > /var/log/myapp.log` for export.
 </details>

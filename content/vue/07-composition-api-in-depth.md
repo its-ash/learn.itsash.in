@@ -7,6 +7,8 @@ tags: ["composition", "api", "in", "depth"]
 
 # 07 — Composition API In Depth
 
+As components grow, grouping code by options (`data`, `methods`, `watch`) scatters a single feature across hundreds of lines, while Vue 2 mixins hide where properties come from and collide on names. The Composition API solves this by letting you extract reactive state, watchers, and lifecycle teardown into plain TypeScript functions (*composables*). Under the hood, `<script setup>` compiles your top-level bindings directly into an `effectScope`-bound `setup()` closure so every watcher and `onScopeDispose` hook cleans up automatically when the component unmounts.
+
 **Practice goal** · Copy a ref value without linking future updates.
 
 ## Quick prediction
@@ -22,352 +24,191 @@ const a = ref(1); const b = ref(a); b.value++; console.log(a.value)
 <details>
 <summary>Check your reasoning</summary>
 
-Prints 2. Ref returns an existing ref unchanged. Copy its value for independent state.
+Prints `2`. Calling `ref()` on an existing `Ref` is idempotent—it returns the exact same `Ref` reference unchanged (`a === b`). To create an independent copy of the current value, unwrap it first: `const b = ref(a.value)` or `ref(toValue(a))`.
 
 </details>
 
-## setup() vs script setup — Compilation Difference
+## `<script setup>` vs Raw `setup()` — What the Compiler Generates
 
-::code-wrapper{language="vue" filename="SetupFunction.vue"}
-```vue
-<script>
-import { ref, computed, onMounted } from 'vue'
+`<script setup>` is compile-time syntactic sugar that eliminates manual `return` boilerplate and unlocks better TypeScript inference and smaller bundle output.
 
-// ── setup() function form: the original Composition API ──
-// Runs BEFORE the component is created (before data(), before created hook).
-// Must explicitly return everything the template needs.
-// `this` is NOT available — no access to component instance.
-export default {
-  props: { userId: Number },
-  setup(props) {
-    // props is reactive here — use props.userId, not this.userId
-    const count = ref(0)
-    const doubled = computed(() => count.value * 2)
+| Feature | Raw `setup(props, ctx)` | `<script setup lang="ts">` |
+|---|---|---|
+| **Template exposure** | Must manually return an object of every binding | Compiler auto-exposes top-level bindings and imports |
+| **Props & Emits** | Runtime object declarations (`props: { ... }`) | Zero-runtime type macros (`defineProps<T>()`, `defineEmits<T>()`) |
+| **Public instance** | Open by default (parent template ref sees all returned keys) | Closed by default (must opt in via `defineExpose()`) |
+| **Top-level `await`** | Must mark `async setup()` manually | Automatically compiles into an async `setup()` for `<Suspense>` |
 
-    function increment() { count.value++ }
+::code-wrapper{language="html" filename="CounterCard.vue"}
+```html
+<script setup lang="ts">
+import { ref, computed } from 'vue'
 
-    onMounted(() => {
-      console.log('mounted, count is', count.value)
-    })
-
-    // ── Must return an object — template accesses these as top-level ──
-    // Anything not returned is invisible to the template.
-    return { count, doubled, increment }
-  }
-}
-</script>
-
-<template>
-  <button @click="increment">{{ count }} ({{ doubled }})</button>
-</template>
-```
-::
-
-::code-wrapper{language="vue" filename="ScriptSetup.vue"}
-```vue
-<script setup>
-import { ref, computed, onMounted } from 'vue'
-
-// ── <script setup> is syntactic sugar over setup() ──
-// The compiler auto-returns all top-level bindings to the template.
-// defineProps/defineEmits are compiler macros (not real imports).
-const props = defineProps<{ userId: number }>()
-
+const { step = 1 } = defineProps<{ step?: number }>()
 const count = ref(0)
 const doubled = computed(() => count.value * 2)
-
-function increment() { count.value++ }
-
-onMounted(() => console.log('mounted'))
-
-// No return needed — count, doubled, increment are auto-exposed.
-// Only things explicitly imported remain private if not used in template.
+const inc = () => { count.value += step }
 </script>
-
 <template>
-  <button @click="increment">{{ count }} ({{ doubled }})</button>
+  <button @click="inc">{{ count }} ({{ doubled }})</button>
 </template>
 ```
 ::
 
-## Composable — useFetch with Race Condition Prevention
+In Vue 3.5+, destructuring `defineProps` (`const { step = 1 } = ...`) is reactive at compile time: the compiler rewrites reads of `step` inside closures and effects to `props.step` automatically.
+
+## Flexible Composable Inputs with `MaybeRefOrGetter` & `toValue`
+
+A great composable works seamlessly whether the caller passes a static string (`'/api/users'`), a `ref(url)`, or a reactive getter (`() => '/api/users/' + props.id`). Vue 3.3+ `toValue()` normalizes all three inside reactive effects, and Vue 3.5+ `onWatcherCleanup()` aborts stale in-flight requests to prevent out-of-order race conditions.
+
+**❌ Naive Composable — Only Accepts Static Strings & Races on Fast Changes**
+
+::code-wrapper{language="typescript" filename="useFetchBad.ts"}
+```typescript
+export function useFetchBad(url: string) {
+  const data = ref(null)
+  fetch(url).then((r) => r.json()).then((d) => { data.value = d })
+  return { data }
+}
+```
+::
+
+**✅ Pro Fix — Reactive `MaybeRefOrGetter` Input + `AbortController` Cleanup**
 
 ::code-wrapper{language="typescript" filename="useFetch.ts"}
 ```typescript
-import { ref, watchEffect, isRef, toValue, type MaybeRefOrGetter } from 'vue'
+import { shallowRef, ref, watchEffect, toValue, onWatcherCleanup, type MaybeRefOrGetter } from 'vue'
 
-// ── Production-grade useFetch: handles race conditions, abort, SSR ──
-// Accepts ref, getter, or plain string as URL source.
-
-interface FetchState<T> {
-  data: Ref<T | null>
-  error: Ref<Error | null>
-  loading: Ref<boolean>
-}
-
-export function useFetch<T>(
-  source: MaybeRefOrGetter<string>,
-  options?: RequestInit
-): FetchState<T> {
-  const data = ref<T | null>(null) as Ref<T | null>
-  const error = ref<Error | null>(null)
-  const loading = ref(false)
-
-  // watchEffect auto-tracks any reactive source read via toValue()
-  watchEffect(async (onCleanup) => {
-    const url = toValue(source)  // unwrap ref/getter/plain
-    if (!url) return
-
-    const controller = new AbortController()
-    loading.value = true
-    error.value = null
-
-    // ── Race condition prevention: abort previous fetch on URL change ──
-    onCleanup(() => controller.abort())
-
+export function useFetch<T>(urlSource: MaybeRefOrGetter<string>) {
+  const data = shallowRef<T | null>(null)
+  const pending = ref(false)
+  watchEffect(async () => {
+    const ctrl = new AbortController()
+    onWatcherCleanup(() => ctrl.abort())
+    pending.value = true
     try {
-      const res = await fetch(url, { ...options, signal: controller.signal })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      data.value = await res.json() as T
-    } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return
-      error.value = e as Error
+      const res = await fetch(toValue(urlSource), { signal: ctrl.signal })
+      data.value = (await res.json()) as T
     } finally {
-      loading.value = false
+      if (!ctrl.signal.aborted) pending.value = false
     }
   })
-
-  return { data, error, loading }
+  return { data, pending }
 }
 ```
 ::
 
-## Shared State — Module-Scoped Singleton
+**Why**: Reading `toValue(urlSource)` synchronously before the first `await` registers the underlying ref or prop getter with `watchEffect`. When the URL changes, `onWatcherCleanup` immediately aborts the previous `fetch`, guaranteeing a slow old response never overwrites a fast new response.
 
-::code-wrapper{language="typescript" filename="useSharedCounter.ts"}
-```typescript
-import { ref, computed, readonly, type Ref } from 'vue'
+## Scope-Safe Teardown (`effectScope` & `onScopeDispose`)
 
-// ── Module-scoped ref = singleton shared across ALL importers ──
-// The ref is created ONCE at module evaluation, not per composable call.
-// Every component that calls useSharedCounter() gets the same ref.
-
-const count = ref(0)  // module scope — ONE instance for the whole app
-const doubled = computed(() => count.value * 2)
-
-export function useSharedCounter() {
-  function increment() { count.value++ }
-  function decrement() { count.value-- }
-  function reset() { count.value = 0 }
-
-  return {
-    count: readonly(count),  // expose read-only — prevent external mutation
-    doubled: readonly(doubled),
-    increment,
-    decrement,
-    reset,
-  }
-}
-
-// ── Why this works: ────────────────────────────────────
-// ES modules are singletons — the module body runs once.
-// `count` lives in module scope, shared by all callers.
-// This is a lightweight alternative to Pinia for simple global state.
-// For complex state (multiple stores, devtools, persistence), use Pinia.
-
-// ── ⚠️ SSR caveat: ──────────────────────────────────────
-// On the server, module state is shared across ALL requests.
-// Request A's count leaks into Request B — a security/correctness bug.
-// Fix: use Pinia (request-scoped stores) or reset module state in server entry.
-```
-::
-
-## Effect Scope Cleanup — Composable Teardown
+Unlike `onUnmounted` (which requires an active component instance), `onScopeDispose` attaches cleanup to the enclosing `EffectScope`—meaning your composable works identically inside a component, a Pinia setup store, or a standalone unit test wrapped in `effectScope()`.
 
 ::code-wrapper{language="typescript" filename="useEventListener.ts"}
 ```typescript
-import { onScopeDispose, ref, type Ref } from 'vue'
+import { onScopeDispose, toValue, type MaybeRefOrGetter } from 'vue'
 
-// ── onScopeDispose: runs cleanup when the hosting scope stops ──
-// In a component, the scope stops on unmount.
-// In a composable called from setup(), the scope is the component's scope.
-// This replaces manual onUnmounted cleanup for composables.
-
-export function useEventListener(
-  target: EventTarget | Ref<EventTarget>,
-  event: string,
-  handler: (e: Event) => void
+export function useEventListener<K extends keyof WindowEventMap>(
+  target: MaybeRefOrGetter<Window>,
+  event: K,
+  handler: (e: WindowEventMap[K]) => void
 ) {
-  // Get the target — handle both raw EventTarget and Ref<EventTarget>
   const el = toValue(target)
-
   el.addEventListener(event, handler)
-
-  // ── Cleanup registered declaratively — runs on scope dispose ──
-  // No need to return a cleanup function or call onUnmounted manually.
-  onScopeDispose(() => {
-    el.removeEventListener(event, handler)
-  })
+  onScopeDispose(() => el.removeEventListener(event, handler))
 }
-
-// ── Usage in a component: ──────────────────────────────
-// setup() creates a scope; onScopeDispose callbacks fire on unmount.
-// const { x, y } = useMouse()  // internally calls useEventListener
-// Component unmounts → scope disposes → event listeners removed automatically.
 ```
 ::
 
-::code-wrapper{language="typescript" filename="useMouse.ts"}
+To run or test composables outside any component tree and dispose every watcher and listener in one call:
+
+::code-wrapper{language="typescript" filename="standalone-scope.ts"}
 ```typescript
-import { ref, onScopeDispose } from 'vue'
-
-export function useMouse() {
-  const x = ref(0)
-  const y = ref(0)
-
-  function handler(e: MouseEvent) {
-    x.value = e.clientX
-    y.value = e.clientY
-  }
-
-  window.addEventListener('mousemove', handler)
-
-  // ── Declarative cleanup — fires when the hosting component unmounts ──
-  onScopeDispose(() => {
-    window.removeEventListener('mousemove', handler)
-  })
-
-  return { x, y }
-}
-
-// ── Manual scope (outside component): ──────────────────
 import { effectScope } from 'vue'
 
 const scope = effectScope()
-scope.run(() => {
-  const { x, y } = useMouse()
-  // listeners are active
-})
-scope.stop()  // stops the scope → onScopeDispose fires → listeners removed
+scope.run(() => useEventListener(window, 'resize', () => console.log('resized')))
+scope.stop() // disposes all watchers and runs every onScopeDispose callback
 ```
 ::
 
-## Async Setup — Suspense Integration
+## Per-Call vs Module-Scoped State (and the SSR Trap)
 
-::code-wrapper{language="vue" filename="AsyncDataLoader.vue"}
-```vue
-<script setup>
+Declaring a `ref` *outside* the composable function turns it into a module-level singleton shared across all callers. While handy in client-only SPAs, module-scoped state is dangerous in SSR (Nuxt / Node servers) because one Node process serves thousands of users concurrently.
+
+::code-wrapper{language="typescript" filename="state-scoping.ts"}
+```typescript
 import { ref } from 'vue'
 
-// ── async setup() with top-level await ──
-// Requires a <Suspense> boundary in the parent.
-// While awaiting, the parent shows the fallback slot.
+const globalToast = ref<string | null>(null) // ⚠️ Module singleton: shared across ALL callers!
 
-const data = ref(null)
+export function useToast() {
+  const localDraft = ref('') // ✅ Call-scoped: fresh ref per component instance
+  return { globalToast, localDraft }
+}
+```
+::
 
-// Top-level await pauses setup() — the component doesn't render until resolved.
-// Parent: <Suspense><AsyncDataLoader /><template #fallback>Loading…</template></Suspense>
-const res = await fetch('/api/initial-data')
-data.value = await res.json()
+For global state in SSR apps, always use Pinia or `provide`/`inject` anchored to `createApp()`, which isolates state per HTTP request.
+
+## Async `<script setup>` & Watcher Registration Order
+
+Using top-level `await` inside `<script setup>` turns the component into an async dependency that requires a `<Suspense>` ancestor. Crucially, Vue pauses and loses the synchronous current-instance context *after* the first `await` statement.
+
+**❌ Broken — Registering Hooks or Watchers After `await`**
+
+::code-wrapper{language="html" filename="AsyncBad.vue"}
+```html
+<script setup lang="ts">
+import { onUnmounted } from 'vue'
+const user = await fetch('/api/me').then((r) => r.json())
+onUnmounted(() => console.log('cleanup')) // ❌ Fails: active instance lost after await!
 </script>
-
-<template>
-  <div>{{ data }}</div>
-</template>
 ```
 ::
 
-::code-wrapper{language="typescript" filename="async-caveat.ts"}
-```typescript
-// ── Async setup caveats: ────────────────────────────────
-// 1. Top-level await in <script setup> makes the component async.
-//    It MUST be wrapped in <Suspense> or it throws.
-// 2. Watchers and lifecycle hooks registered BEFORE the await
-//    still fire, but after the await they may not if the component
-//    is unmounted while still awaiting.
-// 3. Error handling: use <Suspense> with error boundary, or
-//    onErrorCaptured in the parent.
-// 4. For most cases, prefer useFetch() composable (non-blocking)
-//    over async setup — it's more flexible and doesn't require Suspense.
+**✅ Pro Fix — Register Hooks Synchronously Before Any `await`**
+
+::code-wrapper{language="html" filename="AsyncGood.vue"}
+```html
+<script setup lang="ts">
+import { onUnmounted } from 'vue'
+onUnmounted(() => console.log('cleanup')) // ✅ Bound before setup suspends
+const user = await fetch('/api/me').then((r) => r.json())
+</script>
 ```
 ::
+
+**Why**: Vue tracks the active component via a single-threaded global pointer during synchronous `setup()` execution. Once `await` yields to the microtask queue, another component may begin mounting and overwrite that pointer, leaving post-`await` hooks orphaned.
 
 ## 💡 Tips & Tricks
 
-::code-wrapper{language="typescript" filename="tips.ts"}
-```typescript
-// ── 1. Composable naming convention: useXxx ──
-// Enables auto-import in some setups, signals "this is a composable."
-
-// ── 2. Always return refs, not values, from composables ──
-// ✅ return { count: readonly(count) }  — stays reactive in consumer
-// ❌ return { count: count.value }       — snapshot, not reactive
-
-// ── 3. Accept MaybeRefOrGetter for flexibility ──
-function useTimer(duration: MaybeRefOrGetter<number>) {
-  const ms = toValue(duration)  // unwrap at call site, not definition
-  // Caller can pass: ref(5000), () => store.timeout, or 5000
-}
-
-// ── 4. Use shallowRef for large data inside composables ──
-// Avoids deep reactivity proxy overhead for big arrays/objects.
-
-// ── 5. Composables can use provide/inject internally ──
-// Pattern: parent calls provideX(), descendants call useX() which injects.
-// Decouples creation from consumption — clean DI.
-```
-::
+- **Idiom**: Always return plain objects containing `ref`s (`return { x, y }`) from composables rather than `reactive({ x, y })`. Callers can destructure `{ x, y } = useMouse()` without breaking reactivity, whereas destructuring `reactive()` detaches primitives.
+- **Performance**: Use `shallowRef` inside data-fetching composables (`const data = shallowRef<User[]>([])`). API payloads rarely need deep property-level Proxy wrapping, saving thousands of proxy allocations on large JSON arrays.
+- **Safety**: Wrap internal mutable state in `readonly()` before returning it from a composable (`return { count: readonly(count), increment }`) so consumers cannot mutate state behind the composable's back.
+- **Vue 3.5+**: When watching a destructured prop from `defineProps()`, pass a getter (`watch(() => step, ...)`), never the bare identifier (`watch(step, ...)` passes a plain number value).
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="typescript" filename="edge-cases.ts"}
-```typescript
-// ── 1. Module-scoped refs leak state on SSR ──
-// Server: module state persists across requests → data leak.
-// Fix: reset on server entry, or use Pinia (request-scoped).
+- **Gotcha — `ref(existingRef)` Shares Identity**: Passing a `Ref` into `ref()` does **not** clone it. Both variables point to the same underlying `.value`. Clone explicitly with `ref(structuredClone(toRaw(a.value)))` or `ref(a.value)` for primitives.
+- **Security — SSR Cross-Request State Pollution**: Any `const user = ref(null)` declared at module top-level in an SSR app persists across HTTP requests, leaking User A's session data to User B. Keep composable state inside the exported function or inside Pinia.
+- **Trap — Calling Composables Inside Event Handlers**: Calling `useFetch()` or `useMouse()` inside an `@click` callback runs outside `setup()`'s `EffectScope`. Any watchers created inside will never auto-dispose, leaking memory until page reload.
+- **Gotcha — Async Setup Requires `<Suspense>`**: Adding a single top-level `await` to `<script setup>` without a `<Suspense>` boundary higher in the tree causes Vue to render a blank comment node and emit a runtime warning.
 
-// ── 2. onScopeDispose only works inside an active scope ──
-// Calling onScopeDispose outside setup() or effectScope.run() throws.
-// Don't call composables in setTimeout/callbacks — call in setup().
+## 🔍 Spot the Bug
 
-// ── 3. <script setup> is closed — no this, no $emit, no $parent ──
-// Everything is top-level. Use defineExpose for parent access via refs.
-// For programmatic navigation: import useRouter/useRoute, not this.$router.
+Why does this composable leak a `mousemove` listener every time a component mounts and unmounts, and fail completely when tested inside `effectScope()`?
 
-// ── 4. setup() runs before created/data — no access to Options API state ──
-// Can't read this.$options, this.$data in setup(). Use Composition API only.
-
-// ── 5. async <script setup> requires <Suspense> ──
-// Without <Suspense>, the component throws and the app crashes.
-// Non-async alternatives: useFetch() in onMounted, watchEffect, etc.
-
-// ── 6. Composable cleanup with onUnmounted vs onScopeDispose ──
-// onScopeDispose: works in composables AND effectScope (more general).
-// onUnmounted: only fires on component unmount (component-only).
-// Prefer onScopeDispose in composable implementations.
-```
-::
-
-## 🧠 Spot the Bug
-
-A composable's event listener is never removed, causing a memory leak.
-
-::code-wrapper{language="typescript" filename="LeakBug.ts"}
+::code-wrapper{language="typescript" filename="useCursorBug.ts"}
 ```typescript
 import { ref, onMounted } from 'vue'
 
-export function useMouse() {
+export function useCursor() {
   const x = ref(0)
-  const y = ref(0)
-
   onMounted(() => {
-    window.addEventListener('mousemove', (e) => {
-      x.value = e.clientX
-      y.value = e.clientY
-    })
+    window.addEventListener('mousemove', (e) => { x.value = e.clientX })
   })
-
-  return { x, y }
+  return { x }
 }
 ```
 ::
@@ -375,31 +216,26 @@ export function useMouse() {
 <details>
 <summary>Answer</summary>
 
-The event listener is added but never removed. When the component unmounts, the listener persists, holding references to the component's `x` and `y` refs, preventing garbage collection.
+Two bugs:
+1. It passes an anonymous arrow function to `addEventListener` and never removes it, leaking the closure (and `x`) forever after unmount.
+2. Relying on `onMounted` prevents the composable from working outside a component lifecycle (such as inside a standalone `effectScope` or Pinia store).
 
-**Fix** — register cleanup via `onScopeDispose`:
+**Fix** — store a named handler reference, guard `window` for SSR, and clean up via `onScopeDispose`:
 
-::code-wrapper{language="typescript" filename="LeakFixed.ts"}
+::code-wrapper{language="typescript"}
 ```typescript
 import { ref, onScopeDispose } from 'vue'
 
-export function useMouse() {
+export function useCursor() {
   const x = ref(0)
-  const y = ref(0)
-
-  function handler(e: MouseEvent) {
-    x.value = e.clientX
-    y.value = e.clientY
+  const onMove = (e: MouseEvent) => { x.value = e.clientX }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('mousemove', onMove)
+    onScopeDispose(() => window.removeEventListener('mousemove', onMove))
   }
-
-  window.addEventListener('mousemove', handler)
-  onScopeDispose(() => window.removeEventListener('mousemove', handler))
-
-  return { x, y }
+  return { x }
 }
 ```
 ::
-
-**The lesson**: every external resource (event listener, timer, WebSocket, subscription) registered in a composable must have a cleanup handler via `onScopeDispose`. Without it, the resource leaks past the component's lifetime.
 
 </details>

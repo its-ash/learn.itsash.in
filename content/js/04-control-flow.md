@@ -7,7 +7,9 @@ tags: ["control", "flow"]
 
 # 04 — Control Flow Internals: Truthiness, Switch Fall-Through & Loop Optimizations
 
-**Practice goal** · Keep false and remove only nullish entries.
+Control flow decides which paths execute, how collections are traversed, and whether failures recover cleanly or leak half-finished state. In JavaScript, bugs in conditionals and loops rarely come from syntax—they come from truthiness discarding valid `0`s, `switch` cases falling through silently, `for...in` walking inherited prototype keys, or a `return` inside `finally` swallowing a critical exception. Pros picture control flow as **explicit state transitions**: narrow conditions cleanly at the top with guard clauses, pick the exact iteration protocol for the data structure, and keep `finally` strictly for side-effect cleanup.
+
+**Practice goal** · Keep `0` and `false` while filtering out only `null` and `undefined`.
 
 ## Quick prediction
 
@@ -22,7 +24,7 @@ for (const id of [0, null, 2]) if (id != null) console.log(id)
 <details>
 <summary>Check your reasoning</summary>
 
-Keeps 0 and 2. A truthiness check would discard zero.
+Logs `0` and `2`. Checking `if (id)` would accidentally discard user/item ID `0` because `0` is falsy, whereas `id != null` rejects only `null` and `undefined`.
 
 </details>
 
@@ -31,496 +33,231 @@ Keeps 0 and 2. A truthiness check would discard zero.
 
 ::code-wrapper{language="javascript"}
 ```javascript
-[0, null, false, undefined].filter(value => value != null)
+const clean = [0, null, false, undefined].filter((v) => v != null);
+console.log(clean); // [0, false]
 ```
 ::
 
-The result contains zero and false. This intentional loose comparison handles both nullish values.
+Both `0` and `false` survive intact—unlike `.filter(Boolean)`, which strips every falsy value (`0`, `false`, `""`, `NaN`, `null`, `undefined`).
 
 </details>
 
-## Truthiness: The `ToBoolean` Coercion
+## Truthiness & Guard Clauses
+
+Every `if (...)`, `while (...)`, and ternary condition passes its expression through the internal `ToBoolean` operation. Only 8 values are falsy (`false`, `0`, `-0`, `0n`, `""`, `null`, `undefined`, `NaN`); **every object, including `[]`, `{}`, and `new Boolean(false)`, is truthy**:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── 8 falsy values (everything else is truthy) ──
-// false, 0, -0, 0n (BigInt zero), "", null, undefined, NaN
-
-// ── Truthy values that surprise developers from other languages ──
-if ([]) console.log("empty array is truthy");   // prints! (Python: falsy)
-if ({}) console.log("empty object is truthy");   // prints! (Python: falsy)
-if ("0") console.log("string '0' is truthy");    // prints! (non-empty string)
-if ("false") console.log("string 'false' is truthy");  // prints! (non-empty string)
-if (Infinity) console.log("Infinity is truthy");  // prints!
-if (-1) console.log("negative numbers are truthy");  // prints! (only 0/-0 are falsy)
-
-// ── Truthiness check via !! (double negation) ──
-const isTruthy = (val) => !!val;
-console.log(isTruthy(0));    // false
-console.log(isTruthy(""));   // false
-console.log(isTruthy([]));   // true (empty array is truthy!)
-console.log(isTruthy(null)); // false
-
-// ── Anti-pattern: checking length on a possibly-null array ──
-// ❌ if (arr && arr.length > 0) — works but verbose
-// ✅ if (arr?.length > 0) — optional chaining + length truthiness
-// ✅ if (arr?.length) — even cleaner (length 0 is falsy, >0 is truthy)
+if ([]) console.log('empty array is truthy!');     // runs!
+if ('false') console.log('non-empty string runs'); // runs!
 ```
 ::
 
-## `switch`: Strict Equality and Fall-Through
+Instead of nesting 4 levels of `if / else`, pros flatten functions with **early-return guard clauses** so the happy path stays unindented:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── switch uses STRICT equality (===) — no coercion ──
-switch ("1") {
-    case 1: console.log("number 1"); break;   // NOT matched (string !== number)
-    case "1": console.log("string '1'"); break;  // matched (===)
+function chargeOrder(order) {
+  if (!order?.items?.length) return { ok: false, reason: 'empty_cart' };
+  if (order.totalCents <= 0) return { ok: false, reason: 'invalid_total' };
+  return processPayment(order);
 }
-// Output: string '1'
 ```
 ::
 
+## `switch` Fall-Through vs `O(1)` Dispatch Tables
+
+`switch` compares its expression against each `case` using **strict equality (`===`)**, but its C heritage carries a sharp hazard: once a case matches, execution **falls straight through subsequent cases** until it hits `break`, `return`, or `throw`.
+
+**❌ Naive Beginner Snippet — Missing `break` Causing Silent Fall-Through**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Fall-through: without `break`, execution continues to the next case ──
-switch (2) {
-    case 1: console.log("one");
-    // falls through (no break)
-    case 2: console.log("two");
-    // falls through (no break)
-    case 3: console.log("three");
-    break;  // stops here
-    case 4: console.log("four");  // skipped
+function labelStatus(code) {
+  let label = 'Unknown';
+  switch (code) {
+    case 200: label = 'OK';        // missing break! falls into case 500
+    case 500: label = 'Server Error'; break;
+  }
+  return label;
 }
-// Output: two, three
+console.log(labelStatus(200)); // "Server Error"
 ```
 ::
 
+**✅ Pro Fix — Frozen Object / `Map` Lookup Table**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Intentional fall-through (grouping cases) ──
-function getDayType(day) {
-    switch (day) {
-        case "Saturday":
-        case "Sunday":      // both fall through to the same body
-            return "weekend";
-        case "Monday":
-        case "Tuesday":
-        case "Wednesday":
-        case "Thursday":
-        case "Friday":
-            return "weekday";
-        default:
-            return "invalid";
-    }
-}
-// This is the ONE acceptable use of fall-through (empty case bodies grouped together)
+const STATUS_LABELS = Object.freeze({
+  200: 'OK',
+  201: 'Created',
+  404: 'Not Found',
+  500: 'Server Error',
+});
+const labelStatus = (code) => STATUS_LABELS[code] ?? 'Unknown';
 ```
 ::
 
+**Why it works**: Object and `Map` lookups give direct `O(1)` key dispatch, cannot fall through by mistake, and double as inspectable data structures. Reserve `switch` for intentionally stacked cases (e.g., `case 'Sat': case 'Sun': return 'weekend';`) and always return directly from each branch.
+
+## Choosing the Right Loop: `for`, `for...of`, and `for...in`
+
+JavaScript's loop constructs target fundamentally different protocols:
+
+| Loop Construct | Iterates Over | Supports `break` / `await`? | Best Use Case |
+|----------------|---------------|-----------------------------|---------------|
+| `for (let i = 0; ...)` | Numeric indices | Yes | Hot numeric/array loops, backwards traversal, stride > 1. |
+| `for (const v of iter)` | `[Symbol.iterator]` **values** | Yes | Arrays, strings (full Unicode code points!), `Map`, `Set`, generators. |
+| `for (const k of Object.keys(o))` | Own enumerable string keys | Yes | Iterating plain objects safely without prototype leakage. |
+| `for (const k in obj)` | **All** enumerable string keys + prototype chain | Yes | Legacy object inspection only (must guard with `Object.hasOwn`). |
+
+**❌ Naive Beginner Snippet — `for...in` on an Array or Unfiltered Object**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Anti-pattern: accidental fall-through (forgetting break) ──
-// ❌ DANGEROUS — missing break causes unintended fall-through
-function getStatus(code) {
-    switch (code) {
-        case 200: return "OK";     // has return — no fall-through (return exits)
-        case 404: console.log("not found");  // no break, no return — FALLS THROUGH!
-        case 500: return "error";  // 404 falls through to here → returns "error"!
-    }
+const scores = [10, 20];
+for (const i in scores) {
+  console.log(i + 1); // "01", "11"! i is a STRING key, plus prototype keys leak in
 }
-getStatus(404);  // "error" (logs "not found", then falls through to return "error")
 ```
 ::
 
-## Anti-Pattern: `switch` vs Object Lookup
+**✅ Pro Fix — `for...of` (with `.entries()` When Index Is Needed)**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ❌ NAIVE — switch is verbose, fall-through-prone, hard to maintain
-function getHttpStatus(code) {
-    switch (code) {
-        case 200: return "OK";
-        case 201: return "Created";
-        case 400: return "Bad Request";
-        case 401: return "Unauthorized";
-        case 404: return "Not Found";
-        case 500: return "Internal Server Error";
-        default: return "Unknown";
-    }
+const scores = [10, 20];
+for (const [i, score] of scores.entries()) {
+  console.log(i + 1, score); // 1 10, then 2 20 — real numbers, zero prototype pollution
 }
-
-// ✅ CORRECT — object lookup is cleaner, no fall-through risk, easy to extend
-const HTTP_STATUS = {
-    200: "OK",
-    201: "Created",
-    400: "Bad Request",
-    401: "Unauthorized",
-    404: "Not Found",
-    500: "Internal Server Error",
-};
-const getHttpStatus2 = (code) => HTTP_STATUS[code] ?? "Unknown";
-// Object lookup: O(1) property access vs switch's sequential comparison
-// Also: easy to serialize, iterate, or generate from data
 ```
 ::
 
+**Why it works**: `for...in` walks enumerable property names (always strings) up the entire prototype chain, whereas `for...of` invokes the Array iterator directly, which V8 optimizes heavily without touching inherited keys.
+
+## `try` / `catch` / `finally` & the `finally` Override Trap
+
+A `finally` block is guaranteed to execute before control leaves the `try`/`catch` region—even if `try` or `catch` executes a `return`, `break`, `continue`, or `throw`. That guarantee creates a critical rule: **never `return` or unguardedly `throw` inside `finally`**, because doing so silently discards the pending return value or exception!
+
+**❌ Naive Beginner Snippet — `return` in `finally` Swallowing an Exception**
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Object lookup with function values (dispatch table / strategy pattern) ──
-const handlers = {
-    create: (data) => api.post("/items", data),
-    update: (id, data) => api.put(`/items/${id}`, data),
-    delete: (id) => api.delete(`/items/${id}`),
-    default: () => { throw new Error("unknown action"); },
-};
-function dispatch(action, ...args) {
-    const handler = handlers[action] ?? handlers.default;
-    return handler(...args);
+function parseConfig(raw) {
+  try {
+    return JSON.parse(raw); // throws SyntaxError on bad JSON
+  } finally {
+    return {}; // BUG: cancels the SyntaxError and returns {}!
+  }
 }
-// dispatch("create", { name: "Alice" }) → calls handlers.create(...)
 ```
 ::
 
-## Loops: Engine Optimization and Iteration Patterns
+**✅ Pro Fix — Keep `finally` Strictly for Cleanup Side Effects**
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── for: classic C-style loop (fastest for arrays) ──
-const arr = [1, 2, 3, 4, 5];
-for (let i = 0, len = arr.length; i < len; i++) {
-    console.log(arr[i]);
+async function fetchWithSpinner(url, ui) {
+  ui.loading = true;
+  try {
+    const res = await fetch(url);
+    return await res.json();
+  } finally {
+    ui.loading = false; // side-effect cleanup only; errors and returns propagate intact
+  }
 }
-// ⚠️ Cache arr.length in the init (len) — avoids re-reading .length each iteration
-// (Modern engines optimize this, but the pattern is still a good habit for hot loops)
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── for...of: iterates ITERABLES (arrays, strings, Maps, Sets, generators) ──
-for (const item of arr) { console.log(item); }
-for (const [index, value] of arr.entries()) { console.log(index, value); }
-for (const char of "hello") { console.log(char); }  // h e l l o
-for (const [key, val] of new Map([["a", 1], ["b", 2]])) { console.log(key, val); }
+**Why it works**: In the ECMAScript completion-record model, a normal completion of `finally` restores the saved abrupt completion (`return` or `throw`) from `try`/`catch`, whereas an abrupt completion (`return`/`throw`) inside `finally` replaces it completely.
 
-// ── for...in: iterates ENUMERABLE STRING KEYS (objects, including inherited) ──
-const obj = { a: 1, b: 2 };
-for (const key in obj) { console.log(key, obj[key]); }  // "a 1" "b 2"
-// ⚠️ for...in iterates PROTOTYPE CHAIN too:
-const child = Object.create({ inherited: 3 });
-child.own = 4;
-for (const key in child) {
-    console.log(key);
-    // "own" (own property)
-    // "inherited" (from prototype!) — usually NOT wanted
-}
-// ✅ Filter with hasOwnProperty:
-for (const key in child) {
-    if (Object.hasOwn(child, key)) {  // only own properties
-        console.log(key);
-    }
-}
-// ⚠️ for...in on arrays: iterates INDICES (strings), not values, and includes prototype additions
-for (const i in [10, 20, 30]) { console.log(i, typeof i); }  // "0 string" "1 string" "2 string"
-// Never use for...in on arrays — use for, for...of, or forEach
-```
-::
+## Production Pattern: Retry Loop with Exponential Backoff & Jitter
+
+Real network calls fail transiently. Combining a bounded `for` loop, `try`/`catch`, and exponential backoff with random jitter prevents retry storms ("thundering herds") from knocking over recovering servers:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── while / do...while ──
-let i = 0;
-while (i < 3) { console.log(i++); }  // 0 1 2 (check before body)
-let j = 0;
-do { console.log(j++); } while (j < 3);  // 0 1 2 (check after body — runs at least once)
-
-// ── Labeled break/continue (for nested loops) ──
-outer: for (let i = 0; i < 3; i++) {
-    inner: for (let j = 0; j < 3; j++) {
-        if (i === 1 && j === 1) break outer;  // break out of BOTH loops
-        console.log(i, j);
-    }
-}
-// (0,0) (0,1) (0,2) (1,0) — breaks outer when (1,1)
-```
-::
-
-## `try` / `catch` / `finally`: The `finally` Trap
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── finally ALWAYS runs — even after return, break, continue, or throw ──
-function example() {
+async function retry(fn, maxAttempts = 4, baseMs = 200) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-        return "try";       // value is captured, but NOT returned yet
-    } catch (e) {
-        return "catch";
-    } finally {
-        console.log("finally runs before return");  // runs BEFORE return completes
-        // if finally has its own return, it OVERRIDES try's return:
-        // return "finally";  // ← uncomment to override "try" return
+      return await fn(attempt);
+    } catch (err) {
+      if (attempt === maxAttempts) throw err;
+      const backoff = baseMs * 2 ** (attempt - 1);
+      const jitter = backoff * (0.8 + Math.random() * 0.4); // +/- 20% spread
+      await new Promise((r) => setTimeout(r, jitter));
     }
+  }
 }
-console.log(example());  // logs "finally runs before return", then returns "try"
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── finally overrides try's return ──
-function override() {
-    try {
-        return "try";
-    } finally {
-        return "finally";  // overrides try's return value!
-    }
-}
-console.log(override());  // "finally" (try's "try" is discarded)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── finally runs even after throw ──
-function withThrow() {
-    try {
-        throw new Error("boom");
-    } catch (e) {
-        return "caught";  // value captured
-    } finally {
-        console.log("cleanup");  // runs before return completes
-    }
-}
-console.log(withThrow());  // logs "cleanup", returns "caught"
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Anti-pattern: finally that throws swallows the original error ──
-function badFinally() {
-    try {
-        throw new Error("original error");
-    } finally {
-        throw new Error("finally error");  // OVERRIDES the original error!
-        // The caller sees "finally error", not "original error" — hard to debug
-    }
-}
-// badFinally();  // throws "finally error" (original error lost)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Optional catch binding (ES2019) — omit the error variable ──
-try {
-    JSON.parse(invalidJson);
-} catch {  // no (e) needed if you don't use the error
-    console.log("invalid JSON, ignoring");
-}
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── try/catch with await (ES2019) ──
-async function safeFetch(url) {
-    try {
-        const response = await fetch(url);
-        return await response.json();
-    } catch (error) {
-        if (error instanceof TypeError) {
-            console.log("network error");
-        }
-        throw error;  // re-throw
-    } finally {
-        console.log("cleanup");  // runs after try/catch, even with await
-    }
-}
-```
-::
-
-## Production Pattern: Retry with Exponential Backoff
-
-::code-wrapper{language="javascript"}
-```javascript
-async function retry(fn, { maxAttempts = 5, baseDelay = 1000, maxDelay = 30000 } = {}) {
-    let attempt = 0;
-    while (true) {
-        try {
-            return await fn(attempt);  // pass attempt number to the function
-        } catch (error) {
-            attempt++;
-            if (attempt >= maxAttempts) throw error;  // give up
-
-            // Exponential backoff with jitter (prevent thundering herd):
-            const delay = Math.min(baseDelay * 2 ** attempt, maxDelay);
-            const jitter = Math.random() * delay * 0.1;  // ±10% jitter
-            console.warn(`attempt ${attempt} failed, retrying in ${Math.round(delay + jitter)}ms`);
-
-            await new Promise(r => setTimeout(r, delay + jitter));
-        }
-    }
-}
-
-// Usage:
-// const data = await retry(() => fetch("/api/data").then(r => r.json()), {
-//     maxAttempts: 3,
-//     baseDelay: 500,
-// });
 ```
 ::
 
 ## 💡 Tips & Tricks
 
+- **Async Safety**: Never use `arr.forEach(async (x) => ...)` when order or completion matters—`forEach` fires every async callback without awaiting its returned Promise! Use `for (const x of arr) { await work(x); }` for sequential execution or `await Promise.all(arr.map(work))` for concurrency.
+- **Clarity**: Exit nested search loops cleanly by extracting a small helper function and using `return`, or use a labeled `break outer;`:
+
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `continue` in a for loop skips to the increment ──
-for (let i = 0; i < 10; i++) {
-    if (i % 2 === 0) continue;  // skip even numbers
-    console.log(i);  // 1 3 5 7 9
-}
-
-// ── `break` in a for...of exits the loop ──
-for (const item of items) {
-    if (item === "stop") break;  // exit the loop
-    console.log(item);
+outer: for (const row of grid) {
+  for (const cell of row) if (cell === target) break outer;
 }
 ```
 ::
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── Find first match with for...of (no .find() needed) ──
-function findFirst(arr, predicate) {
-    for (const item of arr) {
-        if (predicate(item)) return item;  // return exits the loop
-    }
-    return undefined;
-}
-```
-::
+- **Idiom**: Omit the catch parameter (`catch { ... }`, ES2019+) when falling back cleanly and you genuinely do not inspect the error object, signaling intent to both readers and linters.
+- **Security**: Use a `Map` (or `Object.hasOwn(handlers, action)`) before invoking a dynamic dispatch table from user input—otherwise an action string of `"toString"` or `"constructor"` resolves to `Object.prototype` methods!
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── Early return from a loop (cleaner than a flag variable) ──
-function contains(arr, target) {
-    for (const item of arr) {
-        if (item === target) return true;  // early exit
-    }
-    return false;
-}
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── while(true) with break for polling ──
-while (true) {
-    const result = await checkCondition();
-    if (result.done) break;
-    await sleep(1000);
-}
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── Object lookup for O(1) dispatch (vs switch's O(n)) ──
-const operations = {
-    add: (a, b) => a + b,
-    sub: (a, b) => a - b,
-    mul: (a, b) => a * b,
-    div: (a, b) => a / b,
-};
-function calculate(op, a, b) {
-    if (!(op in operations)) throw new Error(`unknown op: ${op}`);
-    return operations[op](a, b);  // O(1) lookup
-}
+const run = (op, x) => (Object.hasOwn(OPS, op) ? OPS[op](x) : null);
 ```
 ::
 
 ## ⚠️ Edge Cases & Gotchas
 
-::code-wrapper{language="javascript"}
-```javascript
-// ── `if ([])` is truthy (empty array is an object → truthy) ──
-if ([]) console.log("runs");  // prints!  ([] is truthy, not falsy)
-if ({} && "false") console.log("runs");  // prints! ("false" is a non-empty string → truthy)
-
-// ── `switch` without `break` falls through silently ──
-// ESLint rule `no-fallthrough` catches this, but it's a runtime bug if missed.
-```
-::
+- **Lexical Declarations Inside `switch` Share One Block**: All `case` clauses live inside a single `switch { ... }` block, so declaring `const x` in two cases throws a `SyntaxError: Identifier 'x' has already been declared`. Wrap case bodies that declare variables in `{ ... }` braces:
 
 ::code-wrapper{language="javascript"}
 ```javascript
-// ── `for...in` iterates string keys (not values), includes prototype ──
-Array.prototype.extra = "oops";
-for (const i in [1, 2, 3]) { console.log(i); }
-// "0", "1", "2", "extra" — prototype property leaked in!
-// Use for...of for arrays (iterates values, not keys, and ignores prototype).
-
-// ── `finally` with return overrides try's return ──
-function f() { try { return 1; } finally { return 2; } }
-console.log(f());  // 2 (finally's return wins — the try's return value is lost)
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── `break` in a nested loop only exits the inner loop ──
-for (let i = 0; i < 3; i++) {
-    for (let j = 0; j < 3; j++) {
-        if (j === 1) break;  // only breaks inner loop (outer continues)
-    }
-}
-// Use labeled break: `break outerLabel;` to exit multiple levels.
-```
-::
-
-::code-wrapper{language="javascript"}
-```javascript
-// ── `continue` in a while loop (must update counter BEFORE continue) ──
-let i = 0;
-while (i < 5) {
-    i++;  // ⚠️ MUST increment BEFORE continue, or infinite loop
-    if (i === 3) continue;  // skip 3
-    console.log(i);  // 1 2 4 5
+switch (type) {
+  case 'a': { const msg = 'alpha'; break; }
+  case 'b': { const msg = 'beta'; break; } // safe: separate block scopes
 }
 ```
 ::
+
+- **`continue` Inside `while` Loops**: In a `for` loop, `continue` still runs the header increment (`i++`). In a `while (i < n)` loop, placing `continue` *before* `i++` creates an instant infinite loop!
+- **Mutating an Array During `for...of`**: Calling `.splice()` or `.shift()` on the same array you are iterating over shifts upcoming elements backward, causing the iterator to skip the element immediately following the removed item. Filter into a new array or iterate backward from `arr.length - 1` down to `0`.
+- **`for...of` Splits Astral Emoji Cleanly, Classic `for` Splits Surrogates**: Iterating `'🚀a'` with `for (let i = 0; i < s.length; i++)` yields two broken UTF-16 halves for `'🚀'`, whereas `for (const ch of '🚀a')` yields `'🚀'` then `'a'`.
 
 ## 🧠 Quick Quiz
 
-What does this return?
+What does `run()` log and return?
 
 ::code-wrapper{language="javascript"}
 ```javascript
-function test() {
+function run() {
+  const out = [];
+  for (let i = 0; i < 3; i++) {
     try {
-        throw "error1";
-    } catch (e) {
-        throw "error2";
+      if (i === 1) continue;
+      out.push(`try:${i}`);
     } finally {
-        return "finally";
+      out.push(`fin:${i}`);
     }
+  }
+  return out;
 }
-test();
 ```
 ::
 
 <details>
 <summary>Answer</summary>
 
-`"finally"`
+Returns `['try:0', 'fin:0', 'fin:1', 'try:2', 'fin:2']`.
 
-Even though the `catch` block throws `"error2"`, the `finally` block runs regardless — and `finally` has its own `return "finally"`, which **overrides the thrown error**. The function returns `"finally"` without throwing.
-
-If `finally` didn't have a `return`, `"error2"` would propagate to the caller. But `finally`'s `return` swallows any pending `throw` from `try` or `catch`.
-
-**The lesson**: `finally` with `return` is dangerous — it swallows errors from both `try` and `catch`. Never `return` from `finally` unless you intentionally want to override all exit paths.
+Even when `i === 1` triggers `continue` (skipping `out.push('try:1')`), the `finally` block **always executes** before control jumps to the next loop iteration, pushing `'fin:1'`. `finally` intercepts every exit from `try`—including `return`, `throw`, `break`, and `continue`.
 
 </details>
