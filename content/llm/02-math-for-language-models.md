@@ -11,6 +11,9 @@ You implement a two-layer net. Training loss prints `nan` on step 3. The weights
 
 **Practice goal** · Rewrite an unstable softmax + log loss so it stays finite on logits `[1000, 1001, 999]`, and check that the probabilities still sum to 1.
 
+::request-flow{steps="Features/Linear map/Logits/Probabilities" actions="Multiply,Score,Normalize" notes="Represent one token with three features. Keep the feature dimension last so batches use the same operation.|Multiply a row of width 3 by a matrix with 3 rows and 2 columns. Each column describes one candidate.|Two scores such as 2 and 1 can be negative or exceed one. Only their difference matters to softmax.|Subtract the maximum before exponentiating. Dividing by the sum gives about 73% and 27% here."}
+::
+
 ## Quick prediction
 
 What does this print, and why is the second line a trap?

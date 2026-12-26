@@ -11,12 +11,18 @@ order: 16
 
 Start with one request. Follow it through a growing system and decide where to spend your next hour of engineering time. Each lesson gives you a design decision, a flow to trace, numbers to check and a failure to explain.
 
+## Follow an order through the system
+
+NGINX picks an application server. That server routes the order by its ID. A primary database accepts the write before its replica receives a copy. Use the controls below to pause between these decisions.
+
 ::network-lab
 ::
 
 **Try the network** · Write two orders, then read the newest one. Copy one log entry at a time and repeat the read. Select any node to inspect it. Solid arrows carry requests, dashed arrows copy committed changes, and the highlighted path shows the last operation. The response returns along the request path.
 
 Each shard holds a different set of orders. Its replica holds a second copy of that set. The simulation pauses asynchronous replication so you can see the gap. Real shards can advance independently.
+
+Trace the [load balancer](/architecture/17-load-balancing), inspect [replication](/architecture/23-replication-vs-clustering), then design [checkout](/architecture/82-e-commerce-checkout). In each diagram, select a node to see its job. Follow the main path before exploring the side branch.
 
 ::architecture-browser
 ## How to Use This Course

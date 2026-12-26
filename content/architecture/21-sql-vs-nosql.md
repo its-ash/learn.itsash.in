@@ -9,7 +9,7 @@ tags: ["database architecture", "request", "access pattern", "data model", "stor
 
 Orders require unique references and cross-row changes. A device dashboard usually fetches one latest reading by device ID.
 
-::request-flow{actions="Analyze,Choose,Map,Group,Map" fork="2" branch="Document model" reason="Group data read together" steps="Request/Access pattern/Data model/Storage"}
+::request-flow{notes="Start from a specific question the product must answer.|Write down its lookup keys and atomicity requirements.|Choose relationships or documents to fit that access pattern.|Check how the chosen engine handles the hardest cross-record query." actions="Analyze,Choose,Map,Group,Map" fork="2" branch="Document model" reason="Group data read together" steps="Request/Access pattern/Data model/Storage"}
 ::
 
 ## Design decision

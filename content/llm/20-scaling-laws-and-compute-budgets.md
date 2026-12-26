@@ -11,6 +11,14 @@ You have a fixed GPU week and a GPT trainer that already runs in bf16 from [chap
 
 **Practice goal** · Given a parameter count `N` and a token count `D`, estimate training FLOPs with `C ≈ 6ND` and compare two allocations of the same `C`.
 
+::request-flow{steps="Compute budget/Parameter count/Token budget/Training plan" actions="Choose,Estimate,Schedule" notes="Fix the total useful floating-point operations you can afford. Measure achieved hardware throughput on the actual workload.|Choose a dense parameter count. A first estimate for training cost is six operations per parameter per token.|With six trillion operations and one million parameters the rough allowance is one million tokens.|Compare several sizes at similar compute using validation loss. Recheck attention cost at longer sequence lengths."}
+::
+
+**Design experiment** · Double the context while keeping width and depth fixed. Watch the cache grow while the weight count stays constant. Reset the context, then double the width and compare the two costs.
+
+::model-lab
+::
+
 ## Quick prediction
 
 What happens here, and why?

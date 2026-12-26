@@ -9,7 +9,7 @@ tags: ["scaling strategies", "metrics", "controller", "new replicas", "readiness
 
 A scheduled product drop reaches peak load before newly started workers finish loading models.
 
-::request-flow{actions="Sample,Scale,Probe,Drain" fork="2" branch="Scale down" reason="Drain excess replicas" steps="Metrics/Controller/New replicas/Readiness"}
+::request-flow{notes="Measure arrival rate and age of the oldest pending job.|Estimate the backlog that will accumulate during startup.|Load dependencies before counting the new capacity.|Admit traffic only after a real request can succeed." actions="Sample,Scale,Probe,Drain" fork="2" branch="Scale down" reason="Drain excess replicas" steps="Metrics/Controller/New replicas/Readiness"}
 ::
 
 ## Design decision

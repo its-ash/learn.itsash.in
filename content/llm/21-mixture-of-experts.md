@@ -11,6 +11,9 @@ You replace the dense MLP in each GPT block from [chapter 16](/llm/16-gpt-from-s
 
 **Practice goal** · Route a batch of token vectors with softmax and top-2, then print the token count per expert.
 
+::request-flow{steps="Hidden token/Router/Selected experts/Weighted sum" actions="Score,Dispatch,Combine" notes="Route each token representation independently. Keep an identity path around the expert sublayer.|Compute a score for each expert and select the top few. Measure concentration across a batch.|With two chosen out of eight, only two expert networks process this token. All eight still need storage.|Combine outputs with router weights. A hot expert can limit throughput even when average load looks low."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

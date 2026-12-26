@@ -11,6 +11,14 @@ You have attention, positions, norms, and a tokenizer. The remaining job is to a
 
 **Practice goal** · Assemble the modules below, run one training step on a toy batch, and generate 20 tokens from a start ID.
 
+::request-flow{steps="ID batch/Token vectors/GPT blocks/Next-ID loss" actions="Embed,Decode,Shift" notes="For two sequences of four tokens the input shape is 2 × 4. Verify all IDs fit the vocabulary.|At width eight the lookup returns 2 × 4 × 8. Inject positions consistently in training and generation.|Use a causal mask and residual blocks that preserve the shape. Change the last token to verify earlier outputs stay fixed.|Project to 2 × 4 × V scores. Compare each row against the next token and deliberately overfit one tiny batch first."}
+::
+
+**Design experiment** · Double the context while keeping width and depth fixed. Watch the cache grow while the weight count stays constant. Reset the context, then double the width and compare the two costs.
+
+::model-lab
+::
+
 ## Quick prediction
 
 `idx` has shape `(B, T) = (2, 8)`. The model uses `n_embd = 32`, `n_head = 4`, `vocab_size = 100`. What are the shapes of token embeddings, attention scores per head, and LM logits?

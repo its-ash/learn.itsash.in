@@ -9,7 +9,7 @@ tags: ["communication", "publisher", "broker", "consumer", "checkpoint"]
 
 Fraud analytics needs a week of replay. A report generator needs workers to divide pending jobs.
 
-::request-flow{actions="Append,Read,Commit,Read" fork="2" branch="Second group" reason="Independent subscription" steps="Publisher/Broker/Consumer/Checkpoint"}
+::request-flow{notes="Pick a key that preserves required ordering.|Choose a retained log or acknowledged work queue.|Apply the business change once despite repeat delivery.|Advance progress only after making the effect durable." actions="Append,Read,Commit,Read" fork="2" branch="Second group" reason="Independent subscription" steps="Publisher/Broker/Consumer/Checkpoint"}
 ::
 
 ## Design decision

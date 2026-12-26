@@ -9,7 +9,7 @@ tags: ["database architecture", "tenant key", "routing map", "shard", "local par
 
 Old telemetry dominates storage while one large customer dominates writes.
 
-::request-flow{actions="Lookup,Route,Locate,Route,Locate" fork="2" branch="Shard B" reason="Route a different key" steps="Tenant key/Routing map/Shard/Local partition"}
+::request-flow{notes="Identify the owner of each record before routing.|Resolve the key against the current placement version.|Select the independent database responsible for that range.|Narrow the query again by time or another local key." actions="Lookup,Route,Locate,Route,Locate" fork="2" branch="Shard B" reason="Route a different key" steps="Tenant key/Routing map/Shard/Local partition"}
 ::
 
 ## Design decision

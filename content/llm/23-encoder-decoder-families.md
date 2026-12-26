@@ -11,6 +11,9 @@ You reuse a GPT block from [chapter 16](/llm/16-gpt-from-scratch) for a classifi
 
 **Practice goal** · Build a causal mask and a bidirectional mask for length 6, then show that a leaked future token changes the decoder's prediction.
 
+::request-flow{steps="Source tokens/Encoder states/Cross-attention/Target words" actions="Encode,Read,Decode" notes="For translation the full source is available before generating the first target word.|Bidirectional encoder attention lets each source word use context on both sides.|Target queries read source keys and values. Causal self-attention separately limits access to previous target words.|Generate one word piece at a time. For classification an encoder alone may suffice, while continuation can use a decoder alone."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

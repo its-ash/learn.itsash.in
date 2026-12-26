@@ -11,6 +11,9 @@ A chat replica reports 180 tokens/s and still misses its latency target. Prefill
 
 **Practice goal** · Reject a request whose prompt plus `max_new_tokens` exceeds `max_model_len`.
 
+::request-flow{steps="Request queue/Admission/Inference worker/Token stream" actions="Budget,Schedule,Emit" notes="Record arrival time before waiting begins. Otherwise queueing disappears from first-token latency.|Admit work only when prompt and expected generation fit available memory and the latency target.|Separate prefill time from incremental generation. A long prefix can delay many short requests.|Measure first-token delay and gaps between tokens. Release worker capacity when clients disconnect."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

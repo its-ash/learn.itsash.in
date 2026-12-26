@@ -11,6 +11,9 @@ You have a strong 70B teacher and a 7B student that must serve at lower cost. Yo
 
 **Practice goal** · Compute token-level KL distillation loss on a 3-token vocab and show that temperature `T > 1` softens the teacher.
 
+::request-flow{steps="Seed prompts/Teacher outputs/Quality filter/Student training" actions="Generate,Verify,Learn" notes="Sample prompts from the intended workload. Keep test prompts outside the synthesis pipeline.|Collect teacher answers or probability targets. Repeated candidates from one teacher may share the same mistake.|Check answers against independent constraints, remove duplicates and preserve difficult valid examples.|Train the smaller student, then compare accuracy and serving cost on untouched examples."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

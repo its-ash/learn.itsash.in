@@ -9,7 +9,7 @@ tags: ["performance", "request", "pool wait", "borrowed connection", "release"]
 
 Each application instance opens a large pool. A deployment briefly doubles instances and exhausts the database limit.
 
-::request-flow{actions="Borrow,Acquire,Return,Expire" fork="2" branch="Timeout" reason="Pool deadline exceeded" steps="Request/Pool wait/Borrowed connection/Release"}
+::request-flow{notes="Set a deadline for acquiring a connection.|Measure time spent waiting separately from query time.|Release before calling unrelated remote services.|Return capacity even on errors or cancellation." actions="Borrow,Acquire,Return,Expire" fork="2" branch="Timeout" reason="Pool deadline exceeded" steps="Request/Pool wait/Borrowed connection/Release"}
 ::
 
 ## Design decision

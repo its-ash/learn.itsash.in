@@ -9,7 +9,7 @@ tags: ["observability", "request id", "event fields", "log pipeline", "query"]
 
 An order appears twice in support reports. Free-form text makes it unclear whether the request retried or two purchases occurred.
 
-::request-flow{actions="Capture,Send,Search,Audit" fork="2" branch="Audit stream" reason="Keep accountability events" steps="Request ID/Event fields/Log pipeline/Query"}
+::request-flow{notes="Keep one operation ID across retries.|Record a separate attempt ID with the stage and outcome.|Remove sensitive fields before centralized storage.|Group by operation before counting distinct purchases." actions="Capture,Send,Search,Audit" fork="2" branch="Audit stream" reason="Keep accountability events" steps="Request ID/Event fields/Log pipeline/Query"}
 ::
 
 ## Design decision

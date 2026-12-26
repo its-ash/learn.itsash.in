@@ -11,6 +11,9 @@ You train a character-level GPT on English Wikipedia and the loss looks healthy.
 
 **Practice goal** · Run BPE merges on a tiny corpus by hand, encode a held-out word, and count tokens per word (fertility).
 
+::request-flow{steps="Raw text/Byte pieces/Merge rules/Token IDs" actions="Encode,Merge,Index" notes="Choose a normalization policy. A space or accented character can change the resulting sequence.|In byte-level BPE, begin with byte symbols so unfamiliar text can still be represented.|Apply learned merges in priority order. Freeze these rules before preparing model inputs.|Look up IDs and check decoding. Reordering the vocabulary invalidates the learned embedding addresses."}
+::
+
 ## Quick prediction
 
 A BPE tokenizer has merges `l o -> lo` and `lo w -> low`. How does it encode `lowest` if `e`, `s`, and `t` never merged?

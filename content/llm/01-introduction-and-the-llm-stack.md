@@ -11,6 +11,9 @@ A teammate ships a chat demo. The model answers a support ticket in fluent Engli
 
 **Practice goal** · Trace one prompt through tokenize → forward → sample, and name which stage of the stack would have to change to stop the invented policy.
 
+::request-flow{steps="Text/Token IDs/Decoder/Next token" actions="Encode,Embed,Sample" notes="Start with the words rain is. Decide where the prompt ends before predicting more text.|A tokenizer maps pieces to integers. A larger ID does not mean a more important word.|Each position reads its allowed context. The final position produces one score for each vocabulary entry.|Choose one ID from those scores, append it to the prompt and repeat until a stopping condition fires."}
+::
+
 ## Quick prediction
 
 What does this loop print, and what does the model actually return?

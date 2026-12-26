@@ -11,6 +11,9 @@ You fine-tune a 7B chat model on 8k support tickets. Full SFT needs optimizer st
 
 **Practice goal** · Implement `W + (alpha/r) * B @ A` and show that rank-1 cannot fit an arbitrary 4×4 update.
 
+::request-flow{steps="Frozen layer/Low-rank update/Combined output/Adapter save" actions="Adapt,Add,Export" notes="Keep the original projection fixed. A square width-512 matrix contains 262,144 weights.|Two rank-eight factors add 512 × 8 plus 8 × 512 trainable weights, or 8,192.|Add the scaled adapter result to the base output. QLoRA stores the frozen base in a quantized form.|Save the factors, target layer names and compatible base revision. Test reload on the same prompt."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

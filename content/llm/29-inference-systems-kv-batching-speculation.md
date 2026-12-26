@@ -11,6 +11,14 @@ A 7B server meets its latency SLO at batch size 1 and misses it at batch size 8,
 
 **Practice goal** · Compute KV-cache bytes for a given batch, layers, heads, dim, and sequence length, then show decode bytes grow linearly with generated tokens.
 
+::request-flow{steps="Waiting prompts/Prefill/Decode batch/Released slots" actions="Admit,Cache,Retire" notes="Estimate prompt length and reserve memory for the growing cache. Bound waiting time for short requests.|Process prefix tokens together to create the initial keys and values for every layer.|Advance active sequences one step at a time. Continuous batching can admit new work when another sequence finishes.|Release cache pages on completion or cancellation. A leaked slot reduces future batch capacity."}
+::
+
+**Design experiment** · Double the context while keeping width and depth fixed. Watch the cache grow while the weight count stays constant. Reset the context, then double the width and compare the two costs.
+
+::model-lab
+::
+
 ## Quick prediction
 
 What happens here, and why?

@@ -11,6 +11,9 @@ You fit a trigram model on a support-chat log. On the training file it assigns h
 
 **Practice goal** · Build a bigram model with add-k smoothing, map unseen words to `<unk>`, and compute perplexity on a held-out sentence that contains one OOV token.
 
+::request-flow{steps="Corpus/Context counts/Smoothed scores/Prediction" actions="Count,Smooth,Choose" notes="Split off evaluation text before counting. Imagine the word red occurs before bus twice and car once.|A bigram model groups continuations by the last token. A longer context needs more distinct counters.|Add one count per candidate in a toy vocabulary of three. Counts 2, 1, 0 become 3, 2, 1.|Divide by six. The unseen candidate now has probability one sixth, so its test loss stays finite."}
+::
+
 ## Quick prediction
 
 A bigram MLE saw `"the cat"` twice and `"the dog"` twice. What is `P(cat | the)`? What is `P(bird | the)` if `"the bird"` never occurred?

@@ -11,6 +11,9 @@ A fine-tune “trains” for 2k steps. Loss stays at 11.2, samples are random to
 
 **Practice goal** · Reproduce one failing prompt in a 20-line script before you change hyperparameters.
 
+::request-flow{steps="Failing example/Reference run/First divergence/Regression check" actions="Reduce,Compare,Retest" notes="Save the exact prompt, IDs, configuration and model revision for one reproducible failure.|Disable sampling and compare a small full-precision run with the optimized path.|Compare token IDs first, then masks, activations and logits. Stop at the first difference large enough to change behavior.|Fix one cause and rerun both the original case and nearby boundaries such as an empty prefix or a full context."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

@@ -9,7 +9,7 @@ tags: ["communication", "producer", "delivery queue", "receiver", "inbox"]
 
 A partner needs fulfillment updates but its endpoint sometimes goes offline.
 
-::request-flow{actions="Publish,Deliver,Record,Retry" fork="2" branch="Retry queue" reason="Receiver unavailable" steps="Producer/Delivery queue/Receiver/Inbox"}
+::request-flow{notes="Publish a versioned event with a stable identifier.|Retain the event until delivery succeeds or expires.|Verify the sender and reject malformed payloads.|Persist the event before acknowledging receipt." actions="Publish,Deliver,Record,Retry" fork="2" branch="Retry queue" reason="Receiver unavailable" steps="Producer/Delivery queue/Receiver/Inbox"}
 ::
 
 ## Design decision

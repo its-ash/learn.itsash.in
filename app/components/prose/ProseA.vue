@@ -21,7 +21,7 @@ const resolvedHref = computed(() => {
 </script>
 
 <template>
-  <NuxtLink :to="resolvedHref" :external="resolvedHref.startsWith('/')">
+  <NuxtLink :to="resolvedHref" :external="resolvedHref.startsWith('/')" :no-prefetch="resolvedHref.startsWith('/')">
     <slot />
   </NuxtLink>
 </template>

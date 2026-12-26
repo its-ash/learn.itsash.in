@@ -17,7 +17,7 @@ Spotify Engineering describes using machine learning to personalize the Home exp
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Generate,Score,Display,Blend,Display" fork="2" branch="Recent plays" reason="Blend current interests" steps="Listening history/Candidate shelves/Ranking/Home screen"}
+::request-flow{notes="Record listening events once, including offline plays.|Generate reusable candidate lists ahead of time.|Use fresh context to reorder the candidates.|Measure starts and skips alongside position and exposure." actions="Generate,Score,Display,Blend,Display" fork="2" branch="Recent plays" reason="Blend current interests" steps="Listening history/Candidate shelves/Ranking/Home screen"}
 ::
 
 ## Design decision

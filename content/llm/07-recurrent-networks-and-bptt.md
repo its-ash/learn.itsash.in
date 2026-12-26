@@ -11,6 +11,9 @@ You train a character model on log lines. The loss on short prefixes looks fine.
 
 **Practice goal** · Unroll a 3-step RNN by hand and write the gradient of the last loss with respect to the first hidden state.
 
+::request-flow{steps="First token/Hidden state/Next state/Backward pass" actions="Encode,Carry,Unroll" notes="Initialize a hidden vector for a new sequence. Reset it between unrelated documents.|Combine the first embedding and previous state using shared recurrent weights.|Reuse those same weights with the second embedding. Earlier information must survive in a fixed-width state.|Unroll the updates and sum gradients into shared weights. Truncation limits how far the loss teaches earlier steps."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

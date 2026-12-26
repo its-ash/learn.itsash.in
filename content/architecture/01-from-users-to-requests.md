@@ -9,7 +9,7 @@ tags: ["foundations", "visitor", "browser", "api", "database"]
 
 A store has 100,000 registered buyers. Only 5% arrive in the busiest ten minutes. Each loads six pages and each page sends four API requests.
 
-::request-flow{actions="Open,Request,Query,Hit" fork="2" branch="CDN" reason="Cached assets skip the API" steps="Visitor/Browser/API/Database"}
+::request-flow{notes="Count people active during the busiest window.|Multiply visits by pages and calls per page.|Separate cheap reads from expensive checkout requests.|Count actual queries per call before sizing the database." actions="Open,Request,Query,Hit" fork="2" branch="CDN" reason="Cached assets skip the API" steps="Visitor/Browser/API/Database"}
 ::
 
 ## Design decision

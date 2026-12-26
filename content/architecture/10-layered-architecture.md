@@ -9,7 +9,7 @@ tags: ["architecture patterns", "controller", "use case", "domain", "repository"
 
 A return policy works on the website but the batch importer bypasses it.
 
-::request-flow{actions="Parse,Apply,Save,Reject" fork="2" branch="Validation error" reason="Reject before persistence" steps="Controller/Use case/Domain/Repository"}
+::request-flow{notes="Parse the HTTP input into a transport-independent command.|Coordinate the return request across storage and policy.|Check whether this purchase is eligible for a return.|Persist the decision and enforce uniqueness under concurrency." actions="Parse,Apply,Save,Reject" fork="2" branch="Validation error" reason="Reject before persistence" steps="Controller/Use case/Domain/Repository"}
 ::
 
 ## Design decision

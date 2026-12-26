@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{actions="Check,Process,Append,Recover" fork="2" branch="Gap recovery" reason="Request missing reports" steps="Market feed/Sequence check/Order engine/Execution log"}
+::request-flow{notes="Separate replaceable quotes from durable execution reports.|Pause dependent processing when a sequence gap appears.|Process each instrument in order with coordinated reservations.|Persist every execution before updating downstream positions." actions="Check,Process,Append,Recover" fork="2" branch="Gap recovery" reason="Request missing reports" steps="Market feed/Sequence check/Order engine/Execution log"}
 ::
 
 Partition ordered processing by instrument. Keep account-level reservations coordinated across instruments. Use stable order IDs, durable acceptance records and sequenced executions. Resume feeds from a verified snapshot after a gap.

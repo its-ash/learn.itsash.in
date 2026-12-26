@@ -9,7 +9,7 @@ tags: ["distributed systems", "proposal", "leader", "voting majority", "applied 
 
 A scheduler must decide who owns a task after a leader stops responding.
 
-::request-flow{actions="Submit,Replicate,Apply,Wait" fork="2" branch="Minority" reason="Wait for quorum" steps="Proposal/Leader/Voting majority/Applied log"}
+::request-flow{notes="Propose one scheduling decision.|Coordinate the current term and order of entries.|Require overlapping majorities to preserve earlier decisions.|Apply committed entries in order and fence stale workers." actions="Submit,Replicate,Apply,Wait" fork="2" branch="Minority" reason="Wait for quorum" steps="Proposal/Leader/Voting majority/Applied log"}
 ::
 
 ## Design decision

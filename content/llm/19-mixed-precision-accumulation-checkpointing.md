@@ -11,6 +11,9 @@ You train the GPT from [chapter 16](/llm/16-gpt-from-scratch) in fp32 at micro-b
 
 **Practice goal** · Accumulate four micro-batches so one optimizer step matches a single batch four times larger.
 
+::request-flow{steps="Microbatch/Scaled loss/Gradient buffer/Optimizer" actions="Divide,Accumulate,Update" notes="Split a batch of 32 examples into four groups of eight when activations exceed memory.|For equal valid token counts divide each mean loss by four. With unequal counts weight losses by valid tokens.|Accumulate without clearing between groups. With FP16 loss scaling, unscale before clipping.|Step once and clear gradients. Activation checkpointing saves more memory by recomputing selected forward operations."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

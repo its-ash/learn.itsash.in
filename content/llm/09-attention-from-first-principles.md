@@ -11,6 +11,14 @@ A seq2seq decoder from [LSTMs, GRUs, and Seq2Seq](/llm/08-lstms-grus-and-seq2seq
 
 **Practice goal** · Compute scaled dot-product attention for a 2-token memory by hand, including the `1/sqrt(d)` factor and the softmax weights.
 
+::request-flow{steps="Query and keys/Scaled scores/Attention weights/Value mixture" actions="Dot,Softmax,Sum" notes="At the current position build one query. Each visible position supplies a key to compare and a value to read.|Take a dot product per key and divide by the square root of the key width. Mask forbidden positions before softmax.|Normalize each query row separately. Two equal visible scores receive half the weight each.|If the two values are 2 and 8, their equal mixture is 5. Moving weight toward 8 raises the result."}
+::
+
+**Try it** · Set the middle score to zero with the mask on. The two visible tokens now share the weight equally. Predict what changes when you remove the mask.
+
+::attention-lab
+::
+
 ## Quick prediction
 
 What happens here, and why?

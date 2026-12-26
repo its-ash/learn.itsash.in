@@ -9,7 +9,7 @@ tags: ["infrastructure", "browser", "edge function", "regional api", "home datab
 
 A global catalog spends most response time crossing oceans for small public lookups.
 
-::request-flow{actions="Request,Forward,Query,Hit" fork="2" branch="Local response" reason="Serve a cached object" steps="Browser/Edge function/Regional API/Home database"}
+::request-flow{notes="Measure where the user starts the request.|Serve reusable content near the viewer.|Combine remote lookups into a single regional request.|Keep authoritative updates close to the data owner." actions="Request,Forward,Query,Hit" fork="2" branch="Local response" reason="Serve a cached object" steps="Browser/Edge function/Regional API/Home database"}
 ::
 
 ## Design decision

@@ -11,6 +11,9 @@ Your tiny LM's training loss falls from 4.2 to 0.3 in two epochs. Validation los
 
 **Practice goal** · Write a train/val loop that reports both losses, uses `model.train()` and `model.eval()` correctly, and refuses to step if the loss is not finite.
 
+::request-flow{steps="Sequence/Shifted pairs/Mean loss/Update" actions="Shift,Score,Step" notes="Take the three IDs 4, 8 and 2. Keep adjacent tokens from the same training example together.|Feed 4 and 8 as inputs. The desired outputs are 8 and 2, shifted by one position.|Compute negative log probability at each valid target. Exclude padding from both the sum and the denominator.|Clear old gradients, differentiate the loss, check the gradient norm and apply one optimizer step."}
+::
+
 ## Quick prediction
 
 What is wrong with this step, even if the loss looks finite?

@@ -9,7 +9,7 @@ tags: ["foundations", "producer", "ingest", "storage", "archive"]
 
 An audit stream looks small when measured in rows. Retaining copies across zones changes both space and network demand.
 
-::request-flow{actions="Send,Store,Retain,Stream" fork="2" branch="Live analytics" reason="Send a second stream" steps="Producer/Ingest/Storage/Archive"}
+::request-flow{notes="Measure events per second at the source.|Measure encoded bytes before estimating network load.|Multiply by retention and the number of live copies.|Price restores and backups separately from the active dataset." actions="Send,Store,Retain,Stream" fork="2" branch="Live analytics" reason="Send a second stream" steps="Producer/Ingest/Storage/Archive"}
 ::
 
 ## Design decision

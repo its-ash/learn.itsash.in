@@ -9,7 +9,7 @@ tags: ["scaling strategies", "client", "load balancer", "healthy instance", "res
 
 Some reports finish in milliseconds and others take seconds. Equal request counts produce uneven queues.
 
-::request-flow{actions="Send,Route,Return,Route,Return" fork="2" branch="Second instance" reason="Choose another healthy host" steps="Client/Load balancer/Healthy instance/Response"}
+::request-flow{notes="Send one request to the public address.|NGINX selects one available upstream for this request.|Reserve a worker until its response completes.|Return through the proxy and measure total waiting time." actions="Send,Route,Return,Route,Return" fork="2" branch="Second instance" reason="Choose another healthy host" steps="Client/Load balancer/Healthy instance/Response"}
 ::
 
 ## Design decision

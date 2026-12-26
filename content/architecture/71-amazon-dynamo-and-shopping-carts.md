@@ -17,7 +17,7 @@ The Dynamo paper describes highly available key-value storage and shopping carts
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Write,Copy,Merge,Write,Merge" fork="2" branch="Other region" reason="Accept a concurrent edit" steps="Cart action/Coordinator/Replica versions/Reconciliation"}
+::request-flow{notes="Record an addition as an operation with its own identity.|Accept a change under the chosen availability policy.|Keep concurrent changes distinguishable until they can merge.|Apply independent additions once and preserve explicit removals." actions="Write,Copy,Merge,Write,Merge" fork="2" branch="Other region" reason="Accept a concurrent edit" steps="Cart action/Coordinator/Replica versions/Reconciliation"}
 ::
 
 ## Design decision

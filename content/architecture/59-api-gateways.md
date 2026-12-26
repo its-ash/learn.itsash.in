@@ -9,7 +9,7 @@ tags: ["security and isolation", "client", "gateway", "service policy", "data"]
 
 Five teams implement inconsistent request limits and tracing. A shared gateway could simplify the common work.
 
-::request-flow{actions="Route,Forward,Query,Reject" fork="2" branch="Rate limit" reason="Reject excess requests" steps="Client/Gateway/Service policy/Data"}
+::request-flow{notes="Send a versioned request to the shared entry point.|Enforce size limits and establish trusted context.|Check the caller’s permission for the specific operation.|Scope the final lookup to the authorized resource." actions="Route,Forward,Query,Reject" fork="2" branch="Rate limit" reason="Reject excess requests" steps="Client/Gateway/Service policy/Data"}
 ::
 
 ## Design decision

@@ -9,7 +9,7 @@ tags: ["caching", "miss", "shared refresh", "origin", "waiting readers"]
 
 Thousands of requests arrive when a popular scoreboard expires.
 
-::request-flow{actions="Wait,Fetch,Share,Serve" fork="2" branch="Stale response" reason="Serve during refresh" steps="Miss/Shared refresh/Origin/Waiting readers"}
+::request-flow{notes="Identify all concurrent requests for the same expired key.|Choose one refresh owner with a bounded lifetime.|Fetch once per owner rather than once per waiting reader.|Share the result or return a bounded fallback." actions="Wait,Fetch,Share,Serve" fork="2" branch="Stale response" reason="Serve during refresh" steps="Miss/Shared refresh/Origin/Waiting readers"}
 ::
 
 ## Design decision

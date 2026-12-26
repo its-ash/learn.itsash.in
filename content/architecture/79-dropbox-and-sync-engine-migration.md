@@ -17,7 +17,7 @@ Dropbox describes rewriting the core sync engine in Rust after encountering limi
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Record,Compare,Merge,Preserve" fork="2" branch="Conflict copy" reason="Preserve divergent edits" steps="Filesystem change/Local journal/Remote revision/Reconciliation"}
+::request-flow{notes="Recognize a file by stable identity across renames.|Record changes while the device is disconnected.|Find the most recent common version before reconciling edits.|Preserve both conflicting edits when automatic merge is unsafe." actions="Record,Compare,Merge,Preserve" fork="2" branch="Conflict copy" reason="Preserve divergent edits" steps="Filesystem change/Local journal/Remote revision/Reconciliation"}
 ::
 
 ## Design decision

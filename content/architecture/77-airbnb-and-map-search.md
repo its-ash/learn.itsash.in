@@ -17,7 +17,7 @@ Airbnb’s engineering article explains why search presented on a map has differ
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Filter,Rank,Display,Rank" fork="2" branch="List results" reason="Rank for a different layout" steps="Viewport/Spatial candidates/Ranking/Visible pins"}
+::request-flow{notes="Capture the current map bounds and a request generation.|Filter by visible area before running expensive ranking.|Limit collisions between pins competing for screen space.|Discard responses to an outdated pan or zoom." actions="Filter,Rank,Display,Rank" fork="2" branch="List results" reason="Rank for a different layout" steps="Viewport/Spatial candidates/Ranking/Visible pins"}
 ::
 
 ## Design decision

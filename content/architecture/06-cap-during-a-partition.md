@@ -9,7 +9,7 @@ tags: ["foundations", "client a", "replica a", "broken link", "replica b"]
 
 Two regions both show one remaining ticket. A broken link prevents either region seeing the other’s sales.
 
-::request-flow{actions="Request,Check,Reject,Read" fork="2" branch="Local reads" reason="Only local state is available" steps="Client A/Isolated replica/No quorum/Write refused"}
+::request-flow{notes="A buyer requests the last seat.|This node cannot contact the other voters.|A local availability check cannot prove exclusive ownership.|Keep the sale unconfirmed until the write authority is reachable." actions="Request,Check,Reject,Read" fork="2" branch="Local reads" reason="Only local state is available" steps="Client A/Isolated replica/No quorum/Write refused"}
 ::
 
 ## Design decision

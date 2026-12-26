@@ -11,6 +11,9 @@ You stack six linear layers with ReLU, train on a tiny next-token set, and the f
 
 **Practice goal** · Compute the gradient of a 2-layer ReLU net by hand on one scalar example, then match it with a finite-difference check to about `1e-4`.
 
+::request-flow{steps="Input/Hidden units/Loss/Gradients" actions="Project,Predict,Backprop" notes="Feed one example through the network and save the intermediate values needed for differentiation.|Apply a learned linear map and a nonlinear activation. Without the activation, adjacent linear maps collapse into one.|Compare the prediction with the known target. A scalar loss gives the backward pass one starting point.|Follow the chain rule backward. Sum contributions where paths meet before the optimizer changes any weights."}
+::
+
 ## Quick prediction
 
 What is `dL/dx` after this graph runs, and what is the trap if `x` is negative?

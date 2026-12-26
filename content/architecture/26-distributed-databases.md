@@ -9,7 +9,7 @@ tags: ["database architecture", "client", "leader", "voting replicas", "commit"]
 
 A global account directory needs one canonical owner per username.
 
-::request-flow{actions="Submit,Replicate,Confirm,Isolate" fork="2" branch="Minority node" reason="Cannot commit alone" steps="Client/Leader/Voting replicas/Commit"}
+::request-flow{notes="Submit a unique username claim.|Order competing requests through the responsible leader.|Collect enough durable votes for the selected protocol.|Only acknowledge once the required agreement holds." actions="Submit,Replicate,Confirm,Isolate" fork="2" branch="Minority node" reason="Cannot commit alone" steps="Client/Leader/Voting replicas/Commit"}
 ::
 
 ## Design decision

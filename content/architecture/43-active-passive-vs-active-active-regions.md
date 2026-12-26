@@ -9,7 +9,7 @@ tags: ["high availability", "global router", "regional service", "data owner", "
 
 An international application must remain usable during regional maintenance.
 
-::request-flow{actions="Route,Write,Copy,Fail over" fork="1" branch="Region B" reason="Divert after failover" steps="Global router/Regional service/Data owner/Replica"}
+::request-flow{notes="Separate routing decisions from write authority.|Send traffic to a region with sufficient spare capacity.|Prevent the old writer from accepting competing updates.|Check the recovery position before promoting the copy." actions="Route,Write,Copy,Fail over" fork="1" branch="Region B" reason="Divert after failover" steps="Global router/Regional service/Data owner/Replica"}
 ::
 
 ## Design decision

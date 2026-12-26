@@ -11,6 +11,9 @@ You extend a GPT from context 1024 to 8192 by changing one integer in the config
 
 **Practice goal** · Compute attention-score memory for sequence lengths 1024 and 8192, and KV-cache bytes for the same two lengths.
 
+::request-flow{steps="Long sequence/Query tiles/Online softmax/Output rows" actions="Tile,Reduce,Write" notes="Doubling context quadruples possible query-key pairs in dense attention.|Process blocks of queries and keys in fast memory instead of storing the entire score matrix.|Keep a running maximum and normalization sum. Rescale prior partial results when a larger maximum appears.|Write the normalized value mixture. Tiling cuts memory traffic while dense attention still compares quadratically many pairs."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

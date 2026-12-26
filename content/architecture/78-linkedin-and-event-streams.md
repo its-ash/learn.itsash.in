@@ -17,7 +17,7 @@ LinkedIn’s engineering overview describes Kafka as a partitioned replicated lo
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Append,Consume,Project,Consume" fork="2" branch="Analytics group" reason="Consume independently" steps="Product event/Partitioned log/Consumer group/Derived view"}
+::request-flow{notes="Emit a profile update keyed by member ID.|Retain ordered records within each partition.|Maintain a separate read position for each application.|Rebuild search without advancing the live consumer." actions="Append,Consume,Project,Consume" fork="2" branch="Analytics group" reason="Consume independently" steps="Product event/Partitioned log/Consumer group/Derived view"}
 ::
 
 ## Design decision

@@ -9,7 +9,7 @@ tags: ["database architecture", "primary", "change log", "replica", "reader"]
 
 A buyer edits a shipping address and immediately sees the old address on refresh.
 
-::request-flow{actions="Append,Replay,Read,Copy" fork="2" branch="Second replica" reason="Replay the same changes" steps="Primary/Change log/Replica/Reader"}
+::request-flow{notes="Commit the edit and capture its log position.|Retain ordered changes until followers can consume them.|Apply changes and report the last completed position.|Wait for the required position or read the primary." actions="Append,Replay,Read,Copy" fork="2" branch="Second replica" reason="Replay the same changes" steps="Primary/Change log/Replica/Reader"}
 ::
 
 ## Design decision

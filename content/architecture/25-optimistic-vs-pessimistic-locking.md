@@ -9,7 +9,7 @@ tags: ["database architecture", "read version", "validate", "conditional write",
 
 Two support agents edit the same ticket after reading revision 7.
 
-::request-flow{actions="Fetch,Check,Apply,Reject" fork="2" branch="Conflict" reason="Stored version changed" steps="Read version/Validate/Conditional write/Commit"}
+::request-flow{notes="Read the record together with its current revision.|Compute an edit using that exact version.|Update only if the revision still matches.|Treat a zero-row update as a conflict requiring reconciliation." actions="Fetch,Check,Apply,Reject" fork="2" branch="Conflict" reason="Stored version changed" steps="Read version/Validate/Conditional write/Commit"}
 ::
 
 ## Design decision

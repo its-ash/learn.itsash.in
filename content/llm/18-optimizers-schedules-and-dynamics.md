@@ -11,6 +11,9 @@ You train the tiny GPT from [16 — GPT from Scratch](/llm/16-gpt-from-scratch) 
 
 **Practice goal** · Split parameters into decay and no-decay groups, then compute the learning rate at each step of warmup plus cosine decay.
 
+::request-flow{steps="Gradient/Moment estimates/Learning rate/Parameter step" actions="Accumulate,Schedule,Apply" notes="Measure the gradient after aggregating a complete update. A spike can reflect one unusual batch.|Adam tracks running first and second moments. Bias correction matters most near initialization.|Warm up by optimizer steps. Changing gradient accumulation changes how many tokens each step represents.|Apply the adaptive step and decoupled weight decay with AdamW. Restore moments and scheduler position when resuming."}
+::
+
 ## Quick prediction
 
 AdamW uses `lr = 1e-3` and `weight_decay = 0.1`. A bias parameter has gradient `0` on this step. Does AdamW still change that bias? Does Adam with L2 regularization change it?

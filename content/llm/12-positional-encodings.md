@@ -11,6 +11,9 @@ A causal block from [Multi-Head Attention, Masks, and KV Cache](/llm/11-multi-he
 
 **Practice goal** · Build sinusoidal encodings for positions `0..3` and `d_model=4`, then show that position `0` is not the zero vector.
 
+::request-flow{steps="Positions/Rotation angles/Rotated Q and K/Relative score" actions="Index,Rotate,Compare" notes="Assign a position to each token. During cached generation continue from the prefix length.|For rotary embeddings, pair features and choose a frequency for each pair. Multiply by the token position.|Rotate corresponding query and key pairs. In standard RoPE the values stay unrotated.|The dot product depends on the relative rotation. Resetting new positions to zero breaks the relationship to cached keys."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

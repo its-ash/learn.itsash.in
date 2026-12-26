@@ -17,7 +17,7 @@ Shopify Engineering describes using programmable load balancing to handle abrupt
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Queue,Admit,Reserve,Wait" fork="2" branch="Waiting buyers" reason="Throttle admission" steps="Storefront/Admission queue/Checkout/Inventory"}
+::request-flow{notes="Serve browsing traffic separately during the sale.|Admit buyers at the sustainable checkout rate.|Reject duplicate attempts under the same intent.|Reserve stock atomically before promising a sale." actions="Queue,Admit,Reserve,Wait" fork="2" branch="Waiting buyers" reason="Throttle admission" steps="Storefront/Admission queue/Checkout/Inventory"}
 ::
 
 ## Design decision

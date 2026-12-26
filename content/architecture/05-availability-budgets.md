@@ -9,7 +9,7 @@ tags: ["foundations", "attempt", "result", "good event count", "budget"]
 
 A search service promises 99.9% successful requests. A short outage during a launch hurts more users than a longer outage at dawn.
 
-::request-flow{actions="Observe,Count,Compare,Fail" fork="2" branch="Failed events" reason="Count failures separately" steps="Attempt/Result/Good event count/Budget"}
+::request-flow{notes="Count one eligible operation under a documented rule.|Mark success only if the result meets the user promise.|Divide good events by all eligible events in the same window.|Subtract observed failures from the allowed failure count." actions="Observe,Count,Compare,Fail" fork="2" branch="Failed events" reason="Count failures separately" steps="Attempt/Result/Good event count/Budget"}
 ::
 
 ## Design decision

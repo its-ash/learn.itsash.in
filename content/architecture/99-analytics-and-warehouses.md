@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{actions="Capture,Process,Load,Retain" fork="2" branch="Replay store" reason="Retain raw input" steps="Change capture/Raw files/Transform/Warehouse"}
+::request-flow{notes="Capture source changes with their original versions.|Keep a replayable input independent of reporting tables.|Aggregate child records to the intended grain before joining.|Reconcile published totals against the source." actions="Capture,Process,Load,Retain" fork="2" branch="Replay store" reason="Retain raw input" steps="Change capture/Raw files/Transform/Warehouse"}
 ::
 
 Retain immutable source events with ingestion versions. Define the grain of each fact table. Join one record per intended dimension version, build incremental partitions and publish after reconciling totals. Version the metric definition.

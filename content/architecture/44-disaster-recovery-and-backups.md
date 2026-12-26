@@ -9,7 +9,7 @@ tags: ["high availability", "snapshot", "archived changes", "isolated restore", 
 
 An erroneous bulk update reaches every live replica. Switching replicas reproduces the corruption.
 
-::request-flow{actions="Restore,Replay,Verify,Copy" fork="2" branch="Recovery copy" reason="Retain an independent copy" steps="Snapshot/Archived changes/Isolated restore/Verification"}
+::request-flow{notes="Choose a snapshot from before the damaging update.|Identify the last safe point in the change history.|Recover in a separate environment before switching traffic.|Compare totals and reconcile later valid changes." actions="Restore,Replay,Verify,Copy" fork="2" branch="Recovery copy" reason="Retain an independent copy" steps="Snapshot/Archived changes/Isolated restore/Verification"}
 ::
 
 ## Design decision

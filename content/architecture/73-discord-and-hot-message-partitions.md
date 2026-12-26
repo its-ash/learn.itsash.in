@@ -17,7 +17,7 @@ Discord describes grouping messages by channel and time bucket, moving from Cass
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Locate,Fetch,Read,Fetch,Read" fork="2" branch="Older bucket" reason="Continue pagination" steps="Channel/Time bucket/Data service/Message store"}
+::request-flow{notes="Scope message retrieval to a conversation.|Locate the latest window and remember the previous boundary.|Share identical in-flight reads during an announcement burst.|Seek by message ID and check for missing boundary records." actions="Locate,Fetch,Read,Fetch,Read" fork="2" branch="Older bucket" reason="Continue pagination" steps="Channel/Time bucket/Data service/Message store"}
 ::
 
 ## Design decision

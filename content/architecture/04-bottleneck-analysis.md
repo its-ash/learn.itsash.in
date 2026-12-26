@@ -9,7 +9,7 @@ tags: ["foundations", "gateway", "worker", "database", "reply"]
 
 CPU utilization is low while order latency rises. Workers spend most of their time waiting to borrow database connections.
 
-::request-flow{actions="Route,Query,Return,Reject" fork="1" branch="Rejected work" reason="Limit exhausted" steps="Gateway/Worker/Database/Reply"}
+::request-flow{notes="Bound incoming work before allocating a worker.|Check whether each slot is computing or waiting.|Divide connection slots by time held per operation.|Compare completed orders with arrivals to detect a growing queue." actions="Route,Query,Return,Reject" fork="1" branch="Rejected work" reason="Limit exhausted" steps="Gateway/Worker/Database/Reply"}
 ::
 
 ## Design decision

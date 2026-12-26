@@ -9,7 +9,7 @@ tags: ["distributed systems", "sensor", "partition", "window", "aggregate"]
 
 A disconnected sensor uploads yesterday’s readings after today’s chart is published.
 
-::request-flow{actions="Publish,Group,Reduce,Correct" fork="2" branch="Late events" reason="Repair a closed window" steps="Sensor/Partition/Window/Aggregate"}
+::request-flow{notes="Attach device identity, observation time and sequence.|Keep related events together for ordered processing.|Group by observation time with a lateness allowance.|Publish a corrected result when accepted late data arrives." actions="Publish,Group,Reduce,Correct" fork="2" branch="Late events" reason="Repair a closed window" steps="Sensor/Partition/Window/Aggregate"}
 ::
 
 ## Design decision

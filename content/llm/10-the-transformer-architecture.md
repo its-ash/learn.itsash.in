@@ -11,6 +11,14 @@ You have scaled dot-product attention from [Attention from First Principles](/ll
 
 **Practice goal** · Count the parameters of one decoder block with `d_model=8`, `n_heads=2`, and `d_ff=32`, ignoring biases and norms.
 
+::request-flow{steps="Input vectors/Causal attention/Feed-forward/Vocabulary head" actions="Mix,Refine,Project" notes="For a decoder, embed each ID and provide position information. Four tokens at width eight form four rows of eight features.|Mix information across visible positions. Preserve an identity path by adding each attention update to its input.|Transform each row separately with shared weights and another residual connection. Repeat the block for depth.|Project the final normalized row to vocabulary scores. Training can score every row while generation uses the last one."}
+::
+
+**Design experiment** · Double the context while keeping width and depth fixed. Watch the cache grow while the weight count stays constant. Reset the context, then double the width and compare the two costs.
+
+::model-lab
+::
+
 ## Quick prediction
 
 What happens here, and why?

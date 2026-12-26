@@ -9,7 +9,7 @@ tags: ["infrastructure", "expand schema", "backfill", "switch reads", "contract"
 
 A user directory must replace one address field with structured data without pausing writes.
 
-::request-flow{actions="Add,Reconcile,Remove,Retry" fork="2" branch="Conflict queue" reason="Retry newer edits" steps="Expand schema/Backfill/Switch reads/Contract"}
+::request-flow{notes="Add optional fields before removing old ones.|Copy old records in batches under version checks.|Compare both representations before changing the reader.|Remove legacy fields only after the final client migrates." actions="Add,Reconcile,Remove,Retry" fork="2" branch="Conflict queue" reason="Retry newer edits" steps="Expand schema/Backfill/Switch reads/Contract"}
 ::
 
 ## Design decision

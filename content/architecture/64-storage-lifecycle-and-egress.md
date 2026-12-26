@@ -9,7 +9,7 @@ tags: ["cost and evolution", "hot store", "compaction", "cold archive", "expiry"
 
 A media team retains every intermediate file indefinitely. Rare restores incur unexpected transfer and retrieval fees.
 
-::request-flow{actions="Select,Archive,Expire,Keep" fork="2" branch="Hot objects" reason="Keep frequently read items" steps="Hot store/Compaction/Cold archive/Expiry"}
+::request-flow{notes="Keep frequently accessed originals immediately available.|Group smaller files to control overhead where appropriate.|Price retrieval delays as well as monthly storage.|Check retention exceptions before deleting anything." actions="Select,Archive,Expire,Keep" fork="2" branch="Hot objects" reason="Keep frequently read items" steps="Hot store/Compaction/Cold archive/Expiry"}
 ::
 
 ## Design decision

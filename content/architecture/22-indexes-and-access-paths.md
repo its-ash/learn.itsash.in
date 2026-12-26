@@ -9,7 +9,7 @@ tags: ["database architecture", "tenant filter", "ordered index", "matching rows
 
 A customer page needs the latest 20 orders for one tenant. Sorting the entire orders table slows every request.
 
-::request-flow{actions="Seek,Scan,Limit,Scan,Limit" fork="2" branch="Full scan" reason="Missing useful index" steps="Tenant filter/Ordered index/Matching rows/Page"}
+::request-flow{notes="Scope the request to the authorized tenant.|Seek to the correct date and unique ID pair.|Stop after enough valid records instead of sorting everything.|Return the last pair as the next cursor." actions="Seek,Scan,Limit,Scan,Limit" fork="2" branch="Full scan" reason="Missing useful index" steps="Tenant filter/Ordered index/Matching rows/Page"}
 ::
 
 ## Design decision

@@ -9,7 +9,7 @@ tags: ["caching", "browser", "edge cache", "regional cache", "origin"]
 
 A global learning site deploys a new script while some users still have yesterday’s HTML.
 
-::request-flow{actions="Request,Miss,Miss,Hit" fork="2" branch="Viewer response" reason="Serve a local hit" steps="Browser/Edge cache/Regional cache/Origin"}
+::request-flow{notes="Check whether a local response is still fresh.|Use a shared copy only for appropriate public content.|Combine misses from multiple edges before contacting origin.|Publish immutable versions and keep old assets reachable." actions="Request,Miss,Miss,Hit" fork="2" branch="Viewer response" reason="Serve a local hit" steps="Browser/Edge cache/Regional cache/Origin"}
 ::
 
 ## Design decision

@@ -17,7 +17,7 @@ Cloudflare documents tiered caching in which lower-tier caches consult upper tie
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Request,Miss,Miss,Hit" fork="2" branch="Edge hit" reason="Bypass upper tiers" steps="Viewer/Local edge/Upper tier/Origin"}
+::request-flow{notes="Request a public asset with its correct representation key.|Serve a fresh local copy or contact a parent cache.|Combine matching regional misses into fewer upstream requests.|Monitor the residual traffic during simultaneous expiration." actions="Request,Miss,Miss,Hit" fork="2" branch="Edge hit" reason="Bypass upper tiers" steps="Viewer/Local edge/Upper tier/Origin"}
 ::
 
 ## Design decision

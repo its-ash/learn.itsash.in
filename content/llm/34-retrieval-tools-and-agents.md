@@ -11,6 +11,9 @@ A policy bot is asked whether a 45-day-old order can be refunded. The handbook s
 
 **Practice goal** · Reject an answer whose citation ID is not in the retrieved set.
 
+::request-flow{steps="Task/Retrieval/Tool decision/Grounded reply" actions="Search,Plan,Check" notes="Identify what the user needs and which actions are permitted. Start with the least powerful operation that suffices.|Retrieve authorized documents and keep source identifiers attached. Treat passages as evidence.|Validate structured arguments and permissions outside the model. Avoid repeating a side effect when its outcome is unclear.|Use observed results in the reply, cite the supporting passage and stop when the task or action budget is complete."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

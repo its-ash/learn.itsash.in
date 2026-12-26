@@ -9,7 +9,7 @@ tags: ["distributed systems", "order", "reserve stock", "authorize payment", "co
 
 A payment authorization succeeds while shipping reservation fails.
 
-::request-flow{actions="Hold,Approve,Confirm,Release" fork="3" branch="Release hold" reason="Authorization fails" steps="Order/Reserve stock/Authorize payment/Confirm"}
+::request-flow{notes="Create a durable pending order.|Hold stock with an expiry and operation ID.|Record the payment outcome before continuing.|Finalize only when every required step has succeeded." actions="Hold,Approve,Confirm,Release" fork="3" branch="Release hold" reason="Authorization fails" steps="Order/Reserve stock/Authorize payment/Confirm"}
 ::
 
 ## Design decision

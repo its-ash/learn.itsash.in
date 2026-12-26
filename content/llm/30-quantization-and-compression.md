@@ -11,6 +11,9 @@ You convert a 7B bf16 checkpoint to INT4 so it fits a 24 GB card with room for K
 
 **Practice goal** · Quantize a vector with absmax INT8, dequantize it, and show that one outlier inflates error on the small values.
 
+::request-flow{steps="Weight block/Scale/Integer codes/Kernel output" actions="Calibrate,Round,Compute" notes="Inspect the range of a group of weights. A single outlier can dominate the whole group.|Choose a scale mapping real values into the usable integer range. Handle an all-zero block explicitly.|Divide by the scale, round and clip. Smaller groups can reduce error while adding scale metadata.|A compatible kernel uses the codes and scales to compute outputs. Compare quality and latency on the actual device."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

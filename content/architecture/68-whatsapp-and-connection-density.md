@@ -17,7 +17,7 @@ Rick Reed’s WhatsApp presentation describes scaling simultaneous connections w
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Open,Locate,Deliver,Fan out" fork="3" branch="Second device" reason="Deliver another copy" steps="Socket/Session process/Router/Recipient queue"}
+::request-flow{notes="Budget memory for the connection and its buffers.|Track the current connection generation for this device.|Forward messages to the process owning that generation.|Bound the queue and retain a cursor for reconnects." actions="Open,Locate,Deliver,Fan out" fork="3" branch="Second device" reason="Deliver another copy" steps="Socket/Session process/Router/Recipient queue"}
 ::
 
 ## Design decision

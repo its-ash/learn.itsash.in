@@ -9,7 +9,7 @@ tags: ["architecture patterns", "command", "version check", "event stream", "sna
 
 A subscription service must explain every plan change. Overwriting a current row loses the sequence that led to it.
 
-::request-flow{actions="Submit,Append,Reduce,Replay" fork="3" branch="Audit view" reason="Replay into a second projection" steps="Command/Version check/Event stream/Snapshot"}
+::request-flow{notes="Submit an intended change to one subscription.|Compare the expected stream revision to prevent lost edits.|Append the accepted fact without rewriting history.|Replay only events newer than the snapshot revision." actions="Submit,Append,Reduce,Replay" fork="3" branch="Audit view" reason="Replay into a second projection" steps="Command/Version check/Event stream/Snapshot"}
 ::
 
 ## Design decision

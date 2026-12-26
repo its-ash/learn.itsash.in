@@ -9,7 +9,7 @@ tags: ["observability", "trace context", "parent span", "child calls", "timeline
 
 A page calls pricing and availability in parallel. Summing their durations makes the reported page time impossible.
 
-::request-flow{actions="Link,Invoke,Merge,Invoke,Merge" fork="2" branch="Parallel call" reason="Compare overlapping spans" steps="Trace context/Parent span/Child calls/Timeline"}
+::request-flow{notes="Propagate trace identity across the first boundary.|Record the entire parent operation’s elapsed time.|Measure downstream spans and which ones overlap.|Follow the longest dependent path to find the critical delay." actions="Link,Invoke,Merge,Invoke,Merge" fork="2" branch="Parallel call" reason="Compare overlapping spans" steps="Trace context/Parent span/Child calls/Timeline"}
 ::
 
 ## Design decision

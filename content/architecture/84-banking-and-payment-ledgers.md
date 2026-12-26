@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{actions="Check,Commit,Project,Verify" fork="3" branch="Reconciliation" reason="Verify the journal" steps="Transfer intent/Validation/Journal commit/Balance projection"}
+::request-flow{notes="Identify one transfer and its unit of account.|Check available funds under concurrency control.|Commit opposing entries together under a unique operation ID.|Recompute balances independently to detect projection drift." actions="Check,Commit,Project,Verify" fork="3" branch="Reconciliation" reason="Verify the journal" steps="Transfer intent/Validation/Journal commit/Balance projection"}
 ::
 
 Represent a transfer as one journal transaction containing equal opposing entries in the same unit. Validate spendable funds under concurrency control. Enforce unique operation IDs and append linked reversals for corrections.

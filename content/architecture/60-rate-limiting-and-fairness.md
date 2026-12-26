@@ -9,7 +9,7 @@ tags: ["security and isolation", "caller", "tenant bucket", "global gate", "work
 
 One integration sends a daily batch during peak interactive traffic.
 
-::request-flow{actions="Request,Charge,Admit,Delay" fork="2" branch="Retry later" reason="Insufficient tokens" steps="Caller/Tenant bucket/Global gate/Worker"}
+::request-flow{notes="Identify the tenant and cost of the operation.|Charge its share against a bounded burst budget.|Protect fleet capacity even when every tenant is below quota.|Keep expensive tasks from blocking short interactive work." actions="Request,Charge,Admit,Delay" fork="2" branch="Retry later" reason="Insufficient tokens" steps="Caller/Tenant bucket/Global gate/Worker"}
 ::
 
 ## Design decision

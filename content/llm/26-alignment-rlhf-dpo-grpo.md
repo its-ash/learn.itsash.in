@@ -11,6 +11,9 @@ Your SFT model follows the chat template and still writes long, hedged answers t
 
 **Practice goal** · Compute a DPO loss for one chosen/rejected pair and show that raising the chosen log-prob lowers the loss.
 
+::request-flow{steps="Shared prompt/Response pair/Relative margin/Policy update" actions="Compare,Subtract,Optimize" notes="For direct preference optimization use the same prompt and formatting for both completions.|Label the preferred and rejected response. Score only their completion tokens under policy and reference.|Compare the policy log-probability gap with the frozen reference gap. The difference expresses relative preference change.|Increase the preferred margin while monitoring held-out quality. Compare with reward-based training under the same evaluation."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

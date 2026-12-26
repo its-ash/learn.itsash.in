@@ -11,6 +11,9 @@ You train a tiny LM. Nearest neighbors of `"paris"` by cosine similarity are `"t
 
 **Practice goal** · Build an embedding table, show it equals a one-hot matmul, then compare raw cosine neighbors with mean-centered cosine neighbors on a toy set that has a shared bias direction.
 
+::request-flow{steps="Token ID/Embedding row/Vector space/Nearest tokens" actions="Lookup,Compare,Rank" notes="Treat ID 7 as an address. No arithmetic relationship between IDs 7 and 8 is implied.|A table with 100 rows and width 8 stores 800 learned numbers. Look up the eight entries in row 7.|A dot product reflects both length and direction. Normalize nonzero vectors before comparing angles.|Rank cosine similarities after excluding the query itself. Inspect neighbors for several meanings of a word."}
+::
+
 ## Quick prediction
 
 `E` has shape `(V=4, d=2)`. What does this print, and why is the second index a trap?

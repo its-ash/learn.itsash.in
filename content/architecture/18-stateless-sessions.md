@@ -9,7 +9,7 @@ tags: ["scaling strategies", "browser", "any web replica", "session store", "acc
 
 Deploying a new version logs users out because sessions live in local process memory.
 
-::request-flow{actions="Request,Look up,Resolve,Expire" fork="2" branch="Login redirect" reason="Session cannot be verified" steps="Browser/Any web replica/Session store/Account"}
+::request-flow{notes="Send an opaque session identifier with the request.|Allow any healthy host to process a returning user.|Check the current session and its expiration centrally.|Load only the account authorized by the verified session." actions="Request,Look up,Resolve,Expire" fork="2" branch="Login redirect" reason="Session cannot be verified" steps="Browser/Any web replica/Session store/Account"}
 ::
 
 ## Design decision

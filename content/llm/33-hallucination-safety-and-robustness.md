@@ -11,6 +11,9 @@ A support bot cites a refund policy that is not in the retrieved handbook. The s
 
 **Practice goal** · Abstain when the top-token probability is below a threshold you set on validation.
 
+::request-flow{steps="User question/Evidence/Claim check/Answer or abstain" actions="Retrieve,Verify,Decide" notes="Separate requests for facts from requests for creative writing. Identify which facts need evidence.|Collect relevant passages and check whether they cover the right entity and time period.|Compare each material claim against the evidence. A citation to a related topic can still fail this test.|Answer supported parts and identify what remains unknown. Measure false claims and unnecessary refusals separately."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

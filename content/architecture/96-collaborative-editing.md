@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{actions="Append,Combine,Publish,Sync,Merge" fork="2" branch="Other editor" reason="Sync a second device" steps="Local operation/Sync log/Merge/Shared view"}
+::request-flow{notes="Give the edit an identity stable across reconnections.|Retain operations since the last shared state.|Use the selected concurrency algorithm to reconcile edits.|Compare replicas after replaying updates in different orders." actions="Append,Combine,Publish,Sync,Merge" fork="2" branch="Other editor" reason="Sync a second device" steps="Local operation/Sync log/Merge/Shared view"}
 ::
 
 Use a proven collaborative editing library. Operational transformation adjusts concurrent operations against a history. A sequence CRDT uses stable element identities and deterministic merge rules. Persist operation IDs, periodic snapshots and causal metadata.

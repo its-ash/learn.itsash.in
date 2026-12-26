@@ -11,6 +11,17 @@ description: "A 36-chapter curriculum for building language models from first pr
 
 A code-first curriculum for engineers who want to understand language models well enough to implement one. Each chapter uses small, tricky examples, explained failures, and the exact mechanics behind RNNs, attention, transformers, training, alignment, and serving.
 
+## Design your first model
+
+Start with a single sequence. The embedding turns each token ID into a row of features. Each causal block mixes that row with earlier context. The final row supplies one score per candidate token.
+
+::model-lab
+::
+
+**Try it** · Double the width from 128 to 256. The embedding table doubles, while the block weights quadruple because each projection grows in two dimensions. Increase context instead and check which memory cost changes.
+
+Follow the [attention calculation](/llm/09-attention-from-first-principles), [build the decoder](/llm/16-gpt-from-scratch), then [plan serving capacity](/llm/31-serving-slos-and-production-inference).
+
 ## How to Use This Course
 
 1. **Read sequentially** (01 → 36) if your goal is to build a model yourself.

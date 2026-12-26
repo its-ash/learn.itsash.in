@@ -9,7 +9,7 @@ tags: ["distributed systems", "client key", "durable operation", "effect", "stor
 
 An order commits just before the connection closes. The buyer presses submit again.
 
-::request-flow{actions="Claim,Execute,Record,Reuse" fork="2" branch="Prior result" reason="Recognize a repeat" steps="Client key/Durable operation/Effect/Stored response"}
+::request-flow{notes="Reuse one key for identical attempts.|Claim the key and compare request fingerprints.|Pass the same operation identity to the external system.|Return the saved outcome to a repeated request." actions="Claim,Execute,Record,Reuse" fork="2" branch="Prior result" reason="Recognize a repeat" steps="Client key/Durable operation/Effect/Stored response"}
 ::
 
 ## Design decision

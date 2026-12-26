@@ -9,7 +9,7 @@ tags: ["cost and evolution", "requirements", "pilot", "cost model", "exit test"]
 
 A team must choose between a managed queue and operating its own cluster.
 
-::request-flow{actions="Gather,Measure,Compare,Export" fork="2" branch="Exit rehearsal" reason="Validate portability" steps="Requirements/Pilot/Cost model/Exit test"}
+::request-flow{notes="Specify the capabilities and recovery time you require.|Test representative workloads on both candidates.|Include operator time, support and upgrades.|Export sample data and measure the cost of migration." actions="Gather,Measure,Compare,Export" fork="2" branch="Exit rehearsal" reason="Validate portability" steps="Requirements/Pilot/Cost model/Exit test"}
 ::
 
 ## Design decision

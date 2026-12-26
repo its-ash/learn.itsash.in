@@ -11,6 +11,9 @@ You take a causal GPT from [chapter 16](/llm/16-gpt-from-scratch) and fine-tune 
 
 **Practice goal** · Format one user/assistant turn with a chat template, build a completion-only loss mask, and mark the assistant EOS position as a trained target.
 
+::request-flow{steps="Chat turns/Template/Label mask/Training loss" actions="Format,Mark,Score" notes="Separate system, user and assistant turns. Preserve the same role boundaries at serving time.|Apply the model’s chat template once and check special tokens by inspecting a decoded sample.|For assistant-only supervision ignore prompt targets while keeping the prompt visible to attention.|Average over retained target tokens. Skip examples with no assistant targets after truncation."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

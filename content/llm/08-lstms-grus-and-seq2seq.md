@@ -11,6 +11,9 @@ You replace the vanilla RNN from [Recurrent Networks and BPTT](/llm/07-recurrent
 
 **Practice goal** · Compute one LSTM step by hand for a 2-d input and show which gate would keep a carried bit alive.
 
+::request-flow{steps="Source words/Encoder state/Gated memory/Target decoder" actions="Read,Retain,Generate" notes="Read a source sentence in order. A translation can have a different length from the input.|The encoder summarizes each step. A simple sequence-to-sequence model passes its final state to the decoder.|An LSTM uses a separate cell with gates for forgetting and writing. A GRU updates a combined hidden state.|Begin with a start token. During training feed the known previous target, then test using generated tokens."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

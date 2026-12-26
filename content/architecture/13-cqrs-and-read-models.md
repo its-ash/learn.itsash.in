@@ -9,7 +9,7 @@ tags: ["architecture patterns", "command", "write model", "projector", "read mod
 
 An operations dashboard repeatedly joins millions of order lines while buyers submit new orders.
 
-::request-flow{actions="Validate,Publish,Build,Reply" fork="2" branch="Confirmation" reason="Read committed state" steps="Command/Write model/Projector/Read model"}
+::request-flow{notes="Ask the authority to change order state.|Validate stock and commit the authoritative record.|Consume changes in sequence and checkpoint progress.|Serve dashboard totals with a visible freshness indicator." actions="Validate,Publish,Build,Reply" fork="2" branch="Confirmation" reason="Read committed state" steps="Command/Write model/Projector/Read model"}
 ::
 
 ## Design decision

@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{actions="Hold,Pay,Issue,Expire" fork="2" branch="Hold expired" reason="Allow a new buyer" steps="Seat selection/Expiring hold/Payment result/Ticket"}
+::request-flow{notes="Read current availability without promising the seat.|Claim the seat conditionally with a unique hold generation.|Handle delayed confirmations against the recorded generation.|Issue one ticket per event and seat under a unique constraint." actions="Hold,Pay,Issue,Expire" fork="2" branch="Hold expired" reason="Allow a new buyer" steps="Seat selection/Expiring hold/Payment result/Ticket"}
 ::
 
 Gate admission upstream. Use one authoritative seat state with versioned holds and server-side expiry. Validate the hold owner and generation again when confirming. Give each issued ticket a unique seat and event constraint.

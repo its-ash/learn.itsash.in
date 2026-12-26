@@ -9,7 +9,7 @@ tags: ["architecture patterns", "object upload", "trigger", "function", "result"
 
 A document converter sits idle at night and receives large batches each morning.
 
-::request-flow{actions="Notify,Invoke,Store,Fork" fork="2" branch="Preview job" reason="Generate a smaller version" steps="Object upload/Trigger/Function/Result"}
+::request-flow{notes="Store the original document under an immutable key.|Enqueue the object version so repeat delivery is identifiable.|Limit concurrent conversions to fit downstream capacity.|Publish to a deterministic location so retries converge." actions="Notify,Invoke,Store,Fork" fork="2" branch="Preview job" reason="Generate a smaller version" steps="Object upload/Trigger/Function/Result"}
 ::
 
 ## Design decision

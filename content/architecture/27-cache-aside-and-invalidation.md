@@ -9,7 +9,7 @@ tags: ["caching", "reader", "cache lookup", "database on miss", "cache fill"]
 
 A product page repeatedly reads a description that rarely changes.
 
-::request-flow{actions="Check,Miss,Refill,Hit" fork="2" branch="Cached response" reason="Hit skips the database" steps="Reader/Cache lookup/Database on miss/Cache fill"}
+::request-flow{notes="Ask for a product description in a specific language.|Include version and locale in the key and check freshness.|On a miss, retrieve the authoritative revision.|Prevent a late refresh from replacing a newer value." actions="Check,Miss,Refill,Hit" fork="2" branch="Cached response" reason="Hit skips the database" steps="Reader/Cache lookup/Database on miss/Cache fill"}
 ::
 
 ## Design decision

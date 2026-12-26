@@ -11,6 +11,9 @@ You download a Common Crawl snapshot, tokenize it, and start a GPT run. Training
 
 **Practice goal** · Pack two tokenized documents into a fixed window with EOS separators, and mark which positions receive next-token loss.
 
+::request-flow{steps="Documents/Filtered set/Split manifest/Packed batches" actions="Clean,Assign,Pack" notes="Record source, permitted use and document identity so a bad source can later be removed.|Remove malformed text and group near-duplicates. Track which languages disappear under the filters.|Keep related versions on one side of the train and evaluation boundary. Save document assignments for reproducibility.|Tokenize, mark document ends and pack windows. Define whether attention may cross document boundaries."}
+::
+
 ## Quick prediction
 
 Documents `A = [10, 11]` and `B = [20]` are packed with EOS id `0` into a window of length 6, padding with `-1` if needed. The model predicts the next token. Which target positions should contribute to the loss if pad is ignored and EOS **is** a real target?

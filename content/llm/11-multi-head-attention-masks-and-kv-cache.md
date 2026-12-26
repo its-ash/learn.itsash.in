@@ -11,6 +11,14 @@ A decoder-only block from [The Transformer Architecture](/llm/10-the-transformer
 
 **Practice goal** · Split a `(1, 2, 4)` activation into 2 heads of width 2, merge it back, and write the causal mask for `T=4`.
 
+::request-flow{steps="Token projections/Head split/Masked attention/KV cache" actions="Reshape,Attend,Retain" notes="Build queries, keys and values from the hidden rows. In standard multi-head attention each projection keeps the model width.|A width of 64 split into four heads gives 16 features each. Preserve the token axis when reshaping.|Block future keys. Concatenate the four head outputs and mix them through an output projection.|Save past keys and values per layer. Append only new entries during decoding and isolate caches by sequence."}
+::
+
+**Try it** · Set the middle score to zero with the mask on. The two visible tokens now share the weight equally. Predict what changes when you remove the mask.
+
+::attention-lab
+::
+
 ## Quick prediction
 
 What happens here, and why?

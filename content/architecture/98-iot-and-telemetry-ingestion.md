@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{actions="Buffer,Ingest,Store,Alert" fork="2" branch="Alert queue" reason="Prioritize urgent data" steps="Device buffer/Ingest gateway/Stream/Time-series store"}
+::request-flow{notes="Store the original sampling time and device sequence.|Pace reconnect uploads to protect live traffic.|Partition by device and separate backfill from current alerts.|Recompute affected time windows after late events." actions="Buffer,Ingest,Store,Alert" fork="2" branch="Alert queue" reason="Prioritize urgent data" steps="Device buffer/Ingest gateway/Stream/Time-series store"}
 ::
 
 Use device identity, boot generation and sequence for deduplication. Carry observed and received timestamps. Prioritize fresh alerts, pace historical uploads and correct closed aggregates when delayed records arrive.

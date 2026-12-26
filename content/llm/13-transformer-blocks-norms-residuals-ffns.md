@@ -11,6 +11,9 @@ You copy a working attention module into a 12-layer decoder. The first step look
 
 **Practice goal** · Build a Pre-LN block with RMSNorm and a SwiGLU FFN, then print the residual-stream RMS after attention and after the FFN.
 
+::request-flow{steps="Residual stream/Pre-normalization/Branch output/Residual sum" actions="Normalize,Transform,Add" notes="Keep a copy of the incoming hidden vector x. It will bypass the transformation.|Normalize the branch input across features. The untouched residual still carries the original scale.|Apply attention or a feed-forward network. The branch must return to the original width before addition.|Add the update to x. When the branch outputs zero the block preserves x exactly. Repeat for the next sublayer."}
+::
+
 ## Quick prediction
 
 A tensor `x` of shape `(2, 4, 8)` enters this block. What is the shape of `y`, and which path carries the original `x` unchanged?

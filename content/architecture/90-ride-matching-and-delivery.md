@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{actions="Locate,Offer,Accept,Expire" fork="3" branch="Lease expired" reason="Match another driver" steps="Location stream/Nearby candidates/Offer lease/Assignment"}
+::request-flow{notes="Expire stale positions before searching.|Expand nearby cells and compare real travel times.|Give each offer a deadline and generation.|Check rider and driver state together before confirming." actions="Locate,Offer,Accept,Expire" fork="3" branch="Lease expired" reason="Match another driver" steps="Location stream/Nearby candidates/Offer lease/Assignment"}
 ::
 
 Expire stale locations, expand nearby cells, rank by travel time and issue a short-lived offer. Confirm with a conditional state transition on both rider and driver. Include a lease generation so late replies cannot reclaim an expired offer.

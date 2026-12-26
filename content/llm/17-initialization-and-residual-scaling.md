@@ -11,6 +11,9 @@ You assemble the GPT from [16 — GPT from Scratch](/llm/16-gpt-from-scratch) an
 
 **Practice goal** · Measure residual-stream RMS after each block at init, then rescale residual projections by `1/sqrt(2 * n_layer)` and measure again.
 
+::request-flow{steps="Random weights/Branch updates/Residual depth/Scale check" actions="Initialize,Stack,Measure" notes="Set weight scale using fan-in. Symmetric identical initial weights can keep units learning identical features.|Each residual branch adds an update. Large independent updates accumulate variance as depth grows.|For two residual branches per layer, a common initialization scales their output weights by one over the square root of twice the layer count.|Compare activation and gradient norms in early and late blocks before committing to a long run."}
+::
+
 ## Quick prediction
 
 A Pre-LN stack adds two residual branches per block (attention and FFN). If each branch output has variance `v` at init, and branches are independent of the stream, how does stream variance grow after `L` blocks if you do **not** scale the branches?

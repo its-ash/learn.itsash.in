@@ -11,6 +11,9 @@ You can read a loss curve and still ship a serve path that tokenizes differently
 
 **Practice goal** · Overfit one training batch and show that loss falls by half.
 
+::request-flow{steps="Product goal/Tiny baseline/Controlled change/Release gate" actions="Define,Measure,Decide" notes="Choose a concrete output, such as completing a short support reply, and specify an error you cannot accept.|Build the smallest runnable tokenizer, decoder and training loop. Verify a single batch can be learned.|Change one factor such as width or data quality while holding the evaluation split and budget fixed.|Ship only after comparing quality, peak memory and latency. Keep the baseline and a recorded rollback procedure."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

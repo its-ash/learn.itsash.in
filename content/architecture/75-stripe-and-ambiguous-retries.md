@@ -17,7 +17,7 @@ Stripe’s engineering article describes idempotency keys for retrying operation
 
 The following flow and figures are illustrative.
 
-::request-flow{actions="Claim,Submit,Store,Reuse" fork="2" branch="Stored result" reason="Prevent a duplicate attempt" steps="Client operation/Key registry/Payment attempt/Recorded result"}
+::request-flow{notes="Save an operation ID before sending the request.|Compare a repeated request with the original parameters.|Retain a reference for reconciliation after a lost response.|Return a known result or explicitly indicate uncertainty." actions="Claim,Submit,Store,Reuse" fork="2" branch="Stored result" reason="Prevent a duplicate attempt" steps="Client operation/Key registry/Payment attempt/Recorded result"}
 ::
 
 ## Design decision

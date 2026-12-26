@@ -9,7 +9,7 @@ tags: ["infrastructure", "vm host", "container runtime", "application", "health 
 
 A small team runs three predictable services and is considering an orchestrator.
 
-::request-flow{actions="Host,Start,Probe,Start,Probe" fork="2" branch="Second process" reason="Share host resources" steps="VM host/Container runtime/Application/Health probe"}
+::request-flow{notes="Reserve resources for the operating system and node services.|Package dependencies with the application process.|Set resource requests from measured demand.|Check readiness before sending traffic to a new instance." actions="Host,Start,Probe,Start,Probe" fork="2" branch="Second process" reason="Share host resources" steps="VM host/Container runtime/Application/Health probe"}
 ::
 
 ## Design decision

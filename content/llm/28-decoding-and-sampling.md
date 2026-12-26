@@ -11,6 +11,9 @@ The same checkpoint answers a math prompt correctly with greedy decode and inven
 
 **Practice goal** · Implement temperature, top-k, and top-p on a 5-logit vector and show that greedy and sampled tokens can differ.
 
+::request-flow{steps="Logits/Temperature/Retained tokens/Next sample" actions="Rescale,Filter,Draw" notes="Begin with the last position’s unnormalized scores. Apply any required token restrictions.|Divide scores by a positive temperature. Lower values sharpen the distribution. Treat zero as a separate greedy mode.|For nucleus sampling sort by probability and keep the shortest prefix reaching the chosen mass.|Renormalize the retained probabilities and draw one ID. Append it, then repeat until a stop rule applies."}
+::
+
 ## Quick prediction
 
 What happens here, and why?

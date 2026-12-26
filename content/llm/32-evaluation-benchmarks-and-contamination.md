@@ -11,6 +11,9 @@ A 7B checkpoint scores 78% on a public multiple-choice set. The same weights sco
 
 **Practice goal** · Flag a test item whose 8-gram already appears in the training corpus.
 
+::request-flow{steps="Held-out tasks/Overlap audit/Fixed runner/Score report" actions="Compare,Freeze,Aggregate" notes="Choose tasks that reflect user decisions and reserve them before training.|Look for exact copies and close rewrites in training data. Report suspect items separately.|Freeze prompts, decoding, scoring rules and model versions so a rerun changes only the factor under study.|Show counts and uncertainty per task. A high average can hide failures in a rare category."}
+::
+
 ## Quick prediction
 
 What happens here, and why?
