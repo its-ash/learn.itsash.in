@@ -9,7 +9,7 @@ tags: ["security and isolation", "client", "gateway", "service policy", "data"]
 
 Five teams implement inconsistent request limits and tracing. A shared gateway could simplify the common work.
 
-::request-flow{steps="Client/Gateway/Service policy/Data"}
+::request-flow{actions="Route,Forward,Query,Reject" fork="2" branch="Rate limit" reason="Reject excess requests" steps="Client/Gateway/Service policy/Data"}
 ::
 
 ## Design decision
@@ -19,6 +19,13 @@ Route by version and path. Enforce request size, verified identity and deadlines
 **Worked estimate** · A gateway adding 8 ms to a 100 ms budget leaves 92 ms for all remaining work.
 
 [Review the OWASP authorization guidance](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
+
+## Trace the deployment
+
+In this example NGINX sits between the client and two application servers. It chooses one healthy server per request. The application chooses the database shard by order ID. Only the database replication process sends a second copy to a replica. Write two orders, copy one and check which order is missing on the read path.
+
+::network-lab
+::
 
 ## 💡 Tips & Tricks
 

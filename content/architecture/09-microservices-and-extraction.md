@@ -9,7 +9,7 @@ tags: ["architecture patterns", "catalog", "event log", "image service", "object
 
 Image resizing saturates processors while product edits stay cheap. Scaling the entire catalog wastes memory.
 
-::request-flow{steps="Catalog/Event log/Image service/Object store"}
+::request-flow{actions="Publish,Consume,Store,Index" fork="2" branch="Search indexer" reason="Consume the same event" steps="Catalog/Event log/Image service/Object store"}
 ::
 
 ## Design decision

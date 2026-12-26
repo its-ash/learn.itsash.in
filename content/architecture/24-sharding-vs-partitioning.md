@@ -9,7 +9,7 @@ tags: ["database architecture", "tenant key", "routing map", "shard", "local par
 
 Old telemetry dominates storage while one large customer dominates writes.
 
-::request-flow{steps="Tenant key/Routing map/Shard/Local partition"}
+::request-flow{actions="Lookup,Route,Locate,Route,Locate" fork="2" branch="Shard B" reason="Route a different key" steps="Tenant key/Routing map/Shard/Local partition"}
 ::
 
 ## Design decision
@@ -17,6 +17,13 @@ Old telemetry dominates storage while one large customer dominates writes.
 Partitioning divides a logical dataset. Time partitions simplify retention. Sharding places partitions across independently served stores. Route by tenant for locality, then subdivide oversized tenants by stable device buckets.
 
 **Worked estimate** · A tenant producing 60% of 10,000 writes/s still sends 6,000 writes/s to one tenant shard even with 100 shards.
+
+## Trace the deployment
+
+In this example NGINX sits between the client and two application servers. It chooses one healthy server per request. The application chooses the database shard by order ID. Only the database replication process sends a second copy to a replica. Write two orders, copy one and check which order is missing on the read path.
+
+::network-lab
+::
 
 ## 💡 Tips & Tricks
 

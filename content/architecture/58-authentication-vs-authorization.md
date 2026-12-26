@@ -9,7 +9,7 @@ tags: ["security and isolation", "identity provider", "verified subject", "polic
 
 A signed-in editor can open a project URL belonging to another team if the API checks only login.
 
-::request-flow{steps="Identity provider/Verified subject/Policy/Resource"}
+::request-flow{actions="Verify,Check,Allow,Deny" fork="3" branch="Access denied" reason="Permission missing" steps="Identity provider/Verified subject/Policy/Resource"}
 ::
 
 ## Design decision

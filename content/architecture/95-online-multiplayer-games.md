@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Input stream/Server tick/Snapshot/Client interpolation"}
+::request-flow{actions="Submit,Simulate,Render,Save" fork="2" branch="State checkpoint" reason="Persist a recovery point" steps="Input stream/Server tick/Snapshot/Client interpolation"}
 ::
 
 The server validates inputs and advances authoritative state. Clients predict local movement and reconcile against numbered snapshots. Send deltas where possible and periodic full snapshots for recovery. Separate durable rewards from transient positions.

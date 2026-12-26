@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Sign-in/Identity service/Session/Resource policy"}
+::request-flow{actions="Verify,Create,Check,Revoke" fork="2" branch="Revocation" reason="Invalidate existing sessions" steps="Sign-in/Identity service/Session/Resource policy"}
 ::
 
 Use an established identity provider and maintained client libraries. Define session ownership, expiry and revocation. Require current access checks for sensitive operations. When policy state is unavailable, reject protected writes. Keep public content available independently.

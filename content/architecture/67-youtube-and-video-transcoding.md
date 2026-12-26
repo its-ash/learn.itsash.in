@@ -17,7 +17,7 @@ YouTube describes specialized video coding hardware developed to handle transcod
 
 The following flow and figures are illustrative.
 
-::request-flow{steps="Upload/Durable source/Encoding jobs/Playback manifest"}
+::request-flow{actions="Store,Encode,Publish,Preview,Publish" fork="2" branch="Preview encode" reason="Publish an early rendition" steps="Upload/Durable source/Encoding jobs/Playback manifest"}
 ::
 
 ## Design decision

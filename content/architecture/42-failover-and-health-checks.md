@@ -9,7 +9,7 @@ tags: ["high availability", "probe", "routing pool", "ready host", "dependency"]
 
 A database slowdown causes every web process to fail its health check and restart simultaneously.
 
-::request-flow{steps="Probe/Routing pool/Ready host/Dependency"}
+::request-flow{actions="Check,Select,Call,Exclude" fork="2" branch="Draining host" reason="Stop new assignments" steps="Probe/Routing pool/Ready host/Dependency"}
 ::
 
 ## Design decision

@@ -9,7 +9,7 @@ tags: ["cost and evolution", "storefront", "order authority", "fulfillment", "re
 
 A store grows through seven demand stages. Registered users give context, while active sessions and work per session determine capacity.
 
-::request-flow{steps="Storefront/Order authority/Fulfillment/Reporting"}
+::request-flow{actions="Submit,Confirm,Report,Publish,Project" fork="2" branch="Order events" reason="Update the read model" steps="Storefront/Order authority/Fulfillment/Reporting"}
 ::
 
 ## Design decision

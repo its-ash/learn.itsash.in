@@ -17,7 +17,7 @@ Netflix describes Open Connect appliances deployed with internet providers to de
 
 The following flow and figures are illustrative.
 
-::request-flow{steps="Playback request/Edge selection/Local appliance/Video player"}
+::request-flow{actions="Play,Select,Stream,Fail over,Stream" fork="2" branch="Alternate edge" reason="Local appliance unavailable" steps="Playback request/Edge selection/Local appliance/Video player"}
 ::
 
 ## Design decision

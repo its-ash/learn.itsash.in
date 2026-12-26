@@ -9,7 +9,7 @@ tags: ["cost and evolution", "usage", "resource totals", "allocated cost", "busi
 
 A smaller fleet looks cheaper until rising retries reduce completed orders.
 
-::request-flow{steps="Usage/Resource totals/Allocated cost/Business unit"}
+::request-flow{actions="Measure,Price,Divide,Allocate,Divide" fork="2" branch="Shared costs" reason="Allocate overhead" steps="Usage/Resource totals/Allocated cost/Business unit"}
 ::
 
 ## Design decision

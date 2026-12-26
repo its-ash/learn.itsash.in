@@ -9,7 +9,7 @@ tags: ["distributed systems", "writer", "commit position", "replica", "reader"]
 
 After a profile edit the author expects immediate confirmation. A public directory can tolerate delay.
 
-::request-flow{steps="Writer/Commit position/Replica/Reader"}
+::request-flow{actions="Commit,Replay,Query,Read" fork="2" branch="Primary read" reason="Avoid replica delay" steps="Writer/Commit position/Replica/Reader"}
 ::
 
 ## Design decision

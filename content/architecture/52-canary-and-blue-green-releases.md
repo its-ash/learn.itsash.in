@@ -9,7 +9,7 @@ tags: ["infrastructure", "traffic split", "new version", "metrics gate", "promot
 
 A new order endpoint changes serialization. A complete cutover could affect every client.
 
-::request-flow{steps="Traffic split/New version/Metrics gate/Promotion"}
+::request-flow{actions="Canary,Observe,Approve,Control" fork="1" branch="Stable version" reason="Keep the control cohort" steps="Traffic split/New version/Metrics gate/Promotion"}
 ::
 
 ## Design decision

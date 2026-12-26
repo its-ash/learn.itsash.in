@@ -9,7 +9,7 @@ tags: ["foundations", "producer", "ingest", "storage", "archive"]
 
 An audit stream looks small when measured in rows. Retaining copies across zones changes both space and network demand.
 
-::request-flow{steps="Producer/Ingest/Storage/Archive"}
+::request-flow{actions="Send,Store,Retain,Stream" fork="2" branch="Live analytics" reason="Send a second stream" steps="Producer/Ingest/Storage/Archive"}
 ::
 
 ## Design decision

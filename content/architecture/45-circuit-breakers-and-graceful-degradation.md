@@ -9,7 +9,7 @@ tags: ["high availability", "checkout", "deadline", "recommendation call", "fall
 
 An optional recommendation service hangs, filling the same worker pool used by checkout.
 
-::request-flow{steps="Checkout/Deadline/Recommendation call/Fallback"}
+::request-flow{actions="Budget,Call,Timeout,Skip" fork="2" branch="Skip panel" reason="Circuit is open" steps="Checkout/Deadline/Recommendation call/Fallback"}
 ::
 
 ## Design decision

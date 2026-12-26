@@ -9,7 +9,7 @@ tags: ["scaling strategies", "ingress", "admission gate", "bounded queue", "work
 
 A PDF service queues every submission indefinitely. Once overloaded, even a valid cancellation request waits behind exports.
 
-::request-flow{steps="Ingress/Admission gate/Bounded queue/Worker"}
+::request-flow{actions="Arrive,Accept,Dequeue,Reject" fork="2" branch="Retry later" reason="Queue is full" steps="Ingress/Admission gate/Bounded queue/Worker"}
 ::
 
 ## Design decision

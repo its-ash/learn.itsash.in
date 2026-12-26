@@ -11,6 +11,13 @@ order: 16
 
 Start with one request. Follow it through a growing system and decide where to spend your next hour of engineering time. Each lesson gives you a design decision, a flow to trace, numbers to check and a failure to explain.
 
+::network-lab
+::
+
+**Try the network** · Write two orders, then read the newest one. Copy one log entry at a time and repeat the read. Select any node to inspect it. Solid arrows carry requests, dashed arrows copy committed changes, and the highlighted path shows the last operation. The response returns along the request path.
+
+Each shard holds a different set of orders. Its replica holds a second copy of that set. The simulation pauses asynchronous replication so you can see the gap. Real shards can advance independently.
+
 ::architecture-browser
 ## How to Use This Course
 

@@ -9,7 +9,7 @@ tags: ["performance", "source", "bounded buffer", "transform", "sink"]
 
 A nightly export loads an entire dataset into memory before writing a file.
 
-::request-flow{steps="Source/Bounded buffer/Transform/Sink"}
+::request-flow{actions="Read,Consume,Write,Pause" fork="2" branch="Pause source" reason="Sink slows down" steps="Source/Bounded buffer/Transform/Sink"}
 ::
 
 ## Design decision

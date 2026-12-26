@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Short code/Cache/Mapping store/Redirect"}
+::request-flow{actions="Lookup,Miss,Resolve,Hit,Return" fork="2" branch="Hit" reason="Redirect without lookup" steps="Short code/Cache/Mapping store/Redirect"}
 ::
 
 Generate unique opaque codes with a database uniqueness check. Store destination, expiry and owner. Validate allowed URL schemes. Use temporary redirects for editable links and cap cache freshness at remaining lifetime.

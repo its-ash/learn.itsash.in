@@ -17,7 +17,7 @@ Cloudflare documents tiered caching in which lower-tier caches consult upper tie
 
 The following flow and figures are illustrative.
 
-::request-flow{steps="Viewer/Local edge/Upper tier/Origin"}
+::request-flow{actions="Request,Miss,Miss,Hit" fork="2" branch="Edge hit" reason="Bypass upper tiers" steps="Viewer/Local edge/Upper tier/Origin"}
 ::
 
 ## Design decision

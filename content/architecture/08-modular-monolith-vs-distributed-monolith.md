@@ -9,7 +9,7 @@ tags: ["architecture patterns", "checkout", "inventory interface", "inventory mo
 
 A reporting team edits stock rows directly. A schema change now breaks checkout and reports together.
 
-::request-flow{steps="Checkout/Inventory interface/Inventory module/Stock table"}
+::request-flow{actions="Reserve,Call,Update,Read" fork="1" branch="Report view" reason="Use a separate read model" steps="Checkout/Inventory interface/Inventory module/Stock table"}
 ::
 
 ## Design decision

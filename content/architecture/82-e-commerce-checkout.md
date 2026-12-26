@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Basket/Stock hold/Payment authorization/Order"}
+::request-flow{actions="Reserve,Approve,Confirm,Expire" fork="2" branch="Expired hold" reason="Return inventory" steps="Basket/Stock hold/Payment authorization/Order"}
 ::
 
 Keep stock and expiring holds in one transactional boundary. Atomically reserve only if stock remains. Persist an intent before contacting payment. Confirm against an active hold and reconcile ambiguous authorizations. Release or reverse unmatched outcomes.

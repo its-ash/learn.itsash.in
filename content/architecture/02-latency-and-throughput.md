@@ -9,7 +9,7 @@ tags: ["foundations", "arrival", "wait", "service", "response"]
 
 A support dashboard averages 100 ms, yet operators report long freezes. The slowest queries cluster at shift change.
 
-::request-flow{steps="Arrival/Wait/Service/Response"}
+::request-flow{actions="Queue,Run,Return,Expire" fork="2" branch="Timeout" reason="Caller deadline expires" steps="Arrival/Wait/Service/Response"}
 ::
 
 ## Design decision

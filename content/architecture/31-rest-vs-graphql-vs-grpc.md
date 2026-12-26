@@ -9,7 +9,7 @@ tags: ["communication", "client", "api contract", "resolver", "domain service"]
 
 Mobile clients need different product fields while two internal services exchange typed messages at high volume.
 
-::request-flow{steps="Client/API contract/Resolver/Domain service"}
+::request-flow{actions="Call,Resolve,Query,Reject" fork="2" branch="Input error" reason="Reject invalid fields" steps="Client/API contract/Resolver/Domain service"}
 ::
 
 ## Design decision

@@ -9,7 +9,7 @@ tags: ["scaling strategies", "traffic", "router", "app replicas", "shared state"
 
 A catalog process runs out of memory during imports. A larger host is immediately available, but future traffic is uncertain.
 
-::request-flow{steps="Traffic/Router/App replicas/Shared state"}
+::request-flow{actions="Receive,Route,Access,Scale,Access" fork="2" branch="More replicas" reason="Share the same state" steps="Traffic/Router/App replicas/Shared state"}
 ::
 
 ## Design decision

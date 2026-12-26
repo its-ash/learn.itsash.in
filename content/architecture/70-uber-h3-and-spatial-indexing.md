@@ -17,7 +17,7 @@ Uber introduced H3 as a hierarchical geographic index for grouping and analyzing
 
 The following flow and figures are illustrative.
 
-::request-flow{steps="Location/Cell lookup/Neighbor candidates/Travel-time ranking"}
+::request-flow{actions="Index,Expand,Rank,Expand,Rank" fork="2" branch="Adjacent cell" reason="Check boundary candidates" steps="Location/Cell lookup/Neighbor candidates/Travel-time ranking"}
 ::
 
 ## Design decision

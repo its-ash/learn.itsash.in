@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Source changes/Tokenizer/Inverted index/Ranked results"}
+::request-flow{actions="Capture,Index,Rank,Build" fork="2" branch="New index" reason="Backfill during migration" steps="Source changes/Tokenizer/Inverted index/Ranked results"}
 ::
 
 Map normalized terms to document IDs in an inverted index. Combine candidates, rank and check current visibility. Build a second index from a snapshot, replay later changes and switch an alias after parity checks.

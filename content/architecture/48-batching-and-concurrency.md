@@ -9,7 +9,7 @@ tags: ["performance", "arrival", "batch window", "bulk operation", "per-item res
 
 An ingestion worker issues one network call for every row. Most time goes to fixed request overhead.
 
-::request-flow{steps="Arrival/Batch window/Bulk operation/Per-item result"}
+::request-flow{actions="Queue,Flush,Resolve,Timer,Resolve" fork="2" branch="Timer flush" reason="Partial batch expires" steps="Arrival/Batch window/Bulk operation/Per-item result"}
 ::
 
 ## Design decision

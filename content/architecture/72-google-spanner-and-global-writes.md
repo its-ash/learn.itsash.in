@@ -17,7 +17,7 @@ The Spanner paper describes synchronously replicated distributed data, multivers
 
 The following flow and figures are illustrative.
 
-::request-flow{steps="Client/Transaction leader/Replicated group/Commit visibility"}
+::request-flow{actions="Submit,Agree,Commit,Agree,Commit" fork="2" branch="Second group" reason="Coordinate another partition" steps="Client/Transaction leader/Replicated group/Commit visibility"}
 ::
 
 ## Design decision

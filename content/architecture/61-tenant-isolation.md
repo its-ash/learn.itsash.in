@@ -9,7 +9,7 @@ tags: ["security and isolation", "tenant context", "scoped query", "scoped cache
 
 A SaaS dashboard uses a shared cache keyed only by report ID. Two customers both have report 42.
 
-::request-flow{steps="Tenant context/Scoped query/Scoped cache/Export"}
+::request-flow{actions="Scope,Read,Render,Isolate,Render" fork="2" branch="Isolated store" reason="Move a large tenant" steps="Tenant context/Scoped query/Scoped cache/Export"}
 ::
 
 ## Design decision

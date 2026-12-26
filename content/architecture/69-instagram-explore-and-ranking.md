@@ -17,7 +17,7 @@ Meta describes Instagram Explore as a staged recommendation system using retriev
 
 The following flow and figures are illustrative.
 
-::request-flow{steps="Candidate retrieval/Lightweight rank/Detailed rank/Diversity pass"}
+::request-flow{actions="Retrieve,Score,Mix,Explore,Blend" fork="2" branch="Fresh items" reason="Reserve exploration slots" steps="Candidate retrieval/Lightweight rank/Detailed rank/Diversity pass"}
 ::
 
 ## Design decision

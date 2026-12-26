@@ -17,7 +17,7 @@ GitHub’s Spokes article describes its Git repository replication system and ma
 
 The following flow and figures are illustrative.
 
-::request-flow{steps="Git push/Repository owner/Replica set/Read routing"}
+::request-flow{actions="Submit,Replicate,Route,Repair" fork="2" branch="Repair queue" reason="Replace missing copies" steps="Git push/Repository owner/Replica set/Read routing"}
 ::
 
 ## Design decision

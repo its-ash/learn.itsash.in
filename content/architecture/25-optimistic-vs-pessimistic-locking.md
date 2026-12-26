@@ -9,7 +9,7 @@ tags: ["database architecture", "read version", "validate", "conditional write",
 
 Two support agents edit the same ticket after reading revision 7.
 
-::request-flow{steps="Read version/Validate/Conditional write/Commit"}
+::request-flow{actions="Fetch,Check,Apply,Reject" fork="2" branch="Conflict" reason="Stored version changed" steps="Read version/Validate/Conditional write/Commit"}
 ::
 
 ## Design decision

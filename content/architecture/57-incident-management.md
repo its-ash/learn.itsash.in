@@ -9,7 +9,7 @@ tags: ["observability", "detection", "mitigation", "verification", "review"]
 
 A release triggers a spike in rejected checkouts. Teams start simultaneous uncoordinated fixes.
 
-::request-flow{steps="Detection/Mitigation/Verification/Review"}
+::request-flow{actions="Alert,Restore,Review,Notify" fork="2" branch="User updates" reason="Communicate during repair" steps="Detection/Mitigation/Verification/Review"}
 ::
 
 ## Design decision

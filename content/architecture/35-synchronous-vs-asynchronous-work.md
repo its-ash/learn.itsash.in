@@ -9,7 +9,7 @@ tags: ["communication", "submission", "durable job", "worker", "status endpoint"
 
 Generating a monthly statement takes longer than the HTTP request deadline.
 
-::request-flow{steps="Submission/Durable job/Worker/Status endpoint"}
+::request-flow{actions="Persist,Claim,Update,Accept" fork="2" branch="Job receipt" reason="Return an operation ID" steps="Submission/Durable job/Worker/Status endpoint"}
 ::
 
 ## Design decision

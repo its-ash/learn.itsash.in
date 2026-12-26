@@ -9,7 +9,7 @@ tags: ["caching", "app", "key router", "memory store", "expiration"]
 
 A team stores rendered pages and maintains per-user ranked lists.
 
-::request-flow{steps="App/Key router/Memory store/Expiration"}
+::request-flow{actions="Lookup,Route,Evict,Route,Evict" fork="2" branch="Another server" reason="Different key owner" steps="App/Key router/Memory store/Expiration"}
 ::
 
 ## Design decision

@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Sender/Conversation log/Fan-out/Device cursor"}
+::request-flow{actions="Append,Deliver,Track,Deliver" fork="3" branch="Other device" reason="Track a separate cursor" steps="Sender/Conversation log/Fan-out/Device cursor"}
 ::
 
 Assign a stable client message ID and a server sequence within the conversation. Acknowledge durable acceptance. Deliver to each device independently and resume after the last contiguous sequence. Separate delivered and read receipts.

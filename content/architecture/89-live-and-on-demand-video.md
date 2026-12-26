@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Encoder/Packager/CDN/Adaptive player"}
+::request-flow{actions="Encode,Publish,Stream,Record" fork="2" branch="Replay archive" reason="Keep segments for later" steps="Encoder/Packager/CDN/Adaptive player"}
 ::
 
 Encode aligned quality levels. Publish segments and manifests through an edge cache. Keep a local source recording for replay repairs. Shorter segments reduce potential buffering delay but increase request overhead.

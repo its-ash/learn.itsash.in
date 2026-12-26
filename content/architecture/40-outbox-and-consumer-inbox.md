@@ -9,7 +9,7 @@ tags: ["distributed systems", "transaction", "outbox row", "relay", "consumer in
 
 Saving an invoice succeeds but publishing its creation event fails. Downstream reports never learn about it.
 
-::request-flow{steps="Transaction/Outbox row/Relay/Consumer inbox"}
+::request-flow{actions="Commit,Relay,Deliver,Deliver" fork="3" branch="Second inbox" reason="Independent consumer" steps="Transaction/Outbox row/Relay/Consumer inbox"}
 ::
 
 ## Design decision

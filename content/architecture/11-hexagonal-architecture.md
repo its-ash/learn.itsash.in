@@ -9,7 +9,7 @@ tags: ["architecture patterns", "cli adapter", "use case", "delivery port", "ema
 
 A notification provider changes its API. The application currently exposes vendor response codes throughout order logic.
 
-::request-flow{steps="CLI adapter/Use case/Delivery port/Email adapter"}
+::request-flow{actions="Invoke,Send,Deliver,SMS" fork="3" branch="SMS adapter" reason="Select another delivery channel" steps="CLI adapter/Use case/Delivery port/Email adapter"}
 ::
 
 ## Design decision

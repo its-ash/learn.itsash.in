@@ -9,7 +9,7 @@ tags: ["observability", "request", "histogram", "window", "alert"]
 
 The fleet looks healthy while a small market experiences many checkout errors.
 
-::request-flow{steps="Request/Histogram/Window/Alert"}
+::request-flow{actions="Measure,Group,Signal,Count" fork="2" branch="Error counter" reason="Track bad outcomes" steps="Request/Histogram/Window/Alert"}
 ::
 
 ## Design decision

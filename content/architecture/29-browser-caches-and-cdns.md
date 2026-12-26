@@ -9,7 +9,7 @@ tags: ["caching", "browser", "edge cache", "regional cache", "origin"]
 
 A global learning site deploys a new script while some users still have yesterday’s HTML.
 
-::request-flow{steps="Browser/Edge cache/Regional cache/Origin"}
+::request-flow{actions="Request,Miss,Miss,Hit" fork="2" branch="Viewer response" reason="Serve a local hit" steps="Browser/Edge cache/Regional cache/Origin"}
 ::
 
 ## Design decision

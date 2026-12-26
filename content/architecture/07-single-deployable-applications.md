@@ -9,7 +9,7 @@ tags: ["architecture patterns", "http", "application", "transaction", "orders"]
 
 Two developers need to ship an order form. Inventory, orders and delivery addresses change together.
 
-::request-flow{steps="HTTP/Application/Transaction/Orders"}
+::request-flow{actions="Receive,Begin,Commit,Audit" fork="2" branch="Audit rows" reason="Commit both changes" steps="HTTP/Application/Transaction/Orders"}
 ::
 
 ## Design decision

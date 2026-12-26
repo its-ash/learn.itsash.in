@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Draft/Approval/Inventory posting/Invoice"}
+::request-flow{actions="Review,Post,Issue,Edit" fork="2" branch="New revision" reason="Invalidate approval" steps="Draft/Approval/Inventory posting/Invoice"}
 ::
 
 Represent states explicitly and attach approvals to immutable revision IDs. Invalidate approval on material edits. Publish a posting event with a unique operation ID. Reconcile accounting records with inventory movements.

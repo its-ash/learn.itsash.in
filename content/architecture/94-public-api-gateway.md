@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Public endpoint/Identity/Quota/Upstream"}
+::request-flow{actions="Verify,Check,Route,Reject" fork="3" branch="Backoff" reason="Reject excess traffic" steps="Public endpoint/Identity/Quota/Upstream"}
 ::
 
 Assign weighted costs, limit per-tenant and global outstanding work and forward only verified context. Set route-specific deadlines. Put long exports behind durable job IDs. Enforce object permissions in the owning service.

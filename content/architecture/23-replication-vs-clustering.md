@@ -9,7 +9,7 @@ tags: ["database architecture", "primary", "change log", "replica", "reader"]
 
 A buyer edits a shipping address and immediately sees the old address on refresh.
 
-::request-flow{steps="Primary/Change log/Replica/Reader"}
+::request-flow{actions="Append,Replay,Read,Copy" fork="2" branch="Second replica" reason="Replay the same changes" steps="Primary/Change log/Replica/Reader"}
 ::
 
 ## Design decision
@@ -17,6 +17,13 @@ A buyer edits a shipping address and immediately sees the old address on refresh
 Replication copies updates. A cluster coordinates nodes and may also partition data or elect a leader. Asynchronous followers can lag. Send confirmation reads to the leader or wait for a replica to reach the committed position.
 
 **Worked estimate** · At 4 MB/s of changes, a replica 20 MB behind needs five seconds just to read that gap at 4 MB/s if writes stop.
+
+## Trace the deployment
+
+In this example NGINX sits between the client and two application servers. It chooses one healthy server per request. The application chooses the database shard by order ID. Only the database replication process sends a second copy to a replica. Write two orders, copy one and check which order is missing on the read path.
+
+::network-lab
+::
 
 ## 💡 Tips & Tricks
 

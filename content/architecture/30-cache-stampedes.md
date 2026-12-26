@@ -9,7 +9,7 @@ tags: ["caching", "miss", "shared refresh", "origin", "waiting readers"]
 
 Thousands of requests arrive when a popular scoreboard expires.
 
-::request-flow{steps="Miss/Shared refresh/Origin/Waiting readers"}
+::request-flow{actions="Wait,Fetch,Share,Serve" fork="2" branch="Stale response" reason="Serve during refresh" steps="Miss/Shared refresh/Origin/Waiting readers"}
 ::
 
 ## Design decision

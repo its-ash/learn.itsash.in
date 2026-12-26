@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Tenant lookup/Policy/Shared pool/Tenant partition"}
+::request-flow{actions="Resolve,Place,Query,Place,Query" fork="2" branch="Dedicated pool" reason="Isolate a large customer" steps="Tenant lookup/Policy/Shared pool/Tenant partition"}
 ::
 
 Use a placement directory that maps verified tenants to storage. Start smaller tenants in shared partitions with scoped keys. Move the large tenant into an isolated pool through snapshot, change capture and a fenced routing switch.

@@ -17,7 +17,7 @@ Discord describes grouping messages by channel and time bucket, moving from Cass
 
 The following flow and figures are illustrative.
 
-::request-flow{steps="Channel/Time bucket/Data service/Message store"}
+::request-flow{actions="Locate,Fetch,Read,Fetch,Read" fork="2" branch="Older bucket" reason="Continue pagination" steps="Channel/Time bucket/Data service/Message store"}
 ::
 
 ## Design decision

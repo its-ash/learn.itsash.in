@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Event/Preference check/Channel queue/Provider"}
+::request-flow{actions="Check,Enqueue,Send,Skip" fork="2" branch="Suppressed" reason="Respect opt-out" steps="Event/Preference check/Channel queue/Provider"}
 ::
 
 Create a notification intent per recipient, event and channel. Recheck current preferences before dispatch. Store provider references and distinguish accepted from delivered. Retry transient failures under a deadline.

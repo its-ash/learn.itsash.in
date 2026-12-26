@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Prompt/Admission/Batch scheduler/Token stream"}
+::request-flow{actions="Estimate,Batch,Decode,Queue,Decode" fork="2" branch="Long job pool" reason="Protect short chats" steps="Prompt/Admission/Batch scheduler/Token stream"}
 ::
 
 Estimate input and output tokens at admission. Separate prompt processing from incremental decoding in measurements. Batch compatible requests, reserve memory for active sequences and cancel abandoned streams. Isolate long jobs when latency diverges.

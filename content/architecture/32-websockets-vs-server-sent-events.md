@@ -9,7 +9,7 @@ tags: ["communication", "publisher", "connection gateway", "browser", "screen"]
 
 Spectators receive match scores. Players also send continuous control input.
 
-::request-flow{steps="Publisher/Connection gateway/Browser/Screen"}
+::request-flow{actions="Send,Stream,Display,Stream" fork="2" branch="Second browser" reason="Fan out a live update" steps="Publisher/Connection gateway/Browser/Screen"}
 ::
 
 ## Design decision

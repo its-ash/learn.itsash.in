@@ -9,7 +9,7 @@ tags: ["architecture patterns", "order commit", "outbox", "broker", "subscribers
 
 Adding analytics and receipts to checkout makes purchases fail when either optional service is slow.
 
-::request-flow{steps="Order commit/Outbox/Broker/Subscribers"}
+::request-flow{actions="Persist,Relay,Deliver,Fan out" fork="3" branch="Analytics" reason="Deliver to a second subscriber" steps="Order commit/Outbox/Broker/Subscribers"}
 ::
 
 ## Design decision

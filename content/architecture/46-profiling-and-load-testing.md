@@ -9,7 +9,7 @@ tags: ["performance", "load model", "instrumented service", "profile", "experime
 
 A new release doubles p99 despite similar average CPU. An aggregate dashboard hides short bursts of contention.
 
-::request-flow{steps="Load model/Instrumented service/Profile/Experiment"}
+::request-flow{actions="Drive,Sample,Compare,Trace" fork="2" branch="Latency trace" reason="Inspect waiting time" steps="Load model/Instrumented service/Profile/Experiment"}
 ::
 
 ## Design decision

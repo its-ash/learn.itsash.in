@@ -14,7 +14,7 @@ Sketch the request path, identify the owner of each write and estimate peak dema
 <details>
 <summary>Compare your design</summary>
 
-::request-flow{steps="Author/Post store/Feed candidates/Reader"}
+::request-flow{actions="Publish,Distribute,Render,Pull,Merge" fork="2" branch="Celebrity feed" reason="Merge on read" steps="Author/Post store/Feed candidates/Reader"}
 ::
 
 Fan out ordinary posts into follower inboxes asynchronously. Merge high-fan-out authors at read time. Store references in inboxes and check current visibility before display. Deduplicate merged results by post ID.
