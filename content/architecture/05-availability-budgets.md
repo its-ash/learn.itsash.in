@@ -1,0 +1,34 @@
+---
+title: "Availability budgets"
+description: "Turn a reliability goal into an operational limit."
+section: "Foundations"
+tags: ["foundations", "attempt", "result", "good event count", "budget"]
+---
+
+# Availability budgets
+
+A search service promises 99.9% successful requests. A short outage during a launch hurts more users than a longer outage at dawn.
+
+::request-flow{steps="Attempt/Result/Good event count/Budget"}
+::
+
+## Design decision
+
+Define an eligible request, what qualifies as good and a measurement window. The service level indicator is the measured fraction. The objective sets a target. Its complement is the error budget.
+
+**Worked estimate** · Ten million eligible requests allow 10,000 failures at 99.9%. A single incident consuming 6,000 leaves 4,000.
+
+## 💡 Tips & Tricks
+
+**Field check** · Track fast and slow budget burn. Protect critical actions before optional recommendations.
+
+## ⚠️ Edge Cases & Gotchas
+
+**Quick quiz** · Is this always 43.2 minutes of downtime in thirty days?
+
+<details>
+<summary>Check your reasoning</summary>
+
+That conversion assumes a time-based metric or uniform traffic. A request budget depends on when the outage occurs.
+
+</details>
