@@ -3,8 +3,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: system-ui, sans-serif;
-  --font-serif: "Source Serif 4", Georgia, serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-serif: "Literata", Charter, Georgia, serif;
   --font-mono: "Fira Code";
 
 }
@@ -12,13 +12,13 @@
 :root {
   color-scheme: dark;
   --c-bg: light-dark(oklch(97% .008 160), rgb(0 0 0));
-  --paper: light-dark(oklch(99.9% .001 160), rgb(24 23 21));
-  --c-fg: light-dark(oklch(24% .025 160), rgb(247 236 211));
-  --accent: light-dark(oklch(44% .08 172), rgb(245 220 172));
+  --paper: light-dark(oklch(99.9% .001 160), rgb(16 15 13));
+  --c-fg: light-dark(oklch(24% .025 160), rgb(250 240 218));
+  --accent: light-dark(oklch(44% .08 172), rgb(248 227 184));
   --tint: color-mix(in oklch, var(--accent) 12%, var(--paper));
-  --c-muted-fg: color-mix(in oklch, var(--c-fg) 74%, var(--paper));
+  --c-muted-fg: color-mix(in oklch, var(--c-fg) 68%, var(--paper));
   --c-muted: var(--tint);
-  --shade: light-dark(rgb(22 56 46 / .08), rgb(0 0 0 / .32));
+  --shade: light-dark(rgb(22 56 46 / .08), rgb(0 0 0 / .55));
   --surface-shadow: 0 2px 4px var(--shade), 0 8px 24px var(--shade);
 }
 .light, .warm { color-scheme: light }
@@ -40,6 +40,14 @@
     font-family: var(--font-sans);
     antialiased: true;
     font-feature-settings: "kern";
+    text-rendering: optimizeLegibility;
+    letter-spacing: 0.011em;
+  }
+
+  .dark, .warm, :root {
+    --text-antialias: antialiased;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
   }
 

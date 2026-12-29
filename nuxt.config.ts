@@ -88,7 +88,8 @@ export default defineNuxtConfig({
   },
   googleFonts: {
     families: {
-      "Source Serif 4": [400, 500, 600, 700, 900],
+      Inter: [400, 500, 600],
+      Literata: "200..900",
       "Fira Code": [400, 500],
     },
     display: "swap",

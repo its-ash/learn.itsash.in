@@ -5,6 +5,12 @@
   @apply text-c-fg;
 }
 
+.dark .md-prose {
+  font-variation-settings: "SOFT" 0, "WONK" 0, "BNCE" 0;
+  letter-spacing: 0.005em;
+  line-height: 1.65;
+}
+
 .md-prose h1 {
   font-family: var(--font-serif);
   @apply mb-6 text-5xl font-black tracking-tighter text-c-fg sm:text-6xl md:text-7xl;
