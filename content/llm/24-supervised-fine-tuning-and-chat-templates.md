@@ -49,6 +49,8 @@ Remember causal next-token shifting: the hidden state at position $t$ predicts t
 
 A Transformer does not accept JSON dictionaries or Python objects—it accepts a flat 1D array of integer token IDs. A **chat template** is the deterministic protocol that serializes structured roles (`system`, `user`, `assistant`, `tool`) into a single unambiguous token stream.
 
+💡 **In plain English**: A chat template is the script format of the conversation. It's not magic—it's just a deterministic function that takes a structured multi-turn dialogue and flattens it into one line of integers with special boundary markers. Change one character of that script and you're training a different model than you're serving.
+
 Compare an early naive text template against a modern special-token chat template (like ChatML used by Qwen/OpenAI-style models or Llama 3's header tags):
 
 | Feature | Naive String Template (`User: ... \nAssistant: ...`) | Modern Special-Token Template (`<\|im_start\|>user\n...<\|im_end\|>\n`) | Why It Matters in Production |
@@ -78,6 +80,8 @@ Look closely at the **final character** of the serving string: `\n` right after 
 Why do we mask user and system prompts (`-100`) instead of computing next-token loss across every token in the conversation?
 1. **Capacity Focus**: In a RAG or coding prompt with a 4,000-token pasted file and a 60-token answer, full-sequence loss spends **98.5% of gradient updates** trying to memorize the user's messy pasted document and **1.5%** learning how to answer!
 2. **Role Discipline**: Training on user tokens actively rewards the model for writing user queries, increasing the odds it hallucinates follow-up questions.
+
+💡 **In plain English**: Cross-entropy masks are the training teacher's red pen. Only the assistant's words get graded; the user's words are read but never marked. Without this the model learns to imitate YOU instead of answering YOU.
 
 Now consider a **2-turn conversation**. Should you train on *both* Assistant Turn 1 and Assistant Turn 2 in a single forward pass, or only the final turn?
 

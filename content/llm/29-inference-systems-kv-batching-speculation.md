@@ -9,6 +9,8 @@ tags: ["kv-cache", "batching", "paged-attention", "speculative-decoding", "prefi
 
 Where do inference systems sit in the journey of building an LLM? You now have an aligned model ([26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo)) and a calibrated sampler ([28 — Decoding and Sampling](/llm/28-decoding-and-sampling)). On your laptop or a single test script with one user, everything works. Then you deploy your 8B model onto an expensive H100 (`80 GB` HBM3, `3.35 TB/s` memory bandwidth, `989 TFLOPS` BF16 compute) and point 200 concurrent users at it.
 
+💡 **In plain English**: Serving an LLM is really running two opposite programs through the same GPU. Prefill (reading the user's prompt) is a heavy batch matrix crunch that saturates Tensor Cores. Decode (generating the answer one token at a time) is a tiny vector multiply that starves Tensor Cores, waiting on memory bandwidth to stream weights out of GPU memory. Every modern serving innovation is a trick to keep Tensor Cores fed during the slow decode phase.
+
 Without a specialized LLM inference engine, disaster strikes immediately:
 - Naive batching pads short 50-token chats out to 8,192 tokens, running out of GPU memory at batch size 12 even though the 8B weights only take `16 GB`!
 - Even at batch size 1, your `989 TFLOPS` supercomputer runs at **less than 1.5% compute utilization** during token generation—sitting almost completely idle waiting for memory wires to stream weights out of HBM!

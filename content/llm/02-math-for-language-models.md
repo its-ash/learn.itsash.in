@@ -20,6 +20,9 @@ Master the exact shapes of the matrices and the numerical stability tricks of th
 ::request-flow{steps="Hidden Vector (d)/Unembedding Matmul/Raw Logits (V)/Stable Softmax & Loss" actions="Project (d → V),Shift by Max,Log-Prob Loss" notes="A token's contextual state arrives as a dense row of d features (for example, [1.0, 2.0, -1.0] where d = 3).|Multiplying by a d × V weight matrix scores every vocabulary candidate via dot products, yielding V raw logits.|Raw logits like [1000, 1001, 999] can be negative or huge. Subtracting max (1001) shifts them safely to [-1, 0, -2].|Exponentiating and normalizing produces valid probabilities [0.245, 0.665, 0.090]; -ln(p_gold) yields the exact training loss."}
 ::
 
+::scale-bars{title="Max-shifted softmax probability mass on the toy 3-token vocab" bars="Candidate A 24.5,prob 0.245 from raw logit 1000|Candidate B 66.5,prob 0.665 from logit 1001|Candidate C 9.0,prob 0.090 from logit 999"}
+::
+
 ## Quick Thought Experiment
 
 Suppose you have a horizontal row of 3 numbers: `[1, 2, 3]` (shape `1 × 3`), and a vertical column of 3 numbers: `[10, 20, 30]` stacked top-to-bottom (shape `3 × 1`).
@@ -92,6 +95,8 @@ Let us compute their **L2 Norm** (Euclidean length = square root of sum of squar
 Why do pros care so deeply about this distinction?
 - **Inside Transformer Attention & Unembedding**: Models use **scaled dot products**, not pure cosine similarity, because allowing a network to vary vector magnitude gives it a built-in knob to express confidence or sharpen attention spikes (though runaway query/key norms in deep layers can destabilize training, motivating **QK-Norm** in modern architectures!).
 - **Inside Embedding Retrieval (RAG)**: If you search document embeddings using raw dot products without normalizing vector lengths to `1.0`, long or high-norm vectors hijack top search results regardless of semantic angle.
+
+💡 **In plain English**: The dot product asks "how aligned *and* how loud are these two vectors?" Cosine asks only "which direction are they facing, ignoring loudness?" Retrieval usually wants one; attention wants the other.
 
 ## 3. Broadcasting Rules and the Silent Axis Trap
 
@@ -180,6 +185,8 @@ Trace our 4-token example from Chapter 01 where logits `[0.2, -1.0, 2.4, 0.1]` g
 
 Notice that the four gradients (`+0.089 + 0.027 - 0.196 + 0.081`) sum to **exact zero (`0.000`)**: every bit of upward pull on the true token is balanced across the wrong tokens strictly in proportion to how much probability mass each wrong rival was stealing! If the model were already 99.9% sure of ID 2, `p - y` would shrink near zero (`-0.001`), naturally braking the update. If a noisy distractor had 95% probability while gold had 1%, `p - y` slams the distractor down with `+0.95` and yanks gold up with `-0.99`.
 
+💡 **In plain English**: `p - y` is a tug-of-war. The gold token pulls up by exactly the probability you're missing; every rival pulls down by exactly how loudly it's pretending to be the answer.
+
 ## 6. Floating-Point Formats & Precision Traps (`FP32` vs `FP16` vs `BF16` vs `FP8`)
 
 Every mathematical formula above assumes real numbers with infinite precision. Real GPUs store numbers in fixed **sign + exponent + mantissa** bit budgets—and choosing the wrong number format for the wrong operation is the fastest way to blow up a training run.
@@ -207,6 +214,8 @@ Now watch what happens on a perfectly healthy AdamW training step at learning ra
 
 That single calculation connects hardware bit layouts directly back to our `28 GB` FP32 Master Weights line item in Chapter 01—and previews why [Chapter 19](/llm/19-mixed-precision-accumulation-checkpointing) and [Chapter 30](/llm/30-quantization-and-compression) obsess over dynamic range and outlier scaling.
 
+💡 **In plain English**: BF16 has enormous dynamic range but only 7 decimal digits of precision. It's great for *carrying* numbers quickly but terrible for *recording small changes*. That's why FP32 master weights exist—they do the delicate arithmetic that BF16 can't hear.
+
 ## 💡 Tips & Tricks
 
 - **Stay in Log Space Until the Final Millisecond**: Never convert logits into raw probabilities during training loss calculation or beam-search scoring. Sum log-probabilities (which equals multiplying probabilities without ever underflowing to `0.0`), and only exponentiate when an actual random coin flip is needed at sampling time.
@@ -223,24 +232,23 @@ That single calculation connects hardware bit layouts directly back to our `28 G
 - **All-Masked Attention Row (`-Inf - (-Inf)`)**: If padding masks plus causal masks accidentally block *every* key position for a padded query token using `-Infinity`, max-shifting that row computes `-Infinity - (-Infinity) = NaN`. Even if you mask that padded token out of the final loss later, `NaN × 0` in IEEE floating-point still equals `NaN` during backward propagation!
 - **Linear Weight Transpose Confusion**: Neural libraries typically store a linear projection from `d_in` to `d_out` with weight memory shape **`(d_out, d_in)`** (for cache-friendly row products during `x @ W^T`), whereas textbook math writes **`(d_in, d_out)`**. Whenever `d_in == d_out` (like square `d × d` attention projections), forgetting a transpose when loading external checkpoints causes zero shape errors while scrambling every feature weight!
 - **Cosine Collapse Near the Zero Vector**: Dividing by `||a|| × ||b|| + 1e-12` protects against division-by-zero crashes, but if a dead layer or zero-initialized adapter outputs vectors of length `1e-15`, the `1e-12` guard dominates and silently reports `0.0` similarity regardless of true direction.
-- **Logit Z-Loss Drift at Extreme Scale**: Because softmax only cares about *differences* (`[1000, 1001]` equals `[0, 1]`), nothing in plain cross-entropy stops all logits in a 70B FP8/BF16 run from slowly drifting upward toward `+500` over trillions of tokens until low-precision rounding degrades differences. Frontier pretraining runs often add a tiny **z-loss penalty** (`10^-4 × (ln Z)^2`) to gently anchor `Log-Sum-Exp` near zero.
+- **Logit Z-Loss Drift at Extreme Scale**: Because softmax only cares about *differences* (`[1000, 1001]` equals `[0, 1]`), nothing in plain cross-entropy stops all logits in a 70B FP8/BF16 run from slowly drifting upward toward `+500` over trillions of tokens. Modern pretraining adds a tiny `z-loss` penalty (`λ × log(Sum(exp(z)))²`) anchoring the overall logit scale near zero and keeping the BF16 softmax denominator in a numerically safe range.
 
 ## 🧠 Quick Quiz
 
-A colleague is debugging a custom fine-tuning evaluation script on a model with vocabulary size `V = 100,000`. They print two numbers on a validation batch where the model already predicts the right next token 99% of the time:
-- Their manual probability check shows the gold token gets `0.99` probability (so true negative log-likelihood should be `-ln(0.99) ≈ 0.010`).
-- Yet their loss function reports a huge loss of **`11.50`**, barely lower than an untrained random model (`ln(100000) = 11.51`)!
+A teammate runs pretraining on a brand-new decoder with `V = 32,000`. Step 0 logs **loss = 7.2**. On step 42 the loss spikes to `NaN`. They propose "lower the learning rate" and "add dropout" as fixes.
 
-No `NaN` occurred, and the target token index is completely accurate. What exact mathematical mistake did they make when wiring the loss call?
+Which single number would you *expect* to see at step 0 for a correctly initialized model with this vocabulary, and which of these two bugs is the *only* plausible root cause of the step-42 `NaN` given that step-0 loss looked perfect?
 
 <details>
 <summary>Answer</summary>
 
-They committed the **Double-Softmax Bug**: they passed **already-softmaxed probabilities** (`[0.99, 0.00001, ...]`) instead of **raw logits** into a cross-entropy function that applies `log_softmax` internally!
+**Step-0 loss should be `ln(32,000) ≈ 10.37`, not `7.2`!**
 
-Trace the exact math of why the reported number equals `11.50`:
-- Once probabilities lie between `0` and `1`, feeding `0.99` for the winning token and `~0.0` for the other `99,999` tokens into a *second* softmax computes `e^0.99 ≈ 2.69` for the winner and `e^0.0 = 1.00` for every single one of the `99,999` losing tokens!
-- The denominator sum becomes `2.69 + 99,999 × 1.00 ≈ 100,001.7`.
-- The doubly-softmaxed "probability" collapses to `2.69 / 100,001.7 ≈ 0.0000269`, and `-ln(0.0000269)` equals **`10.52` to `11.50`**! Because raw probabilities are bounded in `[0, 1]`, a second softmax can never give the winner more than `e^1 / (e^1 + V - 1)` share against a 100k vocabulary. Passing raw unnormalized logits directly into fused cross-entropy restores the true `0.010` loss immediately.
+`7.2` is far too low for a correctly initialized decoder. Mechanically, a step-0 cross-entropy below `ln(V)` means the model already assigns non-uniform probability to some tokens before any training—which happens when:
+- The **output head** (`lm_head`) was initialized with a small std (like `0.02`) while the **input embedding** row norms are near `1.0`, making most logits near zero *except* a few large random ones; or
+- The **embedding lookup** accidentally reuses a *pretrained* checkpoint (contamination!) while the rest is random.
+
+Given that step-0 looked "fine" but step-42 NaNs, the single most likely root cause is **FP16 / BF16 precision overflow inside a reduction**—e.g., computing softmax without subtracting the max, or accumulating a sum of exponentials in FP16 where a rare outlier logit pushed one term to `Infinity` and the denominator to `0` through `-Inf - (-Inf) = NaN`. Learning rate and dropout have **no effect on step-0 forward activations**—only precision and numerical masking choices influence the step-42 crash. So the fix is: **upcast all reductions to FP32**, use max-shifted softmax, and add a finite large-negative attention mask (`-1e4` in FP16) rather than pure `-Infinity` on every masked row.
 
 </details>

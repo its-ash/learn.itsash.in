@@ -7,6 +7,8 @@ tags: ["transformer", "encoder", "decoder", "residuals", "gpt"]
 
 # 10 — The Transformer Architecture
 
+💡 **In plain English**: A transformer is a conveyor belt of residual stream vectors (B × T × C). Two alternating sublayers add onto it: Attention (looks sideways across tokens to mix context) and FFN (looks vertically within one token to transform features). 70% of parameters live in the FFN. The residual highway keeps gradients from dying across 80+ layers.
+
 In [Attention from First Principles](/llm/09-attention-from-first-principles), we built a differentiable retrieval engine that lets any token pull relevant information from past tokens. Left on its own, however, a single attention layer is surprisingly weak: it can only output a *weighted average* of existing value vectors, and stacking raw attention layers thirty deep without a bypass highway scrambles gradients before step 100.
 
 **The Transformer** (introduced in 2017 and refined into modern architectures like Llama, Qwen, DeepSeek, and Gemma) is the master blueprint that turns attention into a scalable thinking machine. Its secret is remarkably clean: create a shared **residual highway** of fixed width from bottom to top, and alternate two specialized operations along that highway dozens of times:
@@ -16,6 +18,9 @@ In [Attention from First Principles](/llm/09-attention-from-first-principles), w
 When you understand how this blueprint scales, you can glance at any frontier model release card (`d_model = 4096`, `L = 32`, `vocab = 128,256`), calculate its exact billion-parameter count and VRAM footprint on the back of a napkin, and know immediately where its compute bottlenecks live.
 
 ::request-flow{steps="Input vectors/Causal attention/Feed-forward/Vocabulary head" actions="Mix,Refine,Project" notes="Convert each token ID into a dense vector of width d_model. That sequence of vectors initializes the shared residual highway.|Each token reads from visible earlier tokens via causal attention and adds its context update directly back onto the residual highway.|An independent MLP processes each token vector in parallel, unlocking non-linear reasoning and factual associations, and adds its delta back.|Normalize the final top-layer vectors and project to vocabulary logits to predict probabilities for the very next token."}
+::
+
+::scale-bars{title="Serving memory per request: 8B weights vs KV cache" bars="Llama 3-8B weights BF16,100,16 GB|KV cache 4K context MHA,12.5,2 GiB|KV cache 128K context MHA,100,64 GiB - 4x over ceiling|KV cache 128K context GQA-8,100,16 GiB - 4x smaller"}
 ::
 
 **Design experiment** · Double the context length below while keeping width and depth fixed: watch KV cache memory climb while model parameter count stays completely unchanged. Then reset context and double model width (`d_model`)—notice how parameter count explodes quadratically!

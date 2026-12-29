@@ -7,6 +7,8 @@ tags: ["pretraining", "data", "dedup", "packing", "contamination", "mixture"]
 
 # 15 — Pretraining Data Pipelines
 
+💡 **In plain English**: Raw web crawls are 97% junk. The 8-stage funnel strips HTML, dedupes (exact + fuzzy MinHash), filters with classifier models, decontaminates against benchmark items, resets EOS boundaries, packs documents end-to-end with block-diagonal masks, then resamples the mixture by *token count* rather than document count (so a 12,000-token book can't dominate 5,000 tiny recipes).
+
 Ask any novice how to build a frontier LLM and they will talk for an hour about attention heads and activation functions. Ask a Staff Pretraining Lead what actually separated Llama-3, DeepSeek-V3, or Qwen-2.5 from mediocre models of the exact same parameter count, and they will give you a one-word answer: **data**.
 
 Two identical 8-billion-parameter transformers trained with the exact same optimizer and GPU budget will diverge by **20 to 30 percentage points** on coding, math, and reasoning benchmarks depending purely on what happened inside the pretraining data pipeline *before* step 0. Raw internet crawls like Common Crawl are 85–90% garbage: navigation menus, cookie banners, SEO keyword farms, duplicated syndicate news, boilerplate footers repeated 50,000 times, and leaked benchmark test answers. Feed raw crawl bytes into a transformer and your expensive H100 cluster will dutifully memorize cookie consent popups while faking artificially high benchmark scores on leaked test questions.
@@ -14,6 +16,9 @@ Two identical 8-billion-parameter transformers trained with the exact same optim
 In the "Build an LLM" pipeline, Chapter 15 bridges raw internet text and the integer batches consumed by our model in [16 — GPT from Scratch](/llm/16-gpt-from-scratch). Here you will learn how pros turn 100+ terabytes of noisy HTML into a deduplicated, quality-graded, decontaminated, and tightly packed multi-trillion-token training stream.
 
 ::request-flow{steps="Raw Crawl Archive/Extracted & Deduped Text/Quality-Graded Domains/Packed Token Windows" actions="Extract & Dedup,Filter & Decontaminate,Mix & Pack" notes="Strip HTML chrome, fix encodings, identify language, and collapse exact plus MinHash near-duplicate clusters across billions of pages.|Score documents with fast classifiers, purge leaked evaluation benchmarks via n-gram scans, and split train vs validation by document.|Upsample high-value domains (code, math, books) by token share rather than document count, and schedule late-stage high-quality annealing.|Tokenize, append explicit EOS boundary tokens, pack into fixed context windows, and enforce intra-document causal masking."}
+::
+
+::scale-bars{title="Raw 100 TB crawl surviving each filter stage" bars="Raw WARC crawl,100,25B pages (~40T raw tokens equivalent)|After text extraction and LangID,35,12.5B docs (~14T tokens)|After URL and exact dedup,21,7.5B docs (~8.4T tokens)|After fuzzy MinHash dedup,9,3.2B docs (~3.8T tokens)|After classifier filtering,3,1.0B docs (~1.2T tokens)|After decontamination and PII scrub,2.95,~0.98B docs (~1.18T clean tokens)"}
 ::
 
 ## Quick Thought Experiment

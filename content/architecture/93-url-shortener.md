@@ -26,6 +26,9 @@ Design a high-throughput URL shortener supporting custom aliases, expiring campa
 ::request-flow{notes="Validate the requested code before lookup.|Use a cached destination only within its expiry window.|Verify ownership rules, destination and current validity.|Use a response policy compatible with future link edits." actions="Lookup,Miss,Resolve,Hit,Return" fork="2" branch="Hit" reason="Redirect without lookup" steps="Short code/Cache/Mapping store/Redirect"}
 ::
 
+::scale-bars{title="Redirect read path at 1M redirects-s burst" bars="Pod L1 TinyLFU cache,99,>99% viral hit-ratio under a 2-second TTL|Redis L2 four shards,64.5,161k sustained redirects-s|ScyllaDB mapping store,0.5,1.25k cache-miss reads-s plus 250 writes-s"}
+::
+
 Generate 7–8 character Base62 (`[0-9A-Za-z]`) opaque codes using pre-allocated range blocks scrambled via Format-Preserving Encryption (Feistel cipher) so codes are collision-free *and* non-enumerable, enforcing uniqueness in the authoritative sharded mapping store for custom aliases. Validate URL schemes strictly (`https://`, `http://` only—blocking `javascript:` and internal SSRF targets). On redirect, validate character format at the edge, check L1 local memory + L2 Redis cache storing `{destination, expires_at, status}`, clamp Redis TTL to `min(default_ttl, expires_at - now())`, and enforce `now() < expires_at && status == ACTIVE` in code before issuing `302 Found` (or `307`) with short `Cache-Control` (`private, max-age=0, no-cache` or `s-maxage=5` at CDN with instant purge on edit/disable). Emit click telemetry asynchronously via non-blocking ring buffers to Kafka.
 
 **Dependency removed from critical path** · Remove synchronous click-analytics database writes (and synchronous safe-browsing third-party lookups) from the redirect path—clicks stream asynchronously to Kafka → ClickHouse, keeping redirects pure read-only memory lookups.

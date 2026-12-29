@@ -7,11 +7,16 @@ tags: ["database architecture", "primary", "change log", "replica", "reader"]
 
 # Replication vs clustering
 
+💡 **In plain English**: Replication copies data from one node to another — that's the *data plane*. Clustering coordinates who's the leader and who's disqualified — that's the *control plane*. You can have many replicas without any real clustering, and you can have a real cluster with zero read scaling. Replicas are about reading and failover, not write throughput. Every replica still replays 100% of every write — so if your primary hits an IOPS wall, adding replicas does nothing.
+
 Imagine an e-commerce checkout flow at 2:00 PM on Black Friday. A customer updates their shipping address from their old apartment to their new house, receives a green `200 OK` toast, and immediately reloads the checkout review page—only to see their old apartment address staring back at them! Panicked, they submit the edit twice more. Ten minutes later, the primary database node suffers a brief kernel hang on a degraded NIC; an over-eager monitoring script promotes a replica to primary while the old primary wakes back up and continues accepting writes from half your Kubernetes pods for 45 seconds. You now have two divergent timelines of orders, duplicate primary keys, and unrecoverable split-brain corruption.
 
 Engineers routinely blur "replication" and "clustering" as if adding read replicas magically gives you seamless read scaling and high availability. A Principal Architect draws a sharp boundary: **replication** is simply the mechanism of copying an ordered stream of state changes from one node to another (which introduces *staleness* or *commit latency*), whereas **clustering** is the distributed control plane that governs membership, leader election, health consensus, and **fencing** (ensuring at most one authoritative writer exists for any range of data at any instant).
 
 ::request-flow{notes="Commit the edit and capture its log position.|Retain ordered changes until followers can consume them.|Apply changes and report the last completed position.|Wait for the required position or read the primary." actions="Append,Replay,Read,Copy" fork="2" branch="Second replica" reason="Replay the same changes" steps="Primary/Change log/Replica/Reader"}
+::
+
+::mask-matrix{title="Data-plane guarantees across replication topologies" columns="Async single-leader, Quorum sync standby, Shared-log cluster, Multi-primary group" rows="RPO on AZ loss,bad;loses ms of unshipped WAL,good;RPO = 0 on quorum commit,good;4-of-6 storage quorum,good;RPO = 0 with certification|Commit latency price,good;+0 ms async fastest,warn;+1.4 ms sync commit,good;10-20 ms page-cache stream,warn;hot-row certification collapse|Split-brain protection,warn;needs external fencing,good;etcd lease + watchdog fence,good;storage quorum arbitrates,good;certification gates writes|Write conflict behavior,good;single leader decides,good;one lease holder at a time,good;single compute writer,bad;overlap aborts at certification"}
 ::
 
 <details>

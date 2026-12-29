@@ -18,6 +18,9 @@ SFT only teaches the model to imitate *positive examples* token by token. Every 
 ::request-flow{steps="Shared Prompt/Candidate Rollouts/Preference or Verifier Signal/KL-Anchored Policy Update" actions="Sample,Score,Shift Mass" notes="Feed one formatted prompt into the SFT policy so every candidate response starts from the exact same token prefix.|Generate two or more on-policy completions so the model is judged on text it actually produces.|Rank pairs via human preference or score groups of rollouts with a reward model or deterministic verifier.|Increase probability of winning completions relative to losing ones while penalizing excessive KL drift from the frozen SFT reference."}
 ::
 
+::scale-bars{title="Bradley-Terry reward model loss per pair: reversed-pair loss set at 100%" bars="Reversed pair (RM wrong),100,loss 1.701|Tied pair (uncertain RM),40.7,loss 0.693|Aligned pair (RM right),4.6,loss 0.079"}
+::
+
 ## Quick Thought Experiment
 
 Suppose you run Direct Preference Optimization (DPO) on a single prompt with one **chosen** answer and one **rejected** answer. At step zero—before any weight updates—your active policy is an exact clone of the frozen SFT reference model (`beta = 0.1`). For this prompt, the model currently assigns a total completion log-probability of `-18.0` to the shorter chosen answer and `-12.0` to the chattier rejected answer (meaning the unaligned SFT model actually thinks the rejected answer has higher total log-likelihood!).
@@ -66,6 +69,8 @@ Notice that adding `+10` to both scores leaves the gap unchanged: an RM score ha
 ## 2. Classic PPO RLHF vs Direct Preference Optimization (DPO)
 
 Once preference data or a reward model exists, engineers historically had only one path: online Reinforcement Learning with **Proximal Policy Optimization (PPO)**. Today, post-training stacks choose carefully between online RL and offline direct objectives like **DPO**.
+
+💡 **In plain English**: PPO trains like a video game with a live scorekeeper. DPO trains like an exam with a fixed answer key. PPO is richer but needs 4 separate AI models in memory; DPO is simpler but can only imitate pairs you already collected. Modern labs do both, in different places.
 
 ### Inside a PPO RLHF Step (and Its Four-Model Memory Footprint)
 
@@ -124,6 +129,8 @@ Notice what happens if you switched to an un-throttled linear margin: the model 
 If DPO is so memory-efficient and simple, why did large-scale online Reinforcement Learning roar back to the center of frontier LLM engineering for math, coding, and multi-step reasoning models?
 
 Because offline DPO is trained on a **static dataset** of pre-collected pairs. As soon as your policy shifts even slightly during training, those offline pairs are off-policy—they no longer reflect the subtle mistakes your *current* checkpoint makes on step 14 of a 40-step proof. Furthermore, for reasoning tasks, humans and neural Reward Models are surprisingly bad judges: an RM frequently gives high marks to a confident, beautifully formatted algebraic derivation that silently divides by zero halfway through.
+
+💡 **In plain English**: GRPO asks one simple question of each prompt: "Sample 8 completions, run them all through the unit tests, then reinforce the ones that passed and suppress the ones that failed." No reward model, no critic, just hard pass/fail. That's why reasoning models got good at math.
 
 ### Group Relative Policy Optimization (GRPO) + Verifiable Rewards
 

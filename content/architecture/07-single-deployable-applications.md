@@ -7,11 +7,16 @@ tags: ["architecture patterns", "http", "application", "transaction", "orders"]
 
 # Single deployable applications
 
+💡 **In plain English**: A “single deployable” is not a single server. It's a single build artifact deployed N× as stateless pods that share one authoritative database. In production you run 12 to 50 pods for redundancy and rolling deploys, but each pod contains the *whole* business — catalogs, inventory, checkout, shipping modules in one process.
+
 Imagine two engineers launching a direct-to-consumer store ahead of a seasonal drop. Every checkout must reserve inventory, create an order record, lock in the buyer's shipping address, and append a financial audit entry. Either all four records land safely on disk together, or none of them exist.
 
 Beginners often equate "modern architecture" with splitting those four responsibilities into four separate network services on day one. Under real load, that premature split replaces fast in-memory function calls and single-node ACID guarantees with partial network failures, distributed lock contention, and orphaned reservations. A Principal Architect starts with a **single deployable application**—one versioned artifact deployed as multiple stateless replicas behind a load balancer, sharing one authoritative relational transaction boundary—until organizational scale or asymmetric hardware bottlenecks prove otherwise.
 
 ::request-flow{notes="Accept one checkout intent with a stable identifier.|Validate the basket and calculate the required stock.|Reserve and create the order together or roll both changes back.|Return success only after the order is durable." actions="Receive,Begin,Commit,Audit" fork="2" branch="Audit rows" reason="Commit both changes" steps="HTTP/Application/Transaction/Orders"}
+::
+
+::scale-bars{title="Checkout budget share inside the 7.5 ms window" bars="Edge and pre-tx,20,1.5 ms|Pool checkout and stock guard,33,2.5 ms,rollbacks free locks here|Order and audit inserts,24,1.8 ms|Quorum WAL flush,23,1.7 ms,includes 1.2 ms AZ-2 ack"}
 ::
 
 <details>

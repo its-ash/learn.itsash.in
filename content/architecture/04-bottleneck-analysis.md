@@ -7,6 +7,8 @@ tags: ["foundations", "gateway", "worker", "database", "reply"]
 
 # Bottleneck analysis
 
+💡 **In plain English**: Every request path is a chain of bounded resources, each with the same formula: **parallel slots ÷ hold-duration** = throughput ceiling. The *lowest ceiling* dictates total system throughput. CPU% doesn't tell you which stage is the bottleneck — a `18%` CPU API pod can be fully saturated on DB connection slots while a `95%` CPU pod can have plenty of headroom.
+
 During a Black Friday load test, checkout latency climbs from `120 ms` to `9,400 ms`. An anxious engineer opens the Kubernetes dashboard, sees all 10 API pods idling at **18% CPU and 35% RAM**, and scales the deployment from 10 pods to 30 pods anyway.
 
 Forty seconds later, checkout latency hits **28 seconds** and every single order fails.

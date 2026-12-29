@@ -28,6 +28,9 @@ Before opening the reference architecture below, work out your own production de
 ::request-flow{notes="Treat the basket as a request rather than a guarantee.|Create a time-limited reservation only for available stock.|Record ambiguous payment outcomes for reconciliation.|Confirm against the same unexpired hold." actions="Reserve,Approve,Confirm,Expire" fork="2" branch="Expired hold" reason="Return inventory" steps="Basket/Stock hold/Payment authorization/Order"}
 ::
 
+::mask-matrix{title="Checkout failure modes: naive vs hold-first" columns="Naive charge-first, Hold-first reference" rows="Oversell on launch minute,bad;4000+ buyers charged for 500 units,good;5-minute hold committed in < 4 ms|Stock stranded by crashes,bad;320 of 500 units locked as Sold Out,good;expiry sweeper recycles the hold|Duplicated payment retries,bad;$1998 double charge on one card,good;idempotency key returns cached receipt|Ambiguous PSP timeout,bad;12-second stall while bank approved,good;45-second lease then PSP lookup}"
+::
+
 ### Reference Architecture Decision
 
 - **Never reserve inventory on "Add to Basket"**: Shoppers and bots abandon 75%+ of baskets; locking inventory in baskets allows bots to hoard 100% of launch stock for free. Treat the basket strictly as an unreserved wish list.

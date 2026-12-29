@@ -7,11 +7,22 @@ tags: ["caching", "reader", "cache lookup", "database on miss", "cache fill"]
 
 # Cache-aside and invalidation
 
-Imagine running a high-traffic retail storefront serving 40,000 product page views per second. Because product descriptions and localized prices change only a few times a day, your team places a Redis cluster in front of PostgreSQL using the classic **cache-aside** pattern—achieving a 98.5% cache hit ratio and keeping your single PostgreSQL Read Replica humming comfortably at 600 queries/s. Then two seemingly routine Monday afternoon events trigger a dual catastrophe: first, a merchandiser fixes a pricing typo (`$19.99 → $199.99`), your API updates PostgreSQL and immediately executes `DEL product:8821:en`, yet for the next **6 full hours** every shopper continues buying the $199.99 jacket for **$19.99**! Second, at midnight, 50,000 catalog items imported in a single batch job twenty-four hours earlier hit their exact `TTL = 86400s` expiration simultaneously—unleashing **38,000 cache misses/s** directly onto PostgreSQL, exhausting PgBouncer in 400 milliseconds, and taking down checkout across the entire company.
+💡 **In plain English**: A cache is an **uncoordinated, eventually consistent, distributed replica with no MVCC, no locks, and no versioning**. Every cached copy is a lie about current state — the question is *how dangerous* that lie is. Cache-aside is the pattern where you read cache first, miss, then read DB, then fill cache — but every refill can race concurrent writers unless you version-stamp payloads and refuse stale writes.
+
+### From steady state to dual catastrophe
+
+Imagine running a high-traffic retail storefront serving 40,000 product page views per second. Because product descriptions and localized prices change only a few times a day, your team places a Redis cluster in front of PostgreSQL using the classic **cache-aside** pattern—achieving a 98.5% cache hit ratio and keeping your single PostgreSQL Read Replica humming comfortably at 600 queries/s.
+
+Then two seemingly routine Monday afternoon events trigger a dual catastrophe: first, a merchandiser fixes a pricing typo (`$19.99 → $199.99`), your API updates PostgreSQL and immediately executes `DEL product:8821:en`, yet for the next **6 full hours** every shopper continues buying the $199.99 jacket for **$19.99**!
+
+Second, at midnight, 50,000 catalog items imported in a single batch job twenty-four hours earlier hit their exact `TTL = 86400s` expiration simultaneously—unleashing **38,000 cache misses/s** directly onto PostgreSQL, exhausting PgBouncer in 400 milliseconds, and taking down checkout across the entire company.
 
 Beginners think cache-aside is five trivial lines of pseudocode: check Redis, query SQL on miss, `SET` with a TTL, and `DEL` after write. A Principal Architect knows a cache is an **uncoordinated distributed replica lacking transactional MVCC isolation**—meaning concurrent read-miss refills race out-of-order against writer `DEL` calls, hot-key expirations cause **thundering-herd stampedes**, non-existent keys allow attackers to pierce straight through to disk (**cache penetration**), and a misconfigured `maxmemory-policy` or `BGSAVE` copy-on-write fork silently OOM-kills your Redis primary under load.
 
 ::request-flow{notes="Ask for a product description in a specific language.|Include version and locale in the key and check freshness.|On a miss, retrieve the authoritative revision.|Prevent a late refresh from replacing a newer value." actions="Check,Miss,Refill,Hit" fork="2" branch="Cached response" reason="Hit skips the database" steps="Reader/Cache lookup/Database on miss/Cache fill"}
+::
+
+::scale-bars{title="Sizing layers for 25M cached entries (per primary then full fleet)" bars="Raw payload + key bytes,38,9.15 GB logical|Real Redis footprint,52,12.5 GB after jemalloc + expiry overhead|Fragmentation + replicas headroom,65,15.63 GB cluster maxmemory|Fork CoW failover rating,100,24.05 GB primary VM RAM|Fleet with cross-AZ replicas,100,48 GB across 3 primaries + 3 replicas"}
 ::
 
 <details>

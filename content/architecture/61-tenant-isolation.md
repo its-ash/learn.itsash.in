@@ -19,6 +19,9 @@ Every byte of state—SQL tuple, Redis key, S3 prefix, Kafka record, vector embe
 ::request-flow{notes="Resolve membership before accepting the requested tenant.|Apply the same ownership condition to each query.|Include the tenant in every reusable result key.|Recheck access when the background job runs." actions="Scope,Read,Render,Isolate,Render" fork="2" branch="Isolated store" reason="Move a large tenant" steps="Tenant context/Scoped query/Scoped cache/Export"}
 ::
 
+::scale-bars{title="Per-tenant IOPS share of one shared cell" bars="Tenant in isolation,45,2000 IOPS of 5000 budget|Tenants sharing the cell,100,2000 IOPS of 2000 ceiling|Headroom left for all peers,0,0 IOPS remaining at peak"}
+::
+
 ### Quick Thought Experiment
 
 A SaaS API organizes every route under a tenant-prefixed URL path: `GET /api/v1/tenants/{tenant_slug}/invoices/{invoice_id}`, and every SQL query dutifully filters by `WHERE tenant_slug = $1 AND invoice_id = $2` using `req.params.tenant_slug`.

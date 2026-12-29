@@ -32,6 +32,9 @@ No. A partitioned log guarantees **strict FIFO ordering only within a single par
 ::request-flow{notes="Emit a profile update keyed by member ID.|Retain ordered records within each partition.|Maintain a separate read position for each application.|Rebuild search without advancing the live consumer." actions="Append,Consume,Project,Consume" fork="2" branch="Analytics group" reason="Consume independently" steps="Product event/Partitioned log/Consumer group/Derived view"}
 ::
 
+::scale-bars{title="Ch78 broker egress headroom" bars="Broker egress during live groups,67.2,33.6 MB-s|Extra load if an AZ fails over,4,33.6 MB-s|Shadow backfill while it replays,4.1,403 MB-s of 10 Gbps"}
+::
+
 ## Production Topology & Component Wiring
 
 ### 1. Authoritative Database Commit & WAL Change Capture

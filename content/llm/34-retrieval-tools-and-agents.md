@@ -25,6 +25,9 @@ A Staff LLM Architect treats the language model not as an oracle database, but a
 ::request-flow{steps="User Intent/Hybrid Retrieval/Tool Validation/Grounded Synthesis" actions="Retrieve,Execute,Verify" notes="Classify whether the request needs static reasoning, unstructured document evidence, or an exact database/API lookup.|Run lexical + dense search, fuse rankings, rerank top candidates, and attach immutable source IDs to every passage.|Constrain tool arguments to strict schemas, verify user permissions outside the model, and cap loop iterations.|Synthesize the final answer strictly from observed outputs, verify citation IDs and claim support, or abstain if evidence is empty."}
 ::
 
+::scale-bars{title="Context stuffing vs retrieve-then-read on one 80 GB H100 replica" bars="KV cache held by one 100k stuffed prompt,41,32.77 GB of VRAM|KV cache held by one 1,700-token grounded prompt,1,0.56 GB of VRAM (58x more users)|Prefill TTFT of the 100k stuffed prompt,100,2.50 s of pure compute|Prefill TTFT of the 1,700-token grounded prompt,2,0.0425 s about 60x faster"}
+::
+
 ## Quick Thought Experiment
 
 Suppose your company handbook totals **1,200,000 tokens** across 800 policy pages. Your model supports a 128,000-token context window, and your serving cluster processes prefill at **40,000 tokens per second** per replica.
@@ -45,6 +48,8 @@ Even if you summarize or trim the wiki down to **100,000 tokens** so it fits ins
 ---
 
 ## 1. Retrieve-Then-Read and the Modern Retrieval Pipeline
+
+💡 **In plain English**: RAG has three moving parts. (1) An *indexer* splits documents into chunks and stores them in a search index. (2) A *retriever* finds the 5 most relevant chunks for the user's question. (3) An *answerer* (the LLM) reads only those 5 chunks and writes a grounded reply with citations. The trick is making sure the right 5 land in the model's hands — hybrid BM25 + dense embeddings + a cross-encoder reranker is how we get there.
 
 Retrieval-Augmented Generation decouples **knowledge storage** from **language generation**. Instead of forcing gradient descent to compress every SKU, policy clause, and ticket number into floating-point matrices, we store documents in an external search index that can be updated in milliseconds—including instant deletion when a user exercises a privacy right.
 
@@ -76,6 +81,8 @@ Notice the failure modes of naive designs:
 ## 2. How Today's Retrieval & Chunking Techniques Differ
 
 An index never stores whole 300-page manuals as single items; it stores **chunks**. How you slice a document determines what the model is physically allowed to know.
+
+💡 **In plain English**: A chunk boundary is an arbitrary line a naive splitter draws through your document. If it lands mid-rule ("Items with broken factory seals are eligible for store credit only"), the rule's *context* ("Holiday Electronics Policy" header) got split off into a different chunk — so the model reads a naked exception with no rule to apply it to, and confidently promises wrong refunds. Structure-aware chunking keeps rules and their titles together.
 
 Suppose a policy page reads:
 > **Section 4.2 — Holiday Electronics Policy.** All laptops and tablets purchased in November qualify for a 60-day refund window.

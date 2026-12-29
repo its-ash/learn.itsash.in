@@ -7,7 +7,9 @@ tags: ["design challenges", "location stream", "nearby candidates", "offer lease
 
 # Ride matching and delivery
 
-Imagine dispatching rides and hot food deliveries across Tokyo, London, and New York at 18:30 on a rainy Friday: **300,000 active drivers** stream GPS pings every 3 seconds while **25,000 riders/minute** tap **Request Ride** outside crowded train stations. Naive systems run `UPDATE drivers SET location = ...` and `SELECT * FROM drivers WHERE ST_DWithin(...)` directly against PostgreSQL/PostGIS on every ping, measure straight-line "as-the-crow-flies" distance across unbridged rivers, and push offers to nearby drivers without fenced lease tokens. Within minutes, `100,000` spatial index updates/second crush database CPU and `autovacuum`, two concurrent riders claim the exact same curbside car, a driver already 20 meters past a highway exit receives a "1-minute pickup" that actually takes 18 minutes via U-turn, and a driver whose phone dropped into 3G right after tapping **Accept** reconnects 16 seconds later to hijack a trip already reassigned to someone else!
+Imagine dispatching rides and hot food deliveries across Tokyo, London, and New York at 18:30 on a rainy Friday: **300,000 active drivers** stream GPS pings every 3 seconds while **25,000 riders/minute** tap **Request Ride** outside crowded train stations. Naive systems run `UPDATE drivers SET location = ...` and `SELECT * FROM drivers WHERE ST_DWithin(...)` directly against PostgreSQL/PostGIS on every ping, measure straight-line "as-the-crow-flies" distance across unbridged rivers, and push offers to nearby drivers without fenced lease tokens. Within minutes, `100,000` spatial index updates/second crush database CPU and `autovacuum`.
+
+Worse still, the assignment path fails in ways that need fences as much as CPU: two concurrent riders claim the exact same curbside car, a driver already 20 meters past a highway exit receives a "1-minute pickup" that actually takes 18 minutes via U-turn, and a driver whose phone dropped into 3G right after tapping **Accept** reconnects 16 seconds later to hijack a trip already reassigned to someone else!
 
 A Principal Architect separates **high-frequency ephemeral spatial telemetry** from **low-rate, strictly fenced ACID trip assignment**. Moving GPS coordinates flow into city-isolated in-memory **Uber H3 hexagonal spatial shards** where stale locations age out automatically; candidate drivers are ranked by **snapped road-network ETA + windowed bipartite batch matching** rather than Euclidean circles; and every 15-second driver offer carries a monotonically increasing **fencing generation (`lease_epoch`)** verified atomically against *both* rider and driver state inside the authoritative Assignment Database before confirmation.
 
@@ -36,6 +38,11 @@ Never! Location telemetry and dispatch assignment evolve on completely independe
 
 ::request-flow{notes="Expire stale positions before searching.|Expand nearby cells and compare real travel times.|Give each offer a deadline and generation.|Check rider and driver state together before confirming." actions="Locate,Offer,Accept,Expire" fork="3" branch="Lease expired" reason="Match another driver" steps="Location stream/Nearby candidates/Offer lease/Assignment"}
 ::
+
+::scale-bars{title="Post-window dispatch latency share" bars="Driver push,77,45 milliseconds|Hungarian solve,15,8.5 milliseconds|Postgres lease commit,4,2.5 milliseconds|ETA matrix,3,1.8 milliseconds|Candidate fetch,1,0.4 milliseconds"}
+::
+
+After a two-second batch window closes, ≈ 58 milliseconds separate the solver's decision from the driver's screen; inside the window itself offers wait an average 1.0 seconds, so the bars above cover only the post-window part of the budget.
 
 ### Reference Architecture Walkthrough
 

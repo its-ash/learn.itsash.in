@@ -14,6 +14,9 @@ Six months later, B2B wholesale partners get an SFTP/S3 CSV nightly batch return
 ::request-flow{notes="Parse the HTTP input into a transport-independent command.|Coordinate the return request across storage and policy.|Check whether this purchase is eligible for a return.|Persist the decision and enforce uniqueness under concurrency." actions="Parse,Apply,Save,Reject" fork="2" branch="Validation error" reason="Reject before persistence" steps="Controller/Use case/Domain/Repository"}
 ::
 
+::mask-matrix{title="What each layer may touch" columns="Raw SQL, HTTP types, Domain policy, Time source" rows="Transport,bad;zero SQL at the edge,good;protocol parsing home,bad;business rules banned,idle|Use case,bad;flows through Repository only,bad;no net-http or servlet types,good;orchestrates Domain policy,good;passes explicit now|Domain,bad;zero drivers or SQL,bad;zero HTTP frameworks,good;owns business invariants,bad;zero time.Now calls|Repository,good;prepared statements home,bad;no status codes here,good;imports Domain aggregates,idle"}
+::
+
 <details>
 <summary>Check your reasoning: If the Domain layer already verifies that `lineItem.isReturned == false`, should the Repository's database table still enforce a `UNIQUE` constraint?</summary>
 

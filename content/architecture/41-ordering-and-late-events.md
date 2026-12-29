@@ -16,6 +16,9 @@ A Principal Architect never assumes **arrival order equals causal order** and ne
 ::request-flow{notes="Attach device identity, observation time and sequence.|Keep related events together for ordered processing.|Group by observation time with a lateness allowance.|Publish a corrected result when accepted late data arrives." actions="Publish,Group,Reduce,Correct" fork="2" branch="Late events" reason="Repair a closed window" steps="Sensor/Partition/Window/Aggregate"}
 ::
 
+::mask-matrix{title="Late-arrival routing by lateness band" columns="Hot path, Replayed window, Lakehouse" rows="On-time (0m),good;emits on watermark,good;no replay needed,idle|Late (30m allowedLateness),good;folds into accumulator,good;ignored,idle|Very late (to 14h),bad;window already closed,good;S3 side output,idle"}
+::
+
 **Quick thought experiment** · You partition a Kafka topic by `device_id` (`64 partitions`) so every reading from `truck_42` lands in Partition #19 in strict producer order. Inside the consumer assigned to Partition #19, an engineer wants higher throughput and dispatches each polled Kafka record onto an **unkeyed 16-thread async worker pool** executing `UPDATE trucks SET current_temp = $1 WHERE id = $2`. Did Kafka's partition ordering protect `truck_42`?
 
 <details>

@@ -9,6 +9,8 @@ tags: ["foundations", "visitor", "browser", "api", "database"]
 
 Every week, a team proudly announces that their application serves "100,000 registered users" and either wildly over-provisions a 20-node Kubernetes cluster for traffic that could run comfortably on two virtual machines, or gets crushed in ninety seconds during a promotional email blast.
 
+💡 **In plain English**: "Users" is a vanity number. What actually kills your servers is *simultaneous* users, *multiplied by how many API calls each one fires*, *multiplied by how many database queries each API call makes*. This chapter teaches you to trace that multiplication funnel from a click on the storefront all the way down to a specific Postgres row.
+
 Registered accounts sit inert in a database table; they do not consume CPU cycles, file descriptors, or row locks. **Concurrent active humans inside your sharpest time window** generate requests—and a single browser navigation fans out into dozens of CDN asset fetches, API calls, cache lookups, and SQL queries.
 
 A Principal Architect never sizes hardware from total sign-ups or monthly averages. Instead, you build a **demand conversion funnel**:
@@ -30,6 +32,8 @@ Registered accounts only double peak load if the **active fraction** and **arriv
 
 ::request-flow{notes="Count people active during the busiest window.|Multiply visits by pages and calls per page.|Separate cheap reads from expensive checkout requests.|Count actual queries per call before sizing the database." actions="Open,Request,Query,Hit" fork="2" branch="CDN" reason="Cached assets skip the API" steps="Visitor/Browser/API/Database"}
 ::
+
+::mask-matrix{title="Per-action load across tiers" columns="Homepage, Product page, Cart add, Checkout" rows="CDN asset absorption,good;22 assets,good;14 assets,idle;0 assets,idle;0 assets|NGINX API calls,good;2 calls,good;3 calls,good;1 POST,good;1 POST|Redis commands,good;4 MGET,good;5 GET,good;2 writes,good;3 checks|Primary DB writes,idle;0 writes,idle;0 writes,good;1 upsert,good;5 commits"}
 
 ## Production Topology & Component Wiring
 
@@ -76,6 +80,8 @@ Every native PostgreSQL backend connection is a separate OS process consuming ro
 Placing **PgBouncer in `transaction` mode** means an application pod holds a physical Postgres backend **only for the 4 milliseconds between `BEGIN` and `COMMIT`**. During the 35 milliseconds the pod spends parsing JSON, verifying JWT signatures, or rendering responses, PgBouncer lends that exact same Postgres connection to eight other pods!
 
 ### Synchronous vs Asynchronous Request Offloading
+
+💡 **In plain English**: Every downstream call a handler makes while holding a lock (or before the user gets a response) adds to end-to-end latency. Some work must happen synchronously because the user's answer depends on it. Some is purely "do this later" and deserves to be queued. Getting this split right cuts your p99 latency by 60–75% for free.
 
 Not every side effect belongs inside the buyer's synchronous HTTP wait time. A Principal Architect audits every endpoint and moves non-blocking work off the request thread:
 - **Must stay synchronous**: Verifying authentication, reserving inventory or payment authorization, and returning the canonical order ID.

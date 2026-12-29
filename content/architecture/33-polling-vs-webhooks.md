@@ -9,9 +9,17 @@ tags: ["communication", "producer", "delivery queue", "receiver", "inbox"]
 
 Imagine you operate a global logistics and payments API serving **80,000 merchant integrations**. Every merchant wants to update their storefront the moment a parcel clears customs or a bank payout settles—an event that fires maybe five times a day for a boutique shop and eighty times a second for a national retailer.
 
-If you instruct all 80,000 merchants to poll `GET /v1/shipments` every 5 seconds, your API and read replicas drown under **16,000 requests per second (`1.38 billion` requests/day)** where `99.98%` of responses burn TLS, auth, and database CPU just to say *"nothing changed."* So your team builds outbound HTTP webhooks instead—firing a synchronous `POST` to each merchant's URL right inside your shipment-update handler. Within 72 hours, one enterprise partner's misconfigured firewall starts black-holing packets (hanging sockets for 30 seconds each) and exhausts every worker thread in your fleet, while another partner goes down for 3 hours of weekend database maintenance and wakes up angry that 9,000 missed status updates vanished forever.
+### The 80,000-merchant stress test
 
-A Principal Architect designs cross-company integrations around one hard reality: **external network boundaries are untrusted, unordered, and intermittently unreachable in both directions**. Pure short-interval polling wastes enormous compute when events are sparse; pure push webhooks fail silently across partner downtime, packet drops, and retry reordering unless backed by isolated durable queues and self-healing reconciliation. World-class API platforms (like Stripe, Shopify, and GitHub) always pair **asynchronous signed webhook push** (for sub-second real-time delivery) with a **cursor-paginated `/v1/events` polling feed** (so receivers can deterministically recover any gap).
+If you instruct all 80,000 merchants to poll `GET /v1/shipments` every 5 seconds, your API and read replicas drown under **16,000 requests per second (`1.38 billion` requests/day)** where `99.98%` of responses burn TLS, auth, and database CPU just to say *"nothing changed."*
+
+So your team builds outbound HTTP webhooks instead—firing a synchronous `POST` to each merchant's URL right inside your shipment-update handler.
+
+Within 72 hours, one enterprise partner's misconfigured firewall starts black-holing packets (hanging sockets for 30 seconds each) and exhausts every worker thread in your fleet, while another partner goes down for 3 hours of weekend database maintenance and wakes up angry that 9,000 missed status updates vanished forever.
+
+A Principal Architect designs cross-company integrations around one hard reality: **external network boundaries are untrusted, unordered, and intermittently unreachable in both directions**.
+
+Pure short-interval polling wastes enormous compute when events are sparse; pure push webhooks fail silently across partner downtime, packet drops, and retry reordering unless backed by isolated durable queues and self-healing reconciliation. World-class API platforms (like Stripe, Shopify, and GitHub) always pair **asynchronous signed webhook push** (for sub-second real-time delivery) with a **cursor-paginated `/v1/events` polling feed** (so receivers can deterministically recover any gap).
 
 Quick thought experiment: your platform emits `order.packed` (`version: 1`) at `12:00:01` and `order.shipped` (`version: 2`) at `12:00:04` for Order `#9042`. Even if your internal outbox publishes them in strict chronological order, how can a completely healthy partner receiver still process `order.shipped` *first* and `order.packed` *eleven seconds later*—corrupting the shipped order backwards to "packed"?
 
@@ -23,6 +31,9 @@ HTTP webhook deliveries execute across concurrent worker pools and independent T
 </details>
 
 ::request-flow{notes="Publish a versioned event with a stable identifier.|Retain the event until delivery succeeds or expires.|Verify the sender and reject malformed payloads.|Persist the event before acknowledging receipt." actions="Publish,Deliver,Record,Retry" fork="2" branch="Retry queue" reason="Receiver unavailable" steps="Producer/Delivery queue/Receiver/Inbox"}
+::
+
+::scale-bars{title="80k merchants: what each delivery strategy costs" bars="Poll every 5s. 100. 16k req-s day and night|Push plus a 10-15m reconcile sweep. 1. 88.9 req-s = 180x less load|Healthy partner share at peak. 95. 285 of 300 deliveries-s|Down partners on a 5s timeout. 64. 75 of 118 sockets stuck|Down partners on a 30s timeout. 91. 450 of 493 sockets stuck"}
 ::
 
 ## Production Topology & Component Wiring

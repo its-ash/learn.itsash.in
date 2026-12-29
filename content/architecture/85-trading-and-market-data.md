@@ -9,6 +9,8 @@ tags: ["design challenges", "market feed", "sequence check", "order engine", "ex
 
 During an emergency central bank rate announcement, a trading venue sees top-of-book price quotes explode to **250,000 updates/second** across 2,000 instruments while tens of thousands of algorithmic and retail traders fire limit orders, market orders, and panicked cancellations simultaneously. Naive systems shove both live price ticks and customer order fills through the same HTTP/JSON microservices and relational database tables. Within seconds, slow mobile WebSocket readers back up TCP send buffers until market-data gateways OOM-crash, database row locks on popular symbols stall order matching for hundreds of milliseconds, and an unhandled stream sequence gap causes a risk engine to miscalculate a trader's net margin and liquidate a profitable account.
 
+### Quotes Versus Execution Logs
+
 A Principal Architect draws an unbreakable line between **ephemeral, coalescable market quotes** and **strictly sequenced, zero-loss order & execution logs**. Quotes describe the latest market snapshot—if a slow browser misses three intermediate bid/ask ticks within 20 milliseconds, overwriting stale ticks with the newest price is a feature, not a bug. Execution reports (`NEW`, `PARTIAL_FILL`, `FILLED`, `CANCELED`), by contrast, mutate real money and legal positions: every single transition must pass through a deterministic, single-writer sequenced log per instrument partition, halt immediately on a sequence gap, and coordinate pre-trade buying-power reservations before touching the matching book.
 
 ### Design Challenge Brief
@@ -35,6 +37,9 @@ Never! A market quote only describes the **current public bid/ask price of the m
 <summary>Compare your design</summary>
 
 ::request-flow{notes="Separate replaceable quotes from durable execution reports.|Pause dependent processing when a sequence gap appears.|Process each instrument in order with coordinated reservations.|Persist every execution before updating downstream positions." actions="Check,Process,Append,Recover" fork="2" branch="Gap recovery" reason="Request missing reports" steps="Market feed/Sequence check/Order engine/Execution log"}
+::
+
+::scale-bars{title="Retail order rate limits per account class in Chapter 85" bars="Retail accounts,0.05,50 orders-s via token bucket|Liquidity providers,100,1500 orders-s via token bucket|Matching engine cores,100,exec_seq kept fully contiguous"}
 ::
 
 ### Reference Architecture Walkthrough

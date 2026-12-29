@@ -16,6 +16,9 @@ A Principal Architect treats virtual machines, containers, and orchestrators not
 ::request-flow{notes="Reserve resources for the operating system and node services.|Package dependencies with the application process.|Set resource requests from measured demand.|Check readiness before sending traffic to a new instance." actions="Host,Start,Probe,Start,Probe" fork="2" branch="Second process" reason="Share host resources" steps="VM host/Container runtime/Application/Health probe"}
 ::
 
+::scale-bars{title="Per-node vCPU budget on one m6i.xlarge node" bars="Reservations + DaemonSets,15,0.60 of 4.00 vCPU|Steady state - 4 pods,58.8,2.0 of 3.40 vCPU|Rolling surge - 5 pods,73.5,2.5 of 3.40 vCPU|AZ outage survivors,88.2,3.0 of 3.40 vCPU"}
+::
+
 > **Quick Prediction**: If you package a stateful single-process web application into an immutable Docker container image and run it inside a Kubernetes cluster (`replicas: 1`), is the application now highly available?
 >
 > <details>

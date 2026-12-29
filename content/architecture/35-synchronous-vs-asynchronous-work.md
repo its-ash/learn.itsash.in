@@ -9,11 +9,18 @@ tags: ["communication", "submission", "durable job", "worker", "status endpoint"
 
 On the first morning of the month, 45,000 corporate accounting teams click **Generate Monthly Statement** within a ten-minute window. Rendering each PDF statement requires querying twelve months of ledger rows, computing tax rollups, formatting multi-page tables, and uploading a signed archive—an operation that takes 14 to 22 seconds of sustained CPU and I/O.
 
-A naive engineering team handles that button click inside the incoming HTTP request handler. Within twelve seconds, every worker thread in the application pool is blocked waiting on PDF rendering. NGINX hits its upstream timeout at 15 seconds and returns HTTP 504 Gateway Timeout, prompting users and browser scripts to hit retry—multiplying the load while orphaned server threads continue burning CPU in the background for disconnected clients.
+A naive engineering team handles that button click inside the incoming HTTP request handler. Within twelve seconds, every worker thread in the application pool is blocked waiting on PDF rendering.
 
-A Principal Architect draws a sharp contract boundary around **what an HTTP acknowledgment promises**. Fast validation, permission checks, and durable intent recording happen **synchronously** in under 50 milliseconds. Anything whose execution time is variable, external-dependency-bound, or longer than a couple hundred milliseconds is converted into a **durable asynchronous operation**: the server persists a job row, returns **HTTP 202 Accepted** with a `Location` status URL and `Retry-After` hint, and hands execution to an isolated, concurrency-bounded worker fleet.
+NGINX hits its upstream timeout at 15 seconds and returns HTTP 504 Gateway Timeout, prompting users and browser scripts to hit retry—multiplying the load while orphaned server threads continue burning CPU in the background for disconnected clients.
+
+A Principal Architect draws a sharp contract boundary around **what an HTTP acknowledgment promises**. Fast validation, permission checks, and durable intent recording happen **synchronously** in under 50 milliseconds.
+
+Anything whose execution time is variable, external-dependency-bound, or longer than a couple hundred milliseconds is converted into a **durable asynchronous operation**: the server persists a job row, returns **HTTP 202 Accepted** with a `Location` status URL and `Retry-After` hint, and hands execution to an isolated, concurrency-bounded worker fleet.
 
 ::request-flow{notes="Identify a statement request so retries find the same job.|Persist pending status and input before returning acceptance.|Claim work and write output to a temporary location.|Expose success only after the final result is readable." actions="Persist,Claim,Update,Accept" fork="2" branch="Job receipt" reason="Return an operation ID" steps="Submission/Durable job/Worker/Status endpoint"}
+::
+
+::scale-bars{title="Time budgets on the statement path (share of one 22 s run)" bars="Synchronous intake promise. 0.2. ≤ 50 ms|NGINX upstream timeout. 68. 504 fires at 15 s|Full PDF build. 100. 14-22 s of sustained work"}
 ::
 
 **Quick thought experiment** · Suppose your API pushes a message straight into an in-memory Redis list and immediately returns HTTP 202 Accepted—before writing a job record to PostgreSQL. If the Redis primary crashes 80 milliseconds later before replicating to its replica, what happens when the client polls `GET /operations/op_9821`?

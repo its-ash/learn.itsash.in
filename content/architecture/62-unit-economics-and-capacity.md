@@ -7,6 +7,8 @@ tags: ["cost and evolution", "usage", "resource totals", "allocated cost", "busi
 
 # Unit economics and capacity
 
+💡 **In plain English**: Unit economics asks: “How much does 1 unit of my product cost to operate, and how much revenue does it generate?” Compute cost (CPU, GPU-hours, storage), network egress, third-party fees, and oncall staffing — amortized over your revenue per user. The trade-off: 3× more infra vs a redesign that saves $30,000/month AND cuts user abandonment by 12% is usually not an infra decision — it's a UX and product economics question.
+
 Suppose an infrastructure team proudly announces they cut monthly cloud spend by 30%—from `$60,000` down to `$42,000`—by shrinking the production checkout Kubernetes cluster from 36 nodes to 18 nodes and running CPUs "efficiently" at 83% average utilization.
 Finance applauds for two weeks.
 Then the monthly P&L closes: during evening traffic peaks, p99 checkout latency spiked from `130 ms` to `4,100 ms`, gateway retries tripled internal RPC chatter, and frustrated shoppers abandoned carts—dropping completed monthly orders from `3,000,000` to `2,350,000`.
@@ -17,6 +19,9 @@ You engineer **Fully Loaded Cost per Successful Business Outcome at an Equivalen
 True unit economics incorporates diurnal peak multipliers, Kingman queueing headroom, `N+1` Availability Zone failover buffers, cross-AZ network taxes, observability overhead, and on-call engineering toil—and attributes marginal consumption per tenant so heavy "whale" integrations cannot silently bankrupt your gross margins while hiding behind healthy fleet averages.
 
 ::request-flow{notes="Count unique successful outcomes separately from attempts.|Measure storage, compute and network consumption.|Assign direct and shared costs consistently.|Divide total cost by the outcomes delivered." actions="Measure,Price,Divide,Allocate,Divide" fork="2" branch="Shared costs" reason="Allocate overhead" steps="Usage/Resource totals/Allocated cost/Business unit"}
+::
+
+::scale-bars{title="Cost per settled order before vs after the cut" bars="Baseline at 3M orders,89.5,$0.0179|After the 30% node cut,100,$0.0200|Per-1k-requests view,45,45% cheaper that month only"}
 ::
 
 ### Quick Thought Experiment

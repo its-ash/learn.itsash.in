@@ -9,11 +9,20 @@ tags: ["distributed systems", "order", "reserve stock", "authorize payment", "co
 
 In a single monolithic database, placing an order is an effortless four-line ACID transaction: `BEGIN`, decrement inventory, record payment ledger entry, mark order confirmed, `COMMIT`. If line three fails, PostgreSQL rolls back line two cleanly as if it never happened, and no other transaction ever sees the half-finished cart.
 
-Then your engineering org grows to 400 developers and splits **Orders**, **Warehouse Inventory**, **Payments (Stripe / Adyen)**, and **Carrier Shipping** into separate services backed by independent databases and external HTTP APIs. At 11:02 AM on Black Friday, Order #88412 reserves the last PlayStation in Warehouse DB, captures `$499` on the buyer's Visa via Stripe, and calls Shipping Service—which crashes with `503 Carrier Unavailable`! You cannot execute SQL `ROLLBACK` across Stripe's external REST API and two independent PostgreSQL clusters. Without an explicit cross-service recovery architecture, your customer is charged `$499`, the PlayStation sits permanently frozen in limbo stock, and no shipment is ever dispatched.
+### No rollback across service boundaries
+
+Then your engineering org grows to 400 developers and splits **Orders**, **Warehouse Inventory**, **Payments (Stripe / Adyen)**, and **Carrier Shipping** into separate services backed by independent databases and external HTTP APIs.
+
+At 11:02 AM on Black Friday, Order #88412 reserves the last PlayStation in Warehouse DB, captures `$499` on the buyer's Visa via Stripe, and calls Shipping Service—which crashes with `503 Carrier Unavailable`! You cannot execute SQL `ROLLBACK` across Stripe's external REST API and two independent PostgreSQL clusters.
+
+Without an explicit cross-service recovery architecture, your customer is charged `$499`, the PlayStation sits permanently frozen in limbo stock, and no shipment is ever dispatched.
 
 A Principal Architect understands why blocking **Two-Phase Commit (2PC / XA)** across microservices and third-party APIs destroys availability, and replaces distributed locks with a durable **Orchestrated Saga**: a sequence of short local ACID transactions structured around **Compensatable Steps → a Pivot Step → Forward-Retryable Steps**, backed by **idempotent semantic compensations** and a continuous **reconciliation sweeper**.
 
 ::request-flow{notes="Create a durable pending order.|Hold stock with an expiry and operation ID.|Record the payment outcome before continuing.|Finalize only when every required step has succeeded." actions="Hold,Approve,Confirm,Release" fork="3" branch="Release hold" reason="Authorization fails" steps="Order/Reserve stock/Authorize payment/Confirm"}
+::
+
+::mask-matrix{title="2PC vs orchestrated saga under failure" columns="Two-phase commit. Orchestrated saga" rows="PSP or carrier throws 503. bad;in-doubt locks freeze the row indefinitely. good;release the hold then void the auth|Coordinator pod dies for 3 min. bad;450 threads pile onto the hot SKU. good;saga state resumes the workflow|Hot SKU at 150 purchases-s. bad;every buyer blocks for the whole stall. good;4 ms hold then explicit domain state|Buyer charged but shipment failed. bad;$499 stranded with frozen stock. warn;reconciliation sweeper reruns or refunds"}
 ::
 
 **Quick thought experiment** · Why not enable XA Two-Phase Commit (2PC) across Orders DB, Inventory DB, and Shipping DB so nobody ever sees an intermediate `"PENDING"` state? Suppose the 2PC Coordinator sends `PREPARE` to all three databases—Inventory DB acquires an exclusive row lock on a hot flash-sale SKU and replies `PREPARED`, Orders DB replies `PREPARED`—and milliseconds before sending `COMMIT`, the Coordinator pod crashes and takes 3 minutes to recover its disk volume. What happens to every other buyer trying to purchase that hot SKU during those 3 minutes?

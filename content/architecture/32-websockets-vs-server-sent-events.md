@@ -7,13 +7,21 @@ tags: ["communication", "publisher", "connection gateway", "browser", "screen"]
 
 # WebSockets vs server-sent events
 
+💡 **In plain English**: Pick the simplest transport for your direction of flow. SSE = simple HTTP response that stays open, browser auto-reconnects, works through corporate proxies — best for one-way streams (AI tokens, tickers). WebSocket = full-duplex binary/text framing — best for two-way (games, whiteboards, cursor presence). Rule of thumb: 90% of real workloads need SSE.
+
 Imagine your sports and AI platform is shipping two live experiences in the same quarter:
 1. **A Championship Match & AI Commentary Center** where **200,000 spectators** watch live play-by-play score deltas and AI tactical summaries stream token-by-token onto their screens.
 2. **A Multiplayer Tactical Whiteboard** where coaches and analysts drag player markers and broadcast live cursor coordinates 30 times per second in both directions.
 
 A well-intentioned engineer proposes adding a WebSocket endpoint directly inside your main Node/Python CRUD API monolith for *both* features—complete with custom JSON ping timers, `?token=<jwt>` authentication in the URL, sticky load-balancer sessions, and classic Redis `PUB/SUB` broadcast listeners.
 
-Two weeks into production, enterprise spectators behind strict corporate HTTP proxies complain live scores never load; every routine deployment of the CRUD monolith drops all 200,000 live sockets at once, triggering a synchronized reconnect stampede that takes down PostgreSQL; mobile users switching from Wi-Fi to 5G silently miss goals scored during the 400 ms handoff; and a few hundred commuters entering subway tunnels freeze TCP send buffers until API pods die with Out-Of-Memory kills.
+### Four ways the monolith socket tier died
+
+Two weeks into production, the design failed in four distinct ways at once:
+- **Enterprise spectators behind strict corporate HTTP proxies** complain live scores never load.
+- Every routine deployment of the CRUD monolith **drops all 200,000 live sockets at once**, triggering a synchronized reconnect stampede that takes down PostgreSQL.
+- Mobile users switching from Wi-Fi to 5G **silently miss goals scored during the 400 ms handoff**.
+- A few hundred commuters entering subway tunnels **freeze TCP send buffers** until API pods die with Out-Of-Memory kills.
 
 A Principal Architect obeys two non-negotiable rules for real-time infrastructure:
 1. **Pick the simplest transport matching message directionality**: Use **Server-Sent Events (SSE)** (`Content-Type: text/event-stream` over standard HTTP/2 or HTTP/3) whenever live traffic flows primarily **Server → Client** (AI token streaming, live scores, stock tickers, build logs, notifications—with infrequent client actions sent as ordinary HTTP `POST` calls). Reserve **WebSockets** (`wss://`, RFC 6455) for genuinely **high-frequency, low-latency bidirectional** sessions (multiplayer state/input loops, collaborative CRDT/cursor sync, interactive chat typing).
@@ -29,6 +37,9 @@ Over **HTTP/1.1**, browsers enforce a hard ceiling of **6 concurrent TCP connect
 </details>
 
 ::request-flow{notes="Assign an ordered event ID before distribution.|Bound each connection’s outbound buffer.|Resume from the last fully applied event.|Render the newest consistent view after any gaps are filled." actions="Send,Stream,Display,Stream" fork="2" branch="Second browser" reason="Fan out a live update" steps="Publisher/Connection gateway/Browser/Screen"}
+::
+
+::scale-bars{title="Fleet budget for the same 200k live spectators" bars="Baseline steady RAM,67,5.2 GB of socket state at 26 KB each|Subway-tunnel stall burst,100,7.76 GB peak with 2.56 GB of stalled buffers|Sustained egress,40,1.04 Gbps vs a 2.60 Gbps burst ceiling|Gateway socket headroom,80,200k sockets of 250k capacity across 10 pods"}
 ::
 
 ## Production Topology & Component Wiring

@@ -26,6 +26,9 @@ The following flow and figures are illustrative.
 ::request-flow{notes="Start with an authorized playback session and its available renditions.|Choose a nearby location with the required segments and spare bandwidth.|Serve the bytes locally when possible. A miss moves load upstream.|Observe startup delay and stalls as the player changes quality." actions="Play,Select,Stream,Fail over,Stream" fork="2" branch="Alternate edge" reason="Local appliance unavailable" steps="Playback request/Edge selection/Local appliance/Video player"}
 ::
 
+::mask-matrix{title="Which tier serves which content class" columns="Hot premieres, Long-tail classics, Cloud origin S3" rows="Flash OCA edge,good;top 5-15% serves 85-95% locally,bad;only the hot tier lives here,good;almost never pulls origin|IXP deep storage,good;top 1% copied to every box,good;300+ TB holds 98-100%,good;fill lands here before origin|Nightly fill window,good;02:00-06:00 pre-positioned,good;long-tail placed at RF=1-2,good;fill capped under 25% peering"}
+::
+
 Quick thought experiment: An edge cache inside a regional ISP reports a **96% HTTP request cache hit ratio**, yet the ISP's upstream transit peering link suddenly saturates at 100% during prime time. How can a 96% request hit rate still melt your upstream network?
 
 <details>

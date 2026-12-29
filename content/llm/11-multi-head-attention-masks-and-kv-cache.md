@@ -7,6 +7,8 @@ tags: ["multi-head-attention", "masks", "kv-cache", "prefill", "gqa"]
 
 # 11 — Multi-Head Attention, Masks, and KV Cache
 
+💡 **In plain English**: Three ideas make attention practical. (1) **Multi-head**: don't force one attention to find all patterns; give each of 32 heads its own small attention and learn different patterns in parallel. (2) **Masks**: causal (can't see future) + padding (can't see pad tokens) combine into one additive -inf mask. (3) **KV cache**: cache past Keys and Values so each new token only computes its own tiny additions — the reason you can stream tokens at all.
+
 In [The Transformer Architecture](/llm/10-the-transformer-architecture), we saw how a stack of attention and feed-forward blocks processes a sequence of tokens. Now suppose you deploy that model to serve real users. Immediately, two hard engineering realities collide with textbook attention:
 
 1. **One attention distribution per layer is a semantic bottleneck**: In *"She poured water from the pitcher into the cup until it was full"*, predicting what comes after *"it"* requires tracking **who poured** (*"She"*), **the source container** (*"pitcher"*), **the target container** (*"cup"*), and **local verb grammar** (*"was"*) *at the exact same time*. A single softmax row averages all four vectors together into muddy soup.
@@ -15,6 +17,9 @@ In [The Transformer Architecture](/llm/10-the-transformer-architecture), we saw 
 Mastering **Multi-Head Attention**, **batched masking**, **Prefill vs Decode**, and modern cache-shrinking breakthroughs (**GQA** and **MLA**) is where theoretical modeling meets real-world systems architecture.
 
 ::request-flow{steps="Token projections/Head split/Masked attention/KV cache" actions="Reshape,Attend,Retain" notes="Project hidden vectors into Query, Key, and Value spaces. Total projection width equals n_heads multiplied by d_head.|Slice the wide feature vector into independent parallel subspaces (e.g., 32 heads of 128 channels each) so each head computes its own distinct softmax.|Mask out future tokens and empty padding slots with negative infinity, run parallel weighted sums, concatenate heads, and mix via W_o.|Store computed Key and Value vectors per layer in GPU VRAM so autoregressive decoding only computes Q, K, and V for the single newest token."}
+::
+
+::scale-bars{title="KV cache bytes per token at 32K context (MHA baseline = 100%)" bars="Llama-2-7B MHA: 32 KV heads,100,524.3 KB per token — 512 GiB for 32 users|Llama-3-8B GQA: 8 KV heads,25,131.1 KB per token — 128 GiB for 32 users|Qwen-2.5-7B GQA: 4 KV heads,11,57.3 KB per token — 56 GiB for 32 users|DeepSeek-V3 MLA: 576-number latent,13,70.3 KB per token — 68.6 GiB for 32 users"}
 ::
 
 **Try it interactively** · Experiment with masked vs unmasked attention weights below, observing how zeroing out or banning positions redistributes probability mass across the surviving keys.

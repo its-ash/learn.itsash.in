@@ -7,11 +7,16 @@ tags: ["database architecture", "request", "access pattern", "data model", "stor
 
 # SQL vs NoSQL
 
+💡 **In plain English**: Don't pick a database by ideology; pick by (1) atomicity boundary (multi-row ACID? → SQL), (2) predictable partition-key access at huge velocity? → NoSQL LSM, (3) flexible ad-hoc queries? → SQL, (4) self-contained document aggregates? → SQL with JSONB, (5) hot single-key contention? → Redis or hot-row sub-buckets. The Transactional Outbox (CDC via Debezium) is how you keep SQL and NoSQL synchronized without dual-write corruption.
+
 Imagine launching an IoT fleet management platform that also bills enterprise customers per active sensor. On one screen, an operations engineer opens a live dashboard showing the latest telemetry heartbeat for 200 factory devices. On the next screen, the billing engine deducts prepaid credits, generates a numbered invoice, and updates three ledger balances atomically.
 
 A naive team picks a single database for both workloads—either forcing 500,000 sensor heartbeats per second through a rigid relational primary until lock contention and write-ahead log (WAL) bloat stall checkout transactions, or stuffing financial ledgers into an eventually consistent key-value store where a mid-flight worker crash leaves an invoice paid without deducting the customer's balance. A Principal Architect never treats "SQL vs NoSQL" as an ideology war. Storage selection is strictly a function of **access path predictability**, **atomicity boundaries**, and **write amplification** under disk physics.
 
 ::request-flow{notes="Start from a specific question the product must answer.|Write down its lookup keys and atomicity requirements.|Choose relationships or documents to fit that access pattern.|Check how the chosen engine handles the hardest cross-record query." actions="Analyze,Choose,Map,Group,Map" fork="2" branch="Document model" reason="Group data read together" steps="Request/Access pattern/Data model/Storage"}
+::
+
+::mask-matrix{title="Workload vs storage engine fit" columns="PostgreSQL primary, Standby or replicas, Wide-column LSM, Document store" rows="Sensor telemetry 500k writes-s,bad;WAL + autovacuum bloat stall billing,idle;not the write owner,good;LSM absorbs telemetry appends,warn;wrong engine for time-series|Billing ledger debit,good;atomic multi-row commit,idle;not the write owner,bad;no multi-row ACID (LWW),bad;no cross-document transaction|Catalog aggregate page,good;join reads stay local,warn;reports tolerate 50-200 ms lag,good;single JSON read hits,warn;must fit the 16 MB ceiling|Webhook logs 80k writes-s,bad;B-tree + WAL saturate NVMe,idle;not the write owner,good;partition-key time-series feed,good;id-keyed appends only"}
 ::
 
 <details>

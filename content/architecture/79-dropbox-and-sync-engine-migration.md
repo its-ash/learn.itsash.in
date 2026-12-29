@@ -34,6 +34,9 @@ Suppose a 1 GB uncompressed log archive is split into 250 fixed-offset 4 MB bloc
 ::request-flow{notes="Recognize a file by stable identity across renames.|Record changes while the device is disconnected.|Find the most recent common version before reconciling edits.|Preserve both conflicting edits when automatic merge is unsafe." actions="Record,Compare,Merge,Preserve" fork="2" branch="Conflict copy" reason="Preserve divergent edits" steps="Filesystem change/Local journal/Remote revision/Reconciliation"}
 ::
 
+::mask-matrix{title="Ch79 per-workload upload behavior on the 1-byte edit" columns="SHA-256 hash, Upload bytes, Bandwidth spent" rows="Fixed 4 MB blocks,bad;all 250 chunks shift and resend|In-place overwrite,good;only the edited chunk resends|Rolling delta diff,good;small intra-block diff resends|CDC (Rabin or FastCDC),good;249 of 250 chunks reused"}
+::
+
 ## Production Topology & Component Wiring
 
 ### 1. Kernel Filesystem Watcher & Asynchronous Block Hasher

@@ -7,6 +7,8 @@ tags: ["moe", "mixture-of-experts", "router", "load-balancing", "expert-parallel
 
 # 21 — Mixture of Experts (MoE)
 
+💡 **In plain English**: MoE decouples *knowledge capacity* (total parameters, you pay VRAM for this) from *inference compute* (active parameters per token, you pay FLOPs for this). A Router scores each token against 8-64 experts and dispatches the top-k. The catch: (1) at batch=1 decode, only 13B of 47B weights stream each step, but at batch=32, nearly ALL 47B wake up; (2) routing can collapse to 2 hot experts unless you use an auxiliary balance loss or DeepSeek-style bias adjustment.
+
 In [20 — Scaling Laws and Compute Budgets](/llm/20-scaling-laws-and-compute-budgets), we hit an uncomfortable fundamental rule of dense Transformers: **`C ≈ 6ND` locks knowledge capacity (`N`) and compute cost (`C`) together in handcuffs**. Every time a dense 70B model reads the simple word `"the"`, all 70 billion parameters wake up and burn floating-point multiplications — the exact same biology, Rust compiler, legal contract, and multivariable calculus weights fire on every single token!
 
 What if a model could store **600+ billion parameters** of encyclopedic knowledge and specialized reasoning circuits in memory, yet wake up only **35 billion relevant parameters** for any single token?
@@ -16,6 +18,9 @@ That is **Sparse Mixture of Experts (MoE)** — the architecture behind Mixtral 
 Yet MoE introduces an entirely new class of engineering hazards. Left unconstrained, routers suffer **expert collapse** within a few hundred steps — sending 99% of tokens to two overworked experts while dozens of others die cold. And at deployment time, a Staff Architect never forgets the catch: **sparse compute does not mean sparse memory**.
 
 ::request-flow{steps="Token Vector (d_model)/Router Gate & Top-k/All-to-All Expert FFNs/Weighted Sum + Shared Expert" actions="Score & Balance,Dispatch,Combine" notes="Project the token hidden state into E expert scores, apply softmax/sigmoid, and add dynamic load-balancing biases to pick top-k experts.|Route each token across GPUs (All-to-All) to the specific devices hosting its k chosen specialist SwiGLU matrices.|Run only k active experts out of E total experts per token, keeping training FLOPs low while total capacity stays huge.|Multiply each chosen expert output by its normalized router weight, sum them with any always-on Shared Expert, and add back to the residual stream."}
+::
+
+::scale-bars{title="Top-2 router softmax gate share for one token (E = 4)" bars="Expert 0 - Python & Systems Syntax,65.3,selected Slot 1 (gate weight 0.731)|Expert 2 - Algebraic Math Logic,24,selected Slot 2 (gate weight 0.269)|Expert 1 - Conversational Prose,7.2,skipped (0 FLOPs)|Expert 3 - Multilingual Translation,3.5,skipped (0 FLOPs)"}
 ::
 
 ## Quick Thought Experiment

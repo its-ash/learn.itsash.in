@@ -16,6 +16,9 @@ If you want to build or debug an LLM like a pro, you must strip away the Mystiqu
 ::request-flow{steps="Query and keys/Scaled scores/Attention weights/Value mixture" actions="Dot,Softmax,Sum" notes="The current token projects a Query (what I need). Every visible token projects a Key (what I offer as an address) and a Value (my payload).|Compute Query-Key dot products and divide by the square root of the head dimension. Replace forbidden future positions with negative infinity.|Apply row-wise softmax across visible keys so every query's weights are positive and sum to 1.0.|Multiply each visible token's Value vector by its softmax weight and sum them into one context-enriched vector."}
 ::
 
+::scale-bars{title="Winning-token attention weight: unscaled vs scaled" bars="Unscaled 24 vs 8 scores,100,99.99998% one-hot - dead gradients|Scaled by sqrt 64 = 8,78.7,78.7% winning weight|All three scores equal,33.3,uniform 33.3% each|Causal mask over 3 tokens,100,100% mass on the single legal key"}
+::
+
 **Try it interactively** · Adjust the scores and toggle the causal mask below. Notice how setting two visible scores equal splits the attention weight 50/50, and how masking future positions forces 100% of the probability mass onto legal past tokens.
 
 ::attention-lab
@@ -35,8 +38,6 @@ What happens to the attention weights after softmax—and far more dangerously, 
 3. **With `1 / √64` scaling**: Dividing `[24.0, 8.0, 8.0]` by `8` yields `[3.0, 1.0, 1.0]`. Now `e^3 ≈ 20.09` and `e^1 ≈ 2.72`. The weights become **[78.7%, 10.6%, 10.6%]**—decisive enough to favor token 1, yet soft enough that every token still receives healthy gradients.
 
 </details>
-
----
 
 ## 1. The Intuitive Mental Model: Fuzzy Database Retrieval
 
@@ -60,7 +61,7 @@ Compare those three roles side by side in a concrete real-world example:
 
 In **self-attention**, `Q`, `K`, and `V` all come from the same sequence of tokens. In **cross-attention** (used in encoder-decoder translation or audio-to-text models like Whisper), `Q` comes from the text decoder generating the next word, while `K` and `V` come from the encoded audio or source-language memory.
 
----
+💡 **In plain English**: Keys are the "what's my label?" tags; Values are the "what do you get if you find me?" payloads. They differ whenever the address a token advertises isn't the gift it hands over.
 
 ## 2. Worked Numerical Walkthrough: Computing Attention by Hand
 
@@ -121,8 +122,6 @@ What happens one step earlier at **Token 2 (`[cat]`)** using `Q_2 = [0.0, 2.0, 0
 
 Notice what happened geometrically: `[slept]` pulled **69% of `[cat]`'s semantic payload** directly into its own representation! Yet attention is strictly a **convex combination**—it cannot invent a brand-new feature direction that was absent from all three Value vectors. Creating non-linear new features is the job of the Feed-Forward Network in [The Transformer Architecture](/llm/10-the-transformer-architecture).
 
----
-
 ## 3. Why `1 / √d_k` Scaling & Causal Masking Are Non-Negotiable
 
 Two subtle details separate working LLMs from dead or cheating runs:
@@ -146,8 +145,6 @@ To enforce causality in parallel, we overlay an **upper-triangular mask** on the
 | **Query 3 (`[slept]`)** | `0.0` → **5.7%** | `2.5` → **69.0%** | `1.5` → **25.3%** | **100%** |
 
 Why replace forbidden scores with **`-∞`** instead of **`0`**? Because `e^0 = 1`! Setting a forbidden score to `0` gives that future token a very real positive vote—in fact, a higher vote than a valid past token with score `-1.0`. Only `e^(-∞) = 0` completely zeroes out future tokens while normalizing the remaining past weights to 100%.
-
----
 
 ## 4. How Today's Techniques Differ: Attention Scoring & Kernel Evolution
 
@@ -174,76 +171,47 @@ Trace **Online Softmax** across two tiny 2-key tiles (`Tile 1 = [1.0, 2.0]`, `Ti
    - New global max `m_2 = max(2.0, 4.0)` = **`4.0`** (`+2.0` jump!).
    - Multiply the previous denominator `d_1` and previous value numerator by the exact correction factor **`e^(2.0 - 4.0) = e^(-2.0) ≈ 0.1353`**, then add Tile 2's `[e^(0.0), e^(-1.0)] = [1.000, 0.368]`!
    - Corrected denominator `d_2 = (1.368 × 0.1353) + 1.368 = 1.553`—**100% identical** to having scanned all four scores `[1.0, 2.0, 4.0, 3.0]` at once!
-3. Divide the final rescaled value numerator by `1.553` at the very end and write **only the final `d_head` output vector** to HBM!
 
----
-
-## 5. Attention Sinks, Cross-Attention vs Self-Attention, & What Weights Really Mean
-
-Before wrapping up, let us distinguish **Self-Attention** from **Cross-Attention** so you can recognize both in multimodal and speech-to-text systems, and then examine two surprising runtime behaviors inside trained LLMs:
-
-### Self-Attention vs Cross-Attention Masking Rules
-
-| Dimension | Decoder Causal Self-Attention | Encoder Bidirectional Self-Attention | Encoder-Decoder Cross-Attention |
-| :--- | :--- | :--- | :--- |
-| **Where `Q` Comes From** | Target/Prompt sequence (`T_tgt` tokens) | Source sequence (`T_src` tokens) | Decoder target sequence (`T_tgt` tokens) |
-| **Where `K` & `V` Come From** | Same sequence (`T_tgt` tokens) | Same source sequence (`T_src` tokens) | Encoded source memory (`T_src` tokens) |
-| **Score Matrix Shape** | `T_tgt × T_tgt` (square) | `T_src × T_src` (square) | **`T_tgt × T_src` (rectangular!)** |
-| **Causal Mask Applied?** | **Yes (`j ≤ i` mandatory)** | **No** (sees entire document + pad mask) | **No!** (Decoder token `1` is allowed to read all `T_src` encoded audio/source tokens; only source `<PAD>` columns are masked!) |
-
-Accidentally applying a square triangular causal mask onto rectangular Cross-Attention is a classic bug: if `T_tgt = 5` and `T_src = 400` audio frames, a causal mask blinds the decoder to frames `6..400` of the user's speech!
-
-### Two Runtime Surprises Inside Real Trained LLMs
-
-When you inspect real attention maps inside a trained 8B or 70B LLM, two phenomena surprise almost everyone:
-
-1. **The "Attention Sink" on Token 0**: Even when Token 0 is just a Beginning-of-Sequence (`<BOS>`) marker or a meaningless word like `"The"`, dozens of heads dump **40%–80% of their probability mass onto Token 0**! Why? Because softmax *forces* every row to sum to `1.0`. When a specialized head (say, a head looking for closing JSON brackets) finds *nothing relevant* in the current sentence, it still has to put its `1.0` budget somewhere harmless. During pretraining, the model learns to turn Token 0 (which is visible to every single position under a causal mask) into a near-zero-value "no-op trash can" or **attention sink**. If you strip `<BOS>` or evict Token 0 from a sliding-window cache, generation quality collapses overnight!
-2. **High Weight ≠ Causal Explanation**: Seeing 70% attention weight on a token does not automatically mean that token drove the prediction. If token `A` has attention weight `0.90` and a Value vector of magnitude `0.01`, while token `B` has weight `0.10` and a Value vector of magnitude `5.0`, token `B` contributes **more than 5× as much** to the output mixture (`0.50` vs `0.009`)! Always consider `weight × ||Value||` rather than raw weights alone.
-3. **Materialized `T × T` Score Memory Math (Why FlashAttention Is Mandatory)**: To feel why naive attention hits a brick wall, calculate the raw score matrix size for just **one single layer** of a `32`-head model (`Batch = 1`) at **`T = 32,768` tokens** in FP32 (`4` bytes):
-   - Elements = `32 heads × 32,768 queries × 32,768 keys` = **`34,359,738,368` floats**.
-   - Bytes = `34.36 Billion × 4 bytes` = **`137.4 GB` of VRAM for ONE layer**—before even storing gradients or running the other 31 layers!
-   - FlashAttention tiles that calculation in tiny `128 × 128` blocks inside on-chip SRAM (`64 KB` per tile!), reducing the `137.4 GB` score matrix in VRAM down to **`0` bytes** (storing only a tiny `32 × 32,768` log-sum-exp vector = **`4 MB`** for the backward pass—a **`34,000×` memory reduction**!).
-
----
+💡 **In plain English**: FlashAttention streams keys in chunks, rescaling the running softmax after each chunk. It's exactly like totaling a bill while you're still at the restaurant—not waiting until you get home to add everything up—just multiply the running total by the correction factor whenever a new, larger item appears.
 
 ## 💡 Tips & Tricks
 
-- **Precision Upcasting**: Always accumulate attention scores and run softmax in **FP32** even when `Q`, `K`, and `V` live in BF16, FP16, or FP8 (FlashAttention handles this internally in registers). FP16 overflows at `65,504`, meaning `e^12` already blows up to `Infinity` and turns your entire training run into `NaN`.
-- **Head-Dim Scaling**: Scale by `1 / √d_head` (typically `1 / √128 ≈ 0.0884`), never `1 / √d_model`. Using `d_model = 4096` divides scores by `64` instead of `11.3`, squashing every score toward zero and forcing uniform blurry attention.
-- **Mask Polarity Sanity Check**: Test any custom attention mask with a **future-perturbation probe**: run a 10-token prompt, scramble tokens 6–10, and verify that the output vectors at positions 1–5 do not change past floating-point noise (`~1e-6`). If position 3 changes when token 8 changes, your causal mask is leaking!
-- **QK-Norm for Instability**: If a deep BF16 training run suffers sudden gradient norm spikes originating in attention projections (`W_q`, `W_k`), normalizing `Q` and `K` per head before the dot product bounds the maximum possible cosine score and cures attention logit explosion.
-- **Keep the Causal Diagonal Open**: Token `t` must always be allowed to attend to Token `t` itself (`j ≤ t`, not `j < t`). Banning the diagonal leaves Token 0 with an all-`-∞` score row (`0 / 0 = NaN`).
-
----
+- **Never Let `d_head` Grow Past 128**: Modern frontier models lock `d_head = 128` because FlashAttention SRAM tiles and RoPE frequency spectra both hit peak hardware efficiency at this width. Widening `d_head` past 128 forces kernel fallback paths that cost 30–50% throughput.
+- **Inspect Attention Weights in Debugging, Not Production**: When a model hallucinates on a specific prompt, running the naive (non-Flash) kernel on a short 20-token prefix and dumping the `T × T` attention row often reveals the culprit token in seconds. FlashAttention kernels don't materialize the full matrix cheaply, so use naive mode only inside debug builds.
+- **Test Causal Symmetry With the Future-Perturbation Canary**: Run one forward pass, then mutate the *last* token and run again. Logits at every earlier position must remain exactly identical (bit-wise in `eval` mode). A single `1.0e-6` drift already signals a broken causal mask or future-leaking normalization.
+- **Prefer Additive `-1e4` Masks Over Boolean Multipliers in FP16**: Adding a large negative constant before softmax (rather than multiplying after) keeps the mask inside softmax and avoids post-softmax renormalization bugs entirely. Pure booleans added directly to scores can silently turn `-Inf` into `-2` due to FP16 quantization!
+- **QK-Norm Helps Only When You Need It**: Adding QK-Norm to a small 1B model can slightly hurt perplexity because there are no runaway Q·K norms to tame. Reserve it for 30B+ or multimodal pretraining where loss spikes trace back to attention logit explosion.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **All-`-∞` Rows Produce Instant `NaN`s**: When combining a causal mask with a left- or right-padding mask on batched sequences, padded query positions can easily end up with every single key masked to `-∞`. Softmax then computes `0 / 0 = NaN`, and even if you mask the loss on padded tokens later, `NaN × 0` in backpropagation is **still `NaN`** in IEEE floating point, poisoning your weights in one step! Always keep at least one dummy/self key unmasked on dead padding rows, then zero out padded outputs cleanly.
-- **Post-Softmax Masking Leak**: Beginners sometimes run softmax on unmasked scores first, and *then* multiply future weights by zero. Doing so violates probability conservation (the remaining weights might sum to `0.12` instead of `1.0`), shrinking activation magnitudes unpredictably depending on future words—which **still leaks information about how big the future scores were**! Always mask scores with `-∞` *before* softmax.
-- **Finite Stand-In Mask Bugs (`-1e4` vs `-∞`)**: Using `-10,000` instead of true `-∞` (or dtype minimum) seems safe until QK scores drift large and negative, or until FP16 rounds poorly. Use true `-∞` where safe rows are guaranteed non-empty.
-- **Softmax Over the Wrong Axis**: In a `T_query × T_key` score matrix, softmax must normalize **each query's distribution across keys** (every row sums to 1). Normalizing down columns (`axis=0`) makes keys compete across future queries—silently breaking causality!
-- **Attention Sink Eviction in Streaming**: If you implement a rolling 4,096-token window by dropping tokens `0..3` once token `4,099` arrives, perplexity skyrockets because the model loses its Token 0 attention sink. Keep the first 4 "sink" tokens permanently pinned in cache alongside the sliding recent window.
-
----
+- **The Unscaled-64-Head Explosion**: At `d_head = 128`, raw dot products routinely swing from `-25` to `+25` at Step 0. Without `1/√d_k`, `softmax([24, 8, 8])` produces one-hot `[1.0, 0.0, 0.0]` weights—and the softmax derivative collapses to `p × (1-p) = 0`! Gradient descent halts forever. Skipping `1/√d_k` kills not just accuracy but the entire training loop.
+- **`-Inf` Subtraction Producing `NaN`**: If a padding mask + causal mask jointly remove *every* key position for a padded query, the max-shifted softmax computes `(-Inf) - (-Inf) = NaN` and the denominator `(sum of NaN) = NaN`. Even though the loss later zeroes out that padded row, the `NaN × 0 = NaN` during backward still poisons the entire network. Always ensure every query can attend to itself on the diagonal.
+- **Cross-Head Weighted Sum Confusion**: Beginners sometimes think attention outputs are averaged *across heads*. They are **concatenated** side by side (e.g., `32 heads × 128 dims = 4,096`), then projected back through `W_o`. Averaging before concatenation collapses distinct semantic subspaces into an unusable single distribution.
+- **Attention Scale vs. RoPE Scale Confusion**: `1/√d_k` and RoPE rotations are **independent numerical layers**. RoPE encodes relative distance inside the Q·K dot product geometry; `1/√d_k` governs the softmax entropy. You need both, and confusing them produces either overly sharp or overly flat attention rows on long contexts.
+- **FlashAttention and Masked Cross-Attention**: When `T_q < T_k` (e.g., a single generate step attending over 8,000 cached keys), naive FlashAttention tile boundaries might not align. Modern varlen kernels handle this, but custom mask shapes (Prefix-LM, block-sparse) require custom kernels—a 1-line padding bug silently corrupts every generated token after position T.
 
 ## 🧠 Quick Quiz
 
-You are debugging a custom 7B pretraining run (`d_model = 4096`, `32` heads, `d_head = 128`). Training loss drops to **0.02** within 500 steps—far too good to be true! Yet when you generate text one token at a time during inference, the model outputs incoherent word salad.
+At token position 4 in a causal transformer, you observe the following scaled attention scores over visible keys `[1, 2, 3, 4]`: `[3.0, 1.0, 1.0, -1.0]`.
 
-You run the future-perturbation probe on a 6-token sequence: changing Token 6 slightly changes the hidden state at Token 2, *even though* you verified that your upper-triangular causal mask sets future entries to `0.0` right after softmax, followed by re-dividing the row by its sum! Wait—Wait a second. If re-dividing after zeroing removes the future probabilities, how could Token 6 still leak, OR what else causes `0.02` loss with broken generation? Check two possible culprits:
-1. Suppose instead the engineer applied `scores * causal_keep_mask` (multiplying future scores by `0.0`) **before** softmax. Trace what happens to `[2.0, -3.0, 5.0]` for Query 1 (which should only see Key 1)!
+1. What is the exact attention weight on Key 1 after a numerically stable softmax?
+2. If you had *forgotten* to apply scaling `1/√d_k` and the raw scores were 8× larger (`[24.0, 8.0, 8.0, -8.0]`), what would the new weight on Key 1 become, and what would the derivative of softmax be for token 2?
+3. If you applied the mask *after* softmax by setting the third weight to `0` and renormalizing, would the remaining weights still be identical to the correct causal computation? Why or why not?
 
 <details>
 <summary>Answer</summary>
 
-Multiplying future scores by `0.0` **before** softmax does **not** mask them—it sets their score to `0.0`, and `e^0 = 1.0`!
-
-Trace `[2.0, -3.0, 5.0]` for Query 1 when future positions 2 and 3 are multiplied by `0.0`:
-- Scores become `[2.0, 0.0, 0.0]`.
-- Exponentials become `[e^2, e^0, e^0]` = **`[7.39, 1.00, 1.00]`**.
-- Total sum = `9.39`.
-- Future Key 2 gets **`1.00 / 9.39 = 10.65%`** of the attention weight, and Future Key 3 also gets **`10.65%`**!
-
-During parallel teacher-forced pretraining, Query 1 directly reads `21.3%` of the future value vectors (including the exact next token it is supposed to predict!), letting deeper layers reconstruct the answer effortlessly and driving training loss to `0.02`. During autoregressive generation, those future keys do not exist yet, so the model collapses into word salad. **Zero is a valid score, never a ban—always fill masked score positions with `-∞` before softmax.**
+1. **Stable softmax weight on Key 1**:
+   - Max = `3.0`. Shifted = `[0, -2, -2, -4]`.
+   - Exponentials = `[1.0, e^-2 = 0.1353, 0.1353, e^-4 = 0.0183]`.
+   - Sum = `1.0 + 0.1353 + 0.1353 + 0.0183 = 1.289`.
+   - Weight on Key 1 = `1.0 / 1.289 ≈ 0.776` (**77.6%**).
+2. **Unscaled scores blow up**:
+   - Max = `24.0`. Shifted = `[0, -16, -16, -32]`.
+   - Exponentials = `[1.0, e^-16 ≈ 1.1 × 10^-7, 1.1 × 10^-7, e^-32 ≈ 1.3 × 10^-14]`.
+   - Weight on Key 1 = `1.0 / (1.0 + 2.2 × 10^-7) ≈ 0.9999998` (**99.99998%** one-hot saturation!).
+   - Softmax derivative for token 2 = `p × (1-p) ≈ (1.1 × 10^-7) × 1 ≈ 1.1 × 10^-7`—essentially zero gradient. The optimizer cannot recover Key 2 even if it's the right answer!
+3. **Post-softmax masking is subtly wrong**:
+   - Applying the mask *after* softmax and renormalizing the survivors produces weight `0.776 / (1 - 0)` ≈ **0.776 for Key 1**—numerically identical here because the removed position had `p = 0.0183` (very small!). But if the removed position had high weight (say 30%), renormalization *inflates* every survivor by `1 / 0.70 = 1.43×`, changing logits into a different distribution entirely. Additive pre-softmax masking (`-Inf` before `exp`) always produces mathematically correct conditional attention, whereas post-softmax renormalization produces *approximations* that drift from the exact conditional distribution.
 
 </details>

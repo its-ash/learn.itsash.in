@@ -7,13 +7,19 @@ tags: ["caching", "miss", "shared refresh", "origin", "waiting readers"]
 
 # Cache stampedes
 
+💡 **In plain English**: When a hot key expires, 8,000 simultaneous readers all miss and all query the database. Three layers fix it: (1) *Singleflight* coalesces hits within a pod, (2) *soft-TTL + refresh lease* lets one leader refresh in background while everyone else serves slightly stale bytes, and (3) TTL jitter spreads expirations across different keys. Together they cut DB load during an expiry by 100–1000×.
+
 During the final two minutes of a championship match, your live scoreboard API serves **25,000 requests per second** with `1.8 ms` p99 latency and `7%` database CPU—because `99.99%` of reads hit a single Redis key (`scoreboard:match:9042`) configured with a 10-second TTL.
 
 At `19:58:10.000`, that key expires and vanishes from Redis. Recomputing the scoreboard aggregates live player stats, commentary counters, and league standings across four PostgreSQL tables in **320 milliseconds**. Before the very first cache-miss request finishes running its SQL query and writes the refreshed JSON back to Redis at `19:58:10.320`, **8,000 additional requests** arrive across your API pods, every single one gets `NIL` from Redis, and all **8,000 simultaneously launch the exact same heavy 320 ms SQL query** against PostgreSQL!
 
 Within half a second, PostgreSQL pins all cores at 100% CPU, buffer-lock contention stretches that 320 ms query to 14 seconds, connection pools hit 100% saturation, upstream Envoy proxies time out at 2 seconds and retry (doubling load to 50,000 req/s!), and the entire platform collapses—triggered by nothing more than one 10-second timer ticking down to zero.
 
-A Principal Architect designs every hot read path knowing that **cache misses synchronize fatally under high concurrency**. Defeating a cache stampede (also called *thundering herd* or *dog-piling*) requires governing **who is allowed to recompute an expired or missing key** through four complementary tools:
+### Four gates on every hot refill
+
+A Principal Architect designs every hot read path knowing that **cache misses synchronize fatally under high concurrency**.
+
+Defeating a cache stampede (also called *thundering herd* or *dog-piling*) requires governing **who is allowed to recompute an expired or missing key** through four complementary tools:
 1. **In-Process Request Coalescing (`Singleflight`)** inside each application pod.
 2. **Logical Soft TTLs + Distributed Background Refresh Leases (`Stale-While-Revalidate`)** in [Redis](/architecture/28-redis-vs-memcached).
 3. **Probabilistic Early Expiration (XFetch)** to refresh hot keys *before* physical TTL expiry.
@@ -29,6 +35,9 @@ Quick thought experiment: if you add `±20%` random TTL jitter to every Redis wr
 </details>
 
 ::request-flow{notes="Identify all concurrent requests for the same expired key.|Choose one refresh owner with a bounded lifetime.|Fetch once per owner rather than once per waiting reader.|Share the result or return a bounded fallback." actions="Wait,Fetch,Share,Serve" fork="2" branch="Stale response" reason="Serve during refresh" steps="Miss/Shared refresh/Origin/Waiting readers"}
+::
+
+::scale-bars{title="Database load at one hot-key expiry (25k RPS)" bars="Naive hard TTL,100,8000 concurrent queries vs a 62.5 queries-s ceiling (128s drain)|Singleflight per pod,1,60 queries in 3 PgBouncer waves with a 960 ms tail|Soft TTL plus refresh lease,2,1 background query while readers serve in 1.5 ms"}
 ::
 
 ## Production Topology & Component Wiring

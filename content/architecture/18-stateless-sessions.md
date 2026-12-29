@@ -23,6 +23,9 @@ A Principal Architect enforces a non-negotiable invariant for horizontal compute
 ::request-flow{notes="Send an opaque session identifier with the request.|Allow any healthy host to process a returning user.|Check the current session and its expiration centrally.|Load only the account authorized by the verified session." actions="Request,Look up,Resolve,Expire" fork="2" branch="Login redirect" reason="Session cannot be verified" steps="Browser/Any web replica/Session store/Account"}
 ::
 
+::mask-matrix{title="Session strategies vs the instant-revocation invariant" columns="Opaque Redis session, Short JWT + refresh, Stateless 7-day JWT, Phantom token hybrid" rows="Revoke one stolen device instantly,good;auth_version bump + UNLINK,warn;access token lingers up to 15 minutes,bad;key rotation logs out everyone,good;gateway introspection stops it|Any healthy pod verifies any user,good;0.4 ms central GET,good;local signature check,good;self-contained exp check,good;signed internal JWT downstream|Survives pod death mid-session,good;sessions live outside the heap,good;stateless by design,good;stateless cookie survives restarts,good;tokens carry no host state"}
+::
+
 ## Production Topology & Component Wiring
 
 A production stateless-web session architecture decouples replaceable application containers from centralized, multi-AZ session state:

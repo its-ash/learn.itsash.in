@@ -7,6 +7,8 @@ tags: ["lstm", "gru", "seq2seq", "teacher-forcing", "exposure-bias"]
 
 # 08 — Gated Memory (LSTMs, GRUs) and the Seq2Seq Bottleneck
 
+💡 **In plain English**: LSTM splits memory into two tracks: a "vault" (c_t, additive, survives across steps via a forget-gate highway) and a "scratchpad" (h_t, exposed working state). Forget-gate bias should start at +1 or +2 so training begins with the conveyor belt open. Seq2Seq's fix — attention — turned out to be so powerful that it replaced the whole RNN stack.
+
 In [07 — Recurrent Networks and Backpropagation Through Time](/llm/07-recurrent-networks-and-bptt), we watched a vanilla RNN lose `98.6%` of its backward gradient in just 3 tokens because every single step multiplied the entire memory vector by `W_hh` and crushed it through `tanh`.
 
 How do you build a neural network where signals and gradients can travel hundreds of steps without exponentially decaying? In 1997, Hochreiter and Schmidhuber introduced an architectural principle so fundamental that **every frontier LLM built today relies on its direct descendants**: **replace destructive multiplicative overwrites with an additive memory highway controlled by learned gates**.
@@ -14,6 +16,9 @@ How do you build a neural network where signals and gradients can travel hundred
 In this final pre-Transformer chapter, you will see how **LSTMs** and **GRUs** turned vanishing products into controllable additive paths, how **Sequence-to-Sequence (Seq2Seq)** encoder-decoders tried to translate entire documents through a single bottleneck vector, and why **attention** ([09 — Attention from First Principles](/llm/09-attention-from-first-principles)) was originally invented *not* as a standalone architecture, but as an emergency rescue cable for Seq2Seq decoders! Along the way, you will master three operational rules — **bidirectional vs causal leakage**, **exposure bias**, and **packed-sequence boundary resets** — that cause real bugs in modern LLM training pipelines every week.
 
 ::request-flow{steps="Source Sequence/Gated Memory Highway/Bottleneck Bridge/Causal Target Decoder" actions="Gate,Compress,Decode" notes="Read input tokens while learned sigmoid gates in (0, 1) decide whether to protect old memory or write new facts.|An additive cell state c_t = f_t * c_{t-1} + i_t * candidate lets kept facts cruise forward and gradients cruise backward.|Classic Seq2Seq squeezes the entire input document—whether 10 words or 500 words—into one final encoder state vector h_T.|The decoder generates output tokens causally one by one, suffering information loss whenever early source details vanished from h_T."}
+::
+
+::mask-matrix{title="Gate settings: memory kept vs wiped after 50 filler tokens" columns="0.02 close gate, 0.50 zero bias, 0.85 plain RNN, 0.995 open gate" rows="Forward signal,bad;instant quote close,bad;0.50^50 ~ 0 zero-bias trap,bad;0.85^50 = 0.03%,good;0.995^50 = 0.78|Backward gradient,bad;wipes with the memory,bad;identical collapse,bad;identical collapse,good;0.78 survives too"}
 ::
 
 ## Quick Thought Experiment

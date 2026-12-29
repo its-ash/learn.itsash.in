@@ -14,6 +14,9 @@ Multi-region architecture is the discipline of surviving an entire regional cata
 ::request-flow{notes="Separate routing decisions from write authority.|Send traffic to a region with sufficient spare capacity.|Prevent the old writer from accepting competing updates.|Check the recovery position before promoting the copy." actions="Route,Write,Copy,Fail over" fork="1" branch="Region B" reason="Divert after failover" steps="Global router/Regional service/Data owner/Replica"}
 ::
 
+::mask-matrix{title="What survives a full region outage per topology on the 12000 RPS workload" columns="Single-region, Warm Active-Passive, Sharded Home-Region, 3-Region Consensus" rows="Survives full region failure,bad;good;good;good|Worst-case RPO (1-5s / 0.5-3s / 0),idle;warn;warn;good|Worst-case RTO (2-8m / 1-4m / 2-15s),bad;warn;warn;good|p50 write commit latency (3-6ms / 40-85ms),good;good;good;warn|Compute multiplier (1.33x / 2x / 1.5x),good;warn;warn;good"}
+::
+
 **Quick thought experiment** · You run active-active compute in `us-east-1` and `us-west-2` (65 ms apart), both writing to their local PostgreSQL database with bidirectional asynchronous replication. Two family members sharing one airline loyalty account redeem 45,000 miles at the exact same second—one routed to Virginia, one to Oregon—from an account holding 50,000 miles. What happens when replication catches up 80 ms later?
 
 <details>

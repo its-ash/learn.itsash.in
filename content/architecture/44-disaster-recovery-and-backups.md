@@ -14,6 +14,9 @@ Disaster recovery (DR) begins where [failover](/architecture/42-failover-and-hea
 ::request-flow{notes="Choose a snapshot from before the damaging update.|Identify the last safe point in the change history.|Recover in a separate environment before switching traffic.|Compare totals and reconcile later valid changes." actions="Restore,Replay,Verify,Copy" fork="2" branch="Recovery copy" reason="Retain an independent copy" steps="Snapshot/Archived changes/Isolated restore/Verification"}
 ::
 
+::scale-bars{title="RTO stopwatch utilization on 3.2 TB (RTO budget 30 minutes)" bars="Naive S3 PITR uses RTO budget 86.3m vs 30m,100,5180 s total - SLA fail|FSR snapshot + delayed standby uses RTO budget 23.3m vs 30m,78,1400 s - PASS with 6.7m margin"}
+::
+
 **Quick thought experiment** · Your enterprise contract guarantees customers an **RPO of 1 minute** and an **RTO of 30 minutes** on a **4 TB PostgreSQL database**. You take full cloud EBS disk snapshots every hour on the hour and continuously archive WAL segments to Amazon S3 every 30 seconds. At `14:58`, a buggy release corrupts 2 million account balances. You mount the clean `14:00` snapshot and replay 58 minutes of WAL. Why might your actual restore still take **over 3 hours** even though cloud snapshots attach in 10 seconds?
 
 <details>

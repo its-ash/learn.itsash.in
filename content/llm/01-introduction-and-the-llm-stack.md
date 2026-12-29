@@ -16,6 +16,9 @@ If you want to build your own LLM—or debug, fine-tune, quantize, and serve an 
 ::request-flow{steps="Raw Text/Token IDs/Logit Scores/Sampled Token" actions="Tokenize,Forward Pass,Decode & Append" notes="Input text 'The refund policy' enters the serving boundary. The neural network itself never sees letters or words.|A deterministic tokenizer splits text into subword pieces and maps them to integer IDs such as [464, 15220, 4088].|Embeddings, causal attention layers, and feed-forward networks produce one score (logit) for every token in a 128,000-entry vocabulary.|A sampler converts logits to probabilities, picks one winning ID (say 318 for ' is'), appends it to the sequence, and repeats."}
 ::
 
+::scale-bars{title="Softmax sampling distribution for the toy 4-token vocab" bars="the 8.9,~9 of 100 runs pick ID 0|cat 2.7,~3 of 100 runs|sat 80.4,greedy pick - top score|[.] 8.1,~8 of 100 runs yield 'the cat.'"}
+::
+
 ## Quick Thought Experiment
 
 Suppose an LLM has a tiny 4-token vocabulary: ID 0 is `"the"`, ID 1 is `"cat"`, ID 2 is `"sat"`, and ID 3 is `"."`. You feed the context `"the cat"` (IDs `[0, 1]`) into the model, and at the final position it outputs four raw logit scores: `[0.2, -1.0, 2.4, 0.1]`.
@@ -80,6 +83,8 @@ Although training and inference execute the exact same forward math through the 
 | **Primary Failure Modes** | Loss spikes, FP16/BF16 NaNs, data leakage, overfitting, MoE router collapse | Hallucination, exposure bias snowballs, KV cache OOM, chat template mismatch, high Time-Per-Output-Token (TPOT) |
 
 Look closely at the **Teacher Forcing vs. Self-Conditioning** row. During training, if a document reads *"Paris is the capital of France"*, and at *"capital of"* the untrained model thinks `"Spain"` is most likely, training records the loss against `"France"`—and at the very next token position still feeds the true word `"France"`! At inference time, no teacher rescues the model. Once the sampler accidentally emits an unusual or false token, that token becomes permanent context for every subsequent step, causing errors to snowball. (We examine this *exposure bias* deeply in [Chapter 08](/llm/08-lstms-grus-and-seq2seq) and [Chapter 28](/llm/28-decoding-and-sampling).)
+
+💡 **In plain English**: Training is a classroom with answer keys. Inference is a pop quiz with no answer key—one wrong guess becomes the context you must live with.
 
 ### Worked Step-by-Step Trace: Teacher Forcing vs. Autoregressive Decode
 

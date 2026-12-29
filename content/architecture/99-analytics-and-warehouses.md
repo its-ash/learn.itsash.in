@@ -37,6 +37,9 @@ No — `SUM(DISTINCT order_total_cents)` causes catastrophic **under-counting**!
 ::request-flow{notes="Capture source changes with their original versions.|Keep a replayable input independent of reporting tables.|Aggregate child records to the intended grain before joining.|Reconcile published totals against the source." actions="Capture,Process,Load,Retain" fork="2" branch="Replay store" reason="Retain raw input" steps="Change capture/Raw files/Transform/Warehouse"}
 ::
 
+::scale-bars{title="January revenue drift vs publish gate" bars="As-reported January revenue,100,48.21M on Feb 3 snapshot|Restated January revenue,97,46.89M after refunds + FX fix|Drift finance must explain,3,1.32M discrepancy|Publish audit tolerance,0,under one cent"}
+::
+
 Capture every committed OLTP mutation directly from PostgreSQL WAL via Debezium into Kafka without touching operational read queries. Land append-only raw events with source LSN, transaction timestamp, and ingestion batch version into an immutable S3/Iceberg **Replay Store (Bronze)**. Transform incrementally into deduplicated, grain-aligned **Silver** entities and pre-reconciled **Gold** ledger facts using **Write-Audit-Publish** on hidden Iceberg branches — publishing to BI consumers only after automated row-count and dollar-sum invariants match source control totals.
 
 ### Concrete Pipeline Wiring Summary

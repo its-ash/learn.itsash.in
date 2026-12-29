@@ -26,6 +26,9 @@ The following flow and figures are illustrative.
 ::request-flow{notes="Accept the original video and return a stable upload ID.|Keep the source available until all required outputs are verified.|Split work by compatible segment and target quality.|List only the aligned renditions ready for playback." actions="Store,Encode,Publish,Preview,Publish" fork="2" branch="Preview encode" reason="Publish an early rendition" steps="Upload/Durable source/Encoding jobs/Playback manifest"}
 ::
 
+::scale-bars{title="Transcode economics - upload triage vs wall clock" bars="AV1 bandwidth saving,30,~30% egress cut vs H264|Uploads under 100 views,70,60-80% barely watched|P0 ladder coverage,29,2 rungs live in seconds|Chunking wall-clock win,99,2h movie encoded in 45s"}
+::
+
 Quick thought experiment: Should your transcoding pipeline immediately encode every single newly uploaded video into **AV1** (which cuts streaming bandwidth by ~30% compared to H.264, at the cost of $8\times$–$15\times$ more compute cycles per minute of video)?
 
 <details>

@@ -25,6 +25,9 @@ If those 60,000 requests pass straight through stateless HTTP API pods into Apac
 ::request-flow{notes="Scope message retrieval to a conversation.|Locate the latest window and remember the previous boundary.|Share identical in-flight reads during an announcement burst.|Seek by message ID and check for missing boundary records." actions="Locate,Fetch,Read,Fetch,Read" fork="2" branch="Older bucket" reason="Continue pagination" steps="Channel/Time bucket/Data service/Message store"}
 ::
 
+::mask-matrix{title="How each layer shields the hot channel" columns="Time buckets, Hash ring, Coalescing, ScyllaDB shards" rows="60000 RPS same-channel burst,warn;caps disk size not live demand,warn;1 pod owns the channel,good;1 read serves 5000 waiters,warn;one hot vCPU per channel|Unbounded channel growth over years,good;seals 10-day buckets near 20 MB,idle,idle,good;compaction never starves reads|JVM GC pauses during stampedes,idle,idle,warn;fewer reads mean fewer GC storms,good;no GC pauses in Seastar"}
+::
+
 ## Production Topology & Component Wiring
 
 A trillion-message real-time chat storage architecture coordinates four specialized layers from client edge down to bare-metal NVMe:

@@ -7,7 +7,10 @@ tags: ["security and isolation", "client", "gateway", "service policy", "data"]
 
 # API gateways
 
+💡 **In plain English**: An API gateway concentrates transport policy (TLS, headers, auth, rate limits) so individual services stay simple. But concentrate *transport policy only*; never concentrate domain rules (business invariants belong inside the owning service or you create an untestable monolith).
+
 Walk into a fast-growing engineering organization with twenty microservices and no coherent ingress architecture, and you will witness one of two opposite train wrecks.
+
 In the first, mobile and web apps hardcode twenty distinct service hostnames—forcing five product teams to re-implement TLS termination, CORS headers, JWT signature checks, W3C trace injection, body-size limits, and IP rate limiting slightly differently across Go, Python, and Java repositories (inevitably leaving two services wide open).
 In the second, a platform team overcorrects and builds a monstrous "Smart Enterprise Gateway" packed with custom SQL queries, cross-service payload joins, and domain business rules—creating a deployment bottleneck where no product team can ship an order field without coordinating a risky monolith gateway release.
 
@@ -17,6 +20,9 @@ Upstream domain services retain 100% ownership of business invariants, resource-
 Engineered this way, the gateway absorbs internet chaos at the edge in single-digit milliseconds while every backend team deploys autonomously.
 
 ::request-flow{notes="Send a versioned request to the shared entry point.|Enforce size limits and establish trusted context.|Check the caller’s permission for the specific operation.|Scope the final lookup to the authorized resource." actions="Route,Forward,Query,Reject" fork="2" branch="Rate limit" reason="Reject excess requests" steps="Client/Gateway/Service policy/Data"}
+::
+
+::scale-bars{title="Live traffic split and managed quota headroom" bars="Stable Envoy pods,95,95pct live traffic|Canary pods,5,5pct traffic wave|AWS REST regional quota,16.7,10000 of 60000 sustained RPS"}
 ::
 
 ### Quick Thought Experiment

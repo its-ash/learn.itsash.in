@@ -11,7 +11,11 @@ Your fintech platform processes **8,000 card transactions per second** (`24,000/
 1. **A Domain Event Backbone**: Every transaction must feed **six independent teams**—Real-Time Fraud Scoring, General Ledger Archival, Cashback Rewards, Push Notifications, Merchant Analytics, and an ML Feature Pipeline whose data scientists deploy new fraud models twice a month and need to **replay the entire last 7 days of raw transactions** from offset zero without impacting live production traffic.
 2. **A Background Document & Payout Worker Grid**: Merchants upload bulk payroll files spawning **500,000 discrete PDF-generation and bank-wire tasks**—where 90% finish in `50 milliseconds`, 10% stall for `12 seconds` waiting on a legacy partner bank API, urgent VIP payrolls need priority jumping, and poison payloads must dead-letter individually after 5 retries while 80 worker pods steal work dynamically.
 
-Try forcing the 7-day multi-team event history into classic RabbitMQ queues and you must duplicate every message across six separate queues—where acknowledged messages are permanently deleted (zero replay for tomorrow's new ML consumer!) and leaving 3 TB unacknowledged crashes broker memory alarms. Conversely, try forcing uneven `50 ms`–`12 s` task items into a 12-partition Apache Kafka topic: one `12-second` bank stall blocks every fast `50 ms` job sitting behind it on that partition (**head-of-line blocking**), and autoscaling your worker deployment from **12 pods to 80 pods leaves 68 pods completely idle at 0% CPU**!
+### Forcing each tool cross-purpose
+
+Try forcing the 7-day multi-team event history into classic RabbitMQ queues and you must duplicate every message across six separate queues—where acknowledged messages are permanently deleted (zero replay for tomorrow's new ML consumer!) and leaving 3 TB unacknowledged crashes broker memory alarms.
+
+Conversely, try forcing uneven `50 ms`–`12 s` task items into a 12-partition Apache Kafka topic: one `12-second` bank stall blocks every fast `50 ms` job sitting behind it on that partition (**head-of-line blocking**), and autoscaling your worker deployment from **12 pods to 80 pods leaves 68 pods completely idle at 0% CPU**!
 
 A Principal Architect selects messaging infrastructure by distinguishing two fundamentally different abstractions:
 - **Partitioned Append-Only Distributed Log (Apache Kafka / Redpanda)**: Brokers append immutable records sequentially to partitioned disk logs; consumers pull sequentially by tracking a numeric **offset**; reading does **not** delete data, enabling massive throughput, strict per-key entity ordering, independent multi-group fan-out, and multi-day time-travel replay.
@@ -27,6 +31,9 @@ Quick thought experiment: a Kafka topic `payments.authorized` is created with **
 </details>
 
 ::request-flow{notes="Pick a key that preserves required ordering.|Choose a retained log or acknowledged work queue.|Apply the business change once despite repeat delivery.|Advance progress only after making the effect durable." actions="Append,Read,Commit,Read" fork="2" branch="Second group" reason="Independent subscription" steps="Publisher/Broker/Consumer/Checkpoint"}
+::
+
+::scale-bars{title="Pods actually fed by partition assignment" bars="12 pods on 120 partitions. 100. every pod streams partitions|36 pods after the surge scaling. 33. 24 pods idle at 0% CPU|80 workers on RabbitMQ prefetch. 100. all 80 steal work at prefetch = 15"}
 ::
 
 ## Production Topology & Component Wiring

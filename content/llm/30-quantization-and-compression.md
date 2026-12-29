@@ -9,6 +9,8 @@ tags: ["quantization", "int8", "int4", "fp8", "gguf", "compression"]
 
 You have pretrained, instruction-tuned, and aligned a 70-billion-parameter language model ([24 — Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates), [26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo)). In standard 16-bit brain float (BF16), its weights alone occupy 140 GB of GPU memory—too large for a single 80 GB datacenter GPU, and utterly impossible for a 24 GB workstation card or a laptop. Even worse, as we saw in [29 — Inference Systems: KV Cache, Batching, Speculation](/llm/29-inference-systems-kv-batching-speculation), autoregressive token generation is bottlenecked by memory bandwidth: every single output token requires hauling all 140 GB of weights from High-Bandwidth Memory (HBM) into the GPU's compute cores.
 
+💡 **In plain English**: Quantization is compression with consequences. You shrink the file so you can stream it faster (fewer bytes = faster decode) and fit more users per GPU (more free VRAM for KV cache). But you introduce rounding errors that show up first in rare structural tokens (JSON braces, rare IDs) and almost never in the average perplexity score. Always test on your actual workload, not a generic benchmark.
+
 **Quantization** solves both problems at once — with one famous trap:
 
 - **The win**: compress continuous 16-bit weights (and often activations and KV caches) into 8-bit or 4-bit representations. A `140 GB` model shrinks to `~37 GB`, fits a single 80 GB GPU with room for concurrent users, and cuts per-token memory traffic by up to `3.7x`.

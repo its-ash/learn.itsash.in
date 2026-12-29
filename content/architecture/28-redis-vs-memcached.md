@@ -9,7 +9,11 @@ tags: ["caching", "app", "key router", "memory store", "expiration"]
 
 Imagine your media and gaming platform serves two very different hot reads at 80,000 requests per second: 4 KB rendered HTML article fragments that can be rebuilt from PostgreSQL whenever needed, and live per-user tournament leaderboards where scores change fifty times a second. A junior engineer puts both workloads into a single in-memory cache with least-recently-used (LRU) eviction turned on. Everything looks fast during quiet hours—until an evening news spike floods the cache with article fragments, silently evicts active tournament keys, and wipes out player rankings that had not yet been flushed to durable storage.
 
-A Principal Architect never asks "Which cache is faster?" in the abstract. Both Redis (and its open-source Linux Foundation fork Valkey) and Memcached answer simple key lookups in under half a millisecond over a local VPC network. The real architectural split is **data model versus failure semantics**:
+### Memory model decides the failure contract
+
+A Principal Architect never asks "Which cache is faster?" in the abstract. Both Redis (and its open-source Linux Foundation fork Valkey) and Memcached answer simple key lookups in under half a millisecond over a local VPC network.
+
+The real architectural split is **data model versus failure semantics**:
 
 - **Memcached** is a multi-threaded, volatile slab allocator built strictly for disposable byte blobs. It has no persistence, no built-in replication, and no server-side data structures beyond strings and atomic integer increments.
 - **Redis / Valkey** is an in-memory data-structure server with an atomic single-threaded command execution engine (assisted by multi-threaded network socket I/O), offering Sorted Sets, Hashes, Lists, Streams, HyperLogLogs, Bloom filters, Lua transactions, primary-replica failover, and configurable disk persistence (RDB snapshots and Append-Only Files).
@@ -24,6 +28,9 @@ Roughly **2.1 GB to 2.5 GB of resident memory** on a single node before replicat
 </details>
 
 ::request-flow{notes="Classify each value as disposable or durable.|Map a stable key to the appropriate cache owner.|Measure actual bytes including metadata and allocator overhead.|Ensure the original value can be reconstructed after eviction." actions="Lookup,Route,Evict,Route,Evict" fork="2" branch="Another server" reason="Different key owner" steps="App/Key router/Memory store/Expiration"}
+::
+
+::mask-matrix{title="Failure contracts when one shared cache hits stress" columns="Memcached (volatile blob tier), Redis (stateful data-structure tier)" rows="Node loses power,good;1/6th of keys remap via consistent hashing,bad;async replication drops the last acknowledged writes|Item grows past the limit,warn;the 1 MB default cap refuses the SET silently,bad;field 129 exits listpack and RAM jumps 300%|Engine memory near capacity,good;fixed slabs keep boundaries clear,warn;fork CoW adds 9.45 GB on a 32 GB VM at 84%"}
 ::
 
 ## Production Topology & Component Wiring

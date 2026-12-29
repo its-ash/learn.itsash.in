@@ -7,6 +7,8 @@ tags: ["foundations", "producer", "ingest", "storage", "archive"]
 
 # Storage and bandwidth
 
+💡 **In plain English**: A pipeline has four distinct costs, and beginners usually only think about one of them. (1) Bandwidth on the wire (events per second × bytes per event × replication factor + consumer fan-out). (2) Disk storage (daily volume × retention). (3) Object storage charges (number of PUT requests, not bytes!). (4) Restore time (the backup you'd need to read if a volume dies). This chapter sizes all four explicitly.
+
 A compliance engineer sketches a new audit-logging pipeline on a whiteboard: *"It's only 2,000 small JSON events per second—barely anything!"*
 
 Six weeks after launch, the on-call pager screams at 2:15 AM:
@@ -33,6 +35,8 @@ To cut *both* network bandwidth and broker disk IOPS across every downstream hop
 
 ::request-flow{notes="Measure events per second at the source.|Measure encoded bytes before estimating network load.|Multiply by retention and the number of live copies.|Price restores and backups separately from the active dataset." actions="Send,Store,Retain,Stream" fork="2" branch="Live analytics" reason="Send a second stream" steps="Producer/Ingest/Storage/Archive"}
 ::
+
+::scale-bars{title="Physical wire traffic: 1 MB-s producer rate" bars="Leader ingress,33,1 MB-s|Cross-AZ follower replication,67,2 MB-s|Total physical wire bytes,100,3 MB-s"}
 
 ## Production Topology & Component Wiring
 

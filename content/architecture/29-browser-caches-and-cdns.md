@@ -7,9 +7,15 @@ tags: ["caching", "browser", "edge cache", "regional cache", "origin"]
 
 # Browser caches and CDNs
 
+💡 **In plain English**: A browser cache lives inside each user's laptop — you cannot remotely purge it, ever. A CDN edge cache lives in 300 cities worldwide — you *can* purge it in 150 ms. The single most important rule: immutable content-hashed assets get `max-age=31536000, immutable`; entry HTML gets `max-age=0, s-maxage=60` so deploys propagate in 60s while browsers never get stuck with a stale shell.
+
 At `09:00 UTC`, your engineering team deploys a polished checkout redesign to a global learning site serving 250,000 active readers. Within three minutes, Sentry explodes with thousands of `ChunkLoadError: Loading chunk 482 failed` crashes. Students in Tokyo, São Paulo, and Frankfurt who opened a lesson five minutes before the deploy—or whose browsers cached yesterday's HTML shell—click "Enroll," prompting their browser to fetch `/static/checkout.a1b2c3.js`. Because your CI/CD pipeline replaced `/dist` inside the new container image with `/static/checkout.f9e8d7.js` and deleted the old files, the origin returns `404 Not Found`—or worse, an SPA fallback `index.html` with `text/html` MIME type that crashes the JavaScript parser on the spot.
 
-A Principal Architect treats browser caches and Content Delivery Networks (CDNs) as a **globally distributed, eventually consistent storage tier where browser state cannot be remotely revoked**. Calling "Purge Cache" in Cloudflare, Fastly, or CloudFront clears **edge servers**, never the private disk cache sitting inside two million user laptops! Once you send `Cache-Control: max-age=31536000` to a browser, that browser will not even send a network packet for that URL for a full year.
+### You can purge the edge only
+
+A Principal Architect treats browser caches and Content Delivery Networks (CDNs) as a **globally distributed, eventually consistent storage tier where browser state cannot be remotely revoked**.
+
+Calling "Purge Cache" in Cloudflare, Fastly, or CloudFront clears **edge servers**, never the private disk cache sitting inside two million user laptops! Once you send `Cache-Control: max-age=31536000` to a browser, that browser will not even send a network packet for that URL for a full year.
 
 Mastering edge architecture requires coordinating four mechanisms together:
 - **Content-hashed immutable URLs** (`app.8f3d2a1c.js`) for versioned static assets.
@@ -27,6 +33,9 @@ Without **Tiered Caching (Origin Shielding)**, each of the 300 Edge PoPs dedupli
 </details>
 
 ::request-flow{notes="Check whether a local response is still fresh.|Use a shared copy only for appropriate public content.|Combine misses from multiple edges before contacting origin.|Publish immutable versions and keep old assets reachable." actions="Request,Miss,Miss,Hit" fork="2" branch="Viewer response" reason="Serve a local hit" steps="Browser/Edge cache/Regional cache/Origin"}
+::
+
+::mask-matrix{title="The same miss through four cache tiers (no shield vs origin shield)" columns="Browser cache, Edge PoP, Origin Shield, Origin S3 and SSR" rows="Best-case response,good;fresh immutable asset served in under 0.2 ms,warn;hit served over a 5-20 ms RTT,good;warm copy without an origin trip,idle;no request arrives|On a local miss,warn;one conditional request goes out,good;collapses 1200 viewers into 1 upstream request,good;collapses 300 PoPs into 1 origin fetch,bad;300 simultaneous fetches at a 1.5 GB/s burst"}
 ::
 
 ## Production Topology & Component Wiring

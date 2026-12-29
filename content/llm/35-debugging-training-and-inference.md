@@ -7,6 +7,8 @@ tags: ["debugging", "nans", "training", "inference", "skew"]
 
 # 35 — Debugging Training and Inference
 
+💡 **In plain English**: LLM bugs are silent. The tensor shapes match, loss slopes down, GPU utilisation is 98%, and yet the model emits word salad. Debug outside-in through six layers: deterministic repro → raw token IDs → tokenizer/template → mask & geometry → optimizer/checkpoint → serving parity. Never start at hyperparameters; start at data.
+
 Traditional software usually fails loudly: an out-of-bounds pointer segfaults, a missing column throws a database exception, and a broken syntax tree refuses to compile. **Large language models fail silently.**
 
 You can invert an SFT loss mask, mismatch a BPE vocabulary merge table, leave dropout active during production serving, drop a query-projection LoRA adapter during checkpoint loading, or shift RoPE position IDs by two padding tokens—and every single tensor shape will still match. Every matrix multiply will execute at 98% GPU utilization, your loss curve might even slope gently downward, and yet your 8-billion-parameter model will emit incoherent loops or lose 25 points on reasoning benchmarks.

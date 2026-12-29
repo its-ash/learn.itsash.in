@@ -12,7 +12,12 @@ Picture a commerce platform supporting three completely different callers at the
 2. **A flagship iOS and Android app** rendering a rich home screen—combining loyalty points, 20 personalized product cards, live stock badges, and active delivery tracking—over a high-latency `85 ms` 4G cellular link.
 3. **An internal Fraud & Pricing mesh** where Checkout calls Inventory, Pricing, Wallet, and Risk microservices **160,000 times per second** inside a multi-AZ Kubernetes VPC.
 
-Mandating one single API protocol across all three boundaries guarantees severe engineering friction. Expose raw binary gRPC to external partners and half their corporate firewalls and simple scripts break; force the mobile app onto fine-grained normalized REST endpoints and rendering one screen requires 6 sequential HTTP waterfall round trips (`6 × 85 ms = 510 ms` of dead radio air time before painting!); run dynamic GraphQL or verbose JSON REST between internal high-frequency microservices and text parsing plus accidental `N+1` resolver queries burn **5–8× more CPU and cross-AZ bandwidth** than binary Protocol Buffers.
+### One protocol cannot serve all three boundaries
+
+Mandating one single API protocol across all three boundaries guarantees severe engineering friction:
+- **Expose raw binary gRPC to external partners** and half their corporate firewalls and simple scripts break.
+- **Force the mobile app onto fine-grained normalized REST endpoints** and rendering one screen requires 6 sequential HTTP waterfall round trips (`6 × 85 ms = 510 ms` of dead radio air time before painting!).
+- **Run dynamic GraphQL or verbose JSON REST between internal high-frequency microservices** and text parsing plus accidental `N+1` resolver queries burn **5–8× more CPU and cross-AZ bandwidth** than binary Protocol Buffers.
 
 A Principal Architect selects API contracts by matching **wire semantics to caller ownership and network physics**:
 - **REST (HTTP/2+3 + JSON + OpenAPI 3.1)** for public external integrations and URL-addressable resources that benefit natively from HTTP verbs, status codes, and [browser/CDN edge caching](/architecture/29-browser-caches-and-cdns).
@@ -29,6 +34,9 @@ Quick thought experiment: a mobile app sends **1 single GraphQL HTTP request** q
 </details>
 
 ::request-flow{notes="List the exact fields needed for one screen.|Choose a resource, typed operation or field selection.|Collect related IDs and batch repeated lookups.|Verify authorization and limit work per request." actions="Call,Resolve,Query,Reject" fork="2" branch="Input error" reason="Reject invalid fields" steps="Client/API contract/Resolver/Domain service"}
+::
+
+::mask-matrix{title="No single protocol wins all three boundaries" columns="REST, GraphQL, gRPC" rows="External partner scripts,good;universal HTTP tooling and CDN-cached GETs,warn;needs persisted queries for any edge caching,idle;binary needs stubs and tooling|Mobile 4G home screen,bad;6 waterfall round trips and 98 KB cost 510 ms,good;1 RTT carries a 11.5 KB payload,idle;full-duplex framing is wasted on a read screen|Internal mesh at 160k RPCs/s,idle;fine at the public edge,warn;5-8x more CPU on JSON parsing,good;5.5x smaller 580 B wire payloads|GraphQL N+1 without batching,bad;101 backend calls per screen,good;DataLoader batches 101 RPCs down to 3,good;22 ms batched fan-out"}
 ::
 
 ## Production Topology & Component Wiring

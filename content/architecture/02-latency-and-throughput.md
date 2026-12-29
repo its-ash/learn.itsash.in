@@ -10,6 +10,9 @@ tags: ["foundations", "arrival", "wait", "service", "response"]
 An internal operations dashboard displays a reassuring green badge: **Average API Response Time: 100 ms**.
 
 Yet every morning at the 9:00 AM shift change, customer support agents stare at frozen browser tabs for eight seconds, click refresh out of frustration, and escalate an urgent ticket saying the dashboard is unusable. How can a system report a crisp 100 ms average while real humans experience eight-second stalls?
+
+💡 **In plain English**: Average latency is a lie. A 95-weight mix of fast cache hits hides a slow tail of expensive queries. Latency is what the *slowest 1% of users* feel, not what the average spreadsheet says. This chapter teaches you to decompose latency into queueing (waiting for a worker) vs. serving (actually doing the work), and to size worker pools from concurrency math instead of vibes.
+
 - First, 95% of incoming requests are lightweight `8 ms` session and badge cache hits, mathematically masking the 5% of multi-table search queries stuck taking `1,900 ms`.
 - Second, requests that crossed the `10,000 ms` NGINX gateway timeout threw `504` errors and were quietly **excluded from the "successful request latency" chart** altogether!
 
@@ -30,6 +33,8 @@ Operationally, however, **sizing a hard worker pool strictly to the steady-state
 
 ::request-flow{notes="Timestamp requests before any queue.|Subtract the arrival time from the service start time to measure queue delay.|Measure actual execution and downstream blocking separately.|Record end-to-end latency even for failed requests." actions="Queue,Run,Return,Expire" fork="2" branch="Timeout" reason="Caller deadline expires" steps="Arrival/Wait/Service/Response"}
 ::
+
+::mask-matrix{title="Latency budgets: p50 vs p99 per hop" columns="p50 ms, p99 budget ms" rows="Edge TLS and CDN,idle;8 ms p50,good;25 ms 0-RTT guarded|Envoy ingress queue,idle;1 ms p50,good;5 ms pending-request cap|Redis lookup,idle;0.8 ms p50,good;4 ms same-AZ MGET|PostgreSQL query,idle;4 ms p50,warn;25 ms lock-timeout risk|RPC fan-out,idle;18 ms p50,good;65 ms hedged parallel"}
 
 ## Production Topology & Component Wiring
 
@@ -86,7 +91,9 @@ In any stable system over a steady window, average concurrent in-flight requests
   To keep sustaining `500 RPS`, the fleet now needs **`L = 500 × 1.20 = 600 concurrent worker slots`**!
   If your 5 synchronous Python/JVM pods only have `5 × 40 = 200 worker threads` total, **throughput instantly collapses from `500 RPS` down to `200 ÷ 1.20 = 166.7 RPS`**, and `333.3 requests every second` pile up until timeouts explode—even though pod CPU drops to 8%!
 
-### 2. The Queueing Knee Curve (Why 95% Utilization Destroys P99)
+### 3. The Queueing Knee Curve (Why 95% Utilization Destroys P99)
+
+💡 **In plain English**: A queue behaves linearly up to about 75% utilization, then turns into a hockey stick. From 75% to 95% utilization, you gain only 30% more throughput but pay 10× more latency. Running hot is a p99 latency tax, not a throughput win.
 
 Why do Principal Architects target **60–70% peak CPU/worker utilization** for interactive services instead of "getting our money's worth at 95% CPU"? Using standard M/M/1 queueing math (`W_total = T_service ÷ (1 - ρ)` where `ρ = λ / μ` is utilization and `T_service = 10 ms`, max capacity `μ = 100 RPS`):
 
@@ -100,7 +107,7 @@ Why do Principal Architects target **60–70% peak CPU/worker utilization** for 
 
 Look at the leap from **75% to 98% utilization**: throughput barely nudges up by **30%** (`75 → 98 RPS`), while queue wait explodes **16×** (`30 ms → 490 ms`) and p99 crosses **2.3 seconds**! High interactive responsiveness and 98% hardware saturation cannot coexist mathematically; reserve 90%+ utilization for asynchronous background batch queues where minutes of queue wait do not hurt a waiting human.
 
-### 3. Tail Latency Amplification Across Parallel Microservices
+### 4. Tail Latency Amplification Across Parallel Microservices
 
 When one user page fans out in parallel to **`M` microservices**, and every single microservice independently meets **`p99 = 40 ms`** (`1%` chance of a `500 ms` GC/network spike), the probability that *all `M` calls* finish under `40 ms` is **`0.99^M`**:
 

@@ -7,6 +7,8 @@ tags: ["foundations", "client a", "replica a", "broken link", "replica b"]
 
 # CAP during a partition
 
+💡 **In plain English**: CAP isn't "pick 2 of 3 forever." It's per-operation: search can stay available during a partition (AP); a scarce-seat purchase can't (CP). PACELC adds the normal-time question: latency vs. consistency. Use quorum consensus (Raft majority) for invariants; use local reads with staleness badges for public browse.
+
 Exactly **one** VIP ringside ticket remains unsold: **Section A, Row 1, Seat 1**.
 
 At 10:04:12 AM, a backhoe severs a cross-country fiber trunk—or a routine Terraform change drops a VPC peering route—cutting all network packets between your **`us-east` cluster** and your **`eu-west` cluster**. Meanwhile, millions of buyers in New York remain cleanly connected to `us-east`, and millions of buyers in London remain cleanly connected to `eu-west`.

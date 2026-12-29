@@ -37,6 +37,9 @@ Arrival order never equals observation order whenever networks flap, mobile carr
 ::request-flow{notes="Store the original sampling time and device sequence.|Pace reconnect uploads to protect live traffic.|Partition by device and separate backfill from current alerts.|Recompute affected time windows after late events." actions="Buffer,Ingest,Store,Alert" fork="2" branch="Alert queue" reason="Prioritize urgent data" steps="Device buffer/Ingest gateway/Stream/Time-series store"}
 ::
 
+::mask-matrix{title="Sink behavior during a backfill drain" columns="Live alerts, Device shadow, Hourly rollups, Cold archive" rows="Fresh live readings,good;fires within 3s,good;newest observed wins,good;open window still filling,good;lands via Kafka Connect|Hour-old flush,good;backfill skips alert topic,warn;stale 42°C loses CAS,good;dirty buckets recomputed,good;immutable replay preserved|Duplicate retried packet,good;deduped by device seq,good;same seq replay safe,good;ReplacingMergeTree hides dupes,good;raw copy kept|Future-dated packet,idle;quarantined to skew DLQ,idle;nothing to overwrite,idle;no dirty bucket marked,idle;parked in DLQ topic"}
+::
+
 Separate the **control/alert fast lane** from the **historical backfill bulk lane** at the very first edge hop. Stamp every payload with both `observed_at` (device monotonic clock anchored to GPS/NTP) and `ingested_at` (gateway wall clock), plus a `(device_id, boot_generation, sequence_number)` tuple for idempotent deduplication. Route fresh readings and threshold breaches to a dedicated low-latency Kafka topic while pacing historical drain chunks via per-device token buckets so backfill never starves live alerts.
 
 ### Concrete Traffic & Drain Path Summary

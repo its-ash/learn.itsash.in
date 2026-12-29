@@ -7,11 +7,16 @@ tags: ["architecture patterns", "order commit", "outbox", "broker", "subscribers
 
 # Event-driven architecture
 
+💡 **In plain English**: EDA means: “the user's transaction is finished and durable, so let's fan the fact out for everyone else to read at their own pace.” The one rule you cannot skip: bundle the *business write* and the *event row* into the same ACID commit, so a crash can never leave the database updated while the event vanished (or vice versa).
+
 Imagine a checkout service that originally commits orders in `12 ms` at `99.99%` availability. Over two years, five sibling teams ask Checkout to trigger "just one quick HTTP call" whenever a buyer pays: Billing needs an emailed PDF invoice, Growth needs loyalty points credited, Analytics needs real-time revenue funnels, Risk needs post-checkout velocity scoring, and Warehouse needs an WMS pick-ticket created.
 
 When Checkout calls all five services synchronously before returning HTTP `201`, every optional downstream hiccup becomes a lost sale: a slow SMTP relay blocks checkout threads, an Analytics deployment causes cart timeouts, and worse—if Checkout commits the order to PostgreSQL and crashes (`SIGKILL` / OOM / network blip) `1 ms` before publishing to Kafka, the buyer's credit card is charged for an order Warehouse never hears about! **Event-driven architecture (EDA)** eliminates temporal and availability coupling: the producer atomically commits its business state **and** an immutable domain event row inside **one local database transaction** (the **Transactional Outbox**), returns success immediately, and lets a durable broker fan that single committed fact out to independent, idempotent subscribers.
 
 ::request-flow{notes="Record the buyer’s order and the intent to publish together.|Retain the event until a relay confirms publication.|Distribute one event to independent subscriptions.|Deduplicate by event ID before applying each local effect." actions="Persist,Relay,Deliver,Fan out" fork="3" branch="Analytics" reason="Deliver to a second subscriber" steps="Order commit/Outbox/Broker/Subscribers"}
+::
+
+::mask-matrix{title="Delivery guarantees under crash" columns="Producer side, Consumer side, Verdict" rows="Commit then Send,bad;event lost forever,idle;no inbox kept,bad;silent split-brain loss|Send then Commit,bad;publishes phantom order,idle;no inbox kept,bad;ghost events for uncommitted data|Outbox plus auto-commit,good;events accumulate on disk,warn;drops up to 5 s pre-acked,bad;producer safe but consumer lossy|Outbox plus atomic inbox,good;at-least-once wire,good;event id inbox dedupe,good;effectively once"}
 ::
 
 <details>

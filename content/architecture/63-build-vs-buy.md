@@ -16,6 +16,9 @@ A Principal Architect never treats build-versus-buy as an emotional debate betwe
 ::request-flow{notes="Specify the capabilities and recovery time you require.|Test representative workloads on both candidates.|Include operator time, support and upgrades.|Export sample data and measure the cost of migration." actions="Gather,Measure,Compare,Export" fork="2" branch="Exit rehearsal" reason="Validate portability" steps="Requirements/Pilot/Cost model/Exit test"}
 ::
 
+::scale-bars{title="Thirty-six-month TCO comparison" bars="Managed Kafka,54,78000 total|Self-hosted Kafka,100,145000 total when 0.5-FTE time is priced"}
+::
+
 Quick thought experiment: Your team evaluates replacing a $6,500/month managed Apache Kafka cluster with a self-hosted 3-broker Kafka deployment on EC2 instances costing $1,400/month in compute and EBS storage. Does self-hosting save money?
 
 <details>

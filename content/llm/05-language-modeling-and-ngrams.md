@@ -7,6 +7,8 @@ tags: ["language-modeling", "ngrams", "smoothing", "perplexity", "oov", "mle"]
 
 # 05 — Language Modeling, N-grams, and Perplexity
 
+💡 **In plain English**: A language model is just a chain of P(next | prefix) probabilities. Smoothing keeps them positive; perplexity is exp(mean -log P) — interpretable as "a fair N-sided die." Neural networks replaced n-gram tables because counting exact phrases hits a combinatorial wall (10^25 possible 5-grams).
+
 Every autoregressive LLM in production today — whether an 8-billion-parameter dense model or a 600-billion-parameter Mixture-of-Experts — optimizes the exact same mathematical contract invented decades ago for count-based language models: **given every token seen so far, assign a probability distribution over the very next token**.
 
 Before we introduce embeddings in [06 — Embeddings and Representation Geometry](/llm/06-embeddings-and-representation-geometry) or attention in [09 — Attention from First Principles](/llm/09-attention-from-first-principles), you need a crystal-clear picture of what a language model actually computes, how we score it with **perplexity**, why counting exact phrase histories hits an exponential wall, and where count-based n-grams quietly survive inside modern LLM data pipelines (deduplication, quality filtering, and speculative draft engines).
@@ -14,6 +16,9 @@ Before we introduce embeddings in [06 — Embeddings and Representation Geometry
 A beginner thinks neural LLMs invented next-token prediction. A Staff LLM Researcher knows that n-gram models and modern Transformers share the exact same objective function, suffer from the same **exposure bias** between teacher-forced training and free-running generation, and obey the exact same rules when comparing perplexity across tokenizers.
 
 ::request-flow{steps="Training Corpus/Prefix Histories/Probability Mass/Perplexity Score" actions="Factorize,Smooth,Evaluate" notes="Split raw text into strict train and held-out validation sets before counting a single word or token.|Group every next token by its preceding history. In a bigram model, only the immediate previous token defines the bucket.|Shift tiny probability mass from seen continuations to unseen ones so a novel test phrase never produces a zero probability.|Average the negative log probabilities across every held-out token and exponentiate: lower perplexity means tighter surprise."}
+::
+
+::scale-bars{title="Where the probability mass goes. Raw MLE spike vs Add-1 dilution" bars="Raw MLE on 10 counts,60.0,6 of 10,spike on the true token|Add-1 over a 1k vocab,0.69,7 of 1010,99% dumped on unseen words|Uniform guess in a 1k vocab,0.1,1 of 1000,flat floor"}
 ::
 
 ## Quick Thought Experiment

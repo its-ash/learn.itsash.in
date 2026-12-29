@@ -7,6 +7,8 @@ tags: ["exercises", "projects", "capstone", "architecture", "sizing"]
 
 # 36 — Architecture Drills and End-to-End LLM Design Blueprints
 
+💡 **In plain English**: A real LLM build collides every constraint in this course inside one budget: vocabulary fertility, KV cache, quantization, alignment, adversarial safety, serving SLOs. This chapter gives you 10 quick math drills to calibrate your reflexes, then 5 end-to-end blueprints (data+tokenizer, architecture+training, post-training, quantized serving, grounded agent) that force you to make every choice in one page.
+
 Reading thirty-five chapters one topic at a time can create an illusion of competence: RoPE makes sense while reading Chapter 12, AdamW memory makes sense in Chapter 18, GRPO makes sense in Chapter 26, and PagedAttention makes sense in Chapter 29. Real LLM engineering happens when **all of those constraints collide inside a single budget**.
 
 When an executive or research lead asks you, *"We have 64 H100 GPUs for three weeks and need a domain-specialized model serving 40 concurrent users under 250 ms TTFT—design the data, architecture, training, alignment, and serving plan,"* every upstream decision constrains every downstream one:

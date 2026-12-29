@@ -7,15 +7,24 @@ tags: ["distributed systems", "transaction", "outbox row", "relay", "consumer in
 
 # Outbox and consumer inbox
 
+💡 **In plain English**: The dual-write problem: “commit to the database, then push to Kafka” — a crash in between loses the event forever. Flip the order — “push to Kafka, then commit” — and now a rollback publishes a phantom event. The Outbox fixes the producer side; the Consumer Inbox fixes the subscriber side. Together they turn exactly-once into an achievable pattern without XA.
+
 Every event-driven architecture eventually collides head-on with **the Dual-Write Trap**: your Billing Service must save a `$12,000` enterprise invoice in PostgreSQL *and* publish an `InvoiceCreated` event to Kafka so Tax Reporting, General Ledger, and Email Service act on it.
 
 Examine the two naive ways engineers write that handler without a distributed transaction:
-- **Commit PostgreSQL First, Then Publish to Kafka**: PostgreSQL commits `invoice_441`. Three milliseconds later—before the Kafka producer finishes its network round-trip—Kubernetes evicts the pod during a node scale-down, or a Kafka broker election times out. Result: the `$12,000` invoice exists in Billing DB, **but the Kafka event vanished forever**. Downstream accounting ledgers are silently off by `$12,000`.
-- **Publish to Kafka First, Then Commit PostgreSQL**: Kafka durably appends `InvoiceCreated`. Three milliseconds later, PostgreSQL hits a deadlocked row, unique constraint violation, or PgBouncer socket reset and rolls back the SQL transaction! Result: **a phantom `$12,000` event** has already shipped to Tax Reporting and Customer Email for an invoice that **never existed in the database**!
+- **Commit PostgreSQL First, Then Publish to Kafka**: PostgreSQL commits `invoice_441`. Three milliseconds later—before the Kafka producer finishes its network round-trip—Kubernetes evicts the pod during a node scale-down, or a Kafka broker election times out.
+  - **Result**: the `$12,000` invoice exists in Billing DB, **but the Kafka event vanished forever**. Downstream accounting ledgers are silently off by `$12,000`.
+- **Publish to Kafka First, Then Commit PostgreSQL**: Kafka durably appends `InvoiceCreated`. Three milliseconds later, PostgreSQL hits a deadlocked row, unique constraint violation, or PgBouncer socket reset and rolls back the SQL transaction!
+  - **Result**: **a phantom `$12,000` event** has already shipped to Tax Reporting and Customer Email for an invoice that **never existed in the database**!
 
-You do not need slow cross-system XA Two-Phase Commit between PostgreSQL and Kafka to solve this. A Principal Architect closes the dual-write gap completely by pairing a **Transactional Outbox** on the producer side (fusing *"business row write + event intent"* into **one single local ACID transaction**) with a **Consumer Inbox** on every subscriber side (fusing *"event deduplication + consumer state change"* into **one single local ACID transaction**).
+You do not need slow cross-system XA Two-Phase Commit between PostgreSQL and Kafka to solve this.
+
+A Principal Architect closes the dual-write gap completely by pairing a **Transactional Outbox** on the producer side (fusing *"business row write + event intent"* into **one single local ACID transaction**) with a **Consumer Inbox** on every subscriber side (fusing *"event deduplication + consumer state change"* into **one single local ACID transaction**).
 
 ::request-flow{notes="Write the invoice and event in a single transaction.|Keep the event available until delivery is recorded.|Retry uncertain publishes with the same event ID.|Deduplicate and apply the change in one local transaction." actions="Commit,Relay,Deliver,Deliver" fork="3" branch="Second inbox" reason="Independent consumer" steps="Transaction/Outbox row/Relay/Consumer inbox"}
+::
+
+::scale-bars{title="Retention the inbox must outlast" bars="Inbox table window. 143. 10 days retained|Kafka topic retention. 100. 7 days replayable|Safety margin for re-deliveries. 43. 3 extra days of headroom"}
 ::
 
 **Quick thought experiment** · Suppose your Outbox Relay polls 100 unpublished rows from PostgreSQL, first runs `UPDATE outbox_events SET published_at = now() WHERE id = ANY($1); COMMIT;` so no other worker grabs them, and *then* loops through those 100 rows calling `kafkaProducer.send()`. If the Relay container crashes on row #12, what happens to rows #13 through #100?

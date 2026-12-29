@@ -7,6 +7,8 @@ tags: ["high availability", "probe", "routing pool", "ready host", "dependency"]
 
 # Failover and health checks
 
+💡 **In plain English**: Two health checks live in every production system: a *liveness probe* (would killing this container fix its current state?) and a *readiness probe* (can this pod actually serve its next request?). Mix them up and Kubernetes kills perfectly healthy pods during a downstream slowdown, cascading until nothing survives. Failover needs consensus fencing, not just a monitoring script and a promotion command.
+
 At 2:14 PM on a Tuesday, a primary PostgreSQL database pauses for 4 seconds during an aggressive checkpoint write. Nobody touched application code, and every stateless API pod has 70% free CPU and plenty of memory. Yet within 15 seconds, the entire Kubernetes cluster enters a rolling crash loop, returning 502 and 503 errors to 100% of users for the next 18 minutes—long after the database checkpoint finished.
 
 Why did a 4-second database stall kill the stateless tier? Because a well-meaning engineer wired the container **liveness probe** to execute a simple database ping query. When PostgreSQL stalled, every API pod missed two consecutive probes. Kubernetes dutifully killed and restarted all 40 pods at once. When those 40 cold pods booted simultaneously, they hammered PostgreSQL with TLS handshakes, authentication checks, connection pool warmups, and cold-cache queries—knocking the recovering database right back down.
@@ -14,6 +16,9 @@ Why did a 4-second database stall kill the stateless tier? Because a well-meanin
 A Principal Architect treats health checks as **actuators with blast radius**, not passive status lights. Every probe answers one specific control-plane question—*"Should I kill this process?"* versus *"Should I send the next request here?"*—and getting those two questions tangled turns minor blips into total fleet blackouts.
 
 ::request-flow{notes="Test whether a process can serve traffic.|Remove unready hosts without restarting healthy processes.|Drain existing requests before replacement.|Protect a failing shared service from additional connection churn." actions="Check,Select,Call,Exclude" fork="2" branch="Draining host" reason="Stop new assignments" steps="Probe/Routing pool/Ready host/Dependency"}
+::
+
+::scale-bars{title="Staged failover RTO budget utilization (RTO budget 30 minutes)" bars="Edge DNS Anycast region shift uses RTO budget 50s vs 30m,3,T + 50s on the staged timeline|Load balancer pool exclusion uses RTO budget 15s vs 30m,1,Crash loop contained after 15s of 502 and 503|Warm standby database promotion uses RTO budget 8m vs 30m,27,RTO 1 to 8 min in the strategy table|Full region loss recovery via cold PITR uses RTO budget 8m vs 30m,27,RTO 2 to 8m on 3.2 TB restore stopwatch"}
 ::
 
 **Quick thought experiment** · Suppose an Envoy load balancer marks any backend host unhealthy if its health endpoint takes longer than 500 ms, and 9 out of 10 API hosts temporarily cross 600 ms because of a noisy garbage collection wave. Should Envoy eject all 9 slow hosts and route 100% of cluster traffic to the single remaining healthy host?

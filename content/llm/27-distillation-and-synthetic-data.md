@@ -7,6 +7,8 @@ tags: ["distillation", "synthetic-data", "rejection-sampling", "dedup", "deconta
 
 # 27 — Distillation and Synthetic Data
 
+💡 **In plain English**: You have a 70B teacher and want a 7B student. Two paths: (1) white-box logit KD (shared tokenizer) — the student mimics the full teacher probability distribution every token; (2) black-box sequence distillation — you prompt the teacher, verify its answers, and SFT the student on passing traces (plus GRPO for on-policy refinement). The trap: unverified synthetic data amplifies hallucinations, so every pipeline needs a verifier + MinHash near-dedup + benchmark decontamination.
+
 Where does distillation sit in the journey of building an LLM? Suppose your team just trained or licensed a massive 70B—or 600B Mixture-of-Experts—reasoning model that nails complex SQL generation, multi-step math, and tool orchestration. There is just one problem: serving that giant model to 50,000 concurrent users blows past your latency budget (`>80 ms` per token) and costs 12x more per million tokens than your product unit economics allow. What you actually want in production is a nimble **7B or 8B student model** that fits on a single GPU in FP8, replies in sub-200ms, and retains 92%+ of the 70B model's accuracy on your target tasks.
 
 Training a 7B model from scratch on raw noisy web scrapes will never close that gap. Instead, modern post-training and mid-training pipelines rely on **Knowledge Distillation and Verified Synthetic Data**: using a strong **Teacher** model (plus deterministic verifiers) to teach a compact **Student** model how to reason, format, and solve problems far above what its parameter count would ordinarily discover on its own.

@@ -7,6 +7,8 @@ tags: ["performance", "source", "bounded buffer", "transform", "sink"]
 
 # Memory and streaming
 
+💡 **In plain English**: Memory bugs in pipelines are sneaky. A 4 MB file doesn't seem bad until you load the whole thing into RAM; multiply by 1,000 concurrent requests and your 10 GB pod OOMs. Stream files, cap buffers, and use backpressure. The chapter teaches you to keep working memory independent of file size.
+
 Imagine a multi-tenant B2B analytics platform where customers request nightly CSV or Parquet exports of their audit ledger. During month-end closing, a minor tenant exports 50,000 rows (25 MB) and succeeds in two seconds. Ten minutes later, an enterprise bank triggers an export of 180 million ledger rows (90 GB raw data).
 
 In a naive application that queries all rows into an in-memory array, serializes them into a giant string buffer, and uploads the finished blob to object storage, that single request allocates tens of gigabytes of heap, stalls garbage collection across every concurrent user thread on the worker, and triggers the Linux Out-Of-Memory (OOM) killer—terminating the container mid-flight and leaving zero progress saved.
@@ -14,6 +16,9 @@ In a naive application that queries all rows into an in-memory array, serializes
 A Principal Architect designs data movement pipelines around a strict invariant: **working memory must be a function of concurrency and chunk size, never total dataset size**. Whether an export moves 10 megabytes or 10 terabytes, the worker pod should hold at most a couple of bounded byte buffers in RAM, propagating backpressure from the slowest network sink all the way back to the database read cursor so producers pause automatically the millisecond downstream storage slows down.
 
 ::request-flow{notes="Read one bounded page under a stable cursor.|Stop accepting chunks when the buffer fills.|Process records without retaining earlier pages.|Checkpoint only output the destination has acknowledged." actions="Read,Consume,Write,Pause" fork="2" branch="Pause source" reason="Sink slows down" steps="Source/Bounded buffer/Transform/Sink"}
+::
+
+::mask-matrix{title="Export strategies as the dataset grows to 500 million rows" columns="Working RAM, PgBouncer, Crash resume, MVCC impact" rows="Load-all array,bad;RAM grows as O(N) with the full file,good;runs in the plain pool,bad;restarts from byte 0,warn;pins the snapshot until done|Server cursor,good;O(1) per fetched page,bad;sticky session mode only,bad;cursor dies with the DB socket,bad;pins the xmin horizon for hours|Keyset + S3 multipart,good;held slabs only O(1),good;releases the socket between pages,good;resumes at last_id and next part,good;commits every 15 ms"}
 ::
 
 > **Quick Prediction**: Suppose your worker reads rows using a streaming database iterator and calls an asynchronous network write for each chunk without awaiting completion or checking buffer drain. Does the iterator keep memory bounded?

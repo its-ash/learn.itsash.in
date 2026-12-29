@@ -7,7 +7,11 @@ tags: ["design challenges", "local operation", "sync log", "merge", "shared view
 
 # Collaborative editing
 
-Imagine two executive co-authors editing a 40-page merger agreement on a flight. Writer A goes offline over the Atlantic for three hours, inserts three bullet points into Section 4, bolds a key sentence, and fixes typos across twenty paragraphs. Meanwhile, Writer B on office fiber inserts a new clause at the *exact same character offset* in Section 4, deletes an adjacent paragraph, and invites 80 legal reviewers who simultaneously jump into the live document leaving inline comments and live cursors. When Writer A lands and reconnects to hotel Wi-Fi, both screens must converge to the exact same byte-for-byte document within milliseconds—without overwriting either writer's three hours of offline work, jumbling character letters together (`"hWeolrllod"`), or dropping anchored comments onto the wrong paragraph.
+### Scenario
+
+Imagine two executive co-authors editing a 40-page merger agreement on a flight. Writer A goes offline over the Atlantic for three hours, inserts three bullet points into Section 4, bolds a key sentence, and fixes typos across twenty paragraphs. Meanwhile, Writer B on office fiber inserts a new clause at the *exact same character offset* in Section 4, deletes an adjacent paragraph, and invites 80 legal reviewers who simultaneously jump into the live document leaving inline comments and live cursors.
+
+When Writer A lands and reconnects to hotel Wi-Fi, both screens must converge to the exact same byte-for-byte document within milliseconds—without overwriting either writer's three hours of offline work, jumbling character letters together (`"hWeolrllod"`), or dropping anchored comments onto the wrong paragraph.
 
 A naive setup debounces keystrokes and sends `PUT /documents/{id}` with the full Markdown/HTML string ("Last-Write-Wins"), or relies on row-level database locks (`SELECT ... FOR UPDATE`). Last-Write-Wins silently destroys three hours of Writer A's offline work the instant they reconnect; pessimistic locks make offline editing impossible and add `100 ms` of network round-trip lag to every single keystroke; and rolling your own ad-hoc character-index Operational Transformation (`insert(pos=42, 'a')`) breaks down into infinite edge-case divergence puzzles the moment three peers edit concurrently offline without a central server serializing every step.
 
@@ -24,6 +28,9 @@ Design a real-time and offline-capable collaborative notes/document system suppo
 <summary>Compare your design</summary>
 
 ::request-flow{notes="Give the edit an identity stable across reconnections.|Retain operations since the last shared state.|Use the selected concurrency algorithm to reconcile edits.|Compare replicas after replaying updates in different orders." actions="Append,Combine,Publish,Sync,Merge" fork="2" branch="Other editor" reason="Sync a second device" steps="Local operation/Sync log/Merge/Shared view"}
+::
+
+::mask-matrix{title="Offline merge behavior for two disconnected writers" columns="Concurrent insert, Same offset insert, Overlapping delete, Human semantic edit" rows="Sequence CRDT merge,good;Deterministic on every replica,good;Anchor-relative origins win,good;Tombstone wins deterministically,bad;Combined state loses intent|Offline reconnect,good;State-vector delta exchange only,good;Merged in one stable order,good;Byte-for-byte convergence,good;Needs diff highlight plus rollback"}
 ::
 
 Assign every client session a unique `(client_id, monotonic_lamport_clock)` pair and store every character/span insertion in a proven sequence CRDT (such as **Yjs / Fugue / RGA**) where each item references its immutable causal left/right origin IDs rather than fragile integer string indices, and deletions mark tombstones (`deleted = true`) so concurrent offline inserts relative to a deleted anchor still resolve deterministically! Persist local un-synced CRDT update deltas immediately to browser/mobile **IndexedDB / SQLite** before transmitting over WebSockets. Route all active connections for `doc_id` via consistent hashing to a single stateful **Document Room Actor** (Cloudflare Durable Object or Envoy-routed Rust/Node room pod) that merges binary CRDT updates in RAM, coalesces/rebroadcasts deltas to connected peers, separates unpersisted ephemeral cursor presence from durable document ops, appends an ordered binary WAL to **PostgreSQL / ScyllaDB**, and periodically compacts base snapshots to **S3** while retaining tombstones/update logs across an explicit offline-expiry horizon.

@@ -16,6 +16,9 @@ A Principal Architect designs global placement around **data gravity and the spe
 ::request-flow{notes="Measure where the user starts the request.|Serve reusable content near the viewer.|Combine remote lookups into a single regional request.|Keep authoritative updates close to the data owner." actions="Request,Forward,Query,Hit" fork="2" branch="Local response" reason="Serve a cached object" steps="Browser/Edge function/Regional API/Home database"}
 ::
 
+::scale-bars{title="Tokyo request budget vs a 480 ms cold direct dial" bars="Direct cold dial - TCP + TLS + HTTP,100,480 ms total|Tokyo PoP TCP + TLS terminate,3.3,2 x 8 ms|Backbone forward to Oregon,33.3,160 ms RTT|Total path via Tokyo PoP,36.7,176 ms total"}
+::
+
 > **Quick Prediction**: A browser in Tokyo (`160 ms` RTT to `us-west-2` Oregon) loads a cold HTTPS API response directly from an Oregon load balancer vs through a Tokyo Anycast Edge PoP (`8 ms` RTT from user) forwarding one uncached request to Oregon over a pre-warmed persistent connection. Even on a **100% cache miss**, how much handshake time does the Tokyo Edge PoP save?
 >
 > <details>

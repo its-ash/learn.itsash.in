@@ -9,7 +9,9 @@ tags: ["case studies", "client", "transaction leader", "replicated group", "comm
 
 Imagine operating a global banking ledger or cloud IAM permissions authority where a security administrator in New York revokes a compromised service account's API key at `09:00:00.100 UTC`, and `12 milliseconds` later an attacker in Frankfurt presents that exact token to a European read replica to exfiltrate customer snapshots. Under asynchronous multi-region replication (`Primary → Async Read Replicas`), the revocation WAL record is still crossing the Atlantic fiber cable — Frankfurt sees the key as valid and grants access! Worse, under active-active multi-primary eventual consistency, two simultaneous `$8,000` withdrawals in Virginia and Singapore against a `$10,000` balance both validate `$10,000 >= $8,000` locally and overdraw the ledger by `$6,000`.
 
-For decades, conventional wisdom insisted you had to pick one: either keep strict ACID transactions on a single unsharded primary database (hitting a hard ceiling on write scale and regional survivability), or shard horizontally across regions with eventual consistency (surrendering cross-shard transactions and external ordering). [Google's Spanner architecture](https://research.google/pubs/spanner-googles-globally-distributed-database-2/) shattered that false dichotomy — delivering **globally sharded, synchronously replicated SQL transactions with External Consistency (strict serializability: real-time causal order across the entire planet)** plus **lock-free global MVCC snapshot reads**.
+For decades, conventional wisdom insisted you had to pick one: either keep strict ACID transactions on a single unsharded primary database (hitting a hard ceiling on write scale and regional survivability), or shard horizontally across regions with eventual consistency (surrendering cross-shard transactions and external ordering).
+
+[Google's Spanner architecture](https://research.google/pubs/spanner-googles-globally-distributed-database-2/) shattered that false dichotomy — delivering **globally sharded, synchronously replicated SQL transactions with External Consistency (strict serializability: real-time causal order across the entire planet)** plus **lock-free global MVCC snapshot reads**.
 
 How? By paying two non-negotiable physical prices explicitly: **wide-area Paxos consensus RTT on mutating commits** and **bounded clock-uncertainty Commit Wait powered by dedicated GPS + rubidium atomic clock hardware (`TrueTime`)**.
 
@@ -23,6 +25,9 @@ How? By paying two non-negotiable physical prices explicitly: **wide-area Paxos 
 > </details>
 
 ::request-flow{notes="Submit a transaction against related records.|Choose the owner near the dominant write workload.|Account for remote coordination before promising a deadline.|Expose results under the chosen consistency contract." actions="Submit,Agree,Commit,Agree,Commit" fork="2" branch="Second group" reason="Coordinate another partition" steps="Client/Transaction leader/Replicated group/Commit visibility"}
+::
+
+::scale-bars{title="Spanner commit path at a glance" bars="Paxos quorum votes,60,3 of 5 voting replicas|TrueTime uncertainty,30,3 ms of the 10 ms bound|Commit wait held,60,6 ms of the 10 ms bound|Local snapshot read,1.8,3 ms of the 170 ms WAN hop"}
 ::
 
 ## Production Topology & Component Wiring

@@ -13,7 +13,11 @@ If you reuse a standard list-ranking pipeline for map search, two failures surfa
 - The 40 highest-scoring listings pile onto three tourist blocks near the Eiffel Tower, causing their price pins to collide and obscure one another so only 8 or 9 pills remain readable.
 - Quiet, high-converting outer neighborhoods look completely sold out on screen even though hundreds of available homes sit inside the visible bounding box.
 
-A naive backend executes a bounding-box latitude and longitude range query directly against a relational database, pulls every matching home into an application server, scores all of them with a neural ranking model, and ships 400 raw pins to the browser so client script can hide overlaps. Under a peak load of 15,000 map pans and zooms per second—where a single finger drag fires three to five rapid viewport requests—the relational database saturates on spatial scans, neural inference blows past a 250 ms latency budget, and out-of-order network responses overwrite the user's current zoom level with stale pins from two seconds ago.
+A naive backend executes a bounding-box latitude and longitude range query directly against a relational database, pulls every matching home into an application server, scores all of them with a neural ranking model, and ships 400 raw pins to the browser so client script can hide overlaps.
+
+Under a peak load of 15,000 map pans and zooms per second—where a single finger drag fires three to five rapid viewport requests—the relational database saturates on spatial scans, neural inference blows past a 250 ms latency budget, and out-of-order network responses overwrite the user's current zoom level with stale pins from two seconds ago.
+
+### Naive pipeline at 15000 pans-s
 
 A Principal Architect designs map search around **hierarchical spatial candidate pruning, two-stage viewport-calibrated ranking, screen-space collision suppression, and monotonic client request generations**. You separate fast geospatial retrieval from heavy machine-learning inference, partition the visible screen into pixel collision cells so dense districts cannot monopolize the map, and treat search-index calendar availability as a high-speed hint verified transactionally at checkout.
 
@@ -31,6 +35,9 @@ Yes. If Listing #2 sits 30 meters away from Listing #1 on a zoomed-out city map,
 </details>
 
 ::request-flow{notes="Capture the current map bounds and a request generation.|Filter by visible area before running expensive ranking.|Limit collisions between pins competing for screen space.|Discard responses to an outdated pan or zoom." actions="Filter,Rank,Display,Rank" fork="2" branch="List results" reason="Rank for a different layout" steps="Viewport/Spatial candidates/Ranking/Visible pins"}
+::
+
+::scale-bars{title="Ch77 viewport pipeline headroom" bars="Spatial scan latency budget,64,16 ms of 25 ms|Neural ranker tail latency,88,220 ms of 250 ms cap|Readability budget at 40 pins,22,8 of 40 pins stay visible"}
 ::
 
 ## Production Topology & Component Wiring

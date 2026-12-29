@@ -26,6 +26,9 @@ The following flow and figures are illustrative.
 ::request-flow{notes="Collect plausible items from several interest sources.|Discard weak matches cheaply before expensive scoring.|Spend more computation on the smaller candidate set.|Reduce repetition and remove ineligible items before display." actions="Retrieve,Score,Mix,Explore,Blend" fork="2" branch="Fresh items" reason="Reserve exploration slots" steps="Candidate retrieval/Lightweight rank/Detailed rank/Diversity pass"}
 ::
 
+::scale-bars{title="Explore funnel survivors by stage" bars="Retrieval survivors,0.0025,2500 of 100M eligible items|After dedup,60,1500 unique unseen candidates|Pre-ranker survivors,10,150 items for the heavy ranker|Heavy ranker survivors,33.3,50 items to the diversity pass"}
+::
+
 Quick thought experiment: Your ML team trains a brilliant new Heavy Stage-3 Transformer ranker that improves offline NDCG accuracy by **+8%**, yet in live A/B testing users still never see newly trending niche hobbies (like bouldering or espresso dialing) they started watching 3 minutes ago. Why did upgrading the final model produce zero discovery improvement?
 
 <details>

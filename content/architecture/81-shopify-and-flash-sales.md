@@ -35,6 +35,9 @@ Suppose your programmable OpenResty edge proxy places 80,000 buyers into an orde
 ::request-flow{notes="Serve browsing traffic separately during the sale.|Admit buyers at the sustainable checkout rate.|Reject duplicate attempts under the same intent.|Reserve stock atomically before promising a sale." actions="Queue,Admit,Reserve,Wait" fork="2" branch="Waiting buyers" reason="Throttle admission" steps="Storefront/Admission queue/Checkout/Inventory"}
 ::
 
+::mask-matrix{title="Flash-sale request routing by tier" columns="Edge tier (CDN + OpenResty), Origin checkout tier" rows="Storefront product pages,good;100% served from edge cache,good;~1 revalidation per second per colo|Normal merchants (99.98%),good;< 0.1 ms pass-through,idle|Sneaker-drop buyers (1.45M requests),warn;ticket cookie in < 0.4 ms + RAM waiting room,good;1000 admitted checkouts/s|Queue status polls,good;100k polls collapse to < 40 Redis GET-s,idle}"
+::
+
 ## Production Topology & Component Wiring
 
 ### 1. Anycast CDN Storefront Shield & Bot Firewall

@@ -9,6 +9,8 @@ order: 16
 
 # System Design & Architecture
 
+💡 **In plain English**: Every chapter in this track follows the same shape: a story of something that broke, a mental model, exact numeric sizing math, and the failure mode you'll hit if you skip it. The four engineering pillars below (wiring, tech choice, sizing, failure analysis) are the checklist you apply to any design.
+
 Every production outage tells an honest story about physics, math, and missing boundaries. A single user clicking **Buy Now** sends bytes across TLS sockets, reverse-proxy worker pools, stateless compute tiers, connection multiplexers, memory caches, consensus logs, and NVMe disks. When a system collapses at peak load, it almost never fails because the team picked an unpopular programming language. It fails because 60 application pods opened 1,500 connections against a PostgreSQL primary configured for 200, or because an asynchronous replica served stale checkout state 40 milliseconds after a write, or because a Redis fork doubled memory during a background snapshot and triggered the Linux OOM killer.
 
 This track teaches you to see, wire, size, and break distributed systems the way a Principal Infrastructure Architect does. You will move from back-of-the-envelope demand estimates all the way to multi-region consensus, high-throughput streaming pipelines, and real engineering war stories—without hiding behind vague boxes or hand-wavy slogans.

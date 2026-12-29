@@ -18,6 +18,9 @@ An LLM training loop is **an unforgiving state machine**. Every single optimizer
 ::request-flow{steps="Shifted Token Batch/Masked Mean Loss/Accumulate & Clip/AdamW Weight Step" actions="Forward & Score,Backward (÷ K),Clip & Update" notes="A chunk of T+1 tokens [4, 19, 82, 7, 2] splits into Input x = [4, 19, 82, 7] and shifted Target y = [19, 82, 7, 2].|Cross-entropy scores all B × T predictions in parallel, summing valid losses and dividing strictly by non-ignored token count.|Gradients accumulate across K micro-batches (each loss ÷ K); then global L2 norm across all parameters is clipped to 1.0.|AdamW updates moments m and v in FP32, applies adaptive step + decoupled weight decay, and clears grad buffers to None."}
 ::
 
+::scale-bars{title="Gradient vote share per micro-batch under exact token weighting" bars="Micro-Batch 1 (180 valid tokens),45,naive split votes 25|Micro-Batch 2 (160 valid tokens),40,naive split votes 25|Micro-Batch 3 (10 valid tokens - short reply),2.5,naive split still votes 25|Micro-Batch 4 (50 valid tokens),12.5,naive split votes 25"}
+::
+
 ## Quick Thought Experiment
 
 Suppose your single 80 GB GPU can only fit a micro-batch of `4` sequences at context length `4,096` (`16,384` tokens), while your target stable pretraining batch size is `32` sequences (`131,072` tokens)—requiring **`K = 8` gradient accumulation micro-steps** per optimizer update.
@@ -128,6 +131,8 @@ Because masked token counting inside gradient accumulation trips up even experie
 | **Global Step Total** | `800` | **`N_global = 400` valid tokens** | **`S_global = 800.0`** | True Global Mean = **`800 / 400 = 2.00`** | Unequal token votes cause erratic gradient spikes on short replies! | **Every single valid token across all 4 micro-batches gets exact `1 / 400` weight!** |
 
 That small table makes a subtle production bug obvious at a glance: during **dense pretraining** (where sequences are packed edge-to-edge with zero padding, so `N_1 = N_2 = N_3 = N_4 = 200`), naive `mean_loss ÷ K` and exact `sum_loss ÷ N_global` are mathematically identical. The moment you transition to **loss-masked SFT or padded sequences** ([Chapter 24](/llm/24-supervised-fine-tuning-and-chat-templates)), `N_i` varies wildly across micro-batches, and pre-counting `N_global = 400` across the 4 micro-batches before dividing eliminates mysterious SFT gradient spikes overnight!
+
+💡 **In plain English**: Every valid token deserves exactly one vote in the gradient. Naive per-microbatch averaging accidentally gives short answers more votes than long ones. Sum all token losses globally, then divide once by the total valid-token count.
 
 ## 5. Systematic NaN Forensics: Finding the Exact Culprit in 5 Minutes
 

@@ -9,7 +9,11 @@ tags: ["case studies", "location", "cell lookup", "neighbor candidates", "travel
 
 At 6:00 PM on a rainy Friday in downtown Manhattan, 45,000 active drivers transmit GPS pings every 4 seconds while 12,000 riders tap "Request Ride" within the same minute. A naive SQL query that computes great-circle distance (`HAVERSINE`) against every online driver row forces the database to scan tens of thousands of rapidly mutating coordinates per request. Within seconds, CPU hits 100%, row locks pile up behind constant location updates, and dispatch latency balloons from 150 milliseconds to timeouts.
 
-A Principal Architect solves spatial matching by turning two-dimensional continuous geometry into discrete integer lookups. [Uber introduced H3](https://www.uber.com/us/en/blog/h3/), a hierarchical hexagonal geospatial index that partitions the Earth into hexagonal cells at 16 resolutions (from Resolution 0 continents down to Resolution 15 square-meter tiles). Instead of scanning every driver in a city, the dispatch engine converts a rider's latitude and longitude into a 64-bit H3 cell ID in microseconds, fetches only the drivers inside that hexagon and its immediate concentric rings (`k-ring`), filters out stale telemetry, and sends only the top 15–30 candidates to the expensive road-network routing engine for actual turn-by-turn ETA ranking.
+A Principal Architect solves spatial matching by turning two-dimensional continuous geometry into discrete integer lookups. [Uber introduced H3](https://www.uber.com/us/en/blog/h3/), a hierarchical hexagonal geospatial index that partitions the Earth into hexagonal cells at 16 resolutions (from Resolution 0 continents down to Resolution 15 square-meter tiles).
+
+Instead of scanning every driver in a city, the dispatch engine converts a rider's latitude and longitude into a 64-bit H3 cell ID in microseconds, fetches only the drivers inside that hexagon and its immediate concentric rings (`k-ring`), filters out stale telemetry, and sends only the top 15–30 candidates to the expensive road-network routing engine for actual turn-by-turn ETA ranking.
+
+### Why hexagons beat squares
 
 Why hexagons instead of squares (geohashes or quadtrees) or triangles?
 - In a **square grid**, a cell has four edge neighbors at center-to-center distance `1.0` and four diagonal corner neighbors at distance `1.414` ($\sqrt{2}$). Expanding one ring outward creates ugly square corners that over-fetch drivers 41% further away along diagonals.
@@ -26,6 +30,9 @@ Why hexagons instead of squares (geohashes or quadtrees) or triangles?
 > </details>
 
 ::request-flow{notes="Reject driver positions that are too old to trust.|Map the pickup to a geographic cell.|Expand across cell boundaries before discarding nearby choices.|Rank by actual road travel time before offering the trip." actions="Index,Expand,Rank,Expand,Rank" fork="2" branch="Adjacent cell" reason="Check boundary candidates" steps="Location/Cell lookup/Neighbor candidates/Travel-time ranking"}
+::
+
+::scale-bars{title="Neighbor expansion by ring depth" bars="Pickup cell (k of 0),2.7,1 cell only|First ring (k of 1),18.9,7 cells checked|Second ring (k of 2),51.4,19 cells checked|Third ring (k of 3),100,37 cells up to 8 km"}
 ::
 
 ## Production Topology & Component Wiring

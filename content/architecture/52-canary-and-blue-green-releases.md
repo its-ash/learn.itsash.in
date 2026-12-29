@@ -7,6 +7,8 @@ tags: ["infrastructure", "traffic split", "new version", "metrics gate", "promot
 
 # Canary and blue-green releases
 
+💡 **In plain English**: Canary = release to 1–5% of real traffic; watch business metrics; abort if regression. Blue-green = serve 100% of traffic from one stack while the other runs ready; flip at the proxy. Rolling = replace pods gradually, but mixed version schema risk. Each has different blast radius and rollback cost.
+
 A payments platform ships `v2.14` of its order-creation API on Tuesday afternoon using a default Kubernetes rolling update across 40 pods. Unit tests, contract tests, and staging smoke tests all passed 100%. Four minutes after the rollout finishes, customer support lights up: older Android clients (`v4.8`) send `"discount_amount": null` instead of omitting the key, triggering a strict JSON deserializer panic in `v2.14` that breaks 14% of live mobile checkouts.
 
 Because the rolling update already terminated every `v2.13` pod, rolling back requires re-deploying the old spec, booting 40 cold JVM containers, warming caches, and absorbing 6 minutes of broken mobile revenue (`$180,000` in abandoned carts)—only to discover that `v2.14` also wrote new enum strings into Redis cart caches that `v2.13` cannot deserialize upon rollback!
@@ -14,6 +16,9 @@ Because the rolling update already terminated every `v2.13` pod, rolling back re
 A Principal Architect strictly separates **deployment** (provisioning new binaries onto compute) from **release** (shifting real production traffic onto the new behavior). By combining **canary progressive delivery** (exposing a statistically valid `1% → 5% → 25% → 100%` cohort to the candidate while comparing real-time error and latency distributions against a fresh baseline control pod) or **blue-green switching** (maintaining a pre-warmed parallel fleet for sub-second L7 routing cutover and instant rollback), you bound the blast radius of unexpected real-world inputs to pennies instead of company-wide outages.
 
 ::request-flow{notes="Assign a stable cohort to the candidate release.|Process requests against a backward-compatible schema.|Compare equivalent endpoints and error rates.|Increase traffic gradually and keep rollback possible." actions="Canary,Observe,Approve,Control" fork="1" branch="Stable version" reason="Keep the control cohort" steps="Traffic split/New version/Metrics gate/Promotion"}
+::
+
+::scale-bars{title="Blast radius in the first minute by rollout strategy" bars="Rolling update - maxSurge 25%,25,un-gated to 100%|Canary first cohort,2,1-2% of traffic|Blue-Green first shift,10,10% then 100%|Dark shadow mirroring,0,0.0% user impact"}
 ::
 
 > **Quick Prediction**: Suppose a `5%` canary deploy introduces a subtle rounding bug that writes corrupted ledger balances into PostgreSQL for 8 minutes before your automated metrics gate catches an anomaly and shifts `100%` of HTTP traffic back to the stable version in 400 milliseconds. Did traffic rollback heal the system?

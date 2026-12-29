@@ -30,6 +30,9 @@ This is **retrograde throughput under the Universal Scalability Law**: `C(N) = N
 ::request-flow{notes="Measure peak traffic with one host missing.|Distribute independent requests to available workers.|Keep only disposable state in each application process.|Budget connections across every copy of the application." actions="Receive,Route,Access,Scale,Access" fork="2" branch="More replicas" reason="Share the same state" steps="Traffic/Router/App replicas/Shared state"}
 ::
 
+::scale-bars{title="Per-replica checkout throughput under the USL curve" bars="1 replica,100,4000 RPS each,single-server baseline|4 replicas,59,2375 RPS each,approaching the knee|10 replicas,15.5,620 RPS each,coherency crosstalk tax"}
+::
+
 ## Production Topology & Component Wiring
 
 A battle-tested production architecture pairs **stateless horizontal compute across 3 AZs** with **right-sized vertical database nodes** protected by a connection multiplexer:

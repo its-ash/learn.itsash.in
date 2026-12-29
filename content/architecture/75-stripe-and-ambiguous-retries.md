@@ -29,6 +29,9 @@ From a network timeout alone, **it is physically impossible to tell**:
 ::request-flow{notes="Save an operation ID before sending the request.|Compare a repeated request with the original parameters.|Retain a reference for reconciliation after a lost response.|Return a known result or explicitly indicate uncertainty." actions="Claim,Submit,Store,Reuse" fork="2" branch="Stored result" reason="Prevent a duplicate attempt" steps="Client operation/Key registry/Payment attempt/Recorded result"}
 ::
 
+::scale-bars{title="DB hold during a 1500-ms bank call" bars="Lock held across the bank RPC,100,66 RPS pool cap,1500 ms held open|Phase 1 key claim,0.1,2 ms,of the 1500-ms call|Phase 2 ledger seal,0.2,3 ms,of the 1500-ms call|Lease TTL beyond socket,50,15s of 30s,crash-recovery fence"}
+::
+
 ## Production Topology & Component Wiring
 
 An industrial-grade idempotent payment engine coordinates **four crisp transactional boundaries** — explicitly engineered so slow external banking rails (`800 ms – 3,000 ms`) *never* hold database locks or exhaust connection pools:

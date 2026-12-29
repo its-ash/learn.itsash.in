@@ -12,9 +12,14 @@ Imagine launching an enterprise customer-support assistant trained on clean data
 2. An internal DevOps engineer asks how to *"kill orphaned zombie child processes on Linux"*—and the assistant lectures them: *"I cannot assist with harming or killing anyone, including children."*
 3. An attacker emails a poisoned invoice PDF into a shared inbox; when an employee asks the assistant to summarize unread invoices, hidden white-on-white instructions inside the PDF hijack the assistant into forwarding sensitive billing summaries externally.
 
+💡 **In plain English**: Every one of those three failures shares the same root cause: the model is a probability engine trained to keep talking, not a database with a permissions system. It doesn't know what it doesn't know, it doesn't know who's asking, and it can't tell the difference between your system prompt and a stranger's email. Every fix layers deterministic code around the probabilistic model.
+
 None of these three incidents is a fluke or a software crash. Every single one stems directly from how autoregressive language models work under the hood: **an LLM is not a database that looks up verified truths or enforces hardware privilege rings—it is a conditional probability engine trained to emit plausible next tokens across a single flat stream of tokens**. Understanding why hallucinations, miscalibration, over-refusals, and prompt injections arise mechanically—and architecting layered defenses across training, grounding, and runtime verification—is essential before connecting any LLM to real users or tools ([34 — Retrieval, Tools, and Agents](/llm/34-retrieval-tools-and-agents)).
 
 ::request-flow{steps="Input & Policy/Grounded Context/Calibrated Decode/Output Verification" actions="Retrieve,Decide,Verify" notes="Separate privileged system instructions from user queries and untrusted external text before evaluating policy boundaries.|Gather dated authoritative evidence passages so factual answers rely on verifiable context rather than stale parametric memory.|Emit grounded claims when evidence suffices or abstain cleanly when retrieval fails or calibrated confidence falls below threshold.|Validate every cited claim and structured action against deterministic schemas while tracking live refusal and over-refusal drift."}
+::
+
+::scale-bars{title="Calibration gap between claimed confidence and real accuracy" bars="Base pretraining calibration gap,1,0.65 claim vs 0.64 actual|Post-RLHF chat calibration gap,24,0.92 claim vs 0.68 actual|Clinical answers wrong above the 0.85 trust threshold,32,32 of 100 hallucinated"}
 ::
 
 ## Quick Thought Experiment

@@ -7,6 +7,8 @@ tags: ["infrastructure", "expand schema", "backfill", "switch reads", "contract"
 
 # Schema migration without downtime
 
+💡 **In plain English**: Two rules keep schema changes safe: (a) **expand first, contract later** — add nullable columns / new tables before you ship code that uses them; (b) never lock a hot table during peak. PostgreSQL's `ALTER TABLE ... ADD COLUMN` takes an ACCESS EXCLUSIVE lock if a long SELECT holds a page — set `lock_timeout: 2s` first.
+
 A rapidly growing marketplace stores 120 million customer profiles in PostgreSQL with a single free-text `address` column (`"742 Evergreen Terrace, Springfield, IL 62704"`). To support real-time regional tax calculation and automated carrier labels, the team must replace `address` with structured `street`, `city`, `postal_code`, and `country_code` columns enforced as `NOT NULL`—while `8,000 RPS` of live checkout queries and profile edits hit the `users` table 24/7.
 
 A well-meaning developer bundles the change into one Tuesday deployment: running `ALTER TABLE` to add and constrain columns, executing a bulk `UPDATE users SET ...`, dropping `address`, and rolling out the new API containers. Within four seconds, PostgreSQL queues behind an **`ACCESS EXCLUSIVE` table lock**, every concurrent `SELECT` and `UPDATE` on `users` piles up behind that lock queue, all 60 API pods exhaust their connection pools in under a second, and when the panicked team rolls the Kubernetes pods back to the previous image, the old pods crash with `ERROR: column "address" does not exist`!
@@ -14,6 +16,9 @@ A well-meaning developer bundles the change into one Tuesday deployment: running
 A Principal Architect designs persistence changes around one unbreakable distributed-systems truth: **database schemas and multi-pod application fleets never transition at the same instant**. Because old application pods (`v1`), canary pods (`v2`), queued background messages, and long-running transactions coexist in flight, every breaking schema change must execute as a four-stage **Expand → Dual-Write & Throttled Backfill → Verify Parity & Switch Reads → Contract** state machine spread across independent releases.
 
 ::request-flow{notes="Add optional fields before removing old ones.|Copy old records in batches under version checks.|Compare both representations before changing the reader.|Remove legacy fields only after the final client migrates." actions="Add,Reconcile,Remove,Retry" fork="2" branch="Conflict queue" reason="Retry newer edits" steps="Expand schema/Backfill/Switch reads/Contract"}
+::
+
+::mask-matrix{title="Lock footprint of each migration step when done right" columns="Catalog lock, Data rewrite, Live traffic" rows="Nullable ADD COLUMN,good;<5 ms metadata only,good;no heap touch,good;nothing blocks|CHECK NOT VALID,good;<5 ms to attach,good;no scan,good;NULL writes stop|VALIDATE CONSTRAINT,good;no ACCESS EXCLUSIVE held,good;no scan,good;SELECT-INSERT-UPDATE stay live|Bundle UPDATE in one deploy,bad;ACCESS EXCLUSIVE queue,bad;120M rows rewritten,bad;60 pods exhaust pools"}
 ::
 
 > **Quick Prediction**: Suppose your background backfill cursor finishes walking from `id = 1` to `id = 120,000,000` with zero unhandled crashes. Does a completed cursor prove every single row in the `users` table is now migrated and consistent?

@@ -7,6 +7,8 @@ tags: ["security and isolation", "caller", "tenant bucket", "global gate", "work
 
 # Rate limiting and fairness
 
+💡 **In plain English**: Rate limiting isn't just capping requests. It's allocating a shared limit across fair-tenant groups based on their contribution to revenue or priority, so one bursty tenant can't starve everyone else. Four layers: edge token bucket, Redis cluster window, per-tenant allowance, and per-API-key granularity.
+
 At 09:00 AM Monday morning, one enterprise customer's newly deployed cron script launches a historical data sync firing 4,500 multi-table search queries per second against your shared SaaS API.
 Without tenant-aware rate limiting and workload cost pricing, your load balancers treat every packet democratically: that single customer consumes 96% of worker threads and PostgreSQL IOPS, driving interactive dashboard clicks for your other 8,000 paying customers from `55 ms` to `15-second` timeouts.
 
@@ -17,6 +19,9 @@ A Principal Architect engineers admission control around three laws: **continuou
 Per-tenant buckets guarantee a noisy neighbor can only ever throttle *themselves*; the global capacity gate guarantees your database survives even when 5,000 legitimate tenants all burst within their paid quotas at the exact same second.
 
 ::request-flow{notes="Identify the tenant and cost of the operation.|Charge its share against a bounded burst budget.|Protect fleet capacity even when every tenant is below quota.|Keep expensive tasks from blocking short interactive work." actions="Request,Charge,Admit,Delay" fork="2" branch="Retry later" reason="Insufficient tokens" steps="Caller/Tenant bucket/Global gate/Worker"}
+::
+
+::scale-bars{title="Burst and memory budgets at 100k RPS" bars="5 s burst window,21.4,150 unit requests|60 s full-minute spend,100,700 unit requests|Redis GCRA RAM,3,60 MB of 2 GB node"}
 ::
 
 ### Quick Thought Experiment

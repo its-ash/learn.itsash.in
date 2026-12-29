@@ -32,6 +32,9 @@ Before opening the reference architecture below, sketch your own design:
 ::request-flow{notes="Resolve the tenant using verified account context.|Check whether the requested operation is allowed.|Limit the number of workers one customer can occupy.|Route to the assigned storage location using a versioned map." actions="Resolve,Place,Query,Place,Query" fork="2" branch="Dedicated pool" reason="Isolate a large customer" steps="Tenant lookup/Policy/Shared pool/Tenant partition"}
 ::
 
+::mask-matrix{title="Blast radius by placement tier" columns="Shared Pool (1999 SMBs), Dedicated Silo (whale)" rows="Noisy-neighbor report floods,warn;60-worker cap frees 40 slots,good;60-150 funded HPA workers|Rogue 100000 CSV export burst,warn;80-90% of fleet stays free,idle|Cross-tenant leak attempt,good;FORCE RLS fails closed,good;isolated cluster + dedicated KMS|Bad bulk-delete at 14:15,bad;full-cluster rollback erases 15 minutes,good;isolated WAL replay + pointer flip in < 10 minutes}"
+::
+
 ### Reference Architecture Decision
 
 - **Tiered Pool + Silo Cell Architecture Driven by a Versioned Placement Directory**: Extract verified `tenant_id` exclusively from cryptographically signed OIDC/JWT claims at the API Gateway, then resolve storage and queue placement from a locally cached, S3-backed **Versioned Tenant Placement Map** (`tenant_id → {cell_id, db_shard, queue_hand, map_epoch}`).

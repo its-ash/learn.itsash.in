@@ -7,11 +7,18 @@ tags: ["lora", "qlora", "peft", "dora", "nf4", "adapters", "post-training"]
 
 # 25 — LoRA, QLoRA, and PEFT
 
-Suppose you want to fine-tune an **8B-parameter base model** on 15,000 specialized legal contract reviews using the chat template and completion masks from [Chapter 24](/llm/24-supervised-fine-tuning-and-chat-templates). You spin up a single 24 GB or 48 GB GPU, launch full-parameter SFT, and crash instantly before step 1 finishes. Even though the 8B weights in BF16 occupy only **16 GB**, full fine-tuning demands **16 GB of gradients** plus **64 GB of FP32 AdamW master weights, momentum, and variance states**—**96 GB of static model memory** before counting a single byte of token activations! Worse, if you serve 50 enterprise clients who each want a custom fine-tuned model, full SFT forces you to store and host **50 separate 16 GB checkpoints (800 GB of weights)**.
+💡 **In plain English**: LoRA freezes the original weight W₀ and inserts two skinny matrices A and B next to it so `W(x) = W₀(x) + (α/r)·B·A·x`. Only A and B get gradients and AdamW states, so memory drops 10× while capacity stays ~same for most tasks. A is random, B is zero-initialised, so `B·A = 0` at step 0 — the model is *bitwise identical* to the frozen base on day one.
+
+Suppose you want to fine-tune an **8B-parameter base model** on 15,000 specialized legal contract reviews using the chat template and completion masks from [Chapter 24](/llm/24-supervised-fine-tuning-and-chat-templates). You spin up a single 24 GB or 48 GB GPU, launch full-parameter SFT, and crash instantly before step 1 finishes.
+
+Even though the 8B weights in BF16 occupy only **16 GB**, full fine-tuning demands **16 GB of gradients** plus **64 GB of FP32 AdamW master weights, momentum, and variance states**—**96 GB of static model memory** before counting a single byte of token activations! Worse, if you serve 50 enterprise clients who each want a custom fine-tuned model, full SFT forces you to store and host **50 separate 16 GB checkpoints (800 GB of weights)**.
 
 **Parameter-Efficient Fine-Tuning (PEFT)**—led by **LoRA (Low-Rank Adaptation)** and **QLoRA**—changed the economics of post-training forever. Instead of modifying all 8 billion pretrained weights, LoRA freezes the base model completely and injects tiny, trainable low-rank bypass matrices alongside linear projections. With QLoRA compressing the frozen base into 4-bit NormalFloat (`NF4`), that same 96 GB full-SFT job drops below **10–14 GB of total VRAM**, trains on a single consumer GPU, resists catastrophic forgetting, and produces a **150 MB adapter file** that can either merge cleanly into the base weights with **zero inference latency penalty** or hot-swap across hundreds of tenants on a single shared vLLM server!
 
 ::request-flow{steps="Frozen Base Weight W/Low-Rank Bypass (A then B)/Scaled Sum Output/Merge or Multi-LoRA Serve" actions="Project Down to Rank r,Project Up & Scale (α/r),Export or Fuse" notes="Keep the pretrained d_out × d_in matrix completely frozen (in BF16 for LoRA, or 4-bit NF4 blocks for QLoRA) so zero base optimizer states exist.|Matrix A compresses d_in channels into a tiny r-dimensional bottleneck (e.g., r = 16); matrix B expands r back to d_out. B initializes to all zeros.|Add (α / r) · B(Ax) to the frozen base output Wx. At step 0, B = 0 guarantees the model behaves 100% identically to the untouched base LLM.|Either fuse W' = W + (α / r)BA into one zero-overhead dense checkpoint, or keep tiny (A, B) files separate to serve dozens of adapters concurrently."}
+::
+
+::scale-bars{title="Static VRAM for the same 8B fine-tune job: full-SFT stack set at 100% (128.5 GB)" bars="Full-parameter SFT (BF16),100,~128.5 GB static|16-bit LoRA r=16 (all 7 projections),13,~16.73 GB static|4-bit QLoRA (NF4 base + BF16 LoRA),4.1,~5.32 GB static"}
 ::
 
 ## Quick Thought Experiment

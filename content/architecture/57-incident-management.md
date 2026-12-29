@@ -7,6 +7,8 @@ tags: ["observability", "detection", "mitigation", "verification", "review"]
 
 # Incident management
 
+💡 **In plain English**: Incident management has three phases: (1) **Response** (mitigate first, diagnose second), (2) **Resolution** (rollback or failover), (3) **Postmortem** (blameless review). The key rule: your job during an outage is to *restore user experience*, not to identify the root cause first. Roles: IC (coordinates), Scribe (timeline), Comms (stakeholder updates), Operations (executes mitigations).
+
 At 14:07 UTC, a routine checkout service deployment rolls out across production.
 Within three minutes, failed payments spike from 0.05% to 18%.
 What happens in the next ten minutes separates resilient engineering organizations from chaotic ones.
@@ -18,6 +20,9 @@ A Principal Architect designs incident management with the exact same rigor as d
 During an active outage, your job is never to solve an intellectual mystery live on production servers; your job is to stop customer bleeding in minutes, verify that pending stateful transactions have reconciled cleanly, and convert systemic weaknesses into automated guardrails.
 
 ::request-flow{notes="Confirm user impact using a representative action.|Choose a reversible change under a named incident lead.|Verify successful outcomes and pending work.|Assign one measurable preventive action to each cause." actions="Alert,Restore,Review,Notify" fork="2" branch="User updates" reason="Communicate during repair" steps="Detection/Mitigation/Verification/Review"}
+::
+
+::scale-bars{title="Recovery window share of 200-orders-min stream" bars="Flag kill switch,99.95,under 1 s of 200-orders-min|Argo pointer rollback,99.875,under 30 s|Anycast region shift,99.6,about 2 min|Full CI hotfix cycle,86.9,36 min"}
 ::
 
 ### Quick Thought Experiment

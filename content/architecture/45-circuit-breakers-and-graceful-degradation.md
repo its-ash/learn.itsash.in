@@ -7,6 +7,8 @@ tags: ["high availability", "checkout", "deadline", "recommendation call", "fall
 
 # Circuit breakers and graceful degradation
 
+💡 **In plain English**: Four things protect you from a slow optional dependency killing your core path: (1) *deadline propagation* so the caller's clock stays in charge, (2) *bulkheads* so the optional call can only ever hold 5 slots out of 64, (3) *circuit breakers* so after the breaker trips, retries cost 0.1 ms instead of 80 ms, and (4) a *cheap local fallback* so users don't notice at all.
+
 Nobody ever abandoned a $400 shopping cart because the *"Customers Who Bought This Also Viewed"* carousel failed to load. Yet across real production postmortems, optional personalization carousels, loyalty-points preview banners, and social-proof badge microservices take down core revenue checkout dozens of times a year.
 
 How does a non-essential side widget murder a tier-0 payment pipeline? **Shared concurrency pools and generous default timeouts.** Suppose your checkout service runs a 200-worker pool and calls the Recommendation API using a standard 5-second HTTP client timeout. Under normal load (`300 checkouts/second`), Recommendations responds in `15 ms`, occupying on average $300 \times 0.015 = \mathbf{4.5\text{ workers}}$ (barely 2% of capacity). Then a bad ML model deploy causes Recommendations to hang silently instead of refusing TCP connections. Within **0.67 seconds** ($200\text{ workers} / 300\text{ req/s}$), all 200 checkout workers sit parked waiting 5 seconds for product suggestions! Health probes queue behind stuck workers, new buyers cannot submit credit cards, and automatic retries hammer the dying Recommendation cluster 3× harder.
@@ -14,6 +16,9 @@ How does a non-essential side widget murder a tier-0 payment pipeline? **Shared 
 A Principal Architect enforces **strict fault isolation by business criticality**: optional dependencies receive sub-100 ms propagated deadlines, isolated bulkhead concurrency caps, fast-tripping circuit breakers, and zero-cost local fallbacks—so a burning sidecar feature drops cleanly in under 1 millisecond without touching core transaction capacity.
 
 ::request-flow{notes="Reserve the main budget for the order itself.|Limit the time an optional feature can consume.|Isolate recommendation calls in their own worker pool.|Omit the panel without bypassing checkout checks." actions="Budget,Call,Timeout,Skip" fork="2" branch="Skip panel" reason="Circuit is open" steps="Checkout/Deadline/Recommendation call/Fallback"}
+::
+
+::scale-bars{title="Recommendation-call slot pressure on a 64-slot pod" bars="Default 3s timeout + 1 retry,100,wants 300 of 64 slots|Tight 80ms deadline only,31,20 of 64 slots at 5x spike|80ms deadline + 6-slot bulkhead,9,hard cap 6 slots|Breaker OPEN + 0.1ms local fallback,0,zero slots once tripped"}
 ::
 
 **Quick thought experiment** · Your API gateway enforces a **1,000 ms end-to-end SLA** on checkout. Checkout calls three services sequentially: Fraud Scorer (takes `650 ms` today due to load), Inventory Lock (`200 ms`), and Gift-Wrap Promo Banner (configured with a fixed `300 ms` timeout). Why is a fixed `300 ms` timeout on Gift-Wrap broken even though 300 ms sounds conservative, and what happens if the gateway disconnects at `1,000 ms`?

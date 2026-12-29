@@ -7,15 +7,22 @@ tags: ["distributed systems", "proposal", "leader", "voting majority", "applied 
 
 # Consensus and leader election
 
+💡 **In plain English**: Two separate things decide whether a distributed system survives failover: (1) **who wins** the vote (Raft majority + quorum placement across odd # of AZs), and (2) **who can still do damage after losing** (fencing tokens at the storage layer). A lease timer alone cannot stop a paused process — only a monotonic token validated *by the database itself* prevents a zombie leader from double-writing.
+
 At 03:14 AM, an asymmetric network glitch drops packets between Availability Zone A and Availability Zones B and C. Inside AZ-A sits the active **Leader** of your distributed payout scheduler, responsible for firing daily merchant bank wires. Nodes in AZ-B and AZ-C stop hearing heartbeats from the leader after 1,500 milliseconds, declare it dead, and elect a **New Leader** in AZ-B.
 
-Meanwhile, the old leader in AZ-A never actually crashed! Worse, at `03:13:59.800`—just before its lease expired—the JVM on the old leader entered a 4-second Stop-The-World Garbage Collection pause right after checking `if (this.isLeader == true)` and right before executing `UPDATE payouts` and calling the wire rail. When that GC pause finishes at `03:14:03.800`, **both the resumed old leader and the newly elected leader believe they own the singleton payout job**—and both fire `$2.4M` of merchant wires simultaneously.
+Meanwhile, the old leader in AZ-A never actually crashed! Worse, at `03:13:59.800`—just before its lease expired—the JVM on the old leader entered a 4-second Stop-The-World Garbage Collection pause right after checking `if (this.isLeader == true)` and right before executing `UPDATE payouts` and calling the wire rail.
+
+When that GC pause finishes at `03:14:03.800`, **both the resumed old leader and the newly elected leader believe they own the singleton payout job**—and both fire `$2.4M` of merchant wires simultaneously.
 
 This classic catastrophe—**split-brain**—is why Principal Architects obey two ironclad laws of distributed coordination:
 1. **Never write custom leader election over heartbeats or async databases**; delegate authority to a proven quorum-consensus state machine (**Raft** or **Multi-Paxos** via **etcd**, **ZooKeeper**, or **Consul**) where overlapping majorities ($\lfloor \frac{N}{2} \rfloor + 1$) mathematically prevent two leaders from winning election in the same term.
 2. **A lease timer alone cannot stop a paused process**; every leader election or lock acquisition must issue a strictly monotonically increasing **fencing token** (`term` / `mod_revision`) that downstream databases and storage servers validate atomically on every write, rejecting any stale leader whose token has been superseded.
 
 ::request-flow{notes="Propose one scheduling decision.|Coordinate the current term and order of entries.|Require overlapping majorities to preserve earlier decisions.|Apply committed entries in order and fence stale workers." actions="Submit,Replicate,Apply,Wait" fork="2" branch="Minority" reason="Wait for quorum" steps="Proposal/Leader/Voting majority/Applied log"}
+::
+
+::scale-bars{title="Voters needed for quorum as a share of N" bars="3 voters. 67. quorum = 2. tolerates 1 failed AZ|4 voters. 75. quorum = 3. still tolerates only 1 node|5 voters. 60. quorum = 3. tolerates 2 failed nodes"}
 ::
 
 **Quick thought experiment** · Your team runs a 3-node **etcd** consensus cluster (1 node per Availability Zone across 3 AZs). An operations engineer proposes adding **1 extra voting node** in AZ-A to create a **4-node cluster** *"for 33% more capacity and higher availability."* Does moving from 3 voting nodes to 4 voting nodes improve fault tolerance or availability?

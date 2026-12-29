@@ -7,6 +7,8 @@ tags: ["foundations", "attempt", "result", "good event count", "budget"]
 
 # Availability budgets
 
+💡 **In plain English**: “Five nines” doesn't mean “we want to be reliable.” It's a strict arithmetic contract: if you promise four nines (99.99%) on 20 million monthly requests, you're allowed to fail exactly 2,000 requests per month — that's a single 40-second outage at 50 RPS. Error budgets are how you turn a reliability buzzword into a real release gate.
+
 During an annual planning meeting, an executive writes **"Platform Reliability Target: 99.999% (Five Nines)"** on the slide deck—for a product running inside a single cloud region, deploying uncanaried releases twice a day, relying on manual DBA pager intervention for database failovers, and calling three synchronous third-party APIs that each promise only `99.9%`.
 
 Two weeks later, two incidents occur:
@@ -32,6 +34,8 @@ Under a **request-based SLI** (`good_requests ÷ eligible_requests ≥ 99.9%`), 
 
 ::request-flow{notes="Count one eligible operation under a documented rule.|Mark success only if the result meets the user promise.|Divide good events by all eligible events in the same window.|Subtract observed failures from the allowed failure count." actions="Observe,Count,Compare,Fail" fork="2" branch="Failed events" reason="Count failures separately" steps="Attempt/Result/Good event count/Budget"}
 ::
+
+::mask-matrix{title="Downtime budget per month by availability target" columns="99.9, 99.99, 99.999" rows="Allowed downtime,warn;43.2 min,good;4.3 min,good;25.9 s"}
 
 ## Production Topology & Component Wiring
 

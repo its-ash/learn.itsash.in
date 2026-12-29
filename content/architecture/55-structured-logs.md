@@ -16,6 +16,9 @@ A Principal Architect designs logging not as human prose printed to a console, b
 ::request-flow{notes="Keep one operation ID across retries.|Record a separate attempt ID with the stage and outcome.|Remove sensitive fields before centralized storage.|Group by operation before counting distinct purchases." actions="Capture,Send,Search,Audit" fork="2" branch="Audit stream" reason="Keep accountability events" steps="Request ID/Event fields/Log pipeline/Query"}
 ::
 
+::mask-matrix{title="Where one canonical wide event lands after the redesign" columns="Retention, Sampling, Legal grade" rows="Operational search index,good;14-30d hot,warn;fast 200 OK polls sampled at 10-20%,good;great for the 2-second rebuild|Immutable WORM audit stream,good;1-7 yr on S3,good;never sampled never dropped,good;SOC 2 PCI-DSS HIPAA grade"}
+::
+
 > **Quick Prediction**: Searching your structured logs for `user_id = "usr_449" AND event = "checkout.succeeded"` returns **two** distinct JSON log records spaced 4 seconds apart, both showing `http_status: 200` and `amount_cents: 1450000`. Does that prove two orders were created and charged?
 >
 > <details>

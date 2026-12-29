@@ -25,6 +25,9 @@ In a **flat (single-tier) CDN topology**, all 330 edge PoPs operate as independe
 ::request-flow{notes="Request a public asset with its correct representation key.|Serve a fresh local copy or contact a parent cache.|Combine matching regional misses into fewer upstream requests.|Monitor the residual traffic during simultaneous expiration." actions="Request,Miss,Miss,Hit" fork="2" branch="Edge hit" reason="Bypass upper tiers" steps="Viewer/Local edge/Upper tier/Origin"}
 ::
 
+::scale-bars{title="Origin-bound share of the 400-Gbps viewer demand" bars="Flat CDN origin egress,12,48 Gbps,24000 origin RPS|Two-tier origin egress,1.8,7.2 Gbps,6.7x origin offload|After 80pct 304 revalidations,0.36,1.44 Gbps,another 5x offload|Flat 60-MB release spike,18,72 Gbps,7.2x over a 10-Gbps NIC|Tiered 60-MB release spike,0.06,240 Mbps,1 coalesced Upper-Tier fetch"}
+::
+
 ## Production Topology & Component Wiring
 
 A battle-tested global edge & origin-shield pipeline wires **four layers of key normalization, fan-in concentration, and asynchronous revalidation**:

@@ -7,6 +7,8 @@ tags: ["observability", "trace context", "parent span", "child calls", "timeline
 
 # Distributed tracing
 
+💡 **In plain English**: A trace is a tree of spans identified by a trace ID that propagates through W3C `traceparent` HTTP headers. Each span carries a start, duration, attributes tied to its service, and timing that reveals queue wait vs. actual execution. When latency spikes, tracing names the offending hop instantly. Sample 1–10% (or tail-sample for slow/error requests) and ship to Jaeger / Tempo / Honeycomb.
+
 Imagine a customer waiting 1.8 seconds for an e-commerce product page to load.
 When you look at individual service metrics, the catalog API claims a p99 of 45 ms, the pricing engine reports 90 ms, inventory reports 140 ms, and recommendations report 60 ms.
 Every single team looks at their Grafana dashboard and declares innocence—yet the customer is still staring at a loading spinner.
@@ -19,6 +21,9 @@ A trace binds every synchronous RPC, asynchronous message, cache lookup, and con
 Instead of guessing which microservice is slow, tracing reveals the **critical path**: the exact sequential chain of execution and waiting where shaving 50 ms actually reduces the user's wall-clock latency by 50 ms.
 
 ::request-flow{notes="Propagate trace identity across the first boundary.|Record the entire parent operation’s elapsed time.|Measure downstream spans and which ones overlap.|Follow the longest dependent path to find the critical delay." actions="Link,Invoke,Merge,Invoke,Merge" fork="2" branch="Parallel call" reason="Compare overlapping spans" steps="Trace context/Parent span/Child calls/Timeline"}
+::
+
+::mask-matrix{title="Reading one 1.8 s page load three ways" columns="Service p99 dashboards, Naive span sum, Trace waterfall" rows="Who is slow,good;every team declares innocence,bad;3.4 s crammed into a 1.8 s window,good;the true critical path|Parallel or sequential,bad;no way to tell,bad;five calls conflated,good;overlaps made visible|Where to optimize,bad;local p99 misleads,bad;no causal chain,good;140 ms inventory holds the join"}
 ::
 
 ### Quick Thought Experiment

@@ -7,6 +7,8 @@ tags: ["bert", "gpt", "t5", "encoder", "decoder", "prefix-lm", "mlm", "attention
 
 # 23 — Encoder, Decoder, and Encoder-Decoder Families
 
+💡 **In plain English**: Every transformer family is the same stack of attention + FFN + residual blocks; what differs is (1) the attention *mask* (all-ones for encoders, causal for decoders, both for enc-dec, prefix-hybrid for prefix LMs) and (2) the pretraining *objective* (MLM for encoders, CLM for decoders, span corruption for enc-dec). Decoder-only GPT won because 100% of parameters are active on every token and KV caches reuse across turns.
+
 You take a causal GPT Transformer block from [Chapter 16 — GPT from Scratch](/llm/16-gpt-from-scratch) and adapt it for a sequence-rewriting experiment. Within 400 steps, training loss plummets to `0.03`—ten times faster than any run you have ever seen! You deploy the checkpoint, type a prompt, and the model outputs incoherent repeating fragments. What happened? During a refactor, a boolean mask flag inverted, disabling the causal upper-triangle block. During teacher-forced training, token $t$ simply peered one step into the future at token $t+1$ and copied the answer directly. At serve time, future tokens do not exist yet, so the model collapsed.
 
 Conversely, another engineer takes a ModernBERT bidirectional embedding backbone, leaves a causal mask turned on "just to be consistent with our LLM stack," and wonders why retrieval recall drops by 18 points—because every word was blinded to the entire second half of its sentence!

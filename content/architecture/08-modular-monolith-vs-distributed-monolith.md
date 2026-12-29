@@ -7,6 +7,8 @@ tags: ["architecture patterns", "checkout", "inventory interface", "inventory mo
 
 # Modular monolith vs distributed monolith
 
+💡 **In plain English**: A distributed monolith has microservice-looking deployments but microsecond-scale synchronous RPC chains — so you pay the network tax for zero decoupling. A modular monolith keeps tight in-process calls but enforces hard module boundaries through build rules and DB permissions — extracting a service later is a config flip instead of a rewrite.
+
 Picture an analytics engineer who needs real-time stock numbers for an executive report—and takes a shortcut by writing SQL inside Reporting that joins `inventory.stock_items` directly with `checkout.orders`, plus an internal admin button that mutates `stock_items.available_qty` directly. Six months later, the Inventory team splits stock by warehouse zone and renames `available_qty`. Checkout crashes in production, executive revenue dashboards double-count every multi-warehouse SKU, and three teams spend 48 hours rolling back deployments together.
 
 ### The mental model: boundaries before network

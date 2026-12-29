@@ -7,6 +7,8 @@ tags: ["security and isolation", "identity provider", "verified subject", "polic
 
 # Authentication vs authorization
 
+💡 **In plain English**: **Authentication** proves *who you are* (password, OTP, JWT signature). **Authorization** proves *what you're allowed to do* (RBAC roles, row-level ACLs, tenant isolation). Every API call re-checks both; the authn token only proves identity at time-of-issue, not current permissions. Verify authz fresh on every privileged request.
+
 Picture a multi-tenant B2B project management SaaS.
 Alice signs in legitimately with her corporate passkey, receives a valid cryptographic session token as an `editor` in `Acme Corp`, and opens `GET /api/v2/projects/84920`.
 Curiosity strikes: she edits one digit in the URL to `GET /api/v2/projects/84921`—a confidential M&A board belonging to `Globex Inc`.
@@ -18,6 +20,9 @@ A Principal Architect enforces an unbreakable boundary between **Authentication 
 Authentication happens at the perimeter and yields an immutable verified subject; authorization happens **at every single resource boundary, GraphQL resolver, and database transaction**, and must be re-verified whenever asynchronous background workers execute hours later.
 
 ::request-flow{notes="Validate sign-in using the configured identity provider.|Carry verified identity separately from client input.|Check action, ownership and tenant membership.|Serve only the permitted record or deny access." actions="Verify,Check,Allow,Deny" fork="3" branch="Access denied" reason="Permission missing" steps="Identity provider/Verified subject/Policy/Resource"}
+::
+
+::mask-matrix{title="Identity and access checks by caller shape" columns="Browser BFF, External partner, Internal workload, Background worker" rows="Proof of identity,good;0.4 ms cookie resolve,good;EdDSA exp 5-15 min,good;mTLS SVID 1h TTL,good;re-check on execute|Client header trust,bad;stripped at ingress,bad;stripped at ingress,bad;SPIFFE identity only,bad;stripped at ingress|Object-level check,bad;delegated to domain,bad;delegated to domain,bad;OPA eval 0.3 ms,good;SpiceDB recheck"}
 ::
 
 ### Quick Thought Experiment

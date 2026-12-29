@@ -9,7 +9,11 @@ tags: ["case studies", "cart action", "coordinator", "replica versions", "reconc
 
 During Prime Day peak traffic, a top-of-rack switch failure isolates one availability zone while a shopper adds noise-canceling headphones on their laptop and simultaneously removes a phone case on their mobile app over cellular 5G. If your shopping cart sits behind a traditional single-primary relational database or a strict synchronous consensus store (Raft/Paxos) whose write quorum is temporarily unreachable from the web tier, the "Add to Cart" button spins for 5 seconds and returns `503 Service Unavailable`. At retail scale, **blocking a customer from putting items into a cart directly destroys conversion and millions of dollars in revenue**.
 
-[Amazon's landmark 2007 Dynamo paper](https://www.cs.princeton.edu/courses/archive/fall15/cos518/papers/dynamo.pdf) inverted traditional database priorities for high-value edge state: build an **"always-writable" (`AP`) key-value store** that *never* rejects a customer's cart mutation — even across server crashes, rack partitions, or AZ link flaps. Instead of forcing every write to serialize through a single lock-holding primary before acknowledging the shopper, Dynamo accepts writes on *any* reachable storage node (using sloppy quorums and hinted handoff), attaches causal lineage metadata (**version vectors / dotted version vectors**) to every mutation, and shifts conflict resolution to **deterministic read-time semantic reconciliation** (or Conflict-Free Replicated Data Types, CRDTs) before handing the converged cart to a separate, strongly consistent inventory authority at checkout.
+### Always-Writable Intent Store
+
+[Amazon's landmark 2007 Dynamo paper](https://www.cs.princeton.edu/courses/archive/fall15/cos518/papers/dynamo.pdf) inverted traditional database priorities for high-value edge state: build an **"always-writable" (`AP`) key-value store** that *never* rejects a customer's cart mutation — even across server crashes, rack partitions, or AZ link flaps.
+
+Instead of forcing every write to serialize through a single lock-holding primary before acknowledging the shopper, Dynamo accepts writes on *any* reachable storage node (using sloppy quorums and hinted handoff), attaches causal lineage metadata (**version vectors / dotted version vectors**) to every mutation, and shifts conflict resolution to **deterministic read-time semantic reconciliation** (or Conflict-Free Replicated Data Types, CRDTs) before handing the converged cart to a separate, strongly consistent inventory authority at checkout.
 
 > **Quick Thought Experiment**: Suppose a shopper's cart holds `1` coffee grinder. While riding through a subway tunnel with intermittent offline sync, they tap `+1` on their phone (`1 → 2`) and their partner at home also taps `+1` on an iPad (`1 → 2`). When both replicas reconcile, should the converged cart show **`2`** grinders or **`3`** grinders? And does cart convergence guarantee they actually get to buy 3 grinders?
 >
@@ -22,6 +26,9 @@ During Prime Day peak traffic, a top-of-rack switch failure isolates one availab
 > </details>
 
 ::request-flow{notes="Record an addition as an operation with its own identity.|Accept a change under the chosen availability policy.|Keep concurrent changes distinguishable until they can merge.|Apply independent additions once and preserve explicit removals." actions="Write,Copy,Merge,Write,Merge" fork="2" branch="Other region" reason="Accept a concurrent edit" steps="Cart action/Coordinator/Replica versions/Reconciliation"}
+::
+
+::scale-bars{title="Dynamo cart quorum at a glance" bars="Write-ack quorum,67,2 of 3 replicas in 6 ms|Read-overlap check,67,2 of 3 replicas (R + W > N)|Sloppy quorum under partition,100,2 healthy fallback disks per write|Cart writes turned away,0,never reject the operation"}
 ::
 
 ## Production Topology & Component Wiring

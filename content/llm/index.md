@@ -25,6 +25,9 @@ By the end of this curriculum, you will not view an LLM as a mysterious black bo
 
 Start by exploring how a single sequence flows through a causal decoder. The embedding table converts each integer token ID into a dense vector of width *d*. Each transformer block mixes information across earlier positions (attention) and transforms features per token (feed-forward network). Finally, the unembedding projection produces one raw score (logit) for every entry in the vocabulary.
 
+::residual-diagram{title="Pipeline of one causal decoder forward pass" layers="Token IDs|T integers|B × T;Embed|Lookup row E[id]|B × T × d;Block 1…L|Attention + FFN add|shape unchanged;Final RMSNorm|Unit RMS for logits|B × T × d;LM Head|Unembedding dot product|B × T × V;Logits|One score per vocab token|B × T × V"}
+::
+
 ::model-lab
 ::
 

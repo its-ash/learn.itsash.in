@@ -7,15 +7,24 @@ tags: ["positional-encoding", "rope", "alibi", "sinusoidal", "extrapolation"]
 
 # 12 — Positional Encodings
 
+💡 **In plain English**: Pure attention is a bag of tokens with no order — shuffle the sentence and the math is identical. You have to inject position somehow. Modern LLMs stopped *adding* position vectors at Layer 0 (sinusoidal) and instead **rotate** Query and Key vectors inside every layer by an angle proportional to their position. When two rotated Q·K vectors meet, only their relative distance survives. That's RoPE — and it's why extending context to 128k means raising the RoPE base rather than training longer sequences.
+
 Here is one of the strangest truths in deep learning: **pure self-attention has zero concept of word order**.
 
-Think back to the math in [Attention from First Principles](/llm/09-attention-from-first-principles). Every score is a dot product `Q_i · K_j`, and every output is a weighted sum of Values. If you take the sentence *"The dog bit the vet"* and scramble the tokens into *"The vet bit the dog"* (without a causal mask), self-attention computes the **exact same set of dot products and the exact same weighted sums**. Even *with* a causal mask, any two earlier words inside your prefix—say, tokens 2 and 5 as viewed from token 20—remain completely interchangeable multisets! Without an explicit position signal, an LLM cannot tell who bit whom, which variable was assigned to which value, or whether a sentence happened ten words ago or ten thousand words ago.
+Think back to the math in [Attention from First Principles](/llm/09-attention-from-first-principles). Every score is a dot product `Q_i · K_j`, and every output is a weighted sum of Values.
+
+If you take the sentence *"The dog bit the vet"* and scramble the tokens into *"The vet bit the dog"* (without a causal mask), self-attention computes the **exact same set of dot products and the exact same weighted sums**. Even *with* a causal mask, any two earlier words inside your prefix—say, tokens 2 and 5 as viewed from token 20—remain completely interchangeable multisets!
+
+Without an explicit position signal, an LLM cannot tell who bit whom, which variable was assigned to which value, or whether a sentence happened ten words ago or ten thousand words ago.
 
 **Positional encoding** is how we stamp spatial order and relative distance onto tokens. Early Transformers simply added fixed or learned "seat number" vectors onto embeddings at Layer 0. Modern frontier LLMs (Llama, Qwen, DeepSeek, Gemma, Mistral) discarded additive seat numbers entirely in favor of **Rotary Position Embeddings (RoPE)**—rotating Query and Key vectors in 2D planes like a bank of multi-speed clock hands so every attention dot product naturally measures **exact relative distance (`m − n`)**.
 
 Even more importantly, your positional scheme determines **context extrapolation**: why a model pretrained on `4,096`-token chunks crashes into gibberish at token `4,200`, and how modern frequency scaling (**NTK-aware RoPE** and **YaRN**) stretches `8K` models smoothly out to **`128K–1M+` tokens**.
 
 ::request-flow{steps="Positions/Rotation angles/Rotated Q and K/Relative score" actions="Index,Rotate,Compare" notes="Assign each token an integer position ID (0, 1, 2...). During KV-cached decoding, continue counting from the current cached length.|Pair up feature coordinates (0 with 1, 2 with 3...) and assign fast geometric frequencies to early pairs and slow frequencies to late pairs.|Rotate each 2D coordinate pair of Query m by angle m*theta and Key n by angle n*theta. Value vectors stay completely unrotated!|When rotated Query m dots with rotated Key n, absolute offsets cancel out—leaving a score that depends purely on relative distance (m - n)."}
+::
+
+::mask-matrix{title="RoPE clock-hand wrap verdicts across a 64K window: Base 10K vs Base 500K" columns="Pair 0 word order, Pair 16 sentence links, Pair 32 section links, Pair 48 chapter scale, Pair 63 book anchor" rows="Base 10K (4K era),good;6.28-token wavelength,good;62.8-token wavelength,bad;628.3 tokens wraps 101 times,bad;6283 tokens wraps 10 times,bad;54568 tokens — dead backward past 27284|Base 500K (128K era),good;6.28 tokens — unchanged,good;166.9-token wavelength,good;4442.9 tokens wraps only 14 times,good;118214 tokens — monotonic ruler,good;2580155 tokens — 9 degrees across 64K"}
 ::
 
 ## Quick Thought Experiment

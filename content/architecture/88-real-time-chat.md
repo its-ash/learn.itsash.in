@@ -37,6 +37,9 @@ Never! If the client persists `resume_cursor = 12` immediately and the phone dro
 ::request-flow{notes="Generate a stable message ID before the first send.|Assign an ordered position and acknowledge durable acceptance.|Route copies to each subscribed device independently.|Advance only to the last contiguous sequence received." actions="Append,Deliver,Track,Deliver" fork="3" branch="Other device" reason="Track a separate cursor" steps="Sender/Conversation log/Fan-out/Device cursor"}
 ::
 
+::scale-bars{title="Gateway and channel headroom per node in Chapter 88" bars="Sockets per gateway node,100,at 50000-socket cap|Outbound socket queue,6.4,32 KB dual-priority cap|Redis EXPIRE load avoided,96,instead of 400000 cmds-s"}
+::
+
 ### Reference Architecture Walkthrough
 
 1. **Client Outbox & Stateful Edge Gateways**: Tapping **Send** writes the message to the device's local SQLite outbox with a deterministic `client_msg_id` (UUIDv7) before sending over a persistent TLS WebSocket (or HTTP/3 WebTransport) to a **Stateful Connection Gateway** (`GW-042`), which authenticates the device and routes the RPC to the **Conversation Sequencer** owning `hash(conversation_id)`.

@@ -23,6 +23,9 @@ By Little's Law (`Concurrency = Arrival Rate × Execution Duration`), healthy st
 ::request-flow{notes="Store the original document under an immutable key.|Enqueue the object version so repeat delivery is identifiable.|Limit concurrent conversions to fit downstream capacity.|Publish to a deterministic location so retries converge." actions="Notify,Invoke,Store,Fork" fork="2" branch="Preview job" reason="Generate a smaller version" steps="Object upload/Trigger/Function/Result"}
 ::
 
+::scale-bars{title="Little's Law at 1200 RPS: active microVMs" bars="Healthy 250 ms downstream,10,300 concurrent microVMs,flat user traffic|Downstream slows to 2.5 s,100,3000 microVMs demanded,vs a 1000-3000 quota"}
+::
+
 ## Production Topology & Component Wiring
 
 Never wire bursty storage or webhook triggers straight into unbounded serverless compute when relational databases or rate-limited APIs sit downstream. Insert an explicit shock-absorber queue and connection proxy:

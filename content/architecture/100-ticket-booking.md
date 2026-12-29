@@ -37,6 +37,9 @@ No — relying on a background cleanup loop for correctness creates ghost sellou
 ::request-flow{notes="Read current availability without promising the seat.|Claim the seat conditionally with a unique hold generation.|Handle delayed confirmations against the recorded generation.|Issue one ticket per event and seat under a unique constraint." actions="Hold,Pay,Issue,Expire" fork="2" branch="Hold expired" reason="Allow a new buyer" steps="Seat selection/Expiring hold/Payment result/Ticket"}
 ::
 
+::scale-bars{title="Load shed from edge to origin" bars="Purchase attempts at open,100,200000 buyers at 10:00|Admitted to checkout zone,1,2500 per second|Concurrent shoppers on seat map,13,25000 active cap|Origin Redis map reads,0,500000 RPS collapses to 1"}
+::
+
 Absorb the 200,000-user spike at the CDN/Edge with a cryptographically signed **Virtual Waiting Room** that admits buyers into the checkout zone at a controlled, sustainable throughput (e.g., 2,500 buyers/s). Make **Primary PostgreSQL** (fronted by PgBouncer) the single source of truth for seat transitions using a monotonically increasing **`hold_generation` fencing token** and inline `hold_expires_at < NOW()` conditional updates — never relying on Redis TTLs or background cleanup daemons for correctness. Never call Stripe inside an open DB transaction; verify `(hold_owner_id, hold_generation)` upon payment callback and issue a rapid automatic refund if a late webhook loses the race after expiry.
 
 ### Concrete Request & Confirmation Wiring Summary

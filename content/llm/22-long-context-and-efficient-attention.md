@@ -7,6 +7,8 @@ tags: ["long-context", "attention", "flash-attention", "sliding-window", "rope",
 
 # 22 — Long Context and Efficient Attention
 
+💡 **In plain English**: Doubling sequence length taxes four things at once — (1) attention compute becomes quadratic, (2) KV cache grows linearly, (3) RoPE angles wrap into unseen territory, (4) mid-context attention gets diluted. FlashAttention only fixes (1) memory — never (2), (3), or (4). The rest needs GQA/MLA, sliding-window layers, Yarn/ABF scaling, and multi-hop eval suites.
+
 You have pretrained a base LLM at a 4,096-token context window. Product asks for 128,000 tokens so users can paste entire codebases and legal contracts. You change a single configuration integer from 4,096 to 131,072 and launch a run. Within seconds, the first step crashes with an out-of-memory error on attention scores. You turn on FlashAttention, fit the step into memory, and watch prompt processing slow to a crawl while KV-cache memory chokes concurrent users at serve time. Worse, when you test retrieval on a 64,000-token document, the model finds facts at the very top and very bottom of the prompt, yet completely misses facts buried in the middle.
 
 In the "Build an LLM" journey, extending context is never a single knob. Every doubling of sequence length taxes **four distinct budgets simultaneously**—and each one fails in a different place:
@@ -21,6 +23,9 @@ In the "Build an LLM" journey, extending context is never a single knob. Every d
 A Staff LLM Architect designs for all four together—or refuses to claim the length on the model card.
 
 ::request-flow{steps="128k Token Sequence/SRAM Query-Key Tiles/Online Softmax Rescaling/Linear KV Cache & Output" actions="Tile into SRAM,Stream & Rescale,Store Past Keys/Values" notes="Dense attention compares every token to every earlier token: doubling sequence length quadruples total query-key comparisons.|FlashAttention loads small blocks of Q, K, and V into fast on-chip SRAM so the massive T×T score matrix is never written to GPU HBM.|Each tile updates a running maximum and denominator sum, rescaling prior partial outputs cleanly without a second pass over keys.|Attention output writes back to HBM in O(T) memory, while inference still pays linear KV-cache storage for every retained past token."}
+::
+
+::scale-bars{title="Causal attention share of per-layer compute vs sequence length (8B-class layer)" bars="T = 2048,5.5,dense MLP and projections dominate|T = 8192,18.8,still MLP-heavy - attention rising|T = 32768,48.1,crossover point near 35k tokens|T = 131072,78.7,quadratic attention dominates|T = 524288,93.7,TTFT becomes tens of seconds"}
 ::
 
 ## Quick Thought Experiment

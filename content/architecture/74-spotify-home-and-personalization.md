@@ -27,6 +27,9 @@ Why do naive personalization architectures collapse here?
 ::request-flow{notes="Record listening events once, including offline plays.|Generate reusable candidate lists ahead of time.|Use fresh context to reorder the candidates.|Measure starts and skips alongside position and exposure." actions="Generate,Score,Display,Blend,Display" fork="2" branch="Recent plays" reason="Blend current interests" steps="Listening history/Candidate shelves/Ranking/Home screen"}
 ::
 
+::mask-matrix{title="Blast radius of each personalization failure" columns="Ranker fleet, Entity hydration, Batch backfill, Audio playback" rows="Ranker crash during commute rush,bad;40ms deadline trips with 0 retries,warn;serves pre-scored candidate order,idle,good;Play never touches the ML fleet|200k-RPS midnight drop on 12 hot keys,idle,bad;L2-only Redis spikes to 2M ops per sec,idle,idle|Unthrottled 08:00 batch backfill,idle,idle,bad;blows the 30-pct IOPS ceiling,idle|Hydrated metadata inside candidate rows,idle,bad;15 KB balloons to 500 KB,idle,idle"}
+::
+
 ## Production Topology & Component Wiring
 
 A planet-scale personalized Home architecture isolates **offline-resilient telemetry**, **asynchronous candidate shelf generation**, **sub-50ms contextual ranking + shared metadata hydration**, and **zero-dependency audio playback**:

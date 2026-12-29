@@ -7,6 +7,8 @@ tags: ["embeddings", "cosine", "anisotropy", "rare-tokens", "tied-embeddings"]
 
 # 06 — Embeddings and Representation Geometry
 
+💡 **In plain English**: An embedding table is a V × d grid where each token ID is just a row address. Lookup ≠ arithmetic — ID 842 is an address, not a magnitude. Two ways to compare vectors: dot product (alignment + magnitude) for attention and output logits, cosine (alignment only, ignores length) for retrieval. Tied / untied embeddings and the rare-token glitch problem determine the geometric health of your model.
+
 In [05 — Language Modeling, N-grams, and Perplexity](/llm/05-language-modeling-and-ngrams), count tables hit a fatal wall: treating `"cat"` (ID `4102`) and `"kitten"` (ID `19844`) as unrelated integer slots meant nothing learned about `"cat"` ever transferred to `"kitten"`.
 
 An **embedding table** is the bridge that rescues language modeling from combinatorial sparsity. It serves as the **front door** (and, via output projection, the **back door**) of every LLM ever built. When a token ID enters an LLM, it does not undergo integer arithmetic — ID `4103` is not "one unit bigger" than ID `4102`. Instead, the integer ID acts strictly as a row address into a giant learned matrix `E` of size `V × d_model`, pulling out a dense list of `d_model` continuous numbers (for instance, `4,096` BF16 values in an 8B-class LLM).
@@ -14,6 +16,9 @@ An **embedding table** is the bridge that rescues language modeling from combina
 A newcomer pictures embeddings as static dictionary definitions (`king - man + woman = queen`). A Staff LLM Architect pictures embeddings through **high-dimensional geometry, memory footprint, and gradient economics**: why embedding tables consume billions of parameters as vocabularies scale to `128k–256k`, why Transformer representations collapse into narrow **anisotropic cones**, when to **tie** input and output matrices, and why undertrained rare tokens create catastrophic **"glitch tokens"** in production.
 
 ::request-flow{steps="Discrete Token ID/Embedding Row Gather/High-Dim Vector Space/Unembedding Logits" actions="Lookup,Transform,Score" notes="Token ID 842 is purely an address, never a magnitude. Adjacent IDs 842 and 843 may represent totally unrelated subwords.|Fetch row 842 directly from the V x d_model table in O(1) memory reads without constructing a 128,000-wide one-hot vector.|Contextual layers rotate and shift this initial vector inside d_model space where angles and norms encode shared syntax and meaning.|At the exit, dot-product the final hidden vector against all V output rows to score every candidate next token simultaneously."}
+::
+
+::scale-bars{title="Embedding + LM head share of total parameters. Lower is leaner" bars="1B Edge untied,35.1,525.3M (2x vs tied)|1B Edge tied,21.3,262.7M|8B Workhorse untied,13.1,1050.7M of 8.03B|70B Frontier untied,3.0,2101.3M of 70.6B"}
 ::
 
 ## Quick Thought Experiment

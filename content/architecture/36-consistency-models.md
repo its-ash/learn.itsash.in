@@ -7,13 +7,22 @@ tags: ["distributed systems", "writer", "commit position", "replica", "reader"]
 
 # Consistency models
 
+💡 **In plain English**: Five consistency levels in order of strength: (1) *linearizable* (read reflects all prior writes everywhere), (2) *causal + read-your-writes* (you see your own edits), (3) *monotonic reads* (you never see an older state than one you already saw), (4) *bounded staleness* (never more than ΔT behind), (5) *eventual* (converges eventually). Pick the cheapest one that satisfies the product promise.
+
 Imagine a user changing their account privacy setting from **Public** to **Private**, clicking Save, and immediately seeing the page reload with **Public** still displayed—or worse, having a stranger's search query hit another server two seconds later and expose a private post the author just locked down.
 
-Every time you replicate data across more than one machine—whether for read scaling across PostgreSQL replicas, multi-AZ high availability, or cross-region low latency—the speed of light and serialization queues force an inescapable trade-off. If every read and write must coordinate across a global quorum before replying, your user waits 80–250 milliseconds on cross-ocean fiber and loses availability during network partitions. If writes return as soon as one primary commits while replicas catch up asynchronously, reads are blazingly fast (1–3 milliseconds locally), **but different servers temporarily tell different truths about the present**.
+### The two-horn replication trade-off
+
+Every time you replicate data across more than one machine—whether for read scaling across PostgreSQL replicas, multi-AZ high availability, or cross-region low latency—the speed of light and serialization queues force an inescapable trade-off.
+
+If every read and write must coordinate across a global quorum before replying, your user waits 80–250 milliseconds on cross-ocean fiber and loses availability during network partitions. If writes return as soon as one primary commits while replicas catch up asynchronously, reads are blazingly fast (1–3 milliseconds locally), **but different servers temporarily tell different truths about the present**.
 
 A Principal Architect never treats "consistency" as a single database-wide checkbox. Instead, you **assign the exact consistency model per operation** based on what your product contract promises the human on the other side: **linearizability** for security revocations, wallet debits, and scarce locks; **causal / read-your-writes + monotonic reads** for an author's own session; and **bounded eventual consistency** for high-fanout public feeds and directories.
 
 ::request-flow{notes="Commit the user’s profile edit.|Return a revision describing the minimum acceptable state.|Check applied progress against the requested revision.|Route elsewhere if this copy is still too old." actions="Commit,Replay,Query,Read" fork="2" branch="Primary read" reason="Avoid replica delay" steps="Writer/Commit position/Replica/Reader"}
+::
+
+::mask-matrix{title="Who is allowed to see what. by read path" columns="Ungated replica read. X-Min-LSN gate. Quorum primary" rows="Debit wallet or revoke key. warn;stale replica can approve a spent card. good;primary fallback. good;never routed here|Author edits own profile. warn;Maya hit Replica B stuck at LSN 0-16B1000. good;block stale and fall back. good;1-3 ms and still correct|Search hits the locked profile. warn;2 s later a stranger sees Private data. good;token check before render. good;fine for public data|Public feed pages. good;1-3 ms local replicas. good;unnecessary overhead. good;fine without checks"}
 ::
 
 **Quick thought experiment** · User Maya updates her display bio (`Write 1` commits on the Primary at WAL LSN `0/16B3748`). Her browser reloads `GET /profile` (routed to `Replica A`, which has already replayed `0/16B3748`), so she sees her new bio! Three seconds later she refreshes again, and the load balancer routes `GET /profile` to `Replica B`, which is delayed behind a heavy reporting query at LSN `0/16B1000`. What user-visible bug occurs, and which specific consistency guarantee was violated?

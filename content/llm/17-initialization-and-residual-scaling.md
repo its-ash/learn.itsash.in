@@ -7,6 +7,8 @@ tags: ["initialization", "xavier", "kaiming", "residual-scaling", "mup", "gpt"]
 
 # 17 — Initialization and Residual Scaling
 
+💡 **In plain English**: Before your first GPU-hour on a deep LLM, initialization decides whether you start in a trainable landscape or a dead one. Two scales matter: **width scaling** (`1/√fan_in` keeps single-layer dot products unit-variance) and **depth scaling** (`1/√(2L)` on residual exits keeps the residual stream bounded across any depth). Then four step-0 checks (loss ≈ ln(V), logit std ≤ 2, smooth RMS across layers, block-1/block-L gradient ratio within 3×) catch 90% of init bugs before you spend a dollar.
+
 Imagine building the exact GPT blueprint from [16 — GPT from Scratch](/llm/16-gpt-from-scratch) at 4 layers, verifying every tensor shape, watching it train smoothly on your workstation, and then changing a single config number — `n_layer: 4 → 64` — to launch your flagship pretraining run on 256 GPUs.
 
 You hit launch. At **Step 0** — before the optimizer has taken a single update — initial loss prints `34.8` instead of the expected $\ln(128,256) = 11.76$. Softmax probabilities on random untrained words are already `0.999999` on random garbage tokens and `0.000000` everywhere else. On the first backward pass, gradient norms spike into the tens of thousands, gradient clipping slams on the brakes at step 1, and in FP16/FP8 kernels, activations overflow directly into `NaN`.
@@ -16,6 +18,9 @@ Nothing in your architecture diagram changed. Your data pipeline is clean. **Wha
 In the "Build an LLM" sequence, initialization sits right at the handoff between architecture design (Chapter 16) and optimizer dynamics ([18 — Optimizers, Schedules, and Dynamics](/llm/18-optimizers-schedules-and-dynamics)). Initialization only runs **once** at `step = 0`, yet it determines whether your 64-layer transformer starts inside a smooth, trainable gradient landscape or begins saturated, blind, and numerically unstable.
 
 ::request-flow{steps="Step-0 Random Weights/64+ Residual Branch Adds/Final Norm & LM Head/Step-0 Loss & Grad Norm" actions="Draw Fan-In Scale,Scale Writes by 1/√(2L),Audit Step-0 Health" notes="Sample projection matrices with zero mean and controlled standard deviation so single-layer dot products neither vanish nor explode with width C.|Shrink every matrix that writes directly onto the residual conveyor belt by 1/√(2L) so cumulative stream variance stays bounded across L blocks.|Keep RMSNorm/LayerNorm gains at 1.0 and audit output head logit spread so initial softmax stays nearly uniform rather than one-hot saturated.|Verify step-0 loss lands right on ln(V) and early/late layer gradient norms stay balanced before burning a single hour of GPU cluster budget."}
+::
+
+::scale-bars{title="Step-0 residual stream after 50 layers: unscaled vs 1-sqrt-2L branch writes" bars="Naive unscaled branch write,100,Var 1.0 per add: 100 adds by Layer 50 push stream Var to 101 and RMS to 10.05|Residual exits scaled by 1-sqrt-2L,1,Var 0.01 per add: stream settles near Var 2.0 and RMS 1.41 at any depth"}
 ::
 
 ## Quick Thought Experiment

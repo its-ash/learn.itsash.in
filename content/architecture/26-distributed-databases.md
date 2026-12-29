@@ -9,9 +9,16 @@ tags: ["database architecture", "client", "leader", "voting replicas", "commit"]
 
 Imagine building a global identity and billing ledger serving users in New York, Frankfurt, and Tokyo. Product writes two seemingly innocent requirements on the whiteboard: *"Every username and enterprise wallet balance must be strictly consistent globally—zero duplicate usernames, zero double-spends even if an entire cloud region goes dark—and every write must complete in under 15 milliseconds from anywhere on Earth."*
 
-A beginner nods and promises both, assuming a modern NewSQL distributed database like Google Cloud Spanner, CockroachDB, or YugabyteDB magically erases network geography. A Principal Architect immediately pushes back with **the speed of light in fiber-optic glass**: light travels through glass at roughly `200,000 km/s` (`~100 ms` round-trip between US-East and Tokyo, `~75 ms` between US-East and Frankfurt after routing overhead). No consensus algorithm—not Raft, not Multi-Paxos—can commit a globally survive-region-loss linearizable write faster than the round-trip time from the range leader to its nearest remote voting majority! Mastering distributed databases means pricing **cross-region Raft/Paxos quorum RTT**, **clock uncertainty (`TrueTime` vs Hybrid Logical Clocks)**, and **geo-partitioned leaseholder placement** directly into your latency budget.
+### Light in fiber prices every write
+
+A beginner nods and promises both, assuming a modern NewSQL distributed database like Google Cloud Spanner, CockroachDB, or YugabyteDB magically erases network geography.
+
+A Principal Architect immediately pushes back with **the speed of light in fiber-optic glass**: light travels through glass at roughly `200,000 km/s` (`~100 ms` round-trip between US-East and Tokyo, `~75 ms` between US-East and Frankfurt after routing overhead). No consensus algorithm—not Raft, not Multi-Paxos—can commit a globally survive-region-loss linearizable write faster than the round-trip time from the range leader to its nearest remote voting majority! Mastering distributed databases means pricing **cross-region Raft/Paxos quorum RTT**, **clock uncertainty (`TrueTime` vs Hybrid Logical Clocks)**, and **geo-partitioned leaseholder placement** directly into your latency budget.
 
 ::request-flow{notes="Submit a unique username claim.|Order competing requests through the responsible leader.|Collect enough durable votes for the selected protocol.|Only acknowledge once the required agreement holds." actions="Submit,Replicate,Confirm,Isolate" fork="2" branch="Minority node" reason="Cannot commit alone" steps="Client/Leader/Voting replicas/Commit"}
+::
+
+::mask-matrix{title="Where each username write pays its quorum bill" columns="Write placed in the user home region, Write submitted to a leader on another continent" rows="REGIONAL BY ROW voter group,good;1.2 ms cross-AZ quorum in home AZs,warn;3-5 ms unless the home region drops|Nearest remote voter,good;16-22 ms via a regional 5-voter corridor,bad;Dublin pays 100 ms to reach the leader|Naive 3-continent commit,bad;84 ms even for the leader region,bad;166-232 ms from EU and Tokyo|Interactive 4-round-trip session,good;1.2 ms hops stay inside home AZs,bad;674 ms from Tokyo to a US-East coordinator"}
 ::
 
 <details>

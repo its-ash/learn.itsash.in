@@ -7,11 +7,20 @@ tags: ["database architecture", "read version", "validate", "conditional write",
 
 # Optimistic vs pessimistic locking
 
-Picture two very different race conditions happening on the exact same Tuesday morning. First, in your internal CRM, Support Agent Alice and Support Agent Bob both open Customer Ticket `#4819` (`version = 7`) at 9:00 AM. Alice spends four minutes typing a detailed refund note and clicks Save; ten seconds later, Bob changes a single priority dropdown and clicks Save—silently wiping out Alice's entire four-minute paragraph because his browser submitted the stale `version = 7` snapshot! Second, at 10:00 AM, Taylor Swift concert tickets drop: **25,000 fans click "Buy Seat A-12" within the same 200-millisecond window**, and an application using naive read-check-write logic without row locks sells Seat `A-12` to **14 different credit cards** simultaneously!
+💡 **In plain English**: Pessimistic = grab the row lock first (`SELECT ... FOR UPDATE`); safe but throttles concurrency to one writer at a time. Optimistic = read with a version, compute, then `UPDATE ... WHERE version = $expected`; fast under low contention, but under 500 concurrent calls all reading version=N, you get ~125,000 wasted retries — quadratic blowout. Choose based on contention probability: hot flash-sale rows go pessimistic; human-typed form edits go optimistic.
+
+### Two races on one Tuesday
+
+Picture two very different race conditions happening on the exact same Tuesday morning. First, in your internal CRM, Support Agent Alice and Support Agent Bob both open Customer Ticket `#4819` (`version = 7`) at 9:00 AM. Alice spends four minutes typing a detailed refund note and clicks Save; ten seconds later, Bob changes a single priority dropdown and clicks Save—silently wiping out Alice's entire four-minute paragraph because his browser submitted the stale `version = 7` snapshot!
+
+Second, at 10:00 AM, Taylor Swift concert tickets drop: **25,000 fans click "Buy Seat A-12" within the same 200-millisecond window**, and an application using naive read-check-write logic without row locks sells Seat `A-12` to **14 different credit cards** simultaneously!
 
 Beginners either ignore concurrency completely (shipping silent **lost updates** and double-sold inventory) or wrap multi-second external Stripe HTTP calls inside pessimistic `SELECT ... FOR UPDATE` database transactions until every connection in PgBouncer freezes and deadlocks! A Principal Architect chooses concurrency control mathematically by **contention probability**, **human/network think time**, and **conflict recovery semantics**: **optimistic concurrency control (OCC)** uses lock-free version compare-and-swap (`WHERE id = $1 AND version = $2`) when conflicts are rare or span user think time, whereas **pessimistic locking** serializes short, sub-10-millisecond high-contention mutations directly inside the database lock manager in strict deterministic lock order.
 
 ::request-flow{notes="Read the record together with its current revision.|Compute an edit using that exact version.|Update only if the revision still matches.|Treat a zero-row update as a conflict requiring reconciliation." actions="Fetch,Check,Apply,Reject" fork="2" branch="Conflict" reason="Stored version changed" steps="Read version/Validate/Conditional write/Commit"}
+::
+
+::scale-bars{title="Redundant attempts at 500 concurrent callers on one hot row" bars="Pessimistic atomic UPDATE,0,1 attempt per unit sold with zero retries|Optimistic CAS round 1,99.8,499 of 500 attempts are wasted retries|Optimistic CAS full retry storm,99.6,500 useful attempts inside 125250 total updates"}
 ::
 
 <details>

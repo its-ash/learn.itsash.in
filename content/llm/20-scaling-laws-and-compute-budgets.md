@@ -16,7 +16,10 @@ Train a massive 70B-parameter model on too few tokens, and you waste millions of
 ::request-flow{steps="Hardware & Dollar Budget/Achievable FLOPs (C)/Train vs Serve Split (N, D)/Small-Scale IsoFLOP Fit" actions="Measure MFU,Allocate,Validate" notes="Convert cluster GPUs, days, and real measured Model FLOPs Utilization (MFU ~40–55%) into total usable FLOPs C.|Use C ≈ 6ND (plus long-context attention term) to map every feasible pair of parameters N and tokens D.|Pick ~20 tokens/param only if minimizing training cost alone; shift toward smaller N and 100–2,000+ tokens/param if serving millions of users.|Run small isoFLOP sweeps from 50M to 1B parameters on your exact data mix and tokenizer before locking the big run."}
 ::
 
-Try changing width, depth, and context length in the interactive lab below. Watch how parameter count `N` stays fixed when you stretch sequence length, while KV cache and attention memory climb rapidly — reminding you that training budgets and serving budgets pull in opposite directions:
+::scale-bars{title="Training-step FLOPs (6ND vs 8ND)" bars="Standard training (6ND),75,2ND forward pass plus 4ND backward pass|With full checkpointing (8ND),100,6ND plus one recomputed forward pass"}
+::
+
+That 33 percent checkpointing tax buys the huge VRAM savings shown in [chapter 19](/llm/19-mixed-precision-accumulation-checkpointing); stretch width, depth, and sequence length in the lab below to feel the opposite end of the same trade-off:
 
 ::model-lab
 ::
@@ -107,6 +110,8 @@ Before launching a $10M flagship run, Staff Researchers spend **~1% of the budge
 
 **Bonus Superpower — Maximal Update Parameterization (`µP`)**: One reason naive small-scale sweeps fail is that optimal `peak_lr` shifts as model width grows. By scaling hidden-layer initialization variances and per-layer learning rates inversely with width (`1 / d_model` under `µP`, or fitted width-LR power laws as in DeepSeek), labs tune learning rate and batch schedules tightly on tiny **50M–100M proxy models** and transfer the winning hyperparameters zero-shot to **70B+** without guessing!
 
+💡 **In plain English**: Before you spend $10M pretraining an 8B model, spend $200K pretraining a 100M model with the same recipe. Fit a curve through 5 small runs showing which size is loss-optimal at each compute budget. Extrapolate that curve to predict your big run's optimal size. Mistakes at small scale cost hours, not weeks.
+
 ---
 
 ## 4. The Data Wall, Multi-Epoch Decay, and Synthetic Data
@@ -148,6 +153,8 @@ Look at Line 4 and Line 6:
 Since 2024–2026 (with reasoning models trained via [26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo)), LLM architects manage **two orthogonal compute scaling curves**:
 1. **Train-Time Compute (`C_train ≈ 6ND`)**: Bakes compressed world knowledge, abstractions, and strong intuitive priors into parameter weights `N`.
 2. **Test-Time Inference Compute (`C_test ≈ 2 × N × Tokens_Thought`)**: Lets a smaller model generate 2,000 to 16,000 internal chain-of-thought verification tokens (or parallel majority/verifier search rollouts) on hard math, debugging, and planning queries while spending only 50 tokens on easy `"Summarize this email"` queries! Dynamic test-time scaling means an inference-optimal **14B–32B** reasoning model thinking for 4,000 tokens regularly outperforms a giant **400B** model answering in one immediate pass — while keeping average cost across easy + hard traffic dramatically lower.
+
+💡 **In plain English**: You have two dials for intelligence. Dial 1 (weights) is what you pay for training. Dial 2 (thinking tokens) is what you pay at inference. Modern frontier models deliberately turn Dial 1 down and Dial 2 up — a smaller model that *thinks longer* at inference often beats a bigger model that answers instantly.
 
 ---
 

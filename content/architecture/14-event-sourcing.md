@@ -23,6 +23,9 @@ No. Replaying 18,000 JSON events over the network on every write would burn 80â€
 ::request-flow{notes="Submit an intended change to one subscription.|Compare the expected stream revision to prevent lost edits.|Append the accepted fact without rewriting history.|Replay only events newer than the snapshot revision." actions="Submit,Append,Reduce,Replay" fork="3" branch="Audit view" reason="Replay into a second projection" steps="Command/Version check/Event stream/Snapshot"}
 ::
 
+::scale-bars{title="Event stream folded per checkout (stream = 18042 events)" bars="Tail events after snapshot,0.2,42 of 18042 events,plus one snapshot row|Full replay without snapshot,100,18042 events,80-150 ms of serialization"}
+::
+
 ## Production Topology & Component Wiring
 
 A production event-sourced write and projection pipeline separates strict per-aggregate serialization on the write path from fan-out read projections:

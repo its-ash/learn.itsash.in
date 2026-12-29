@@ -7,6 +7,8 @@ tags: ["rnn", "bptt", "hidden-state", "gradients", "sequence-models"]
 
 # 07 — Recurrent Networks and Backpropagation Through Time
 
+💡 **In plain English**: A recurrent network keeps a fixed-size summary vector h_t and passes it forward. Three failures: gradients shrink exponentially (0.68^49 after 49 hops), gradients explode (1.44^49), or the GPU stalls in serial loops that parallel Transformers finish in one GEMM. Linear recurrence (Mamba/RWKV) fixes parallelism by removing the nonlinear tanh around the state.
+
 With continuous token embeddings in hand from [06 — Embeddings and Representation Geometry](/llm/06-embeddings-and-representation-geometry), how do we combine a sequence of vectors (`t_1, t_2, ..., t_T`) so the model remembers an opening bracket or a plural subject 200 tokens ago without hitting the `|V|^n` explosion of n-grams?
 
 The earliest neural answer was both elegant and seductive: **keep a fixed-size running summary vector `h_t` (the hidden state), and update it one token at a time using the exact same weight matrices at every step**. That architecture is a **Recurrent Neural Network (RNN)**, trained via **Backpropagation Through Time (BPTT)**.
@@ -16,6 +18,9 @@ Why must a modern Staff LLM Architect understand RNNs and BPTT deeply if Transfo
 2. **The Modern Linear-RNN Renaissance**: Today's sub-quadratic long-context challengers and **hybrid LLMs** (**Mamba-2, RWKV-7, Gated DeltaNet, Griffin, Jamba, Qwen3-Next**) *are* recurrent state-space models! They solved the GPU parallelization bottleneck by removing the nonlinear `tanh` around the recurrent state so training runs via parallel prefix scans while inference runs in `O(1)` constant memory without a growing KV cache.
 
 ::request-flow{steps="Token Embedding x_t/Recurrent Cell Update/Unrolled Forward Chain/BPTT Gradient Walk" actions="Compress,Carry,Backpropagate" notes="Map the current token ID to dense vector x_t while receiving the fixed-width summary vector h_{t-1} from the step before.|Multiply x_t by input weights W_xh, multiply h_{t-1} by recurrent weights W_hh, sum them, and squash through tanh into [-1, +1].|Repeat that exact shared-weight cell across all T steps. Every fact from step 1 must survive inside fixed vector h_T.|Walk backward from step T to step 1 multiplying by W_hh and tanh derivatives at every hop—accumulating updates into one shared matrix."}
+::
+
+::scale-bars{title="Gradient retained after 49 backward hops vs per-hop product f" bars="f = 1.00,100,kept 100%|f = 0.99,61,0.99^49 = 0.61|f = 0.95,8,0.95^49 = 0.08|f = 0.68,0,0.68^49 = 6.0e-9 lost|f = 1.44,100,1.44^49 = 5.8e7 explodes"}
 ::
 
 ## Quick Thought Experiment

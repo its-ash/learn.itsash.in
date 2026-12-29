@@ -7,6 +7,8 @@ tags: ["performance", "arrival", "batch window", "bulk operation", "per-item res
 
 # Batching and concurrency
 
+💡 **In plain English**: Two opposites: batching amortizes cheap setup work (TLS handshake, DB roundtrip, S3 copy) across N requests — but it *adds* latency because you wait for the slowest call. Concurrency overlaps independent operations (parallel fan-out). They compose: batch to reduce setup cost, then fan out in parallel to reduce serialization tax.
+
 Suppose a telemetry ingestion service must persist **60,000 parcel-tracking events per second** into PostgreSQL and ClickHouse. A developer writes a clean, readable loop: consume one event, execute one SQL `INSERT` across the VPC (`1.5 ms` network RTT + `1.0 ms` WAL `fsync` commit = `2.5 ms`), acknowledge one event, repeat. How fast does that single loop run? **$1,000\text{ ms} / 2.5\text{ ms} = \mathbf{400\text{ events per second}}$**—150× slower than required, even though inserting one 400-byte row took just **15 microseconds (`0.015 ms`)** of actual B-tree CPU work! Over **99.4% of wall-clock time** vanished into fixed per-call overhead: kernel `read`/`write` syscalls, TCP round trips, SQL wire framing, and individual NVMe `fsync` flushes.
 
 What happens when the developer tries to brute-force 60,000 events/second purely with **unbounded concurrency**—spawning 2,000 concurrent async tasks firing 1-row `INSERT`s in parallel? PgBouncer queues explode, PostgreSQL WAL spinlocks thrash, ClickHouse throws `Too many parts`, and heap memory balloons until the worker pod OOM-kills ([connection pools](/architecture/47-connection-pools)).
@@ -14,6 +16,9 @@ What happens when the developer tries to brute-force 60,000 events/second purely
 A Principal Architect combines **micro-batching** and **bounded concurrency** as orthogonal, multiplicative levers: **batching** amortizes fixed network, syscall, and disk-commit overhead across $B$ records at the cost of a strictly bounded linger window ($T_{\text{linger}}$), while **bounded concurrency** overlaps $C$ independent batches in flight to keep NICs, CPU cores, and storage queues smoothly saturated without crossing the contention cliff.
 
 ::request-flow{notes="Measure the delay from the first queued item.|Flush when size or time reaches the configured limit.|Send many records through one round trip.|Retry only the items that remain unresolved." actions="Queue,Flush,Resolve,Timer,Resolve" fork="2" branch="Timer flush" reason="Partial batch expires" steps="Arrival/Batch window/Bulk operation/Per-item result"}
+::
+
+::mask-matrix{title="Traffic regimes in the 400k rows/s ingestion fleet" columns="3:00 AM quiet, Normal peak, 5x flash spike" rows="Flush trigger,idle;20 ms timer on 1 row,good;500-row cap at 3.3 ms,good;500-row cap at 0.67 ms|End-to-end latency,warn;22.5 ms,good;13.3 ms,good;10.7 ms|Fleet DB connections,good;8 total,good;8 total,good;8 total|Buffer RAM per pod,good;5.12 MB hard cap,good;5.12 MB hard cap,good;5.12 MB hard cap"}
 ::
 
 **Quick thought experiment** · You build a micro-batcher that flushes whenever its buffer reaches **`500` records** (size trigger only, no timer) and writes the batch in `10 ms`. At 2:00 PM peak load (`25,000 records/sec`), 500 records arrive in `20 ms`, yielding a `30 ms` end-to-end latency. What happens to p99 latency at 3:30 AM when traffic drops to **`2 records/sec`**—or when a customer triggers the final 4 events before logging off for the night?

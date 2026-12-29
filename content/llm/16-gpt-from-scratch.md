@@ -16,6 +16,9 @@ Here is the secret every Staff LLM Architect knows: **a 10-million-parameter toy
 ::request-flow{steps="Integer IDs (B × T)/Residual Stream (B × T × C)/L Causal Decoder Blocks/Logits (B × T × V) & Loss" actions="Embed Lookup,Attend & Transform,Final Norm & Project" notes="Look up each integer ID in the V × C embedding matrix so every token becomes a dense vector of width C.|Each Pre-Norm block reads the stream, mixes past context via causal self-attention, applies a position-wise FFN, and adds both updates back to the stream.|Apply one final normalization layer and multiply by the C × V LM Head so every single time step outputs V raw vocabulary scores.|During training, compare position t logits against true token t+1 via cross-entropy; during generation, sample only from the final position T."}
 ::
 
+::scale-bars{title="Where an 8B model's parameters live" bars="FFN (SwiGLU): 5637M params,70.2,Purely per-position work (no token mixing)|Attention: 1342M params,16.7,Only place tokens ever talk to each other|Token Embed (V x C): 525M params,6.5,Looked up once at the input|LM Head (C x V): 525M params,6.5,Untied readout at (B x T x V)|Norms: 0.27M params,0.01,32 Pre-Norms + 1 Final Norm"}
+::
+
 **Interactive Architecture Explorer** · Double the context length while keeping hidden width and layer depth fixed — watch how KV cache memory climbs while total model parameters stay completely unchanged! Then reset context and double hidden width $C$ to see quadratic parameter growth ($O(C^2)$) in action.
 
 ::model-lab
@@ -102,6 +105,8 @@ Look closely at that distribution on a modern 8B model:
    - **FP32 Master Weights + AdamW Momentum & Variance ($4+4+4 = 12\text{ bytes/param}$)**: $8.03\text{B} \times 12\text{ bytes} \approx \mathbf{96.4\text{ GB}}$
 Notice that an 8B model **cannot even fit on a single 80 GB H100 GPU** for full AdamW pretraining without mixed-precision memory optimizations and multi-GPU sharding (covered in [19 — Mixed Precision, Accumulation, and Checkpointing](/llm/19-mixed-precision-accumulation-checkpointing) and [20 — Scaling Laws and Compute Budgets](/llm/20-scaling-laws-and-compute-budgets))!
 
+💡 **In plain English**: An LLM is mostly a giant dictionary of facts (the FFN), with a small "router" (attention) that decides which facts matter for the current context. The embedding tables are the "index" that translates words into router addresses.
+
 ### Worked Forward-Pass Numerical Walkthrough (Tiny 2-Dim, 3-Token GPT)
 To make sure nothing inside a GPT feels like magic, trace real numbers through a single head at `T = 3` tokens (`"I"`, `"love"`, `"AI"`) with hidden width `C = 2` (`d_head = 2`):
 1. **Residual Vectors Entering Attention (Post-RMSNorm)**:
@@ -155,8 +160,7 @@ One detail trips up almost every newcomer to LLMs: **Why does training process a
 
 ### Why Training Runs All Positions in Parallel (Teacher Forcing)
 Suppose our training sequence is the 5 tokens: `[The] [cat] [sat] [on] [mat]`.
-We slice inputs `X = [The, cat, sat, on]` (`T = 4`) and shifted targets `Y = [cat, sat, on, mat]` (`T = 4`).
-Because **causal masking** fills every future key slot (`j > i`) with $-\infty$ before softmax, a **single forward pass** on `X` simultaneously computes four clean, leak-free sub-problems in parallel:
+We slice inputs `X = [The, cat, sat, on]` (`T = 4`) and shifted targets `Y = [cat, sat, on, mat]` (`T = 4`). Because **causal masking** fills every future key slot (`j > i`) with $-\infty$ before softmax, a **single forward pass** on `X` simultaneously computes four clean, leak-free sub-problems in parallel:
 - **Row 0** only sees `[The]` → outputs logits compared against target `[cat]`.
 - **Row 1** only sees `[The, cat]` → outputs logits compared against target `[sat]`.
 - **Row 2** only sees `[The, cat, sat]` → outputs logits compared against target `[on]`.
@@ -172,65 +176,57 @@ Even if Row 1 guessed `"dog"` with 60% probability instead of `"cat"`, Row 2 sti
 ### Why Generation Is Strictly Sequential (Prefill → Decode)
 At inference time, when a user asks `"The capital of France is"`, **future ground-truth tokens do not exist yet!** You cannot feed token $t+1$ into slot $t+1$ until you have sampled token $t+1$ from slot $t$'s logits:
 1. **Prefill Pass (Compute-Bound)**: Run one parallel forward pass across all prompt tokens (`[The] [ capital] [ of] [ France] [ is]`). Throw away the logits from earlier prompt positions, keep only the **last position's logits** (`shape: B × V`), divide by `temperature`, apply softmax/top-p filtering, and sample `[ Paris]`. Cache every layer's Keys and Values from the prompt in VRAM (**KV Cache**).
-2. **Autoregressive Decode Loop (Memory-Bandwidth-Bound)**: Feed *only* the newly sampled token `[ Paris]` (`T = 1`) into the transformer. At each block, compute `q_new, k_new, v_new` for `[ Paris]`, append `k_new, v_new` to the stored KV Cache, attend `q_new` across all cached history keys, sample the next token `[.]`, and repeat one token at a time until sampling `<|endoftext|>` or hitting the token limit.
+2. **Autoregressive Decode Loop (Memory-Bandwidth-Bound)**: Feed *only* the newly sampled token `[ Paris]` (`T = 1`) into the transformer. At each block, compute `q_new, k_new, v_new` for `[ Paris]`, append `k_new, v_new` to the stored KV Cache, attend `q_new` across all cached history keys, sample the next token `[.]`, and repeat one token at a time until sampling `</think>` or hitting the token limit.
 
 ### Why Prefill Is Compute-Bound While Decode Is Memory-Bandwidth-Bound
 
 Understanding this hardware split explains nearly every modern GPT architectural decision:
 
-| Phase | Tokens Processed per Forward Pass | Weight Matrix Reuse (Arithmetic Intensity) | Hardware Bottleneck on an 80 GB H100 (`3.35 TB/s` HBM, `989 TFLOPS` BF16) | Architectural Levers That Speed It Up |
-| :--- | :--- | :--- | :--- | :--- |
-| **Training & Prompt Prefill** | Thousands (`B × T = 32,768+` tokens at once) | Load `16 GB` weights once from HBM, reuse across `32,768` tokens (**>2,000 FLOPs/byte**). | **Tensor Core Compute (TFLOPS)** — GPUs run near peak math throughput! | FlashAttention, FP8 matrix multiplies, shorter token fertility, prefix caching. |
-| **Single-User Token Decode** | **1 token (`T = 1`)** per step! | Load all `16 GB` of 8B weights + KV cache from HBM just to multiply **1 vector** (**~1–2 FLOPs/byte**)! | **VRAM Memory Bandwidth (`TB/s`)** — 99% of Tensor Cores sit idle waiting for weights to stream from HBM! | Weight quantization (INT4 cuts `16 GB → 4 GB` = ~3–4× faster!), MoE (only load active experts), GQA/MLA (smaller KV cache), speculative decoding. |
+| Phase | GPU Work Per Token | What Limits Speed | Why Modern Engines Optimize This |
+|---|---|---|---|
+| **Prefill (All $T_{\text{prompt}}$ tokens in parallel)** | `[T × C] @ [C × C]` full matrix multiply | **Compute FLOPs** (Tensor Cores can saturate) | Chunked prefill, P/D disaggregation |
+| **Decode (1 new token per step)** | `[1 × C] @ [C × C]` skinny vector-matmul | **HBM Bandwidth** (moving `16 GB` of weights to compute 1 token) | Continuous batching across many users |
 
-Look at that single-user decode math on an 80 GB H100 (`3.35 TB/s` memory bandwidth): streaming `16.1 GB` of BF16 weights from memory takes at least $\frac{16.1\text{ GB}}{3,350\text{ GB/s}} \approx \mathbf{4.8\text{ milliseconds per token}}$ (~208 tokens/sec theoretical ceiling!) before counting KV cache reads! That is why **weight size + KV cache bytes**, not raw FLOPs, govern interactive chat speed.
+💡 **In plain English**: Prefill is "read the whole book in one sweep" — CPU-bound. Decode is "read one word at a time, paying for the whole book again each time" — bandwidth-bound. That's why batching matters so much: 32 users sharing one weight-read is nearly free after the first one.
 
 ---
 
 ## 💡 Tips & Tricks
 
-- **The Perturbation Causality Probe (Mandatory Pre-Run Check)**: Before launching any training run on a custom GPT implementation, run one forward pass on a dummy prompt `[10, 20, 30, 40]`, record the output logits at positions `0, 1, 2`, then change **only the final input token** to `[10, 20, 30, 999]` and run again. The output logits at positions `0, 1, 2` **must match to floating-point precision**! If position `2` changes even by `0.001` when position `3` changes, your causal mask or tensor transpose has a future-leakage bug.
-- **The 1-Batch Memorization Smoke Test**: Before connecting a 10-terabyte distributed dataloader, freeze a single tiny microbatch of 4 sequences (`4 × 128` tokens) and run 200 optimizer steps on that exact batch alone. A healthy GPT graph **must** drive loss from $\ln(V)$ down below `0.05` within seconds. If it cannot memorize 512 tokens, your architecture, target shift, or learning rate is broken.
-- **Count Unique Tensors When Weight-Tying**: When token embeddings and the LM head share one underlying memory buffer (`W_head = W_tok^T`), naive parameter counters sometimes sum every layer attribute and double-count those `V × C` weights (overstating a 124M model as 163M!). Always deduplicate shared tensor pointers when reporting parameter counts and initializing optimizers.
-- **Verify Uncached vs KV-Cached Greedy Equivalence**: Always build and test naive full-recompute generation first, record 30 greedy (`argmax`, temperature `0`) output tokens on a test prompt, and only *then* enable KV caching + RoPE offset indexing — asserting that every single logit and generated ID matches identically.
-- **Keep Softmax & Cross-Entropy in FP32**: Even when running all transformer matrix multiplications in BF16 or FP8, always cast final LM-head logits to **FP32** inside the cross-entropy loss kernel over 128k+ vocabularies so log-sum-exp normalization never loses precision or underflows.
-
----
+- **The `6 × N × D` Training FLOPs Rule**: Every dense decoder-only transformer requires roughly **`2 × N` FLOPs per token** for a forward pass and **`4 × N` FLOPs per token** for the backward pass—totaling **`6 × N × D` FLOPs** to pretrain an `N`-parameter model on `D` tokens! For our `8B` model on `15 Trillion` tokens (Llama-3-8B scale), that is `6 × (8 × 10^9) × (1.5 × 10^13)` = **`7.2 × 10^23` FLOPs** right on a napkin.
+- **Weight Tying Decision**: Tie (share) input embeddings and the output LM head in small models (`≤ 3B` parameters) where `128K × 2048` eats `25%+` of your total parameter budget. Untie them at `7B+` scale: separating "how input subwords are represented" from "how output next-token logits are scored" consistently improves validation perplexity by `0.03–0.05` when parameter budget allows.
+- **Pad Vocabulary to Multiples of `64` or `128`**: Notice Llama-3's vocabulary is `128,256` (`128,256 / 256 = 501.0` exact!) and Karpathy famously padded GPT-2's `50,257` vocab up to `50,304`. GPU Tensor Cores run drastically faster when matrix dimensions divide cleanly by `64` or `128`—padding 47 unused dummy rows onto the embedding table costs microscopic memory and speeds up the massive LM-head matmul by 10–25%!
+- **Monitor Residual Stream RMS Across Depth**: Log the root-mean-square magnitude of the residual stream after Layer 1, Layer 16, and Layer 32. Healthy Pre-Norm growth scales smoothly as `√L`; sudden `100×` jumps at a single layer diagnose broken output projection initialization immediately.
+- **Target Shift Audit**: Always verify that input position `t` predicts target position `t + 1` on a 5-token sentence before launching pretraining.
 
 ## ⚠️ Edge Cases & Gotchas
 
-- **Same-Slice Label Leakage (`X == Y`)**: Passing the unshifted window `[t_0, t_1, t_2, t_3]` as both inputs *and* targets teaches the identity function ("output the exact token you were just handed at slot $t$"). Loss collapses to `0.000` even with a perfectly valid causal mask, and at generation time the model simply repeats the last token of the prompt endlessly (`"Paris Paris Paris Paris..."`).
-- **Transposing Head & Sequence Axes Wrong**: Reshaping `(B, T, C)` directly into `(B, H, T, d_head)` *without* first viewing as `(B, T, H, d_head)` and transposing axes `1` and `2` scrambles token time steps across attention heads! Worse, the tensor shapes still match `(B, H, T, d_head)`, so matrix multiplication succeeds with zero runtime error — silently mixing future tokens at time $t+5$ into head $h-1$ at time $t$! (The Perturbation Causality Probe catches this instantly.)
-- **Softmax Over Queries Instead of Keys**: On the `(B, H, T_query, T_key)` attention matrix, softmax **must** normalize across the final key dimension (`T_key`) so each query's attention weights over past keys sum to `1.0`. Applying softmax over `T_query` sums probabilities across future queries — leaking future sequence length and breaking causality!
-- **Cropping Context From the Wrong End**: When generation exceeds a fixed context window (`T > block_size`), you must drop the **oldest** tokens on the left (`keep[-block_size:]`), never the newest tokens on the right (`keep[:block_size]`). Cropping the right side discards the token the model just generated, trapping generation in an infinite stationary loop!
-- **Forgetting `eval()` Mode During Dropout Generation**: If your model uses dropout (`p = 0.1`) during training and you forget to disable dropout during inference, even greedy (`temperature = 0`) decoding behaves non-deterministically and suffers degraded accuracy because 10% of residual activations are randomly zeroed every step.
-- **Weight Tying Broken After Optimizer Init**: If you construct AdamW *before* tying `lm_head.weight` to `tok_emb.weight`, the optimizer tracks two separate parameter buffers while only one sits in the forward graph — wasting gigabytes of optimizer state or leaving one matrix frozen. Tie weights inside architecture construction before creating the optimizer.
-
----
+- **Off-by-One Target Alignment (The Identity Copy Bug)**: If you accidentally align `inputs = tokens[0..T]` with `targets = tokens[0..T]` instead of shifting targets left by one (`targets = tokens[1..T+1]`), Layer 1 simply copies each input token straight down the residual highway to the LM head! Training loss plunges to `0.0001` in 50 steps, and at inference time the model just repeats the last word of your prompt forever: *"Hello world world world world..."*
+- **Leftover Cross-Attention Bloat**: Teams adapting encoder-decoder boilerplate for a decoder-only model sometimes leave cross-attention sublayers wired in (attending to dummy zeros or self). That inflates parameters and latency by ~25% while destabilizing optimization.
+- **Tied Embeddings Without Scaling Awareness**: When sharing the same matrix `W_embed` for both input lookup and final dot-product logits (`h · W_embed^T`), standard initialization (`std = 0.02`) makes initial embeddings very small while `4,096`-wide dot products at the top have large variance (`4096 × 0.02² ≈ 1.64`), creating wildly overconfident random logits at step 0 unless final norms and learning rates are tuned together.
+- **Computing Vocabulary Logits on Unused Prompt Rows at Inference**: During inference prefill on a `10,000`-token prompt, you only need the next-token prediction at position **`10,000`**! Running the final `10,000 × 128,256` LM-head projection across all `10,000` prompt tokens wastes **5+ GB of transient FP32/BF16 logit memory** and huge matmul latency. Slice the top hidden state to the last token *before* multiplying by the LM head!
+- **Loss Leakage on Padding Tokens**: Even if attention masks prevent real tokens from reading `<PAD>` keys, the FFN and LM head still emit logits on padded positions at the end of shorter sequences in a batch. Always ignore `<PAD>` target IDs (commonly marked `-100`) when averaging cross-entropy loss, or your model spends 30% of its capacity learning to predict padding!
 
 ## 🧠 Quick Quiz
 
-An engineer builds a brand-new 24-layer, 2,048-width GPT (`V = 65,536` tokens, $\ln(V) \approx 11.09$). They run two pre-flight sanity checks before booking a 64-GPU cluster, and get bizarre results:
-1. At step 0, loss starts near `11.1`, and within **40 steps** on a diverse 10-gigabyte Wikipedia shard (not a 1-batch test!), training loss plummets to **`0.08`** — suspiciously superhuman!
-2. They double-check their dataloader shift (`Y` is definitely shifted `+1` ahead of `X`!), and they verify their lower-triangular causal mask buffer has `-inf` above the diagonal.
-3. However, when they run the **Perturbation Causality Probe** (changing only input token `T-1` at the end of the prompt), the logits at position `0`, `1`, and `2` **all change**! And during generation, the model outputs incoherent garbage.
+You are sizing a custom **32-layer** dense decoder-only LLM with `d_model = 4096`, `32` query heads (`d_head = 128`), **standard Multi-Head Attention** (no GQA—so `32` Key heads and `32` Value heads), a **SwiGLU FFN** with `d_ff = 11,008`, and a **`32,000`-token vocabulary** with **untied** input and output embeddings (Llama-1-7B configuration).
 
-Looking back at our tensor pipeline in Section 2, identify the two classic attention implementation bugs that allow future tokens to leak even when `X/Y` are shifted properly and a `-inf` upper-triangular mask exists!
+Calculate:
+1. How many parameters are in **one single transformer block** (Attention + SwiGLU FFN, ignoring tiny RMSNorm vectors)?
+2. Across all **32 blocks + input/output embeddings**, what is the model's total billion-parameter count, and how much VRAM do its weights require in **BF16**?
 
 <details>
 <summary>Answer</summary>
 
-Because `Y` is shifted `+1` ahead of `X`, token $t$'s answer (`x_{t+1}`) sits right inside input `X` at future slot $t+1$! The only thing preventing slot $t$ from peeking at slot $t+1$ inside `X` is a working causal attention block. Even when a `-inf` mask buffer exists, two classic tensor bugs bypass causality without throwing any shape error:
+1. **One Transformer Block**:
+   - **Standard MHA Attention (`W_q`, `W_k`, `W_v`, `W_o`)**: `4 × (4,096 × 4,096)` = `4 × 16,777,216` = **`67,108,864` parameters** (`67.11M`).
+   - **SwiGLU FFN (`W_gate`, `W_up`, `W_down`)**: `3 × (4,096 × 11,008)` = `3 × 45,088,768` = **`135,266,304` parameters** (`135.27M`).
+   - **Total per block**: `67,108,864 + 135,266,304` = **`202,375,168` parameters** (`~202.38M`).
 
-1. **Direct Reshape Without Transpose (`view(B, H, T, d_head)` instead of `view(B, T, H, d_head) → transpose(1, 2)`)**: Flattening and slicing `(B, T, C)` straight into `(B, H, T, d_head)` packs consecutive *time steps* into the early heads rather than splitting channels per time step. Early positions in Head 0 end up containing embeddings from future positions in the sequence, completely bypassing the `(T, T)` mask!
-2. **Softmax Applied Along the Query Axis Instead of the Key Axis (or Mask Applied *After* Softmax)**:
-   - If softmax runs along the query dimension (`dim = -2`) instead of the key dimension (`dim = -1`), normalization divides position $t$'s score by a denominator containing future queries $t+1 \dots T-1$ (and hits `NaN` or wrong ratios against `-inf` rows).
-   - Or if someone applies `0` masking *after* softmax instead of `-inf` *before* softmax, future tokens still alter the softmax denominator at earlier steps!
-
-In either case, slot $t$ easily reads `x_{t+1}` from the future input positions, driving teacher-forced training loss to `0.08` instantly — while at inference time, where future tokens aren't in `X` yet, the shortcut vanishes and generation collapses into gibberish. That is why the **Perturbation Causality Probe** is non-negotiable!
+2. **Full 32-Layer Model + Untied Embeddings**:
+   - **32 Blocks**: `32 × 202,375,168` = **`6,476,005,376`** (`6.476B`).
+   - **Input Embedding + Output LM Head**: `2 × (32,000 × 4,096)` = `2 × 131,072,000` = **`262,144,000`** (`0.262B`).
+   - **Grand Total**: `6.476B + 0.262B` = **`6.738 Billion` parameters** (famously rounded and marketed as **"Llama-7B"**!).
+   - **BF16 Weight VRAM (`2` bytes/param)**: `6.738 × 10^9 × 2 bytes` ≈ **`13.48 GB`** (`~12.55 GiB`). Notice how expanding the vocab from `32K` to `128K` and widening `d_ff` to `14,336` in Llama-3 pushed that same 32-layer `4,096`-wide frame from `6.74B` up to `8.03B`!
 
 </details>
-
----
-
-Our GPT chassis is now fully assembled and shape-verified. Yet if you scale this exact blueprint from 4 layers up to 32 or 80 layers using naive default random weights, step-0 logits explode, softmax saturates to `1.0` and `0.0` on random tokens, and gradients blow up on step 1. Next, let us master how pros keep signals alive across extreme depth in [17 — Initialization and Residual Scaling](/llm/17-initialization-and-residual-scaling).

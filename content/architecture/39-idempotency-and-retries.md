@@ -9,11 +9,16 @@ tags: ["distributed systems", "client key", "durable operation", "effect", "stor
 
 A customer taps **Pay $140.00** while standing on a subway platform. Their phone transmits `POST /v1/charges` over LTE, your API pod receives the packet, captures `$140.00` through your banking partner, commits the ledger row to PostgreSQL—and 12 milliseconds later, as the train enters a tunnel, the TCP connection drops before the `HTTP 200 OK` bytes reach the phone!
 
-From the phone's perspective, a socket timeout *after* your server committed is **100% indistinguishable** from a packet dropped *before* ever reaching your load balancer. If your mobile SDK refuses to retry, flaky wireless networks abandon completed checkouts and leave users stuck; if your SDK—or an Envoy proxy, or an anxious human tapping the button three times—*does* retry without server-side idempotency, you charge the customer **`$420.00` for a single `$140.00` cart**.
+From the phone's perspective, a socket timeout *after* your server committed is **100% indistinguishable** from a packet dropped *before* ever reaching your load balancer.
+
+If your mobile SDK refuses to retry, flaky wireless networks abandon completed checkouts and leave users stuck; if your SDK—or an Envoy proxy, or an anxious human tapping the button three times—*does* retry without server-side idempotency, you charge the customer **`$420.00` for a single `$140.00` cart**.
 
 A Principal Architect pairs **every retry policy** with a durable, caller-scoped **Idempotency State Machine** (`Client Key + Canonical Request Hash + Atomic Recovery Points`) and strict **retry budgets with exponential backoff and full jitter**—turning ambiguous network failures into safe, single-execution outcomes without unleashing cascading retry storms.
 
 ::request-flow{notes="Reuse one key for identical attempts.|Claim the key and compare request fingerprints.|Pass the same operation identity to the external system.|Return the saved outcome to a repeated request." actions="Claim,Execute,Record,Reuse" fork="2" branch="Prior result" reason="Recognize a repeat" steps="Client key/Durable operation/Effect/Stored response"}
+::
+
+::mask-matrix{title="Retry decisions per HTTP outcome (same key)" columns="Timeout or 503 gateway. 409 in-flight. 200 success. 402 declined" rows="Retry the same key. good;exponential backoff + full jitter. warn;honor Retry-After = 2. idle;already done. bad;re-tempts a declined card|Stored key state. warn;stay STARTED — effect may be in flight. warn;lease still held by the first pod. good;COMPLETED — replay in 2 ms. good;sealed — retry replays the decline"}
 ::
 
 **Quick thought experiment** · An engineer implements idempotency middleware by running `SELECT response_body FROM idempotency_keys WHERE key = $1` at the top of the HTTP handler, executing the bank charge if `0 rows` come back, and running `INSERT INTO idempotency_keys ...` right before returning `HTTP 200`. Why does this **still double-charge customers** in production?

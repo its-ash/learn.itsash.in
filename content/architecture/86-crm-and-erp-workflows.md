@@ -9,6 +9,8 @@ tags: ["design challenges", "draft", "approval", "inventory posting", "invoice"]
 
 Picture an enterprise procurement and ERP platform at quarter-end close: a regional buyer submits a `$45,000` purchase order for 500 laptops (`Revision 1`), an automated Slack/email approval card goes to the VP of Finance, and two minutes later—while the VP is reading the email—an analyst edits the draft to **5,000 laptops (`$450,000`)**! Naive CRUD systems overwrite the `purchase_orders` row in place and attach approvals solely to `purchase_order_id`. When the VP clicks **Approve** on their stale email preview, the database marks the mutated `$450,000` order `APPROVED`, fires a synchronous HTTP call to receive warehouse stock, crashes mid-flight before creating the Accounts Payable invoice, and leaves physical inventory permanently out of sync with the general ledger.
 
+### Revisions Bound to Approvals
+
 A Principal Architect never runs multi-day human approvals or cross-domain ERP postings (`Procurement → Warehouse Inventory → Accounts Payable / General Ledger`) on mutable rows or synchronous HTTP chains. Every material edit creates an **immutable content-hashed revision**; every approval decision binds `(actor_id, po_id, revision_id, payload_sha256)`; and every post-approval side effect executes as an **idempotent durable saga** (using Temporal or a transactional outbox + state machine) where warehouse stock movements and financial invoices reconcile continuously under deterministic posting IDs.
 
 ### Design Challenge Brief
@@ -35,6 +37,9 @@ Never! Even a "small" change from 500 to 520 units alters total financial liabil
 <summary>Compare your design</summary>
 
 ::request-flow{notes="Create an immutable revision of the purchase request.|Bind the decision to the exact approved revision.|Deduplicate stock changes under one posting ID.|Reconcile billed quantities against the posted movements." actions="Review,Post,Issue,Edit" fork="2" branch="New revision" reason="Invalidate approval" steps="Draft/Approval/Inventory posting/Invoice"}
+::
+
+::mask-matrix{title="Approval commit checks in Chapter 86" columns="Revision, Authority, Dedup, Recovery" rows="Current revision verified,good;RBAC plus maker-checker,good;Posting ID unique,good;Temporal retries with backoff,good"}
 ::
 
 ### Reference Architecture Walkthrough

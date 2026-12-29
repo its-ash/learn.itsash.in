@@ -7,6 +7,8 @@ tags: ["decoding", "sampling", "temperature", "top-p", "min-p", "beam-search"]
 
 # 28 — Decoding and Sampling
 
+💡 **In plain English**: A trained model gives you 128,256 raw scores, not an answer. Decoding is the decision engine that turns scores into tokens. Five knobs matter: temperature (flatten/sharpen), top-p or min-p (cut the weird tail), repetition penalties (stop loops), grammar masks (guarantee valid JSON), and stop strings vs EOS (terminate cleanly). The difference between greedy (pick argmax every step) and sampled (draw from the distribution) is usually whether you want exploration or determinism.
+
 Where does decoding sit in the journey of building an LLM? Once pretraining ([16 — GPT from Scratch](/llm/16-gpt-from-scratch)), supervised fine-tuning ([24 — Supervised Fine-Tuning and Chat Templates](/llm/24-supervised-fine-tuning-and-chat-templates)), and alignment ([26 — Alignment: RLHF, DPO, and GRPO](/llm/26-alignment-rlhf-dpo-grpo)) are complete, your model weights are frozen. Yet when a user sends a prompt, the Transformer **never outputs words**. At the very end of the final layer, it outputs a single flat row of raw floating-point scores called **logits**—one score for every single entry in its 128,256-token vocabulary—representing what might come *one token* next.
 
 **Decoding and sampling** is the decision engine that turns that 128,256-number vector into a chosen token ID, appends it to the sequence, and repeats the loop hundreds of times until a stopping rule fires.

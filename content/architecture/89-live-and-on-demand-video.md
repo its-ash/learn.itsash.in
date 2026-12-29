@@ -9,6 +9,8 @@ tags: ["design challenges", "encoder", "packager", "cdn", "adaptive player"]
 
 Imagine streaming a sold-out stadium concert live to **1.5 million concurrent fans** across fiber smart TVs, congested 4G commuter trains, and rural Wi-Fi—with an instant full-quality replay available the minute the encore ends. Naive setups push one high-bitrate 1080p stream directly from an origin server or chop segments without aligning keyframes across quality levels. Within 30 seconds, 40% of mobile viewers freeze in endless spinner rebuffering because they cannot sustain `6–8 Mbps`, players switching down to `480p` display green macroblock corruption because keyframes don't line up, 1.5 million simultaneous playlist refreshes bypass the CDN and vaporize your origin S3/packager tier, and a 5-second stadium fiber cut leaves a permanent black hole in the paid on-demand replay!
 
+Cutting the glass-to-glass delay to a useful bound: naive full-segment HLS pays ≈ 8 seconds end to end; the keyframe-aligned design spends six stages that sum to ≈ 2.9 seconds — without sacrificing `2.0s` keyframe compression efficiency.
+
 A Principal Architect designs live and VOD streaming as a **keyframe-aligned, Origin-Shielded HTTP Adaptive Bitrate (ABR) pipeline** paired with **local venue store-and-forward recording**. Every live second passes through an explicit latency vs request-rate trade-off: **closed GOP (Group of Pictures) alignment** lets players switch bitrates mid-song invisibly, **atomic segment-before-manifest publishing** eliminates cached `404` edge holes, **Tiered Origin Shielding + request collapsing** turns 1.5 million viewer requests into **1 single origin pull per segment**, and dual venue uplinks + local RAID NVMe capture heal the permanent VOD master cleanly even when live connectivity hiccups.
 
 ### Design Challenge Brief
@@ -36,6 +38,11 @@ No! Segment duration is only one slice of a **six-stage serial latency budget**:
 
 ::request-flow{notes="Generate quality variants sharing keyframe boundaries.|Publish each completed segment before advertising it.|Share segment bytes across viewers close to demand.|Adapt quality using measured delivery speed and buffer depth." actions="Encode,Publish,Stream,Record" fork="2" branch="Replay archive" reason="Keep segments for later" steps="Encoder/Packager/CDN/Adaptive player"}
 ::
+
+::scale-bars{title="LL-HLS glass-to-glass latency share" bars="Venue encode,5,0.15 seconds|SRT ARQ buffer,9,0.25 seconds|Cloud GOP encode,12,0.35 seconds|CMAF part emit,18,0.50 seconds|Edge push,3,0.08 seconds|Player part buffer,53,1.5 seconds"}
+::
+
+For LL-HLS with `2.0s` segments sliced into `0.5s` CMAF parts, these shares sum to the ≈ 2.9 seconds budget; naive full-segment HLS pays ≈ 8 seconds because the player buffers three full segments instead of three 0.5-second parts.
 
 ### Reference Architecture Walkthrough
 

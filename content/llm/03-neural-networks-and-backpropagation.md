@@ -18,6 +18,9 @@ Understanding how forward layers transform features—and how backward gradients
 ::request-flow{steps="Input Vector (x)/Linear + Gate (h)/Scalar Loss (L)/Backward Gradients" actions="Mix & Activate,Score Error,Chain Rule Back" notes="Token features enter a layer. Forward activations must be saved in VRAM because backward derivatives depend on them.|A weight matrix remixes features; a nonlinear gate (like SwiGLU or GELU) bends the space so stacked layers don't collapse.|Cross-entropy compresses millions of predictions into one single scalar loss L—the starting anchor for differentiation.|Walking backward node by node, local slopes multiply along serial chains and add together wherever paths split (residuals!)."}
 ::
 
+::scale-bars{title="Backward signal surviving to layer 1 (percent of the original)" bars="Plain serial chain - gain 0.5 (40 layers),0,signal 9e-13|Plain serial chain - gain 0.7 (32 layers),0.0011,signal 0.000011|Residual identity highway (32 layers),100,signal ~1.0"}
+::
+
 ## Quick Thought Experiment
 
 Suppose an engineer wants extra reasoning capacity in a network, so they replace a single linear projection matrix `W1` (mapping `512` features to `512` features) with **three consecutive linear projection matrices** `W1`, `W2`, and `W3` (`512 → 2048 → 2048 → 512`), tripling the compute and adding millions of parameters—**but they forget to place a nonlinear activation function between them**.
@@ -196,6 +199,8 @@ Before we assemble the full training loop in [Chapter 04](/llm/04-training-loops
 | **Attention Score Matrix** (if materialized) | `(B, H, T, T)` | **Yes — explodes quadratically with `T^2`!** | Needed for softmax backward | **FlashAttention** ([Ch 22](/llm/22-long-context-and-efficient-attention)): tiles `Q, K, V` inside on-chip SRAM and saves only tiny `(B, H, T)` Log-Sum-Exp stats! |
 
 Seeing **Saved Forward Inputs** right next to **Weight Gradients** clears up one of the biggest mysteries in LLM engineering: weight gradients (`d × d`) never grow when you stretch context length from `2,048` to `131,072`, whereas saved forward activations (`B × T × d`) grow **64× larger**!
+
+💡 **In plain English**: Weights and their gradients are the "library" — fixed size no matter how long your book is. Activations are the "bookmarks" — the longer your book, the more bookmarks you need to remember where you were. Activation checkpointing means "trust yourself to re-read the page instead of keeping every bookmark."
 
 ## 💡 Tips & Tricks
 

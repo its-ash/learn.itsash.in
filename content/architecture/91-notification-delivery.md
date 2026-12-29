@@ -26,6 +26,9 @@ Design a multi-channel notification platform supporting transactional and market
 ::request-flow{notes="Identify the recipient and business event.|Check channel consent again immediately before sending.|Reserve separate capacity for urgent and bulk messages.|Record provider acceptance separately from final delivery." actions="Check,Enqueue,Send,Skip" fork="2" branch="Suppressed" reason="Respect opt-out" steps="Event/Preference check/Channel queue/Provider"}
 ::
 
+::scale-bars{title="Peak dispatch load vs provider ceilings: deliveries/s" bars="Combined peak dispatch,97,77777 deliveries-s|Push worker in-flight,84,1350 requests|Email worker in-flight,84,3360 requests|SMS vendor short-code cap,31,2500 MPS ceiling"}
+::
+
 Create an immutable notification intent per `(business_event_id, recipient_id, channel)`. Route urgent and bulk intents into physically isolated Kafka topics and worker pools. Re-verify current user consent from a low-latency cache/replica immediately before external dispatch, stamp a deterministic idempotency key on the provider request, and record `ACCEPTED` separately from webhook-confirmed `DELIVERED`. Drop expired intents whose `expires_at` deadline has passed before dispatch.
 
 **Dependency removed from critical path** · Remove synchronous third-party provider HTTP calls and template rendering from the upstream business transaction via a transactional outbox feeding Kafka, ensuring checkout or flight-ops services never stall when Twilio or SES slows down.

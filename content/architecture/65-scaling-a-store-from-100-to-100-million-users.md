@@ -7,11 +7,16 @@ tags: ["cost and evolution", "storefront", "order authority", "fulfillment", "re
 
 # Scaling a store from 100 to 100 million users
 
+💡 **In plain English**: You don't scale when a vanity number gets big. You scale when a *specific measured constraint* breaks — e.g., when your primary DB write CPU crosses 55%, or when a single hot SKU gets more than 250 concurrent reservations/sec. Every chapter in this track describes one trigger. Don't skip ahead just because a slide says “million users.”
+
 Beginners fail at system design in two opposite ways: either they deploy a 14-microservice Kubernetes mesh with Kafka, Cassandra, and distributed sagas for a store with 300 daily orders—drowning in operational latency before finding product-market fit—or they run a single unpooled monolithic database up to a flash-sale drop, watching connection storms and row-lock contention freeze checkout at the exact moment revenue peaks.
 
 A Principal Architect treats architecture as **constraint-driven evolution**. Total "registered users" is a vanity metric that tells you almost nothing besides cold disk storage. Capacity is governed by **concurrent active sessions**, **read-to-write ratio** (typically 50:1 to 100:1 in e-commerce browsing vs. checkout), and **skew on hot keys** (e.g., 80,000 buyers racing to decrement inventory on a single limited-edition sneaker SKU within three seconds). You earn complexity one bottleneck at a time—splitting public read caching from transactional order authority, pushing fulfillment asynchronously behind durable queues, and sharding state *only* when vertical scaling, connection pooling, and read replicas hit hard physical walls.
 
 ::request-flow{notes="Cache public browsing independently from checkout.|Keep reservation decisions under one authority.|Move slow delivery work behind durable jobs.|Build summaries separately from the critical purchase path." actions="Submit,Confirm,Report,Publish,Project" fork="2" branch="Order events" reason="Update the read model" steps="Storefront/Order authority/Fulfillment/Reporting"}
+::
+
+::scale-bars{title="Read-plane utilization and the PgBouncer trigger" bars="CDN edge hit rate,90,cached HTML at the edge|Catalog read offload,90,85-95% via Redis cache|Read share of traffic,98,50:1-100:1 ratio|PgBouncer pool trigger,40,>80 connections approaching cap"}
 ::
 
 Quick thought experiment: Your store reaches **1,000,000 registered customers** who place **50,000 orders per day** with a 3x evening peak. Do you need to shard PostgreSQL or split into dozens of microservices?

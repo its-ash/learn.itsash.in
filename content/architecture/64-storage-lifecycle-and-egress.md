@@ -7,9 +7,13 @@ tags: ["cost and evolution", "hot store", "compaction", "cold archive", "expiry"
 
 # Storage lifecycle and egress
 
-Object storage looks deceptively cheap on day one. At roughly `$0.023 per GB-month` on standard cloud object tiers, storing your first terabyte costs less than a team lunch. Fast-forward twenty-four months on a high-growth media, document, or telemetry platform: every user upload spawns six uncompressed intermediate artifacts, debug log buckets accumulate millions of 4 KB JSON files without expiration rules, and cross-region workers pull raw blobs directly from origin buckets instead of an edge cache. Suddenly your monthly cloud storage and data-egress invoice crosses `$95,000/month`—and when an engineer tries to "save money" by blindly transitioning everything older than 7 days to deep archival storage, millions of tiny object-transition API charges and emergency retrieval penalties *increase* the bill by another `$40,000`.
+Object storage looks deceptively cheap on day one. At roughly `$0.023 per GB-month` on standard cloud object tiers, storing your first terabyte costs less than a team lunch.
 
-A Principal Architect designs storage around **byte velocity, object granularity, and egress topology** rather than raw gigabyte price alone. Every byte written to disk must declare three things at birth: **how hot it will be read**, **whether it is an irreplaceable source of truth or a rebuildable derivative**, and **which network path consumers will use so origin egress approaches zero**.
+Fast-forward twenty-four months on a high-growth media, document, or telemetry platform: every user upload spawns six uncompressed intermediate artifacts, debug log buckets accumulate millions of 4 KB JSON files without expiration rules, and cross-region workers pull raw blobs directly from origin buckets instead of an edge cache. Suddenly your monthly cloud storage and data-egress invoice crosses `$95,000/month`—and when an engineer tries to "save money" by blindly transitioning everything older than 7 days to deep archival storage, millions of tiny object-transition API charges and emergency retrieval penalties *increase* the bill by another `$40,000`.
+
+A Principal Architect designs storage around **byte velocity, object granularity, and egress topology** rather than raw gigabyte price alone.
+
+Every byte written to disk must declare three things at birth: **how hot it will be read**, **whether it is an irreplaceable source of truth or a rebuildable derivative**, and **which network path consumers will use so origin egress approaches zero**.
 
 When a cloud invoice explodes, most teams look at the wrong line item. They stare at `$0.023 per GB-month` hot storage pricing and write hasty archival scripts, completely missing the three true killers of cloud storage unit economics:
 
@@ -18,6 +22,9 @@ When a cloud invoice explodes, most teams look at the wrong line item. They star
 - **Immortal intermediate artifacts and orphaned multipart chunks** accumulating silently outside business retention bounds.
 
 ::request-flow{notes="Keep frequently accessed originals immediately available.|Group smaller files to control overhead where appropriate.|Price retrieval delays as well as monthly storage.|Check retention exceptions before deleting anything." actions="Select,Archive,Expire,Keep" fork="2" branch="Hot objects" reason="Keep frequently read items" steps="Hot store/Compaction/Cold archive/Expiry"}
+::
+
+::scale-bars{title="Egress vs storage cost of one terabyte read" bars="Storage for one month,2,23 dollars|Read four times over NAT,200,450 dollars|Read four times via CDN,2,free origin egress"}
 ::
 
 Quick thought experiment: Your logging pipeline writes **50 million 2 KB JSON events per day** (100 GB/day) directly into Amazon S3 Standard, and you attach an S3 Lifecycle rule to transition every object immediately after 24 hours into Glacier Flexible Retrieval (`$0.0036/GB-month`) to save storage costs. What happens on your next AWS invoice?

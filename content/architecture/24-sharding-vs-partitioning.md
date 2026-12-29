@@ -7,11 +7,16 @@ tags: ["database architecture", "tenant key", "routing map", "shard", "local par
 
 # Sharding vs partitioning
 
+💡 **In plain English**: Partitioning splits one big table inside one database engine into sub-tables (great for TTL drops and index cache locality). Sharding splits data *across independent database servers* (great for scaling write IOPS and blast radius). Sharding the wrong key gives you 60% of traffic on one shard — the whale tenant. Use compound routing keys so no single hot tenant can dominate a physical shard.
+
 Imagine running a multi-tenant logistics and fleet-tracking platform. After two years of explosive growth, two crises hit in the same week: first, your 14 TB `gps_events` table takes 19 hours to delete expired 90-day-old records, choking NVMe IOPS with vacuum dead-tuple churn; second, your largest enterprise customer—a national parcel carrier generating **60% of all platform traffic**—launches peak holiday scanning at 40,000 writes/s, saturating your single Primary PostgreSQL node's CPU and WAL disk!
 
 A junior engineer pitches "Let's shard by `tenant_id` across 64 shards!"—only to discover after three months of migration pain that all 60% of that mega-customer's writes still land on **Shard #17**, melting it just as fast as before while the other 63 shards sit at 2% CPU! A Principal Architect distinguishes **local table partitioning** (splitting one large logical table into smaller physical sub-tables *inside the same database engine* for lifecycle retention and index cache locality) from **horizontal sharding** (splitting data ownership *across independent database servers* to scale write IOPS, CPU, and failure blast radius)—and designs compound routing keys that immunize the cluster against whale tenants and celebrity hot spots.
 
 ::request-flow{notes="Identify the owner of each record before routing.|Resolve the key against the current placement version.|Select the independent database responsible for that range.|Narrow the query again by time or another local key." actions="Lookup,Route,Locate,Route,Locate" fork="2" branch="Shard B" reason="Route a different key" steps="Tenant key/Routing map/Shard/Local partition"}
+::
+
+::scale-bars{title="Whale-tenant write heat on physical shards" bars="Whale on naive tenant hash,100,60% of 40000 writes-s lands on one shard (bottleneck)|Whale on 16 compound buckets,6,each bucket takes 1/16 of the whale|Balanced ring one-of-8 clusters,13,128 of 1024 vshards per cluster|Idle shards during the outage,2,63 shards sat at 2% CPU"}
 ::
 
 <details>

@@ -14,6 +14,9 @@ Beginners blame the database engine or rush to add a Redis cache in front of a b
 ::request-flow{notes="Scope the request to the authorized tenant.|Seek to the correct date and unique ID pair.|Stop after enough valid records instead of sorting everything.|Return the last pair as the next cursor." actions="Seek,Scan,Limit,Scan,Limit" fork="2" branch="Full scan" reason="Missing useful index" steps="Tenant filter/Ordered index/Matching rows/Page"}
 ::
 
+::scale-bars{title="One deep page fetch: percent of the naive OFFSET cost" bars="Naive OFFSET scan,100,50020+ entries 180-900 ms (bottleneck)|OFFSET page 1,0.03,~24 pages 0.3 ms|Timestamp-only cursor,0.01,5 pages flat 0.1 ms but skips tied rows|Composite keyset cursor,0.01,4-6 pages flat 0.08 ms at any depth"}
+::
+
 <details>
 <summary>Check your reasoning: Quick thought experiment before diving in</summary>
 

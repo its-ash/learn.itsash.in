@@ -7,6 +7,8 @@ tags: ["observability", "request", "histogram", "window", "alert"]
 
 # Metrics and service objectives
 
+💡 **In plain English**: A metric isn't a chart; it's a user promise. Four things turn “the p99 is 480 ms” into something usable: an SLI (what you measure), an SLO (target), an error budget (how much you can burn), and an alerting rule that actually pages humans when the budget is nearly gone.
+
 At 02:15 UTC on a Saturday, every infrastructure dashboard across a global e-commerce fleet glows reassuringly green: average CPU across 80 checkout pods sits at `24%`, JVM heap is `41%`, PostgreSQL primary IOPS is `18%`, and the fleet-wide HTTP `5xx` error rate is `0.08%`—comfortably under the team's static `1.0%` PagerDuty alarm. Not a single alert fires.
 
 At 08:30 UTC, the European GM calls in panic: an expired mTLS certificate on the German payment acquirer caused **100% of German checkouts** to fail (`96%` returning `HTTP 200 OK` with `{ "outcome": "ACQUIRER_UNREACHABLE" }` and `4%` returning `502`) for six hours straight! Because Germany represented only `3%` of global traffic at 02:15 UTC, global fleet error averages diluted a total regional blackout into invisible background noise—while the on-call engineer had muted Slack warnings days earlier after suffering four sleepless nights of false `"Pod CPU > 80% for 2m"` pages that harmed zero customers!
@@ -14,6 +16,9 @@ At 08:30 UTC, the European GM calls in panic: an expired mTLS certificate on the
 A Principal Architect replaces noisy machine-symptom alarms (`CPU`, `RAM`, broken percentile averages) with user-centric **Service Level Indicators (SLIs)**, **Service Level Objectives (SLOs)**, and **Multi-Window, Multi-Burn-Rate (MWMBR) Error Budget Alerts**. You measure the exact promise made to users across meaningful regional/functional slices, aggregate true latency distributions via mergeable histograms, enforce strict label cardinality ceilings so your time-series database never crashes under load, and page a human **if and only if** user error budget is burning fast enough to threaten your reliability contract.
 
 ::request-flow{notes="Classify one operation against the service objective.|Place latency in a compatible distribution bucket.|Aggregate observations for a defined period.|Notify operators when budget consumption is unsustainable." actions="Measure,Group,Signal,Count" fork="2" branch="Error counter" reason="Track bad outcomes" steps="Request/Histogram/Window/Alert"}
+::
+
+::scale-bars{title="Machine gauges green at 02:15 UTC while German checkout died" bars="Avg pod CPU,24,80 checkout pods|JVM heap,41,quiet dashboard|Postgres primary IOPS,18,green across the fleet|Fleet 5xx rate,0.08,static alarm set at 1.0|German acquirer failures shown as 200 OK,96,only 4% surface as 502"}
 ::
 
 > **Quick Prediction**: Each of your 20 API pods computes its own local `p99` request latency every minute and exports `instance_latency_p99_ms`. Can your dashboard recover the true user-facing fleet `p99` by taking `avg(instance_latency_p99_ms)` (or `max`) across the 20 pods?

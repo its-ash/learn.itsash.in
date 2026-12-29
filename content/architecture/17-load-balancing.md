@@ -7,6 +7,8 @@ tags: ["scaling strategies", "client", "load balancer", "healthy instance", "res
 
 # Load balancing
 
+💡 **In plain English**: Load balancing isn't “split traffic across servers.” It's “route expensive work away from busy workers while ejecting failed hosts without cascading a fleet blackout.” Three things make or break it: the *algorithm* you use (P2C beats round-robin on heterogeneous cost), the *OSI layer* you balance at (HTTP/2 multiplexing requires L7), and *upstream keepalive* (opening a fresh TCP port per request kills you at ~500 RPS).
+
 Suppose you run a multi-tenant SaaS reporting cluster behind four identical `8-vCPU` application servers using standard **Round-Robin** load balancing. Ninety-five percent of API requests are lightweight JSON lookups finishing in **`4 milliseconds`**, while five percent are multi-year CSV/PDF tax aggregations taking **`2.2 seconds`** of solid CPU.
 
 By pure statistical chance over a three-second window, Server 2 catches six consecutive heavy tax-export requests on its round-robin turns (`#2, #6, #10, #14...`). Server 2's CPU pins at `100%` with 13 seconds of queued work, yet Round-Robin remains completely blind to server queue depth—continuing to route every 4th fast `4-ms` lookup straight onto Server 2's stalled queue while Servers 1, 3, and 4 idle at `18%` CPU! Customers suffer erratic 8-second p99 tail latencies even though average cluster CPU is barely `38%`.
@@ -21,6 +23,9 @@ Because HTTP/2 and gRPC establish **one long-lived persistent TCP connection** a
 </details>
 
 ::request-flow{notes="Send one request to the public address.|NGINX selects one available upstream for this request.|Reserve a worker until its response completes.|Return through the proxy and measure total waiting time." actions="Send,Route,Return,Route,Return" fork="2" branch="Second instance" reason="Choose another healthy host" steps="Client/Load balancer/Healthy instance/Response"}
+::
+
+::scale-bars{title="Round-Robin CPU skew during the tax export burst" bars="Server 2 round robin,100,13 s of queued tax exports|Servers 1 3 4 idle,18,picked by pure chance|Cluster average,38,healthy average hides one hot host|Heavy request share,5,5 percent of traffic is 2.2 s exports"}
 ::
 
 ## Production Topology & Component Wiring

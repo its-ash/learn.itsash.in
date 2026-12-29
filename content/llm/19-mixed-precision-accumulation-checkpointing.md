@@ -18,6 +18,11 @@ To train modern LLMs at speed without running out of memory, systems engineers c
 ::request-flow{steps="BF16 or FP8 Forward/Token-Weighted Micro-Backward/FP32 Master Weight Step/Atomic State Checkpoint" actions="Recompute,Accumulate,Persist" notes="Cast weights to BF16 or FP8 for Tensor Core matmuls while discarding non-boundary activations to save VRAM.|Recompute block activations on-the-fly during backward and sum gradients normalized by total valid non-pad tokens.|Apply accumulated gradients into FP32 master weights using FP32 AdamW moments so sub-0.001 updates never vanish.|Write weights to memory-mapped safetensors alongside sharded optimizer moments, scheduler step, and data loader cursor."}
 ::
 
+💡 **In plain English**: A training step has four phases. (1) Do the math fast in low precision. (2) Walk backward, adding gradients together and normalizing by the number of real tokens. (3) Commit changes to a high-precision master copy so small updates actually stick. (4) Save everything atomically so a crash never corrupts your work.
+
+::scale-bars{title="Activation VRAM per memory strategy (7B at B=2 T=4096)" bars="No checkpointing,26.0 GB,0 percent extra compute|Selective checkpointing,8.5 GB,5–10 percent extra compute|Full block checkpointing,2.15 GB,33 percent extra compute"}
+::
+
 ## Quick Thought Experiment
 
 Imagine two numerical tests during a training step:

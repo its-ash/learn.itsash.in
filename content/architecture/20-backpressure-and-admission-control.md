@@ -7,9 +7,13 @@ tags: ["scaling strategies", "ingress", "admission gate", "bounded queue", "work
 
 # Backpressure and admission control
 
+💡 **In plain English**: When demand exceeds capacity, you have two options: (a) let work pile up in queues until CPU burns on requests nobody is waiting for anymore, or (b) reject excess work cheaply so workers spend 100% of CPU on callers who are still actually there. Admission control is option (b). Four stacked rings each shed a little load earlier and cheaper than the next.
+
 Imagine a contract-generation service whose worker fleet can render **100 PDFs per second**. On the final afternoon of the fiscal quarter, enterprise batch scripts plus sales reps suddenly submit **350 PDF requests per second**.
 
-Because a well-meaning developer configured an **unbounded in-memory request queue** (and set HTTP client timeouts to `10 seconds` with `2` automatic retries), nothing fails at first—every incoming job appends onto the queue! Within `20 seconds`, `5,000` jobs sit queued (`50 seconds` of wait time). Here is the tragedy: every single worker now spends **100% of its CPU rendering PDFs that have already waited 50 seconds**—for callers who **timed out and closed their sockets 40 seconds ago**! Worse, those timed-out callers automatically retried twice, injecting **700 zombie duplicate jobs/sec** into the unbounded queue until the service dies with Out-Of-Memory and even a lightweight `DELETE /cancel` call cannot squeeze through.
+Because a well-meaning developer configured an **unbounded in-memory request queue** (and set HTTP client timeouts to `10 seconds` with `2` automatic retries), nothing fails at first—every incoming job appends onto the queue! Within `20 seconds`, `5,000` jobs sit queued (`50 seconds` of wait time).
+
+Here is the tragedy: every single worker now spends **100% of its CPU rendering PDFs that have already waited 50 seconds**—for callers who **timed out and closed their sockets 40 seconds ago**! Worse, those timed-out callers automatically retried twice, injecting **700 zombie duplicate jobs/sec** into the unbounded queue until the service dies with Out-Of-Memory and even a lightweight `DELETE /cancel` call cannot squeeze through.
 
 A Principal Architect separates **throughput** (raw work burned per second) from **goodput** (valid responses delivered *before* the caller's deadline). Without **admission control, tightly bounded latency queues, priority load shedding, and end-to-end deadline propagation**, an overloaded server's goodput collapses to **`0%`** while its CPU burns at **`100%`** on dead requests! Rejecting excess traffic honestly in **`0.5 milliseconds` (`HTTP 429 / 503`)** preserves **`100%` goodput** for the `100 requests/sec` your hardware can actually finish in time.
 
@@ -21,6 +25,9 @@ A Principal Architect separates **throughput** (raw work burned per second) from
 </details>
 
 ::request-flow{notes="Identify the cost and priority of incoming work.|Reject excess demand before allocating scarce resources.|Keep accepted jobs within a fixed waiting budget.|Skip expired work and release capacity after completion." actions="Arrive,Accept,Dequeue,Reject" fork="2" branch="Retry later" reason="Queue is full" steps="Ingress/Admission gate/Bounded queue/Worker"}
+::
+
+::scale-bars{title="Goodput vs CPU at 3.5x overload (350 RPS into a 100 RPS fleet)" bars="Goodput with unbounded queue,0,0 RPS delivered before caller timeout|Goodput with bounded queue + shedding,100,100 RPS delivered under 1.5 s|CPU with unbounded queue,100,100 percent burned on expired zombie requests|CPU with bounded queue + deadline drops,100,~99 percent on live callers"}
 ::
 
 ## Production Topology & Component Wiring

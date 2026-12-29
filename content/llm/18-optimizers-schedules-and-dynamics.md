@@ -7,6 +7,8 @@ tags: ["adamw", "warmup", "cosine-decay", "wsd-schedule", "weight-decay", "gradi
 
 # 18 — Optimizers, Schedules, and Training Dynamics
 
+💡 **In plain English**: AdamW keeps a per-parameter momentum (m) and variance (v) so every weight gets a step proportional to its own gradient noise — but decoupled weight decay so regularization doesn't get scaled by noisy historical gradients. Warmup avoids the `m/√v = ±1` sign-flip explosion on step 1; cosine vs WSD schedule changes how you can extend or checkpoint the run mid-way.
+
 Your model architecture from [16 — GPT from Scratch](/llm/16-gpt-from-scratch) is wired cleanly, and its initial weights are scaled properly from [17 — Initialization and Residual Scaling](/llm/17-initialization-and-residual-scaling). Now comes the moment where billions of parameters actually learn: **optimization**. If your architecture is the engine block, the optimizer and learning-rate schedule are the fuel injection and governor.
 
 In large-scale pretraining, bad optimization rarely fails quietly. Without a warmup schedule, your run explodes into `NaN` within 50 steps because early variance estimates are empty. Apply weight decay blindly to your RMSNorm scales, and your residual stream fights itself. Misalign your token batch size with your peak learning rate, and you either burn millions of GPU-hours crawling through gradient noise or trigger violent mid-run loss spikes that ruin weeks of progress.
@@ -14,6 +16,9 @@ In large-scale pretraining, bad optimization rarely fails quietly. Without a war
 What a Staff LLM Researcher knows by heart is that **optimization is a stateful memory and stability budget**. An optimizer does not just nudge weights downhill — it maintains 8 bytes of FP32 historical statistics for every single parameter in your network, shapes how fast old data regimes are forgotten via beta coefficients, and governs whether a sudden outlier document causes a harmless ripple or an unrecoverable divergence.
 
 ::request-flow{steps="Token Batch Gradients/Adam Moments (m, v)/LR Schedule & Clipping/Decoupled Weight Step" actions="Aggregate,Normalize,Update" notes="Sum and average gradients across millions of tokens per step, then compute the global L2 gradient norm before clipping.|Track running FP32 exponential averages of gradient direction (first moment m) and squared magnitude (second moment v).|Scale step size up linearly during warmup, then hold or decay along a Cosine or Warmup-Stable-Decay (WSD) trajectory.|Step each weight by m / sqrt(v) scaled by LR, while shrinking 2D projection matrices directly via decoupled weight decay."}
+::
+
+::mask-matrix{title="Static AdamW state per GPU after ZeRO sharding over DDP" columns="Naive DDP, ZeRO-1 to 2, ZeRO-3 and FSDP" rows="7B model static state per GPU,bad;84 GB OOMs an 80 GB H100,warn;38.5 GB with optimizer state sharded,good;10.5 GB across 8 GPUs|70B model static state per GPU,bad;840 GB fits no single GPU,warn;150.9 GB still overflows 80 GB,good;13.1 GB fits comfortably|Communication cost over DDP,good;plain 1x gradient All-Reduce,good;0 percent extra bytes moved,warn;about 50 percent All-Gather traffic"}
 ::
 
 ## Quick Thought Experiment

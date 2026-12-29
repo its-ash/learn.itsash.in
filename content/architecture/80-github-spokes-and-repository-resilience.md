@@ -33,6 +33,9 @@ Suppose every repository in your Spokes cluster is replicated synchronously acro
 ::request-flow{notes="Identify the repository and expected prior reference.|Serialize competing updates through the current authority.|Transfer the objects before publishing references to them.|Exclude incomplete copies until their references resolve." actions="Submit,Replicate,Route,Repair" fork="2" branch="Repair queue" reason="Replace missing copies" steps="Git push/Repository owner/Replica set/Read routing"}
 ::
 
+::mask-matrix{title="Ch80 replica states against quorum and readers" columns="Write quorum, Clone reads, Repair load" rows="All 3 checksums match,good;full headroom|One node flips to REPAIRING,good;readers hit A and B|Quorum still needs 2 of 3,good;repairs run in background"}
+::
+
 ## Production Topology & Component Wiring
 
 ### 1. Git Protocol Edge Router

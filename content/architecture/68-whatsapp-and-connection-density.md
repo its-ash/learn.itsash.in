@@ -26,6 +26,9 @@ The following flow and figures are illustrative.
 ::request-flow{notes="Budget memory for the connection and its buffers.|Track the current connection generation for this device.|Forward messages to the process owning that generation.|Bound the queue and retain a cursor for reconnects." actions="Open,Locate,Deliver,Fan out" fork="3" branch="Second device" reason="Deliver another copy" steps="Socket/Session process/Router/Recipient queue"}
 ::
 
+::mask-matrix{title="Durability of each checkmark stage" columns="0-check pending, 1-check server ack, 2-check delivered" rows="What is durable,good;sender SQLite outbox,good;ScyllaDB 2-of-3 AZ replicas,good;recipient device SQLite|If the fleet died now,good;sender retries same UUIDv7,good;zero messages lost,good;cursor pull on reconnect|Server inbox at rest,idle;nothing forwarded yet,good;transient envelopes held,good;delivered envelopes purged"}
+::
+
 Quick thought experiment: User Alice walks out of her apartment elevator, switching her phone from Home Wi-Fi to 5G cellular. Her phone opens a brand-new TCP connection (`Conn #2`) to `Gateway-B` at `t = 0 ms`, while her dead Wi-Fi socket (`Conn #1`) on `Gateway-A` does not hit its TCP keepalive timeout until `t = 45,000 ms` (`45 seconds` later). At `t = 45,000 ms`, `Gateway-A` cleans up `Conn #1` and executes `DELETE FROM session_registry WHERE user_id = 'alice'`. What silent bug did you just ship?
 
 <details>

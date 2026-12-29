@@ -18,6 +18,9 @@ A Principal Architect treats performance engineering as an experimental science:
 ::request-flow{notes="Replay the observed mix of cheap and expensive requests.|Measure waiting, execution and error outcomes together.|Identify the dominant bottleneck in slow requests.|Change one constraint and compare equivalent runs." actions="Drive,Sample,Compare,Trace" fork="2" branch="Latency trace" reason="Inspect waiting time" steps="Load model/Instrumented service/Profile/Experiment"}
 ::
 
+::mask-matrix{title="Symptom to profiler playbook" columns="On-CPU flame graph, Off-CPU / mutex profile, Allocation rate profile, Postgres buffer stats" rows="CPU 95% p50 + p99 climb,good;widest leaf towers,bad;wrong plane for hot loops,warn;check GC churn second,idle|CPU 35% p99 explodes 30x,bad;blind to blocked threads,good;lock and pool waits,warn;possible GC tax,warn;pool wait ms|p99.9 spikes 800ms every 15s,warn;wide GC towers,warn;pause hides in wall time,good;hot loop churn,idle|Throughput drops past 16 cores,warn;spinlock churn,good;global mutex futexes,idle,idle|Same SQL 10 ms vs 2500 ms,bad;hides disk misses,warn;IO wait clue,bad;unrelated,good;shared hit vs read"}
+::
+
 **Quick thought experiment** · You run a closed-loop benchmark configured with **50 virtual users** firing requests back-to-back (each virtual user waits for the previous response before sending its next request). For 59 seconds, every request takes **10 ms** (`5,000 RPS`). Then at second 60, the server freezes completely for **1 full second** (e.g., a 1,000 ms stop-the-world GC pause). In real production at 5,000 arrivals/second, **5,000 humans** suffer 100–1,000 ms delays during that second. What p99 latency does your 50-user closed-loop benchmark report?
 
 <details>

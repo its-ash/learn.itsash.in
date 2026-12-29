@@ -7,6 +7,8 @@ tags: ["tokenization", "bpe", "unicode", "fertility", "special-tokens"]
 
 # 14 — Tokenization
 
+💡 **In plain English**: A transformer never sees characters — only integer token IDs. The tokenizer is a frozen lookup table plus a merge rule. Three consequences: (1) vocab size eats embedding VRAM, (2) multilingual text and code explode into more tokens (fertility), and (3) rare characters fall back to raw UTF-8 bytes so nothing is ever unknown — but may tokenize wastefully.
+
 A transformer never sees letters, words, punctuation, or emojis. Every single forward pass begins with a list of plain integers — such as `[15496, 11, 995, 0]` — and ends with probability scores over that exact same integer range. **Tokenization** is the deterministic translation layer sitting at the front and back door of your LLM. It slices raw human text into reusable chunks called **tokens** and maps each chunk to a permanent integer ID.
 
 In the "Build an LLM" journey, tokenization comes before you write a single architecture spec or download a training corpus. Why? Because your tokenizer permanently dictates three critical system numbers:
@@ -17,6 +19,9 @@ In the "Build an LLM" journey, tokenization comes before you write a single arch
 Once you start pretraining, **you cannot change your tokenizer**. Reordering even two token IDs scrambles the meaning of every row in the embedding matrix, turning a billion-dollar checkpoint into instant gibberish.
 
 ::request-flow{steps="Raw UTF-8 String/Pre-Tokenized Chunks/Ordered BPE Merges/Integer Token IDs" actions="Normalize & Split,Replay Merges,Lookup Vocab" notes="Apply frozen Unicode rules and regex splitting so punctuation and digits cannot merge haphazardly across word boundaries.|Start from 256 raw UTF-8 bytes and greedily fuse adjacent pairs in the exact priority order learned during tokenizer training.|Map each surviving subword piece or reserved special marker to its fixed integer row in the model's embedding table.|Feed the integer IDs into the transformer, and reverse the lookup table during generation to reconstruct human text."}
+::
+
+::mask-matrix{title="Three vocabulary designs on an 8B-class model (d_model = 4096 BF16)" columns="Character-Level, Word-Level, Subword-Level" rows="Sequence length,bad;4x longer - attention costs 16x,good;1 token per word,good;short and safe|Unknown tokens,good;all 256 bytes covered,bad;constant <UNK> blindness,good;morphological fallback|Vocab VRAM untied,good;about 2 MB,bad;16.4 GB at 1M rows,good;about 2 GB at 128k"}
 ::
 
 ## Quick Thought Experiment

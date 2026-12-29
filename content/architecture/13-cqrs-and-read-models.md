@@ -14,6 +14,9 @@ Every dashboard refresh executes a 5-table join, runtime `SUM()` aggregations, a
 ::request-flow{notes="Ask the authority to change order state.|Validate stock and commit the authoritative record.|Consume changes in sequence and checkpoint progress.|Serve dashboard totals with a visible freshness indicator." actions="Validate,Publish,Build,Reply" fork="2" branch="Confirmation" reason="Read committed state" steps="Command/Write model/Projector/Read model"}
 ::
 
+::mask-matrix{title="Which store serves which operation" columns="Command write, Confirmation view, Dashboard totals, Fuzzy search, Live badges" rows="Normalized Write Model,good,good,bad;index storms kill write IOPS,idle,idle|SQL Read Model replicas,idle,idle,good;80% start here,warn;structural limits bite,idle|OpenSearch index,idle,idle,good;facets only,good;under 20 ms,idle|ClickHouse,idle,idle,good;sub-100 ms cohorts,idle,idle|Redis badge hashes,idle,idle,idle,idle,good;0.4 ms reads"}
+::
+
 <details>
 <summary>Check your reasoning: Can the checkout Command query the fast denormalized Read Model to decide whether stock is still available for a flash-sale item?</summary>
 

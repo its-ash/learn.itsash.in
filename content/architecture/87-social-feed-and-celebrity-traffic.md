@@ -37,6 +37,9 @@ Only if follower timelines store **thin ID pointers** *and* your read-time hydra
 ::request-flow{notes="Publish under the author’s current visibility policy.|Keep the authoritative post and revision together.|Merge ordinary inbox references with high-fan-out authors.|Check current visibility before displaying a cached reference." actions="Publish,Distribute,Render,Pull,Merge" fork="2" branch="Celebrity feed" reason="Merge on read" steps="Author/Post store/Feed candidates/Reader"}
 ::
 
+::mask-matrix{title="Fan-out and cache behavior during a takedown storm in Chapter 87" columns="Author type, Inbox writes, Post cache, Takedown latency" rows="Standard author,good;Chunk LPUSH + LTRIM,bad;Stale L1 without invalidation,warn;Priority policy topic,good|VIP author,good;No inbox writes at all,good;Outbox merge on read,good|Deleted post,good;Hydration gate strips tombstones,good;Global cache flush under 500 ms,good"}
+::
+
 ### Reference Architecture Walkthrough
 
 1. **Authoritative Post Commit & Graph Classification**: When an author publishes a post, the Write API mints a time-ordered 64-bit Snowflake/UUIDv7 `post_id`, writes the canonical record (`post_id`, `author_id`, `visibility_policy`, `body`, `media_keys`, `revision`) to **ScyllaDB**, seeds the Post Cache (`post:{id}`), appends to the author's own outbox (`author_posts:{author_id}`), and emits a `PostPublished` event via transactional outbox to Kafka.

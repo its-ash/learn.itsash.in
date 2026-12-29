@@ -37,6 +37,11 @@ Never! **Authentication** proves *who the principal is*, whereas **audience scop
 ::request-flow{notes="Start a sign-in flow for the intended application.|Verify identity through the configured provider.|Track expiry and revocation within the required delay.|Check the requested operation against current permissions." actions="Verify,Create,Check,Revoke" fork="2" branch="Revocation" reason="Invalidate existing sessions" steps="Sign-in/Identity service/Session/Resource policy"}
 ::
 
+::mask-matrix{title="Route behavior during a staleness stall" columns="Normal, Watermark stale > 5 seconds" rows="Public storefront,good;identity independent,good;never blocked|Consumer reads,good;local check,good;allow to token exp|Money moves,good;OPA tenant check,bad;fail closed 503|Staff admin,good;aud + FIDO2 passkey,bad;hard fail closed 503"}
+::
+
+The matrix condenses the staleness policy: once a region's revocation watermark ages past 5 seconds, money-moving and staff-admin routes fail closed with `503` while public and read-only paths continue.
+
 Use OAuth 2.1 / OIDC Authorization Code Flow with **PKCE** (and WebAuthn/Passkeys MFA for staff), issuing **strictly audience-scoped (`aud`)** short-lived EdDSA access tokens (`5-minute` TTL for consumers, `60-second` PoP/mTLS-bound tokens for staff) paired with rotating `HttpOnly` refresh tokens stored in a multi-region consensus database (CockroachDB / Spanner). Meet the **10-second revocation SLA without 40,000 cross-region RPCs/s** by pushing revocation events + **heartbeat watermarks every 2 seconds** to regional Redis Clusters and Envoy L7 in-memory caches. If a region's revocation watermark ages past `5 seconds` (leaving `5 seconds` for L1 cache + NTP skew), Envoy automatically **fails closed** on staff/admin and protected write routes while serving public content completely unaffected.
 
 ### Concrete Multi-Region Identity Wiring Summary

@@ -19,6 +19,12 @@ None of these three changes look flashy in isolation. Put them together across 3
 ::request-flow{steps="Residual stream/Pre-normalization/Branch output/Residual sum" actions="Normalize,Transform,Add" notes="The incoming hidden vector x (width d_model) splits: one clean copy continues straight along the untouched residual bypass highway.|RMSNorm rescales the branch copy to unit root-mean-square magnitude so attention or the FFN always sees well-conditioned inputs.|Causal Attention or the gated SwiGLU FFN computes an update delta and projects back to exact width d_model.|Add the branch update directly onto the untouched residual vector x. Repeat for both sublayers across all L blocks, ending with a final RMSNorm."}
 ::
 
+::residual-diagram{title="One complete Pre-RMSNorm SwiGLU block (Llama-style)" layers="x_in|Residual entry|shape (4 × 2048 × 4096);RMSNorm 1|Pre-branch normalize|FP32 accum;Attention|GQA + RoPE + Flash;W_o projection|4096 × 4096;Add|First residual add|x_in + Attn_out;RMSNorm 2|Pre-FFN normalize|separate gamma;SwiGLU|Gate + Up + SiLU|x → 14336 → x;Add|Second residual add|shape unchanged"}
+::
+
+::scale-bars{title="Signal survival of the first token x_0 at Layer 32" bars="Post-Norm (unscaled),0,1/2^64 - dead from step 1|Pre-Norm (unscaled),1.5,stream RMS grows to 8.1|Depth-Scaled Pre-Norm,50,stream RMS 1.41 - clean gradients"}
+::
+
 ## Quick Thought Experiment
 
 You are upgrading a custom **7B** decoder architecture (`d_model = 4,096`, `32` layers) from an older **2-matrix GELU FFN** (`d_ff = 4 × d_model = 16,384`) to a modern **3-matrix SwiGLU FFN** (`W_gate`, `W_up`, and `W_down`).
@@ -38,17 +44,15 @@ An engineer on your team changes the activation block to SwiGLU while leaving th
 
 </details>
 
----
-
 ## 1. Pre-Norm vs Post-Norm: Protecting the Gradient Highway
 
 Why does moving a tiny normalization step by two centimeters on an architecture diagram determine whether an 80-layer LLM converges or explodes? Trace the forward and backward paths of both designs:
 
 ### Post-Norm (Original 2017 Transformer & BERT): `x_next = Norm(x + Sublayer(x))`
 In Post-Norm, **the normalization wraps the entire sum—including the main residual highway itself!**
-- **What happens at initialization in an 80-layer model**: At step 0, `x` and `Sublayer(x)` have roughly similar variance (`~1.0`), so `x + Sublayer(x)` has variance `~2.0`, and `Norm(...)` divides the entire sum by `√2 ≈ 1.414`.
-- **The Fatal Chain Effect**: By the time Layer 1's original token embedding passes through **160 Post-Norm rescalings** (`2` per layer × `80` layers), the clean identity signal from Layer 1 has been divided by `(√2)^160 = 2^80`! At the top of the network, Layer 80's random initialization dominates 50% of the final signal while Layer 1's gradient vanishes exponentially!
-- **Consequence**: Deep Post-Norm models **cannot start training without a long, fragile learning-rate warmup**, and still frequently diverge past `24–36` layers unless stabilized by specialized fixes (like DeepNorm or Sandwich-Norm).
+- **What happens at initialization in an 80-layer model**: At step 0, `x` and `Sublayer(x)` have roughly similar variance (~ 1.0), so their sum has variance roughly `2.0`. Applying Post-Norm divides that sum by some scalar `γ ≈ 1.4`. **The gradient of `x_next` wrt `x` is therefore `γ × (1 + dSub/dx)`, never exactly `1.0`.**
+- **The Fatal Chain Effect**: Across 80 layers, the cumulative product `(1.0 + dSub/dx)^80` shrinks or *explodes* uncontrollably. When `dSub/dx` is slightly small (say `0.3`), the product `(1.3)^80 ≈ 10^8`—but then when `dSub/dx` becomes small *negative* (say `-0.3`), the product `(0.7)^80 ≈ 10^-13`—**vanishing!** The exact gradient amplitude wildly fluctuates with each layer's state.
+- **Consequence**: Deep Post-Norm models **cannot start training without a long, fragile learning-rate warmup**, and still frequently diverge past 24–36 layers unless stabilized by specialized fixes (like DeepNorm or Sandwich-Norm).
 
 ### Pre-Norm (GPT-2/3, Llama, Qwen, DeepSeek): `x_next = x + Sublayer(Norm(x))`
 In Pre-Norm, **nothing ever touches the main residual highway `x` except pure `+` signs!**
@@ -58,6 +62,8 @@ In Pre-Norm, **nothing ever touches the main residual highway `x` except pure `+
 - **The One Tradeoff (Variance Growth With Depth)**: Because `160` independent updates (`Δ`) add onto `x_0` without rescaling the highway, the magnitude (RMS) of `x` naturally grows proportional to `√L` as you go deeper. Two mandatory rules handle that cleanly:
   1. **Always place one final `RMSNorm` right before the LM Head** so the final vocabulary logits see a unit-scale vector instead of a giant `10×`-inflated vector that would saturate cross-entropy softmax!
   2. **Scale down residual output projections (`W_o` and `W_down`) at initialization** by `1 / √(2L)` (covered deeply in [Initialization and Residual Scaling](/llm/17-initialization-and-residual-scaling)).
+
+💡 **In plain English**: In Pre-Norm, the main signal path is an untouched conveyor belt; each branch adds a "patch" onto it without ever touching the original. In Post-Norm, every pass through the layer *touches* and *rescales* the main signal, so 80 layers of touching multiply into exponential chaos.
 
 ### Tracing Residual Variance Across 32 Layers by the Numbers
 To see Pre-Norm vs Post-Norm vs Depth-Scaled Pre-Norm in concrete numbers, trace the variance (`RMS²`) of the main residual stream `x` from Layer `0` to Layer `32` (`64` sublayer additions total) at **Step 0 of pretraining**:
@@ -69,8 +75,6 @@ To see Pre-Norm vs Post-Norm vs Depth-Scaled Pre-Norm in concrete numbers, trace
 | **Depth-Scaled Pre-Norm (`W_o, W_down ÷ √(2L)`)** | `1.0` | `1.0 + 32×(1/64) = 1.5` (`RMS 1.22`) | **`1.0 + 64×(1/64) = 2.0` (`RMS 1.41`)** | **`1 / 2 = 50.0%` (Balanced signal + clean `1.0` gradient!)** |
 
 Look at that third row: **Pre-Norm + `1 / √(2L)` output scaling + Final RMSNorm** keeps the residual highway sitting gracefully between `RMS = 1.00` and `RMS = 1.41` across 32, 80, or even 200 layers while preserving 50% of the initial token identity and an unbroken `1.0` gradient highway!
-
----
 
 ## 2. Worked Numerical Walkthrough: LayerNorm vs RMSNorm
 
@@ -88,22 +92,20 @@ Why did modern LLMs replace standard **LayerNorm** with **RMSNorm** (Zhang & Sen
 ### Why Dropping Mean-Centering Costs Zero Quality
 Empirically, researchers discovered that LayerNorm's stability magic never came from forcing the mean of channels to `0.0`—it came almost **100% from rescaling the vector's Euclidean norm to `√d_model`** (scaling invariance)! Even though RMSNorm represents less than `0.2%` of total FLOPs, normalization is **100% memory-bandwidth bound** (every layer must read `4,096` numbers from HBM, reduce across channels, and write `4,096` numbers back). Removing the mean pass and the bias vector trims **7%–15% off end-to-end wall-clock training and inference latency** for free!
 
----
-
 ## 3. Inside the FFN: Associative Key-Value Memories & Why SwiGLU Won
 
 Remember from [The Transformer Architecture](/llm/10-the-transformer-architecture) that **~70% of an LLM's parameters live inside the Feed-Forward Networks**. What are those `5.6 Billion` numbers in an 8B model's FFNs actually *doing*?
 
 Mechanistic interpretability research (Geva et al.) revealed a stunning mental model: **an FFN is a massive static Key-Value Memory Bank of world knowledge and pattern detectors**!
-- In a classic 2-matrix FFN (`Down(Activation(Up(x)))`), think of the `16,384` columns of **`W_up`** as `16,384` static **pattern-detector "keys"**. Detector #4,102 might fire strongly whenever the incoming residual vector `x` contains `"Eiffel + Tower + located + in"`.
-- Once the non-linear activation zeroes out irrelevant detectors, Detector #4,102 multiplies its firing strength by row #4,102 of **`W_down`** (its stored **"value" fact**)—injecting `"Paris"` logits straight onto the residual highway!
+- In a classic 2-matrix FFN (`Down(Activation(Up(x)))`), think of the `16,384` columns of **`W_up`** as `16,384` static **pattern-detector "keys"**. Detector `#4,102` might fire strongly whenever the incoming residual vector `x` contains `"Eiffel + Tower + located + in"`.
+- Once the non-linear activation zeroes out irrelevant detectors, Detector `#4,102` multiplies its firing strength by row `#4,102` of **`W_down`** (its stored **"value" fact**)—injecting `"Paris"` logits straight onto the residual highway!
 - **Attention retrieves dynamic facts from the current user prompt; FFNs retrieve static world facts memorized during pretraining.**
 
 ### How Gated SwiGLU Sharpens That Memory Bank
-In a standard 2-matrix **ReLU** or **GELU** FFN, a single projection `x · W_up` has to do two conflicting jobs at once: decide *whether* Detector #4,102 should switch on, **and** carry the *linear magnitude* of the signal to pass through.
+In a standard 2-matrix **ReLU** or **GELU** FFN, a single projection `x · W_up` has to do two conflicting jobs at once: decide *whether* Detector `#4,102` should switch on, **and** carry the *linear magnitude* of the signal to pass through.
 
 **SwiGLU (Swish-Gated Linear Unit, Shazeer 2020)** splits those two jobs into **two parallel projections** multiplied elementwise before projecting down:
-1. **The Gate Path (`SiLU(x · W_gate)`)**: Computes `z × sigmoid(z)` (the smooth **Swish / SiLU** curve), acting as a continuous, differentiable **valve / router** (`0.0` = shut off completely, `1.0+` = pass through, slight `-0.28` dip = subtle inhibition).
+1. **The Gate Path (`SiLU(x · W_gate)`)**: Computes `z × sigmoid(z)` (the smooth **Swish / SiLU** curve), acting as a continuous, differentiable **valve / router** (`0.0` = shut off completely, `1.0`+ = pass through, slight `-0.28` dip = subtle inhibition).
 2. **The Value/Up Path (`x · W_up`)**: Remains completely linear, preserving crisp signal amplitude without activation distortion.
 3. **Elementwise Product + Down Projection (`(SiLU(Gate) ⊙ Up) · W_down`)**: Only when *both* the Gate valve opens *and* the Up feature aligns does the product fire strongly into `W_down`! That multiplicative bilinear interaction gives each neuron dramatically sharper logical AND-gating (`"Eiffel"` **AND** `"capital/city"` rather than half-firing on `"Eiffel"` alone), consistently beating ReLU and GELU at identical parameter and FLOP budgets!
 
@@ -117,8 +119,6 @@ Trace a single hidden detector neuron looking for **`"apple"` (Fruit vs Tech Com
 | **Single-Matrix ReLU** *(averages `Up + Gate`)* | `ReLU(2.0 - 3.0) = ReLU(-1.0)` = **`0.00`** *(dead `0` gradient!)* | `ReLU(2.0 + 3.0)` = **`+5.00`** *(distorts amplitude by adding gate score!)* | Cannot switch off `"apple"` cleanly without killing gradients or contaminating payload strength. |
 | **Gated SwiGLU (`SiLU(Gate) × Up`)** | `SiLU(-3.0) × 2.0 = (-0.142) × 2.0` = **`-0.285`** *(quiet, non-zero gradient!)* | `SiLU(+3.0) × 2.0 = (2.858) × 2.0` = **`+5.715`** *(clean multiplicative pass-through!)* | **Separates routing from payload**: `Gate` acts as a soft contextual switch while `Up` carries uncorrupted feature scale! |
 
----
-
 ## 4. How Today's Block Components Differ
 
 Here is the complete evolutionary map of Transformer block design from 2017 to modern frontier recipes:
@@ -131,8 +131,6 @@ Here is the complete evolutionary map of Transformer block design from 2017 to m
 | **Linear Layer Biases** | **`bias = True`** on every QKV, Output, and FFN matrix | **`bias = False`** everywhere (or optional QKV bias only in Qwen-2) | **`bias = False`** universally for cleaner FP8 quantization and slightly better length generalization. | Loading a `bias=True` checkpoint with `strict=False` into a `bias=False` skeleton drops calibrated offsets and subtly degrades math/coding accuracy. |
 | **Dropout Regularization** | **`dropout = 0.1`** on attention weights, residuals, and embeddings | **`dropout = 0.0`** during single-epoch massive pretraining (`10T+` unique tokens) | Small `0.05–0.1` dropout used *only* during multi-epoch SFT on tiny datasets. | Placing dropout *after* the residual add (`Drop(x + branch)`) randomly punches zero-holes through the sacred identity highway! Always drop the branch only. |
 | **Sublayer Wiring** | Sequential: Attention first, then FFN | **Sequential** (dominant at `7B–70B` for slightly better quality per parameter) | **Parallel Block** (`x + Attn(Norm(x)) + FFN(Norm(x))`, used in PaLM / Cohere / ViT-22B) — fuses `W_qkv` and `W_gate_up` into one giant matmul (`~15%` faster!). | Parallel blocks lose `1` sequential reasoning hop per layer (FFN at layer `l` cannot read Attention `l`'s output until layer `l+1`). |
-
----
 
 ## 5. Kernel Fusion & Activation Memory Reality
 
@@ -162,8 +160,6 @@ Use this quick engineering reference whenever sizing a new Pre-RMSNorm SwiGLU ar
 
 Look at that right-hand column: **at `70B` scale (`80` layers), storing unfused FFN intermediate activations across `80` layers for a tiny `Batch = 4, T = 4096` micro-batch consumes `80 × 2.82 GB ≈ 225 GB` of activation VRAM!** That single row explains why **fused SwiGLU kernels + activation checkpointing** are mandatory survival tools rather than optional micro-optimizations.
 
----
-
 ## 6. Putting the Complete Modern Block Together: End-to-End Tensor Trace
 
 Let us walk one single token batch of **`4` sequences × `2,048` tokens × `4,096` hidden width** (`(4, 2048, 4096)`, occupying **`67.1 MB`** in BF16) through one complete modern **Llama-3 / Qwen-style Decoder Block** from entry to exit so every piece connects cleanly:
@@ -181,8 +177,6 @@ Let us walk one single token batch of **`4` sequences × `2,048` tokens × `4,09
    - Project `Gate` and `Up` to width `14,336` (`4 × 2048 × 14336`), compute `SiLU(Gate) ⊙ Up` in registers, and project back down via `W_down` (`14336 × 4096`) → `Δ_ffn`.
 8. **Second Residual Add (`x_out = x_mid + Δ_ffn`)**: Emit `(4, 2048, 4096)` straight into the next layer—exact same shape, cleaner features, unbroken gradient path!
 
----
-
 ## 💡 Tips & Tricks
 
 - **Accumulate RMSNorm Squares in FP32**: Even when activations travel in BF16 or FP8, squaring large outlier channels (`x_i = 300 → x_i² = 90,000`) immediately overflows FP16 (`max 65,504 → Inf → 0.0` output!) and loses precision in BF16. Always upcast inside the RMSNorm kernel to FP32 for `mean(x²)` and `rsqrt`, then cast back down on write.
@@ -191,8 +185,6 @@ Let us walk one single token batch of **`4` sequences × `2,048` tokens × `4,09
 - **Never Share One Norm Instance Across Attention and FFN**: Attention and FFN expect completely different channel scaling profiles (`γ_1` vs `γ_2`). Every block needs two separate independent `RMSNorm` parameter vectors (`norm_attn` and `norm_ffn`), plus one `final_norm` at the top of the model.
 - **Verify `eval()` Mode When Dropout > 0**: If fine-tuning with `dropout = 0.05`, forgetting to disable dropout during evaluation or serving injects permanent random zero-noise into every block's branch output, silently degrading accuracy by 5–15 points while looking superficially like sampling temperature!
 
----
-
 ## ⚠️ Edge Cases & Gotchas
 
 - **Missing Final RMSNorm Before the LM Head**: Beginners building a Pre-Norm GPT often normalize before every block's Attention and FFN, then feed the raw top residual stream `x_L` straight into `LM_Head(x_L)`. Because Pre-Norm residual variance grows across `L` layers (`RMS ≈ 5–15` at Layer 32), raw logits swing between `-80` and `+80` at step 1, saturating cross-entropy softmax and causing violent early loss spikes! Always apply `LM_Head(Final_RMSNorm(x_L))`.
@@ -200,8 +192,6 @@ Let us walk one single token batch of **`4` sequences × `2,048` tokens × `4,09
 - **Loading LayerNorm Checkpoints Into RMSNorm (or Vice Versa)**: An older GPT-2/Pythia/Falcon checkpoint trained with mean-subtracting LayerNorm shifts every layer's internal feature coordinates around `mean = 0`. Swapping in RMSNorm removes mean-centering—even if tensor shapes match after dropping the bias vector, internal activations shift off-manifold and perplexity jumps catastrophic amounts.
 - **Unbiased Sample Variance Trap (`N − 1` vs `N`)**: If implementing classic LayerNorm manually, statistics textbooks divide variance by `d_model − 1` (Bessel's correction), whereas **every deep learning LayerNorm divides by exact `d_model`** (population variance). Using `d_model − 1` disagrees slightly at every single layer and breaks exact checkpoint reproduction.
 - **Outlier Channels Crushing Naive INT8 Quantization**: Around `6B–7B` scale, Transformer residual streams spontaneously develop **3 to 10 "massive outlier channels"** whose magnitudes hit `100.0+` while the other `4,090` channels sit around `0.8`! Those outlier channels arise from residual accumulation interacting with norms and attention sinks—and if you naively quantize the entire `4,096`-wide activation vector to one uniform INT8 scale, `99.8%` of normal channels get rounded to `0`, destroying the model (which is why modern activation-aware quantization like AWQ and SmoothQuant exists in [Quantization and Compression](/llm/30-quantization-and-compression)).
-
----
 
 ## 🧠 Quick Quiz
 
