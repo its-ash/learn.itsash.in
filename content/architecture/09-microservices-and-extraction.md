@@ -7,11 +7,24 @@ tags: ["architecture patterns", "catalog", "event log", "image service", "object
 
 # Microservices and extraction
 
-Imagine a marketplace catalog team running a clean modular monolith. Updating product titles, SKUs, and prices consumes minimal CPU and commits in `5 ms`. Then enterprise merchants begin bulk-uploading raw 20-megapixel studio photographs—twenty photos per product. Every uploaded photo must be decoded, auto-oriented, stripped of private GPS EXIF tags, color-converted to sRGB, and encoded into four modern WebP/AVIF resolutions (`thumb`, `card`, `zoom`, `retina`).
+Imagine a marketplace catalog team running a clean modular monolith. Updating product titles, SKUs, and prices consumes minimal CPU and commits in `5 ms`. Then enterprise merchants begin bulk-uploading raw 20-megapixel studio photographs—twenty photos per product. Every uploaded photo must be:
 
-Within minutes of a seller batch import, `60` concurrent image uploads peg all `8` vCPUs on every monolith pod at `100%` and spike native heap allocations by `4 GB`, starving lightweight `GET /products` buyer requests and causing Kubernetes liveness probes to kill and restart catalog pods across the cluster. Scaling the entire monolith `10×` just to buy AVIF-encoding CPU cores duplicates massive ORM heaps and PgBouncer pools wastefully. This exact asymmetry—**cheap, latency-critical transactional state vs heavy, CPU-bound, memory-spiking, asynchronously retryable media compute**—is the textbook engineering trigger to **extract a microservice**.
+- auto-oriented and stripped of private GPS EXIF tags,
+- color-converted to sRGB,
+- encoded into four modern WebP/AVIF resolutions (`thumb`, `card`, `zoom`, `retina`).
+
+### The mental model: extract when resource needs diverge
+
+Within minutes of a seller batch import, `60` concurrent image uploads peg all `8` vCPUs on every monolith pod at `100%` and spike native heap allocations by `4 GB`, starving lightweight `GET /products` buyer requests and causing Kubernetes liveness probes to kill and restart catalog pods across the cluster.
+
+Scaling the entire monolith `10×` just to buy AVIF-encoding CPU cores duplicates massive ORM heaps and PgBouncer pools wastefully.
+
+This exact asymmetry—**cheap, latency-critical transactional state vs heavy, CPU-bound, memory-spiking, asynchronously retryable media compute**—is the textbook engineering trigger to **extract a microservice**.
 
 ::request-flow{notes="Save a product revision without waiting for image conversion.|Publish a job that names the exact source revision.|Retry conversion independently of catalog availability.|Store each output under a revision-specific key." actions="Publish,Consume,Store,Index" fork="2" branch="Search indexer" reason="Consume the same event" steps="Catalog/Event log/Image service/Object store"}
+::
+
+::scale-bars{title="Monolith pod pressure during a seller batch import" bars="Catalog write commits,5,5 ms per transaction (cheap)|Image transcode vCPUs,100,60 uploads peg all 8 vCPUs (bottleneck)|Native heap per transcode pod,25,+4 GB spike on 16 GB pods"}
 ::
 
 <details>

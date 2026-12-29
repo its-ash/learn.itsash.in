@@ -11,7 +11,14 @@ At 2:15 PM during a supplier catalog sync, your primary product-search and prici
 
 Your on-call engineer faces two immediate options: reboot the instance from an `8-vCPU / 32 GB` VM up to a `64-vCPU / 256 GB` VM (**vertical scaling / scale-up**), or bump the Kubernetes deployment `replicas` count from `2` to `16` small `8 GB` pods (**horizontal scaling / scale-out**). Junior engineers often assume horizontal scaling is always the "modern cloud-native answer"—and then watch in horror as **all 16 newly launched `8 GB` pods simultaneously crash with `OOMKilled`**, because every single pod tries to load the same unpartitioned `14 GB` in-memory product catalog graph on boot!
 
-A Principal Architect treats vertical and horizontal scaling as **complementary tools governed by working-set physics, failure blast radius, and Gunther's Universal Scalability Law (USL)**. You scale **vertically first** whenever state cannot be cheaply partitioned or when cross-node network serialization dwarfs single-machine memory-bus speeds (`100+ GB/s` DDR5 RAM bandwidth vs `1–3 GB/s` network RPC with millisecond latency). You scale **horizontally** the moment you require **zero-downtime N+1 fault tolerance across Availability Zones** (because even a `4 TB` machine has one kernel and one reboot window) or when aggregate CPU, RAM, or IOPS demand approaches single-host hardware and NUMA contention ceilings.
+### The Mental Model: Scale-Up vs Scale-Out
+
+A Principal Architect treats vertical and horizontal scaling as **complementary tools governed by working-set physics, failure blast radius, and Gunther's Universal Scalability Law (USL)**:
+
+- **Scale vertically first** when state cannot be cheaply partitioned, or when cross-node network serialization dwarfs single-machine memory-bus speeds (`100+ GB/s` DDR5 RAM bandwidth vs `1–3 GB/s` network RPC with millisecond latency).
+- **Scale horizontally** the moment you require **zero-downtime N+1 fault tolerance across Availability Zones** (even a `4 TB` machine has one kernel and one reboot window), or when aggregate CPU, RAM, or IOPS demand approaches single-host hardware and NUMA contention ceilings.
+
+The OOM crash loop above is the first case in disguise: the working set (a `14 GB` unpartitionable catalog graph) cannot shrink, so only a bigger host—or a partitioned cache—fixes it.
 
 <details>
 <summary>Quick thought experiment: One 16-vCPU server handles 4,000 checkout requests/sec. If you horizontally scale to 10 identical 16-vCPU servers in front of the same hot database inventory row, why might total throughput peak at 9,500 RPS on 4 servers and actually DROP to 6,200 RPS when all 10 servers are active?</summary>

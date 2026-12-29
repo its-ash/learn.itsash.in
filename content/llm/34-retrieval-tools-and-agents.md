@@ -11,7 +11,16 @@ You have pretrained a base model, aligned it with SFT and preference tuning, qua
 
 If you rely on the model's weights alone, you lose twice: weights freeze the world on the day pretraining ended, and fine-tuning a 70-billion-parameter model every afternoon to memorize changing database rows is both ruinously expensive and unreliable. Worse, if you try to paste your entire 2-million-token documentation wiki into every prompt, you blow past latency budgets, pay quadratic prefill costs, and drown the relevant sentence in a sea of distractors.
 
-This stage of the LLM stack solves a fundamental architectural boundary: **weights are for reasoning, language, and skill; external indexes and tools are for volatile facts, private records, and deterministic actions**. A Staff LLM Architect treats the language model not as an oracle database, but as a **reasoning CPU** connected to external memory (Retrieval-Augmented Generation, or RAG) and deterministic I/O ports (Tools) inside a strictly bounded control loop (Agents).
+This stage of the LLM stack solves a fundamental architectural boundary. The division of labor is strict:
+
+| Component | Owns | Never used for |
+|---|---|---|
+| **Model weights** | Reasoning, language, skill | Live facts, today's policies, per-user records |
+| **External indexes (RAG)** | Volatile facts, private documents, deletable knowledge | Deterministic side effects |
+| **Tools** | Exact database/API reads, writes, and actions | Guessing or paraphrasing |
+| **Agent loop** | Bounded multi-step orchestration | Unbounded self-directed chains |
+
+A Staff LLM Architect treats the language model not as an oracle database, but as a **reasoning CPU** connected to external memory (Retrieval-Augmented Generation, or RAG) and deterministic I/O ports (Tools) inside a strictly bounded control loop (Agents).
 
 ::request-flow{steps="User Intent/Hybrid Retrieval/Tool Validation/Grounded Synthesis" actions="Retrieve,Execute,Verify" notes="Classify whether the request needs static reasoning, unstructured document evidence, or an exact database/API lookup.|Run lexical + dense search, fuse rankings, rerank top candidates, and attach immutable source IDs to every passage.|Constrain tool arguments to strict schemas, verify user permissions outside the model, and cap loop iterations.|Synthesize the final answer strictly from observed outputs, verify citation IDs and claim support, or abstain if evidence is empty."}
 ::

@@ -9,7 +9,16 @@ tags: ["long-context", "attention", "flash-attention", "sliding-window", "rope",
 
 You have pretrained a base LLM at a 4,096-token context window. Product asks for 128,000 tokens so users can paste entire codebases and legal contracts. You change a single configuration integer from 4,096 to 131,072 and launch a run. Within seconds, the first step crashes with an out-of-memory error on attention scores. You turn on FlashAttention, fit the step into memory, and watch prompt processing slow to a crawl while KV-cache memory chokes concurrent users at serve time. Worse, when you test retrieval on a 64,000-token document, the model finds facts at the very top and very bottom of the prompt, yet completely misses facts buried in the middle.
 
-In the "Build an LLM" journey, extending context is never a single knob. Every doubling of sequence length taxes **four distinct budgets simultaneously**: quadratic attention compute, linear KV-cache VRAM, positional angle resolution, and mid-context retrieval fidelity. A Staff LLM Architect designs for all four together—or refuses to claim the length on the model card.
+In the "Build an LLM" journey, extending context is never a single knob. Every doubling of sequence length taxes **four distinct budgets simultaneously**—and each one fails in a different place:
+
+| Budget | How it scales | What breaks first |
+|---|---|---|
+| **Quadratic attention compute** | `O(T²)` per layer | Prefill time-to-first-token explodes before anything else bends |
+| **Linear KV-cache VRAM** | `O(T)` per layer | Concurrent users drop as one 128k conversation eats a whole GPU |
+| **Positional angle resolution** | RoPE frequency limit | Attention quality decays past the trained length |
+| **Mid-context retrieval fidelity** | Attention dilution | The "lost in the middle" failure on 64k documents |
+
+A Staff LLM Architect designs for all four together—or refuses to claim the length on the model card.
 
 ::request-flow{steps="128k Token Sequence/SRAM Query-Key Tiles/Online Softmax Rescaling/Linear KV Cache & Output" actions="Tile into SRAM,Stream & Rescale,Store Past Keys/Values" notes="Dense attention compares every token to every earlier token: doubling sequence length quadruples total query-key comparisons.|FlashAttention loads small blocks of Q, K, and V into fast on-chip SRAM so the massive T×T score matrix is never written to GPU HBM.|Each tile updates a running maximum and denominator sum, rescaling prior partial outputs cleanly without a second pass over keys.|Attention output writes back to HBM in O(T) memory, while inference still pays linear KV-cache storage for every retained past token."}
 ::

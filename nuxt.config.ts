@@ -29,7 +29,7 @@ export default defineNuxtConfig({
   build: {
     transpile: [],
   },
-  css: ["~/assets/css/tailwind.css", "~/assets/css/main.css"],
+  css: ["~/assets/css/tailwind.css", "~/assets/css/main.css", "katex/dist/katex.min.css"],
   vite: {
     plugins: [tailwindcssVite()],
   },
@@ -52,6 +52,8 @@ export default defineNuxtConfig({
   content: {
     build: {
       markdown: {
+        remarkPlugins: { 'remark-math': {} },
+        rehypePlugins: { 'rehype-katex': { throwOnError: false, strict: 'ignore' } },
         highlight: {
           theme: {
             default: "github-light",

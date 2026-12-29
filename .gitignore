@@ -23,5 +23,12 @@ logs
 .env.*
 !.env.example
 
+# Scratch files
+.cjs
+.cjs.tmp.*
+
+# Agent working files
+.task-x/
+
 /generated/
 /public/search-index.json

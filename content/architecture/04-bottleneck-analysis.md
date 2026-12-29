@@ -13,7 +13,15 @@ Forty seconds later, checkout latency hits **28 seconds** and every single order
 
 Why were the API servers barely using CPU while customers waited in agony, and why did adding *more* servers make throughput collapse? Because CPU was never the bottleneck! Every API thread was parked waiting to borrow one of **16 database connections** held open across a slow external payment HTTP call—and tripling the API pods dumped 3× more contenders onto an already-starved lock and connection queue.
 
-Beginners hunt bottlenecks by looking for 100% CPU graphs and scaling whichever microservice throws timeout exceptions. A Principal Architect models a request path as a **chain of serial bounded resources**: you compute the capacity ceiling (`parallel_slots ÷ mean_hold_time`) of every stage—sockets, worker threads, connection multiplexers, row locks, disk IOPS, and third-party rate limits—because **the single lowest ceiling dictates 100% of end-to-end sustained throughput**.
+### The Mental Model: A Chain of Serial Bounded Resources
+
+Beginners hunt bottlenecks by looking for 100% CPU graphs and scaling whichever microservice throws timeout exceptions. A Principal Architect works differently:
+
+1. **Model the request path as a chain of bounded stages**: sockets, worker threads, connection multiplexers, row locks, disk IOPS, and third-party rate limits.
+2. **Compute each stage's ceiling** with the same formula: `parallel_slots ÷ mean_hold_time`.
+3. **Find the lowest ceiling** — it dictates 100% of end-to-end sustained throughput, no matter how idle every other stage looks.
+
+That is exactly why the Black Friday story above confused the dashboard: the API pods showed `18% CPU` because their threads were parked waiting for database slots, and CPU was never the bottleneck.
 
 ### Quick Prediction: Doubling Stateless Servers In Front of a Saturated Pool
 
@@ -27,6 +35,9 @@ Test the core rule first: **An order service runs 4 API servers (capable of 500 
 - The 4 API servers already had `2,000 RPS` of compute capacity (`20×` higher than the DB pool ceiling). Doubling API servers to `4,000 RPS` capacity changes the bottleneck ceiling by **0%**, while doubling the number of concurrent callers competing for those 8 connection slots—deepening wait queues and burning caller timeouts faster!
 
 </details>
+
+::scale-bars{title="Pipeline stage capacity: order/s at peak load" bars="NGINX sockets,99.95,200k orders-s|API fleet threads,6.7,1333 orders-s|DB connection pool,4,100 orders-s (bottleneck)|Payment vendor quota,62.5,400 orders-s"}
+::
 
 ::request-flow{notes="Bound incoming work before allocating a worker.|Check whether each slot is computing or waiting.|Divide connection slots by time held per operation.|Compare completed orders with arrivals to detect a growing queue." actions="Route,Query,Return,Reject" fork="1" branch="Rejected work" reason="Limit exhausted" steps="Gateway/Worker/Database/Reply"}
 ::

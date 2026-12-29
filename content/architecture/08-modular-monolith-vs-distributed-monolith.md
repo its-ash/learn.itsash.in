@@ -9,9 +9,18 @@ tags: ["architecture patterns", "checkout", "inventory interface", "inventory mo
 
 Picture an analytics engineer who needs real-time stock numbers for an executive report—and takes a shortcut by writing SQL inside Reporting that joins `inventory.stock_items` directly with `checkout.orders`, plus an internal admin button that mutates `stock_items.available_qty` directly. Six months later, the Inventory team splits stock by warehouse zone and renames `available_qty`. Checkout crashes in production, executive revenue dashboards double-count every multi-warehouse SKU, and three teams spend 48 hours rolling back deployments together.
 
-Burned by shared-table chaos, leadership mandates splitting every team into its own microservice. Six months after *that*, a single customer checkout fires a synchronous chain of seven HTTP/gRPC calls across `Cart`, `Pricing`, `Promotions`, `Inventory`, `Tax`, `Loyalty`, and `Orders`—and changing a discount field still forces four teams to coordinate a Tuesday midnight lockstep release. They escaped a messy monolith only to build something far worse: a **distributed monolith**—all the logical coupling of one tangled codebase multiplied by serialization CPU tax, tail-latency amplification, and partial network outages. A **modular monolith** fixes boundaries first: strict domain encapsulation, isolated database schemas per module, and zero-network in-process contracts inside one fast deployable binary.
+### The mental model: boundaries before network
+
+Burned by shared-table chaos, leadership mandates splitting every team into its own microservice. Six months after *that*, a single customer checkout fires a synchronous chain of seven HTTP/gRPC calls across `Cart`, `Pricing`, `Promotions`, `Inventory`, `Tax`, `Loyalty`, and `Orders`—and changing a discount field still forces four teams to coordinate a Tuesday midnight lockstep release.
+
+They escaped a messy monolith only to build something far worse: a **distributed monolith**—all the logical coupling of one tangled codebase multiplied by serialization CPU tax, tail-latency amplification, and partial network outages.
+
+A **modular monolith** fixes boundaries first: strict domain encapsulation, isolated database schemas per module, and zero-network in-process contracts inside one fast deployable binary.
 
 ::request-flow{notes="Ask for a reservation using a product ID and quantity.|Expose a business operation instead of raw table access.|Enforce stock rules inside the owning module.|Restrict writes so other modules cannot bypass the rule." actions="Reserve,Call,Update,Read" fork="1" branch="Report view" reason="Use a separate read model" steps="Checkout/Inventory interface/Inventory module/Stock table"}
+::
+
+::mask-matrix{title="Diagnostic signals: modular monolith vs distributed monolith" columns="Modular monolith, Distributed monolith" rows="Add an inventory field, good;compiled in 1 atomic PR, bad;3 coordinated PRs + deploy ordering|Single request call graph, good;1 ingress + in-memory calls, bad;5-12 serial RPC hops|Database table access, good;exclusive schema + role per module, bad;secret shared tables|Slow reporting load, good;PgBouncer bulkheads isolate it, bad;threads pinned across 5 services"}
 ::
 
 <details>

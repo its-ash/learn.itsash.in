@@ -13,6 +13,8 @@ At 10:04:12 AM, a backhoe severs a cross-country fiber trunk—or a routine Terr
 
 Three milliseconds later, Buyer A in New York and Buyer B in London both click **Buy Now** on Section A, Row 1, Seat 1. Both regional servers have 90% free CPU, healthy local disks, and a local database row reading `status = 'AVAILABLE'`—yet neither server can ask the other whether that final seat was just promised away!
 
+### The Mental Model: Per-Operation, Not Per-Database
+
 Beginners memorize CAP as *"pick any two out of Consistency, Availability, and Partition Tolerance"*—imagining they can choose a "CA distributed database" that simply opts out of network partitions. Across real switches, Availability Zones, and regions, **network partitions (`P`) are dictated by physics, not software configuration**. When nodes cannot communicate, a Principal Architect makes a deliberate **per-operation business choice**:
 - Refuse writes on the isolated minority side to guarantee **linearizable Consistency (`CP`)** so scarce seats and dollars are never double-spent.
 - Or accept writes locally on both sides for **continuous Availability (`AP`)** and engineer deterministic conflict convergence (**CRDTs** or domain compensation) before the link heals—while using **PACELC** to account for the everyday latency vs consistency tax when no partition exists.
@@ -29,6 +31,9 @@ Test this core invariant before walking the topology: **If both `us-east` and `e
 Once you email two fans confirmed ringside tickets (or dispense cash from two ATMs), silently overwriting the loser's database row causes a real-world double-sale crisis at the stadium gate (or permanent financial loss). To honor an exclusive invariant without painful human apologies and refunds, you **must prevent the second confirmation before returning `200 OK`** (`CP` authority/quorum)!
 
 </details>
+
+::mask-matrix{title="Per-operation partition behavior" columns="Search, Cart, Ticket hold, Ledger debit" rows="Serve during split,good;Stale seat map + notice,good;Accept locally + merge,good;Refuse,good"}
+::
 
 ::request-flow{notes="A buyer requests the last seat.|This node cannot contact the other voters.|A local availability check cannot prove exclusive ownership.|Keep the sale unconfirmed until the write authority is reachable." actions="Request,Check,Reject,Read" fork="2" branch="Local reads" reason="Only local state is available" steps="Client A/Isolated replica/No quorum/Write refused"}
 ::
